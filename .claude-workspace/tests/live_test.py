@@ -8,6 +8,8 @@ from pathlib import Path
 
 tmp = tempfile.mkdtemp()
 os.environ["NIU_EVENTS_DB"] = str(Path(tmp) / "events.db")
+# The fixtures use "Vanaheim" as a satellite; pin the hub label so the test passes on a host really named Vanaheim.
+os.environ["NIU_HOST_LABEL"] = "Hub"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from niu_events import connect  # noqa: E402
 from niu_state import LiveState, build, load, to_json  # noqa: E402
