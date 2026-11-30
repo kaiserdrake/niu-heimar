@@ -398,11 +398,45 @@ try:
         rejects(nb.load_host_config, f"extra_write_dirs {why}")
     write_host(extra_write_dirs=[str(shared)])
     check(nb.load_host_config()["extra_write_dirs"] == [str(shared.resolve())], "extra_write_dirs accepts an existing dir outside the workspace")
-    for k, v in (("sandbox", "docker"), ("cancel_grace_s", [1, 2]), ("nice", 99), ("hide_paths", "x"), ("env_passthrough", [1])):
+    for k, v in (("sandbox", "podman"), ("cancel_grace_s", [1, 2]), ("nice", 99), ("hide_paths", "x"), ("env_passthrough", [1])):
         write_host(**{k: v})
         rejects(nb.load_host_config, f"host {k}={v!r}")
     HOST_CFG.write_text("{bad")
     rejects(nb.load_host_config, "host config malformed")
+    # host config: docker keys
+    write_host(sandbox="docker")
+    hdk = nb.load_host_config()
+    check(hdk["sandbox"] == "docker" and hdk["docker_image"] == "" and hdk["docker_seccomp"] == "default" and hdk["docker_network"] == "host"
+          and hdk["docker_apparmor_profile"] == "", f"sandbox docker accepted with neutral defaults: {hdk['sandbox']}")
+    seccomp_file = tmp / "seccomp.json"; seccomp_file.write_text("{}")
+    for k, v in (("docker_apparmor_profile", "a b"), ("docker_apparmor_profile", "unconfined"), ("docker_apparmor_profile", "../x"),
+                 ("docker_seccomp", "relative.json"), ("docker_seccomp", "/no/such/file"), ("docker_seccomp", "maybe"),
+                 ("docker_network", "none"), ("docker_network", "bridge2"), ("docker_home_ro", ["/etc"]), ("docker_home_ro", ["~"]),
+                 ("docker_home_ro", ["~/../x"]), ("docker_home_ro", "x"), ("docker_image", "-v"), ("docker_image", 5)):
+        write_host(sandbox="docker", **{k: v})
+        rejects(nb.load_host_config, f"host {k}={v!r}")
+    write_host(sandbox="docker", docker_apparmor_profile="niu-test.prof", docker_seccomp=str(seccomp_file), docker_network="bridge",
+               docker_image="registry.invalid:5000/niu/fake-yocto:1", hide_paths=["~/.claude"], docker_home_ro=["~/.ssh", "~/.claude/x", "~/.ssh"])
+    hdk = nb.load_host_config()
+    check(hdk["docker_apparmor_profile"] == "niu-test.prof" and hdk["docker_seccomp"] == str(seccomp_file) and hdk["docker_network"] == "bridge"
+          and hdk["docker_home_ro"] == [str(HOME / ".ssh")], f"valid docker keys accepted; home_ro expanded, hide_paths entries dropped: {hdk['docker_home_ro']}")
+    write_host(sandbox="docker", docker_seccomp="unconfined")
+    check(nb.load_host_config()["docker_seccomp"] == "unconfined", "docker_seccomp unconfined accepted")
+    # project docker_image
+    IMG = "registry.invalid:5000/niu/fake-yocto:1"
+    for v in ("-v", "a b", "Upper/x", "x;y", "a" * 300, 5):
+        setcfg(A, docker_image=v)
+        rejects(lambda: nb.load_project_config(A), f"project docker_image {v!r}"[:60], "docker_image")
+    for v in (IMG, "registry.invalid:5000/niu/fake-yocto@sha256:" + "0" * 64, "ubuntu:24.04"):
+        setcfg(A, docker_image=v)
+        check(nb.load_project_config(A)["docker_image"] == v, f"project docker_image accepted: {v}")
+    setcfg(A)
+    check(nb.load_project_config(A)["docker_image"] is None, "project docker_image absent -> None")
+    # sandbox docker without an image anywhere: refused, nothing created
+    write_host(sandbox="docker")
+    rejects(lambda: nb.build_command(A, nb.load_project_config(A), nb.load_host_config(), "busybox", None, False, False), "docker without image", "docker_image")
+    rejects(lambda: nb.start(A, "busybox"), "start: docker without image", "docker_image")
+    check(not nb.project_dir(A).exists(), "docker without image: no job dir")
     # fallback when the host config file is absent: built-in defaults
     os.environ["NIU_BITBAKE_HOST_CONFIG"] = str(tmp / "no-such-host.json")
     hd = nb.load_host_config()
@@ -462,6 +496,152 @@ exec bitbake "$@"
     write_host()
     argv2, _ = nb.build_command(A, pcs, nb.load_host_config(), "busybox", None, False, False)
     check("bwrap" not in argv2 and "--clearenv" not in argv2 and argv2[0] == "ionice" and argv2[8] == "/bin/bash", "sandbox none drops the bwrap segment")
+
+    # ================= 2b. build_command snapshot, sandbox docker (fake image, nothing is run) =================
+    which_save = nb.shutil.which
+    nb.shutil.which = lambda n, *a, **k: "/usr/bin/docker" if n == "docker" else which_save(n, *a, **k)
+    DJOB = "bb-20261130-120000-abcdef"
+    dhost = dict(sandbox="docker", docker_image=IMG, nice=10, ionice_class=2, ionice_level=6, extra_write_dirs=[str(shared)], hide_paths=[str(hidden)],
+                 env_passthrough=["http_proxy", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "NIU_EVENTS_DB"])
+    write_host(**dhost)
+    saved = {k: os.environ.get(k) for k in ("http_proxy", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "NIU_SECRET_X", "DOCKER_HOST")}
+    os.environ.update(http_proxy="http://proxy.invalid:3128", ANTHROPIC_API_KEY="sk-ant-xx", GITHUB_TOKEN="ghp_xx", NIU_SECRET_X="x",
+                      DOCKER_HOST="unix:///run/user/1/docker.sock")
+    try:
+        pcs, hcs = nb.load_project_config(A), nb.load_host_config()
+        masks, _ = nb.compute_masks(A, pcs, hcs)
+        dargv, denv = nb.build_command(A, pcs, hcs, "core-image-minimal", "fetch", False, True, masks, job_id=DJOB)
+        dargv0, _ = nb.build_command(A, pcs, hcs, "core-image-minimal", "fetch", False, True)
+        hcs_n = nb.load_host_config()
+        write_host(**dhost, docker_network="bridge", docker_apparmor_profile="niu-test.prof", docker_seccomp="unconfined")
+        dargv_b, _ = nb.build_command(A, pcs, nb.load_host_config(), "busybox", None, False, False)
+        write_host(**dhost)
+        setcfg(A, network=False)
+        dargv_n, _ = nb.build_command(A, nb.load_project_config(A), hcs_n, "busybox", None, False, False)
+        setcfg(A)
+        comma = tmp / "sh,ared"; comma.mkdir()
+        rejects(lambda: nb.build_command(Path(str(A) + ",x"), pcs, hcs, "busybox", None, False, False), "docker: project root with a comma", "','")
+        write_host(**{**dhost, "extra_write_dirs": [str(comma)]})
+        rejects(lambda: nb.build_command(A, pcs, nb.load_host_config(), "busybox", None, False, False), "docker: extra dir with a comma", "','")
+        write_host(**dhost)
+        uid_save = nb.os.getuid
+        nb.os.getuid = lambda: 0
+        try:
+            rejects(lambda: nb.build_command(A, pcs, hcs, "busybox", None, False, False), "docker as root", "root")
+        finally:
+            nb.os.getuid = uid_save
+    finally:
+        nb.shutil.which = which_save
+        for k, v in saved.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+    dname = nb.container_name(A, DJOB)
+    check(dargv[:2] == ["/usr/bin/docker", "run"] and all(f in dargv for f in ("--rm", "--init", "--sig-proxy=false")) and seq(dargv, ["--pull", "never"]) > 0,
+          f"docker run --rm --init --pull never --sig-proxy=false: {dargv[:8]}")
+    check(dargv[dargv.index("--name") + 1] == dname and nb.RE_CONTAINER.fullmatch(dname) and f"niu-heimar.bitbake.job={DJOB}" in dargv,
+          f"--name is the derived container name, with the job label: {dname}")
+    check("--name" not in dargv0 and "--label" not in dargv0, "no --name without a job id (dry run in start)")
+    check(seq(dargv, ["--user", f"{os.getuid()}:{os.getgid()}"]) > 0 and seq(dargv, ["--cap-drop", "ALL"]) > 0
+          and seq(dargv, ["--security-opt", "no-new-privileges"]) > 0, "--user uid:gid, --cap-drop ALL, no-new-privileges")
+    check(not any(x.startswith(("apparmor=", "seccomp=")) for x in dargv), "no apparmor/seccomp options unless configured")
+    check(seq(dargv_b, ["--security-opt", "apparmor=niu-test.prof"]) > 0 and seq(dargv_b, ["--security-opt", "seccomp=unconfined"]) > 0,
+          "apparmor and seccomp options when configured")
+    for a_ in (dargv, dargv0, dargv_b, dargv_n):
+        check("--privileged" not in a_ and "apparmor=unconfined" not in " ".join(a_) and "docker.sock" not in " ".join(a_), "never --privileged, apparmor=unconfined or docker.sock")
+    check(dargv[dargv.index("--network") + 1] == "host" and dargv_b[dargv_b.index("--network") + 1] == "bridge"
+          and dargv_n[dargv_n.index("--network") + 1] == "none", "network host by default, bridge when configured, none with network:false")
+
+    def mounts(a_):
+        out = []
+        for i_ in range(len(a_) - 1):
+            if a_[i_] == "--mount":
+                d_ = {}
+                for part in a_[i_ + 1].split(","):
+                    k_, _, v_ = part.partition("=")
+                    d_[k_] = v_ if _ else True
+                out.append(d_)
+        return out
+    ms = mounts(dargv)
+    byd = {m_.get("dst"): m_ for m_ in ms}
+    check(byd.get(str(A), {}).get("src") == str(A) and "readonly" not in byd.get(str(A), {}), "project mounted read-write at its real path")
+    check(byd.get(str(A / ".claude"), {}).get("readonly") is True, ".claude mounted read-only")
+    check(byd.get(str(shared.resolve()), {}).get("src") == str(shared.resolve()), "extra_write_dirs mounted")
+    for f in (A / ".env", A / ".env.local", A / "layers" / ".env.production", A / "keys.pem"):
+        m_ = byd.get(str(f), {})
+        check(m_.get("src") == "/dev/null" and m_.get("readonly") is True, f"file masked with /dev/null read-only: {f.name}")
+    check(byd.get(str(A / "secrets"), {}).get("type") == "tmpfs", "protected dir is a tmpfs")
+    check(str(A / ".env.example") not in byd, ".env.example is not masked")
+    check(str(keyfile) not in " ".join(dargv) and str(hidden) not in " ".join(dargv), "endpoint key file and hide_paths outside every mount are not emitted")
+    srcs = {m_.get("src") for m_ in ms}
+    check(not srcs & {"/", str(HOME), str(WS), str(state), str(state / "bitbake")}, f"no mount of /, HOME, the workspace or the state dir: {sorted(s for s in srcs if s)}")
+    tmpfs_home = dargv[dargv.index("--tmpfs") + 1]
+    check(tmpfs_home.startswith(str(HOME) + ":") and f"uid={os.getuid()}" in tmpfs_home and "mode=0700" in tmpfs_home, f"HOME is an empty tmpfs: {tmpfs_home}")
+    check(byd.get("/etc/passwd", {}).get("readonly") is True and byd.get("/etc/group", {}).get("readonly") is True, "/etc/passwd and /etc/group read-only")
+    enames = [dargv[i_ + 1] for i_ in range(len(dargv) - 1) if dargv[i_] == "-e"]
+    check(enames and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n_) for n_ in enames) and "http_proxy" in enames and "HOME" in enames, f"-e names only: {enames}")
+    jd_ = " ".join(dargv)
+    check("proxy.invalid" not in jd_ and not re.search(r"ANTHROPIC|TOKEN|NIU_", jd_), "no env values or secret-looking names on the docker argv")
+    check(denv.get("DOCKER_HOST") == "unix:///run/user/1/docker.sock" and "DOCKER_HOST" not in enames and denv.get("http_proxy") == "http://proxy.invalid:3128",
+          "DOCKER_HOST is in the client env, never passed with -e")
+    check(seq(dargv, ["--workdir", str(A)]) > 0, "--workdir project")
+    i_img = dargv.index(IMG)
+    check(dargv[i_img - 2:i_img] == ["--entrypoint", "/usr/bin/env"] and dargv[i_img + 1:i_img + 9] == ["ionice", "-c", "2", "-n", "6", "nice", "-n", "10"]
+          and dargv[i_img + 9:i_img + 13] == ["/bin/bash", "--noprofile", "--norc", "-c"] and dargv[i_img + 13] == SCRIPT,
+          f"--entrypoint /usr/bin/env IMAGE ionice nice bash SCRIPT: {dargv[i_img - 2:i_img + 13]}")
+    check(dargv[i_img + 14:] == ["niu-bitbake", str(A), str(A / "layers/poky/oe-init-build-env"), str(A / "build"), "-k", "-c", "fetch", "core-image-minimal"],
+          f"docker positional tail: {dargv[i_img + 14:]}")
+    check("core-image-minimal" not in dargv[:i_img] and "ionice" not in dargv[:i_img], "target and the nice prefix never appear before the image")
+
+    # ================= 3b. docker probe (mocked docker) =================
+    run_save = nb.subprocess.run
+    pcalls, presult = [], {"rc": 0, "err": ""}
+
+    def fake_run(argv_, *a, **k):
+        if argv_ and argv_[0] == "/usr/bin/docker":
+            pcalls.append(list(argv_))
+            return SimpleNamespace(returncode=presult["rc"], stdout="", stderr=presult["err"])
+        return run_save(argv_, *a, **k)
+    write_host(sandbox="docker", docker_image=IMG, docker_apparmor_profile="niu-test.prof")
+    hp = nb.load_host_config()
+    nb.shutil.which = lambda n, *a, **k: None if n == "docker" else which_save(n, *a, **k)
+    okp, errp = nb.probe_docker(IMG, hp, force=True)
+    check(not okp and "not installed" in errp, f"probe: docker missing -> not installed: {errp}")
+    nb.shutil.which = lambda n, *a, **k: "/usr/bin/docker" if n == "docker" else which_save(n, *a, **k)
+    nb.subprocess.run = fake_run
+    try:
+        (nb.state_root() / "docker-probe.json").unlink(missing_ok=True)
+        okp, errp = nb.probe_docker(IMG, hp)
+        pa_ = pcalls[-1] if pcalls else []
+        check(okp and errp == "" and pa_[-3:] == ["--norc", "-c", "unshare -Urn true"] and seq(pa_, ["--network", "none"]) > 0
+              and seq(pa_, ["--cap-drop", "ALL"]) > 0 and seq(pa_, ["--security-opt", "apparmor=niu-test.prof"]) > 0 and "--privileged" not in pa_
+              and seq(pa_, ["--pull", "never"]) > 0 and seq(pa_, ["--entrypoint", "/usr/bin/env", IMG, "ionice"]) > 0, f"probe ok, argv: {pa_}")
+        n0 = len(pcalls)
+        check(nb.probe_docker(IMG, hp) == (True, "") and len(pcalls) == n0, "probe success is cached")
+        check(nb.probe_docker(IMG, dict(hp, docker_seccomp="unconfined"))[0] and len(pcalls) == n0 + 1, "a changed docker_seccomp re-runs the probe")
+        for err_, want in (("unshare: write failed /proc/self/uid_map: Permission denied", "docker_apparmor_profile"),
+                           ("unshare: unshare failed: Operation not permitted", "docker_seccomp"),
+                           (f"Unable to find image '{IMG}' locally\ndocker: Error response from daemon: pull access denied", "not present locally"),
+                           ("permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock", "docker group"),
+                           ("docker: Error response from daemon: AppArmor profile not found niu-test.prof", "apparmor_parser"),
+                           ("/usr/bin/env: 'ionice': No such file or directory", "lacks ionice")):
+            presult.update(rc=125, err=err_)
+            (nb.state_root() / "docker-probe.json").unlink(missing_ok=True)
+            okp, errp = nb.probe_docker(IMG, hp)
+            check(not okp and want in errp and "registry.invalid" not in errp, f"probe error {err_[:40]!r} -> {errp}")
+            n1 = len(pcalls)
+            nb.probe_docker(IMG, hp)
+            check(len(pcalls) == n1 + 1, "probe failures are not cached")
+        presult.update(rc=1, err="something odd at registry.invalid:5000")
+        okp, errp = nb.probe_docker(IMG, hp)
+        check(not okp and errp.startswith("docker probe failed:") and "registry.invalid" not in errp, f"unknown probe error is redacted: {errp}")
+        presult.update(rc=125, err="unshare: unshare failed: Operation not permitted")
+        clear_jobs(A)
+        rejects(lambda: nb.start(A, "busybox"), "start with a failing docker probe", "docker_seccomp")
+        check(nb._jobs(A) == [], "failing docker probe: no job dir")
+    finally:
+        nb.subprocess.run = run_save
+        nb.shutil.which = which_save
+        (nb.state_root() / "docker-probe.json").unlink(missing_ok=True)
+    write_host()
 
     # ================= 3. redaction helpers (host masking) =================
     hc = nb.load_host_config()
@@ -731,6 +911,77 @@ exec bitbake "$@"
     check(nb._read_job(jd).get("duration", 0) >= 1.5 and until(lambda: runner_done(A) and not marker_procs(A), 10), f"ran for about max_hours, nothing left running: {nb._read_job(jd).get('duration')} {[Path(f'/proc/{p_}/cmdline').read_bytes()[:200] for p_ in marker_procs(A)]} {runner_done(A)}")
     setcfg(A)
 
+    # ================= 8b. runner, cancel, timeout and lost with sandbox docker (fake docker CLI) =================
+    fakebin = tmp / "fakebin"; fakebin.mkdir()
+    shutil.copy2(FXT / "docker", fakebin / "docker")
+    os.environ["PATH"] = f"{fakebin}:{os.environ.get('PATH', '/usr/bin:/bin')}"  # the runner inherits it and finds the fake
+    calls = fakebin / "state" / "calls.log"
+
+    def dcalls():
+        return calls.read_text().splitlines() if calls.exists() else []
+    probe_save = nb.probe_docker
+    nb.probe_docker = lambda *a, **k: (True, "")
+    write_host(sandbox="docker", docker_image=IMG)
+    try:
+        # success
+        clear_jobs(A); calls.unlink(missing_ok=True)
+        fake(A, mode="success")
+        jid, j = run_to_end(A, "busybox", task="fetch")
+        dn = nb.container_name(A, jid)
+        fenv = nb._read_json(A / "build" / "fake-env.json")
+        rargv = json.loads((fakebin / "state" / "run-argv.json").read_text())
+        check(j.get("state") == "succeeded" and j.get("sandbox") == "docker" and fargv() == ["-c", "fetch", "busybox"], f"docker: success job: {j.get('state')} {fargv()}")
+        check(fenv and not [k for k in fenv if re.search(r"ANTHROPIC|TOKEN|NIU_", k)] and fenv.get("MACHINE") == "qemux86-64", "docker: build env has no NIU_/TOKEN vars")
+        check(rargv[rargv.index("--name") + 1] == dn and dcalls() and dcalls()[0] == f"run --name {dn}" and dcalls()[-1] == f"rm -f {dn}",
+              f"docker: named run, then rm -f: {dcalls()}")
+        # cancel escalation through docker kill
+        clear_jobs(A); calls.unlink(missing_ok=True)
+        fake(A, mode="hang_stubborn")
+        r = nb.start(A, "busybox")
+        jd = nb.project_dir(A) / r["job_id"]
+        dn = nb.container_name(A, r["job_id"])
+        until(lambda: nb._read_job(jd).get("state") == "running" and (A / "build" / "fake-argv.json").exists(), 15)
+        time.sleep(1)
+        nb.cancel(A, r["job_id"])
+        check(until(lambda: runner_done(A) and nb._read_job(jd).get("state") not in nb.ACTIVE, 40), "docker: stubborn job ends")
+        kills = [l_ for l_ in dcalls() if l_.startswith("kill")]
+        check(kills == [f"kill --signal={s_} {dn}" for s_ in ("SIGINT", "SIGINT", "SIGTERM", "SIGKILL")], f"docker: kill INT, INT, TERM, KILL: {dcalls()}")
+        lines = dcalls()
+        check(f"rm -f {dn}" in lines and lines.index(f"rm -f {dn}") > max(lines.index(k_) for k_ in kills) if kills else False, "docker: rm -f after the kills")
+        sigs = (A / "build" / "signals.log").read_text().split() if (A / "build" / "signals.log").exists() else []
+        check(nb._read_job(jd).get("state") == "cancelled" and sigs.count("SIGINT") == 2, f"docker: cancelled; bitbake got exactly two SIGINTs (no proxy): {sigs}")
+        check(until(lambda: not marker_procs(A), 10), f"docker: nothing left running: {marker_procs(A)}")
+        # timeout through the same docker kill path
+        clear_jobs(A); calls.unlink(missing_ok=True)
+        setcfg(A, max_hours=0.0005)
+        fake(A, mode="hang")
+        r = nb.start(A, "busybox")
+        jd = nb.project_dir(A) / r["job_id"]
+        dn = nb.container_name(A, r["job_id"])
+        check(until(lambda: nb._read_job(jd).get("state") == "timed_out", 40), f"docker: max_hours -> timed_out: {nb._read_job(jd).get('state')}")
+        check(f"kill --signal=SIGINT {dn}" in dcalls(), f"docker: timeout sends docker kill: {dcalls()}")
+        until(lambda: runner_done(A) and nb._read_job(jd).get("summary_state") in ("ok", "failed", "none"), 40)
+        check(until(lambda: not marker_procs(A), 10), "docker: nothing left after the timeout")
+        setcfg(A)
+        # lost: runner SIGKILLed -> status reconciles and removes the container
+        until(lambda: runner_done(A), 30)
+        clear_jobs(A); calls.unlink(missing_ok=True)
+        fake(A, mode="hang")
+        r = nb.start(A, "busybox")
+        jd = nb.project_dir(A) / r["job_id"]
+        dn = nb.container_name(A, r["job_id"])
+        check(until(lambda: nb._read_job(jd).get("state") == "running" and (fakebin / "state" / f"c-{dn}.pid").exists(), 20), "docker: lost test job runs")
+        rpid = nb._read_job(jd)["pid"]
+        os.kill(rpid, signal.SIGKILL)
+        until(lambda: not alive(rpid), 5)
+        reap(rpid)
+        check(nb.status(A)["job"]["state"] == "lost", "docker: runner SIGKILL -> lost")
+        check(f"rm -f {dn}" in dcalls(), f"docker: lost job's container removed: {dcalls()}")
+        check(until(lambda: not marker_procs(A), 15), f"docker: the container process is gone: {marker_procs(A)}")
+    finally:
+        nb.probe_docker = probe_save
+        write_host()
+
     # ================= 9. log selection =================
     def gather_for(root, mode, **cfg_):
         clear_jobs(root)
@@ -849,6 +1100,27 @@ exec bitbake "$@"
     text, err = m2.call("local_bitbake_cancel", {"job_id": mj.group(0)} if mj else {"job_id": "bb-20260101-000000-abcdef"})
     check(err and "not running" in text, f"MCP cancel of a finished job: {text[:100]!r}")
     m2.p.stdin.close(); m2.p.wait(5)
+
+    # ================= 11b. MCP start/cancel once more with sandbox docker (fake docker; the real probe runs against it) =================
+    clear_jobs(A); calls.unlink(missing_ok=True)
+    (nb.state_root() / "docker-probe.json").unlink(missing_ok=True)
+    write_host(sandbox="docker", docker_image=IMG)
+    fake(A, mode="hang")
+    m3 = Mcp(A)
+    text, err = m3.call("local_bitbake_start", {"target": "busybox"})
+    mj = JOBRE.search(text)
+    check(not err and mj, f"MCP start (docker) returns a job id: {text[:160]!r}")
+    jd = nb.project_dir(A) / mj.group(0) if mj else tmp / "none"
+    check(until(lambda: nb._read_job(jd).get("state") == "running" and (A / "build" / "fake-argv.json").exists(), 20), "MCP docker job runs")
+    text, err = m3.call("local_bitbake_cancel", {"job_id": mj.group(0)} if mj else {"job_id": "bb-20260101-000000-abcdef"})
+    check(not err and "Cancel requested" in text, f"MCP cancel (docker): {text[:120]!r}")
+    check(until(lambda: nb._read_job(jd).get("state") == "cancelled" and runner_done(A), 40), f"MCP-cancelled docker job ends cancelled: {nb._read_job(jd).get('state')}")
+    dn = nb.container_name(A, mj.group(0)) if mj else ""
+    check(any(l_.endswith("unshare -Urn true") or l_ == "run" for l_ in dcalls()) and f"kill --signal=SIGINT {dn}" in dcalls() and f"rm -f {dn}" in dcalls(),
+          f"MCP docker: probe ran, docker kill and rm -f: {dcalls()}")
+    check(until(lambda: not marker_procs(A), 10), "MCP docker: nothing left running")
+    m3.p.stdin.close(); m3.p.wait(5)
+    write_host()
 finally:
     if holder:
         holder.kill()

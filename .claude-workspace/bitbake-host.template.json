@@ -15,5 +15,10 @@
   "min_free_gb": 50,
   "keep_jobs": 20,
   "console_cap_mb": 64,
-  "cancel_grace_s": [60, 30, 10]
+  "cancel_grace_s": [60, 30, 10],
+  "docker_image": "",
+  "docker_apparmor_profile": "",
+  "docker_seccomp": "default",
+  "docker_network": "host",
+  "docker_home_ro": ["~/.ssh", "~/.netrc", "~/.gitconfig"]
 }

@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Fake docker CLI for tests/bitbake_test.py. No daemon, no image: `run` executes the inner command on the host.
+
+State lives in <this dir>/state/: calls.log (one line per call), run-argv.json (the last `run` argv),
+c-<name>.pid (the "container" process of a named run), probe-rc / probe-stderr (optional result of the probe run).
+
+- run [opts] IMAGE CMD...: records argv; the probe (CMD ending in `unshare -Urn true`) only returns probe-rc/probe-stderr.
+  Otherwise it runs --entrypoint + CMD in --workdir with only the `-e NAME` vars (from its own env), in a new session
+  (like a container: signalling the client does not reach it), stores name -> pid, waits and exits with its code (--rm).
+- kill [--signal=SIG] NAME: signals that pid. rm -f NAME: SIGKILLs its process group if alive.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+ST = Path(__file__).resolve().parent / "state"
+ST.mkdir(exist_ok=True)
+args = sys.argv[1:]
+
+
+def log(line):
+    with open(ST / "calls.log", "a") as f:
+        f.write(line + "\n")
+
+
+def pidfile(name):
+    if "/" in name or not name:
+        return None
+    return ST / f"c-{name}.pid"
+
+
+def pid_of(name):
+    pf = pidfile(name)
+    try:
+        return int(pf.read_text().strip())
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+VALUED = {"--pull", "--name", "--label", "--user", "--cap-drop", "--security-opt", "--network", "--mount", "--tmpfs",
+          "--workdir", "-e", "--entrypoint"}
+
+if not args:
+    sys.exit(2)
+cmd = args[0]
+if cmd == "run":
+    opts, i = {}, 1
+    names = []
+    while i < len(args) and args[i].startswith("-"):
+        a = args[i]
+        if a in VALUED:
+            opts.setdefault(a, []).append(args[i + 1])
+            if a == "-e":
+                names.append(args[i + 1])
+            i += 2
+        else:
+            i += 1
+    image, inner = args[i], args[i + 1:]
+    name = (opts.get("--name") or [""])[0]
+    log(f"run --name {name}" if name else "run")
+    json.dump(args, open(ST / "run-argv.json", "w"))
+    if inner and inner[-1] == "unshare -Urn true":
+        rc = int((ST / "probe-rc").read_text()) if (ST / "probe-rc").exists() else 0
+        if (ST / "probe-stderr").exists():
+            sys.stderr.write((ST / "probe-stderr").read_text())
+        sys.exit(rc)
+    entry = (opts.get("--entrypoint") or [])
+    env = {n: os.environ[n] for n in names if n in os.environ}
+    p = subprocess.Popen(entry + inner, cwd=(opts.get("--workdir") or [None])[0], env=env, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+    pf = pidfile(name) if name else None
+    if pf:
+        pf.write_text(str(p.pid))
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # --sig-proxy=false: the client does not forward signals
+    rc = p.wait()
+    if pf:
+        pf.unlink(missing_ok=True)
+    sys.exit(rc if rc >= 0 else 128 - rc)
+if cmd == "kill":
+    sig, rest = "SIGKILL", args[1:]
+    if rest and rest[0].startswith("--signal="):
+        sig, rest = rest[0].split("=", 1)[1], rest[1:]
+    name = rest[0] if rest else ""
+    log(f"kill --signal={sig} {name}")
+    pid = pid_of(name)
+    if pid is None:
+        sys.stderr.write(f"Error response from daemon: No such container: {name}\n")
+        sys.exit(1)
+    try:
+        os.kill(pid, getattr(signal, sig))
+    except OSError:
+        pass
+    sys.exit(0)
+if cmd == "rm":
+    name = args[-1]
+    log(f"rm {' '.join(args[1:])}")
+    pid = pid_of(name)
+    if pid is None:
+        sys.stderr.write(f"Error response from daemon: No such container: {name}\n")
+        sys.exit(1)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    sys.exit(0)
+log(" ".join(args))
+sys.exit(2)

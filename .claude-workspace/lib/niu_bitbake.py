@@ -2,7 +2,8 @@
 
 This is the one niu-local tool that is NOT read-only: bitbake writes tmp/, sstate and downloads and runs recipe code.
 The write surface is stated and enforced by a bubblewrap sandbox (read-only /, writable project + user-approved dirs,
-secrets masked); argv is built only from validated values and never goes through a shell with caller input.
+secrets masked) or, with host sandbox "docker", by a hardened build container (allowlisted mounts only, non-root, no
+capabilities, no --privileged); argv is built only from validated values and never goes through a shell with caller input.
 
 State lives in files under <state>/bitbake/<project-key>/<job-id>/ (not in the events DB). The detached runner holds
 flock()s for the whole build, so locks cannot go stale and jobs survive an MCP server restart.
@@ -41,6 +42,9 @@ RE_RUNNING_NAME = re.compile(r"[a-z0-9][a-z0-9+._-]{0,99}:do_[a-z0-9_]{1,60}")
 RE_RECIPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._-]{0,99}")
 RE_DOTASK = re.compile(r"do_[a-z0-9_]{1,60}")
 RE_LOGPATH = re.compile(r".*/temp/log\.do_[a-z0-9_]{1,60}(\.[0-9]+)?")
+RE_IMAGE = re.compile(r"[a-z0-9][a-z0-9.-]{0,252}(:[0-9]{1,5})?(/[a-z0-9][a-z0-9._-]{0,127}){0,8}(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[0-9a-f]{64})?")
+RE_CONTAINER = re.compile(r"niu-bb-[0-9a-f]{8}-bb-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
+RE_APPARMOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 INIT_NAMES = ("oe-init-build-env", "init-build-env")
 PASSTHROUGH_FIXED = {"http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "all_proxy",
                      "SSH_AUTH_SOCK"}
@@ -65,6 +69,8 @@ DEFAULT_HOST = {
     "nice": 19, "ionice_class": 2, "ionice_level": 7,
     "max_hours_cap": 48, "single_build_per_machine": True, "min_free_gb": 50,
     "keep_jobs": 20, "console_cap_mb": 64, "cancel_grace_s": [60, 30, 10],
+    "docker_image": "", "docker_apparmor_profile": "", "docker_seccomp": "default", "docker_network": "host",
+    "docker_home_ro": ["~/.ssh", "~/.netrc", "~/.gitconfig"],
 }
 GTLDS = {"com", "net", "org", "io", "dev", "app", "cloud", "info", "biz", "edu", "gov", "mil", "int", "xyz", "tech", "online",
          "site", "store", "co"}
@@ -250,8 +256,16 @@ def load_project_config(root):
         v = raw.get(k, cpus)
         out[k] = max(1, min(int(_num(v, k, 1, 1e6)), cpus))
     out["network"] = bool(raw.get("network", True))
+    di = raw.get("docker_image")
+    out["docker_image"] = None if di is None else _check_image(di, "docker_image")
     out["notes"] = notes
     return out
+
+
+def _check_image(v, name):
+    if not isinstance(v, str) or len(v) > 255 or v.startswith("-") or not RE_IMAGE.fullmatch(v):
+        raise BitbakeError(f"{name} must be a docker image reference (registry/name:tag or @sha256:digest, lower case, at most 255 chars)")
+    return v
 
 
 def host_config_path():
@@ -288,12 +302,13 @@ def load_host_config():
         if not isinstance(raw, dict):
             raise BitbakeError(f"invalid host config {p.name}")
         hc.update({k: v for k, v in raw.items() if k in DEFAULT_HOST})
-    if hc["sandbox"] not in ("bwrap", "none"):
-        raise BitbakeError('host config: sandbox must be "bwrap" or "none"')
-    for k in ("extra_write_dirs", "hide_paths", "private_domains", "public_hosts", "env_passthrough"):
+    if hc["sandbox"] not in ("bwrap", "docker", "none"):
+        raise BitbakeError('host config: sandbox must be "bwrap", "docker" or "none"')
+    for k in ("extra_write_dirs", "hide_paths", "private_domains", "public_hosts", "env_passthrough", "docker_home_ro"):
         if not isinstance(hc[k], list) or not all(isinstance(x, str) for x in hc[k]):
             raise BitbakeError(f"host config: {k} must be a list of strings")
     hc["extra_write_dirs"] = _check_extra_dirs(hc["extra_write_dirs"])
+    _check_docker_host(hc)
     for k, lo, hi in (("nice", 0, 19), ("ionice_class", 1, 3), ("ionice_level", 0, 7), ("max_hours_cap", 0.001, 10000),
                       ("min_free_gb", 0, 1e6), ("keep_jobs", 1, 1000), ("console_cap_mb", 1, 4096)):
         hc[k] = _num(hc[k], k, lo, hi)
@@ -303,6 +318,33 @@ def load_host_config():
     hc["single_build_per_machine"] = bool(hc["single_build_per_machine"])
     hc["_source"] = p.name
     return hc
+
+
+def _check_docker_host(hc):
+    """Validate (and normalize) the docker_* host keys in place."""
+    if hc["docker_image"] != "":
+        _check_image(hc["docker_image"], "host config: docker_image")
+    ap = hc["docker_apparmor_profile"]
+    if not isinstance(ap, str) or (ap and (not RE_APPARMOR.fullmatch(ap) or ap.lower() == "unconfined")):
+        raise BitbakeError('host config: docker_apparmor_profile must be "" or a profile name ([A-Za-z0-9][A-Za-z0-9._-]{0,63}), not "unconfined"')
+    sc = hc["docker_seccomp"]
+    if not isinstance(sc, str) or (sc not in ("default", "unconfined") and (
+            not sc.startswith("/") or "," in sc or "\n" in sc or not os.path.isfile(sc))):
+        raise BitbakeError('host config: docker_seccomp must be "default", "unconfined" or the absolute path of an existing profile file')
+    if hc["docker_network"] not in ("host", "bridge"):
+        raise BitbakeError('host config: docker_network must be "host" or "bridge"')
+    home = os.path.normpath(os.path.expanduser("~"))
+    state = str(state_root().parent)
+    hidden = [os.path.normpath(os.path.expanduser(h)) for h in hc["hide_paths"]]
+    out = []
+    for e in hc["docker_home_ro"]:
+        p = os.path.normpath(os.path.expanduser(e)) if e.startswith("~/") else None
+        if (p is None or p == home or not _within(p, home) or _within(p, state)
+                or _within(os.path.realpath(p), state) or _within(state, p)):
+            raise BitbakeError(f"host config: docker_home_ro entries must be ~/... paths inside the home folder (not the home itself or the niu state): {e[:80]}")
+        if not any(_within(p, h) for h in hidden) and p not in out:
+            out.append(p)
+    hc["docker_home_ro"] = out
 
 
 # ---------- the build command ----------
@@ -401,21 +443,136 @@ def sandbox_args(root, pcfg, hcfg, masks):
     return a
 
 
-def build_command(root, pcfg, hcfg, target, task, force, keep_going, masks=None):
-    """Pure: (argv, env). `masks` (optional, from compute_masks) is expanded by the runner, not at start."""
+def container_name(project, job_id):
+    """Pure: the docker container name of a job, derived (never read from stored data) by the runner, cancel and cleanup."""
+    return f"niu-bb-{project_key(project)[:8]}-{job_id}"
+
+
+def _docker_exe():
+    exe = shutil.which("docker")
+    if not exe:
+        raise BitbakeError("docker is not installed")
+    return os.path.abspath(exe)
+
+
+def _docker_client_env(env=None):
+    """Env for the docker client process: `env` plus the client-only selectors (never passed into the container)."""
+    if env is None:
+        env = {"HOME": os.environ.get("HOME") or os.path.expanduser("~"), "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+    out = dict(env)
+    for k in ("DOCKER_HOST", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR"):
+        if os.environ.get(k):
+            out[k] = os.environ[k]
+    return out
+
+
+def _docker_security(hcfg):
+    a = ["--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
+    if hcfg.get("docker_apparmor_profile"):
+        a += ["--security-opt", f"apparmor={hcfg['docker_apparmor_profile']}"]
+    if hcfg.get("docker_seccomp", "default") != "default":
+        a += ["--security-opt", f"seccomp={hcfg['docker_seccomp']}"]
+    return a
+
+
+def _nice_prefix(hcfg):
+    return ["ionice", "-c", str(hcfg["ionice_class"]), "-n", str(hcfg["ionice_level"]), "nice", "-n", str(hcfg["nice"])]
+
+
+def docker_args(root, pcfg, hcfg, masks, job_id, env):
+    """`docker run` options (pure apart from existence checks): an allowlist of mounts, hardening, env names only.
+    masks: [("dir"|"file", path) | path]; only those inside a mounted tree are emitted."""
+    if os.getuid() == 0:
+        raise BitbakeError("docker sandbox refuses to run as root")
+    root = str(root)
+    uid, gid = os.getuid(), os.getgid()
+    home = env["HOME"]
+    home_ro = [p for p in hcfg.get("docker_home_ro", []) if os.path.exists(p)]
+    sock = None
+    if env.get("SSH_AUTH_SOCK"):
+        try:
+            if stat.S_ISSOCK(os.stat(env["SSH_AUTH_SOCK"]).st_mode):
+                sock = env["SSH_AUTH_SOCK"]
+        except OSError:
+            pass
+    extra = list(hcfg.get("extra_write_dirs", []))
+    trees = [root, *extra, *home_ro]
+    cand = [("dir", str(state_root().parent))]
+    for h in hcfg.get("hide_paths", []):
+        cand.append(os.path.expanduser(h))
+    cand += list(masks or [])
+    mlist, seen = [], set()
+    for m in cand:
+        if isinstance(m, (tuple, list)):
+            kind, p = m[0], str(m[1])
+            if not os.path.lexists(p):
+                continue
+        elif os.path.isdir(m):
+            kind, p = "dir", str(m)
+        elif os.path.exists(m):
+            kind, p = "file", str(m)
+        else:
+            continue
+        if p in seen or not any(_within(p, t) for t in trees):
+            continue
+        seen.add(p)
+        mlist.append((kind, p))
+    for p in [root, *extra, *home_ro, *([sock] if sock else []), *(p for _, p in mlist)]:
+        if "," in p or "\n" in p:
+            raise BitbakeError(f"docker sandbox: a mount path contains ',' or a newline: {p[:80]!r}")
+    if not home.startswith("/") or home == "/" or ":" in home or "," in home or "\n" in home:
+        raise BitbakeError("docker sandbox: HOME must be an absolute path without ':' or ','")
+    a = ["--rm", "--init", "--pull", "never", "--sig-proxy=false"]
+    if job_id:
+        a += ["--name", container_name(root, job_id), "--label", f"niu-heimar.bitbake.job={job_id}"]
+    a += _docker_security(hcfg)
+    a += ["--network", hcfg.get("docker_network", "host") if pcfg["network"] else "none",
+          "--mount", "type=bind,src=/etc/passwd,dst=/etc/passwd,readonly",
+          "--mount", "type=bind,src=/etc/group,dst=/etc/group,readonly",
+          "--tmpfs", f"{home}:rw,nosuid,nodev,size=512m,uid={uid},gid={gid},mode=0700"]
+    for p in home_ro:
+        a += ["--mount", f"type=bind,src={p},dst={p},readonly"]
+    if sock:
+        a += ["--mount", f"type=bind,src={sock},dst={sock}"]
+    a += ["--mount", f"type=bind,src={root},dst={root}"]
+    cl = os.path.join(root, ".claude")
+    if os.path.isdir(cl) and not os.path.islink(cl):
+        a += ["--mount", f"type=bind,src={cl},dst={cl},readonly"]
+    for d in extra:
+        a += ["--mount", f"type=bind,src={d},dst={d}"]
+    for kind, p in mlist:
+        a += ["--mount", f"type=tmpfs,dst={p}" if kind == "dir" else f"type=bind,src=/dev/null,dst={p},readonly"]
+    a += ["--workdir", root]
+    for k in env:
+        a += ["-e", k]
+    return a
+
+
+def build_command(root, pcfg, hcfg, target, task, force, keep_going, masks=None, job_id=None):
+    """Pure: (argv, env). `masks` (optional, from compute_masks) is expanded by the runner, not at start.
+    In docker mode `env` is the docker client's env; the container gets the same names via `-e NAME` (never values on argv)."""
     if pcfg["max_hours"] > hcfg["max_hours_cap"]:
         raise BitbakeError(f"max_hours {pcfg['max_hours']} is above the host cap {hcfg['max_hours_cap']}")
     target, task = check_request(pcfg, target, task, force, keep_going)
     env = _env(pcfg, hcfg)
-    argv = ["ionice", "-c", str(hcfg["ionice_class"]), "-n", str(hcfg["ionice_level"]), "nice", "-n", str(hcfg["nice"])]
+    build = pcfg["build_dir"] if pcfg["init_takes_build_dir"] else ""
+    tail = ["/bin/bash", "--noprofile", "--norc", "-c", SCRIPT, "niu-bitbake", str(root), pcfg["init_script"], build,
+            *bitbake_args(target, task, force, keep_going)]
+    if hcfg["sandbox"] == "docker":
+        image = pcfg.get("docker_image") or hcfg.get("docker_image")
+        if not image:
+            raise BitbakeError('sandbox "docker" needs docker_image in .claude/bitbake.json or the host config')
+        exe = _docker_exe()
+        argv = [exe, "run", *docker_args(root, pcfg, hcfg, masks or [], job_id, env), "--entrypoint", "/usr/bin/env", image,
+                *_nice_prefix(hcfg), *tail]
+        return argv, _docker_client_env(env)
+    argv = _nice_prefix(hcfg)
     if hcfg["sandbox"] == "bwrap":
         argv += ["bwrap", *sandbox_args(root, pcfg, hcfg, masks or []), "--clearenv"]
         for k, v in env.items():
             argv += ["--setenv", k, v]
         argv.append("--")
-    build = pcfg["build_dir"] if pcfg["init_takes_build_dir"] else ""
-    argv += ["/bin/bash", "--noprofile", "--norc", "-c", SCRIPT, "niu-bitbake", str(root), pcfg["init_script"], build,
-             *bitbake_args(target, task, force, keep_going)]
+    argv += tail
     return argv, env
 
 
@@ -497,6 +654,96 @@ def probe_bwrap(force=False):
     return ok, err
 
 
+def docker_probe_argv(image, hcfg):
+    """Pure: the probe does what bb.utils.disable_network does (new user + network namespace, uid_map write),
+    in the real image with the build's security options, entrypoint and tools."""
+    return [_docker_exe(), "run", "--rm", "--init", "--pull", "never", "--network", "none", *_docker_security(hcfg),
+            "--entrypoint", "/usr/bin/env", image, *_nice_prefix(hcfg), "/bin/bash", "--noprofile", "--norc", "-c", "unshare -Urn true"]
+
+
+def _userns_restrict():
+    try:
+        return Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").read_text().strip() or "?"
+    except OSError:
+        return "?"
+
+
+def _probe_error(stderr, image, hcfg):
+    s = stderr or ""
+    lo = s.lower()
+    prof = hcfg.get("docker_apparmor_profile") or "docker-default"
+    if ("permission denied" in lo and "docker.sock" in lo) or "cannot connect to the docker daemon" in lo:
+        return "cannot reach the docker daemon (is it running, and is this user in the docker group?)"
+    if any(x in lo for x in ("no such image", "unable to find image", "pull access denied")):
+        return "docker_image is not present locally; pull it once with docker pull"
+    if "apparmor" in lo and any(x in lo for x in ("not found", "profile", "does not exist")):
+        return f"AppArmor profile {prof} is not loaded (sudo apparmor_parser -r /etc/apparmor.d/{prof})"
+    if any(x in lo for x in ("uid_map", "gid_map", "setgroups")):
+        return (f"user namespaces are blocked by AppArmor in the container (kernel.apparmor_restrict_unprivileged_userns={_userns_restrict()}); "
+                "set docker_apparmor_profile to a profile that allows userns")
+    if "unshare failed" in lo and "operation not permitted" in lo:
+        return 'unshare is blocked in the container (seccomp or AppArmor); set docker_seccomp ("unconfined" or a profile file) and docker_apparmor_profile'
+    if any(x in lo for x in ("ionice", "nice", "/bin/bash")) and ("not found" in lo or "no such file" in lo):
+        return "the image lacks ionice, nice or /bin/bash"
+    lits = [image]
+    first = image.split("/", 1)[0]
+    if "/" in image and ("." in first or ":" in first or first == "localhost"):  # docker's rule for a registry component
+        lits += [first, first.split(":", 1)[0]]
+    return "docker probe failed: " + redact_hosts(s.strip()[:2000], hcfg, lits)[0][:160]  # redact before cutting
+
+
+def probe_docker(image, hcfg, force=False):
+    """(ok, err). Only successes are cached (keyed on image and security options), so a fix takes effect on the next start."""
+    if not shutil.which("docker"):
+        return False, "docker is not installed"
+    if not image:
+        return False, 'sandbox "docker" needs docker_image in .claude/bitbake.json or the host config'
+    cache = state_root() / "docker-probe.json"
+    key = hashlib.sha256(json.dumps([image, hcfg.get("docker_apparmor_profile", ""), hcfg.get("docker_seccomp", "default"),
+                                     os.getuid(), os.getgid(), hcfg["ionice_class"], hcfg["ionice_level"], hcfg["nice"]]).encode()).hexdigest()
+    c = _read_json(cache)
+    if not force and c.get("ok") is True and c.get("key") == key and time.time() - c.get("ts", 0) < _PROBE_TTL:
+        return True, ""
+    try:
+        r = subprocess.run(docker_probe_argv(image, hcfg), capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL,
+                           env=_docker_client_env())
+    except subprocess.TimeoutExpired:
+        return False, "docker probe failed: timed out after 45s"
+    except (OSError, BitbakeError) as e:
+        return False, f"docker probe failed: {str(e)[:100]}"
+    if r.returncode != 0:
+        return False, _probe_error(r.stderr, image, hcfg) if (r.stderr or "").strip() else f"docker probe failed: exit {r.returncode}"
+    try:
+        _mkdirs(state_root())
+        _write_json(cache, {"ts": time.time(), "key": key, "ok": True})
+    except OSError:
+        pass
+    return True, ""
+
+
+def _docker_signal(name, sig):
+    """Best effort: `docker kill --signal=SIG NAME` (errors ignored)."""
+    exe = shutil.which("docker")
+    if not exe or not RE_CONTAINER.fullmatch(name):
+        return
+    try:
+        subprocess.run([exe, "kill", f"--signal={sig.name}", name], timeout=10, capture_output=True, stdin=subprocess.DEVNULL,
+                       env=_docker_client_env())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _docker_rm(name):
+    """Best effort: `docker rm -f NAME` (with --rm the container is usually gone already)."""
+    exe = shutil.which("docker")
+    if not exe or not RE_CONTAINER.fullmatch(name):
+        return
+    try:
+        subprocess.run([exe, "rm", "-f", name], timeout=30, capture_output=True, stdin=subprocess.DEVNULL, env=_docker_client_env())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 # ---------- job store ----------
 
 def project_key(root):
@@ -562,7 +809,14 @@ def _try_lock(path):
 
 
 def _cleanup_orphans(job, hcfg=None):
-    """sandbox none: kill a bitbake server this job left behind in its build dir (identified by bitbake.lock)."""
+    """sandbox docker: remove the job's container (derived name). sandbox none: kill a bitbake server this job left
+    behind in its build dir (identified by bitbake.lock)."""
+    if job.get("sandbox") == "docker":
+        if isinstance(job.get("project"), str) and isinstance(job.get("id"), str) and RE_JOB.fullmatch(job["id"]):
+            name = container_name(job["project"], job["id"])
+            if RE_CONTAINER.fullmatch(name):
+                _docker_rm(name)
+        return
     if job.get("sandbox") != "none" or not job.get("build_dir"):
         return
     bd = Path(job["build_dir"])
@@ -684,7 +938,11 @@ def start(root, target, task=None, force=False, keep_going=False, focus=None):
         ok, err = probe_bwrap()
         if not ok:
             raise BitbakeError(err)
-    display = shlex.join(["bitbake", *bitbake_args(target, task, force, keep_going), str(pcfg["init_script"])])
+    elif hcfg["sandbox"] == "docker":
+        ok, err = probe_docker(pcfg.get("docker_image") or hcfg["docker_image"], hcfg)
+        if not ok:
+            raise BitbakeError(err)
+    display =shlex.join(["bitbake", *bitbake_args(target, task, force, keep_going), str(pcfg["init_script"])])
     try:
         nr.guard_check(display, root)
     except nr.RunError as e:
@@ -1170,10 +1428,12 @@ def run_job(job_dir, lock_fd):
     state, rc, reason = "failed", None, None
     try:
         pcfg, hcfg = load_project_config(root), load_host_config()
-        masks, mnotes = compute_masks(root, pcfg, hcfg) if hcfg["sandbox"] == "bwrap" else ([], [])
+        masks, mnotes = compute_masks(root, pcfg, hcfg) if hcfg["sandbox"] in ("bwrap", "docker") else ([], [])
         for n in mnotes + pcfg["notes"]:
             _rlog(jd, n)
-        argv, env = build_command(root, pcfg, hcfg, job["target"], job.get("task"), job.get("force"), job.get("keep_going"), masks)
+        argv, env = build_command(root, pcfg, hcfg, job["target"], job.get("task"), job.get("force"), job.get("keep_going"), masks,
+                                  job_id=job["id"])
+        cname = container_name(root, job["id"]) if hcfg["sandbox"] == "docker" else None
         con = _Console(jd, int(hcfg["console_cap_mb"] * (1 << 20)))
         p = subprocess.Popen(argv, cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
@@ -1196,7 +1456,10 @@ def run_job(job_dir, lock_fd):
                 steps = [(0, signal.SIGINT), (grace[0], signal.SIGINT), (grace[0] + grace[1], signal.SIGTERM),
                          (grace[0] + grace[1] + grace[2], signal.SIGKILL)]
                 while stage < len(steps) and waited >= steps[stage][0]:
-                    _killpg(p.pid, steps[stage][1])
+                    if cname:  # the client is not signalled (--sig-proxy=false), so bitbake gets one SIGINT, not two
+                        _docker_signal(cname, steps[stage][1])
+                    else:
+                        _killpg(p.pid, steps[stage][1])
                     stage += 1
             if now - last_prog >= 30:
                 last_prog = now
@@ -1213,6 +1476,8 @@ def run_job(job_dir, lock_fd):
             con.feed(chunk)
         rc = p.returncode
         _killpg(p.pid, signal.SIGKILL)
+        if cname:
+            _docker_rm(cname)
         try:
             p.stdout.close()
         except OSError:

@@ -110,7 +110,7 @@ CLAUDE.md                     common rules (inherited by every project)
   - **Build tool** `local_bitbake_start`, `_status`, `_summary` and `_cancel` (`lib/niu_bitbake.py`, CLI `niu-bitbake`) run
     allowlisted Yocto builds of the current project. Unlike the other digest tools, this one **writes**. `start` returns a
     job id at once and the build runs detached; follow it with `status`. Recipe code runs in a bubblewrap sandbox (`bwrap`
-    must be installed). Only the project (including its build dir) and the host config's `extra_write_dirs` are writable.
+    must be installed, or `"sandbox": "docker"` for a build container, see below). Only the project (including its build dir) and the host config's `extra_write_dirs` are writable.
     `/` is read-only, and the rest of the workspace, the niu state dir, `~/.claude`, the endpoint key files, `.env*` files and
     `protected-paths` are masked. Network is on by default. `~/.ssh` and `~/.netrc` stay visible to the build so that
     corporate fetches work. `start` and `cancel` always ask for permission.
@@ -120,6 +120,29 @@ CLAUDE.md                     common rules (inherited by every project)
     - **Host config** `.claude-workspace/bitbake-host.json` (gitignored) replaces `bitbake-host.template.json` when it exists;
       missing keys take the same defaults. Use it for `private_domains` (your company mirrors), `extra_write_dirs` and limits.
       `"sandbox": "none"` turns confinement off, so set it only yourself.
+    - **Docker sandbox** (`"sandbox": "docker"` in the host config): recipe code runs in a build container. The container sees
+      only an allowlist of mounts. The image must have `bash`, `ionice` and `nice`. Host config keys:
+      - `docker_image`: fallback image. The project's `.claude/bitbake.json` can set its own, for example
+        `"docker_image": "registry.example:5000/yocto-build:tag"`, and that one wins. Keep real image names out of tracked files.
+        Run `docker pull <image>` once. Start never pulls, and it refuses when the image is not present.
+      - `docker_apparmor_profile`: `""` (docker's default) or the name of a loaded profile. `"unconfined"` is rejected. On Ubuntu
+        24.04+ with `apparmor_restrict_unprivileged_userns=1`, the profile must allow `userns`. Otherwise bitbake fails with
+        `PermissionError` on `/proc/self/uid_map`.
+      - `docker_seccomp`: `"default"`, `"unconfined"` or the absolute path of a profile file. Docker's default profile blocks
+        `unshare` without `CAP_SYS_ADMIN`, so `"unconfined"` or a custom profile is usually needed. If the probe fails on `unshare`, its message names this key.
+      - `docker_network`: `"host"` (default) or `"bridge"`. A project with `network: false` always gets `none`.
+      - `docker_home_ro`: `~/…` paths mounted read-only into the container's home. Default `~/.ssh`, `~/.netrc` and `~/.gitconfig`.
+        Set `[]` to hide them.
+    - Before the first build, start runs `unshare -Urn true` in the image with the same options and security settings. If it fails,
+      start is refused and names the key to change. There is no silent fallback to another sandbox. A success is cached for an hour.
+    - The container runs as your uid and gid (never root), with `--cap-drop ALL`, `no-new-privileges` and no `--privileged`.
+      The project is mounted at its real path, `.claude` read-only, `/etc/passwd` and `/etc/group` read-only, and `$HOME` is an
+      empty tmpfs. The masks from bwrap mode (`.env*`, `protected-paths`, endpoint key files) apply. Environment variables are
+      passed by name only, so their values never appear in the command line.
+    - Cancel and timeouts send SIGINT to the container with `docker kill` (then escalate as `cancel_grace_s` says), and finish with
+      `docker rm -f`. Containers are named `niu-bb-<project>-<job id>` and labelled `niu-heimar.bitbake.job=<job id>`. A lost job is
+      cleaned up by the next `status` or `start`. To check by hand: `docker ps --filter label=niu-heimar.bitbake.job`.
+    - Your user needs access to the docker daemon, and docker group membership is root-equivalent on the host.
     - **One manual step:** in the machine's own gitignored `ollama.json`, add `"bitbake": "auto:digest"` to `models` of a
       lite endpoint, and allow the WORK domain on that endpoint. Without it, summaries are "unavailable".
     - Summaries are written by a local model from redacted failing-task logs. They are untrusted output. Raw logs are never returned.
