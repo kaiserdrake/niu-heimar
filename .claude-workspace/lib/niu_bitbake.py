@@ -1,8 +1,8 @@
 """local_bitbake: detached, sandboxed Yocto builds with digest-mode failure summaries. Stdlib only.
 
 This is the one niu-local tool that is NOT read-only: bitbake writes tmp/, sstate and downloads and runs recipe code.
-The write surface is stated and enforced by a bubblewrap sandbox (read-only /, writable project + user-approved dirs,
-secrets masked); argv is built only from validated values and never goes through a shell with caller input.
+The write surface is stated and enforced by a bubblewrap sandbox (read-only / and project; writable build_dir, the
+project's write_dirs and the host's extra_write_dirs only; secrets and host IPC masked); argv is built only from validated values and never goes through a shell with caller input.
 
 Job state lives in files under <state>/bitbake/<project-key>/<job-id>/; the job's lifecycle and progress are also mirrored
 into the events DB as a synthetic local run for niu-dash (session id = job id; only validated names and counters, see
@@ -59,7 +59,8 @@ exec bitbake "$@"
 DEFAULT_HOST = {
     "sandbox": "bwrap",
     "extra_write_dirs": [],
-    "hide_paths": ["~/.claude", "~/.config/gh", "~/.config/glab-cli", "~/.docker/config.json"],
+    "hide_paths": ["~/.claude", "~/.config/gh", "~/.config/glab-cli", "~/.docker", "~/.aws", "~/.kube", "~/.gnupg",
+                   "~/.local/share/keyrings", "~/.password-store", "~/.Xauthority", "~/.ICEauthority"],
     "private_domains": ["internal", "lan", "local", "corp", "intranet", "home.arpa", "ts.net"],
     "public_hosts": ["github.com", "gitlab.com", "git.yoctoproject.org", "downloads.yoctoproject.org", "git.openembedded.org",
                      "sourceware.org", "ftp.gnu.org", "kernel.org", "git.kernel.org", "cdn.kernel.org", "sourceforge.net",
@@ -183,6 +184,59 @@ def _norm_task(t):
     return t
 
 
+MAX_WRITE_DIRS = 8
+VCS_NAMES = (".git", ".claude", ".repo", ".hg", ".svn")  # never writable from the sandbox, wherever they sit in the project
+
+
+def _vcs_inside(d, depth=3, limit=20000):
+    """First VCS / tool-config entry (VCS_NAMES) within `depth` levels below d (lstat only, symlinks not followed), else None.
+    Deeper ones are build artifacts (bitbake's git checkouts under tmp/work) and are not looked for."""
+    stack, n = [(str(d), 1)], 0
+    while stack:
+        p, dep = stack.pop()
+        try:
+            it = os.scandir(p)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                n += 1
+                if n > limit:
+                    return None
+                if e.name in VCS_NAMES:
+                    return e.path
+                try:
+                    if dep < depth and e.is_dir(follow_symlinks=False):
+                        stack.append((e.path, dep + 1))
+                except OSError:
+                    pass
+    return None
+
+
+def _project_write_dir(rr, value, name, must_exist):
+    """A project-relative folder the sandbox binds writable (build_dir, write_dirs): resolved, inside the project and not
+    its root, not in or above any .git/.claude/.repo, not guard-protected, holding no VCS / tool-config entry near its top."""
+    if not isinstance(value, str) or not value or value.startswith("/") or "\x00" in value:
+        raise BitbakeError(f"{name} must be a relative path inside the project")
+    real = Path(os.path.realpath(rr / value))
+    if real == rr or not _within(real, rr):
+        raise BitbakeError(f"{name} must be a folder inside the project (not the project root): {value[:80]}")
+    if any(part in VCS_NAMES for part in real.relative_to(rr).parts):
+        raise BitbakeError(f"{name} must not be under .git, .claude or .repo: {value[:80]}")
+    if not no.guard_allows(real, rr):
+        raise BitbakeError(f"{name} is protected by the workspace guard: {value[:80]}")
+    if real.exists() and not real.is_dir():
+        raise BitbakeError(f"{name} is not a directory: {value[:80]}")
+    if must_exist and not real.is_dir():
+        raise BitbakeError(f"{name} is not an existing directory: {value[:80]}")
+    if real.is_dir():
+        hit = _vcs_inside(real)
+        if hit:
+            raise BitbakeError(f"{name} contains {Path(hit).relative_to(rr)}; a sandboxed build must not be able to "
+                               f"write a repository or tool config: pick a folder without one: {value[:80]}")
+    return real
+
+
 def load_project_config(root):
     root = Path(root)
     rr = Path(os.path.realpath(root))
@@ -211,18 +265,17 @@ def load_project_config(root):
         raise BitbakeError("init_script basename must be oe-init-build-env or init-build-env")
     if not no.guard_allows(init_real, rr):
         raise BitbakeError("init_script is protected by the workspace guard")
-    # build dir
-    bd = raw.get("build_dir", "build")
-    if not isinstance(bd, str) or not bd or bd.startswith("/") or "\x00" in bd:
-        raise BitbakeError("build_dir must be a relative path inside the project")
-    bd_real = Path(os.path.realpath(rr / bd))
-    if bd_real == rr or not _within(bd_real, rr):
-        raise BitbakeError("build_dir must be a folder inside the project (not the project root)")
+    # build dir (may not exist yet: the runner creates it before the sandbox binds it writable)
+    bd_real = _project_write_dir(rr, raw.get("build_dir", "build"), "build_dir", must_exist=False)
     rel = bd_real.relative_to(rr)
-    if rel.parts[0] in (".git", ".claude"):
-        raise BitbakeError("build_dir must not be under .git or .claude")
-    if not no.guard_allows(bd_real, rr):
-        raise BitbakeError("build_dir is protected by the workspace guard")
+    wds = raw.get("write_dirs", [])
+    if not isinstance(wds, list) or len(wds) > MAX_WRITE_DIRS:
+        raise BitbakeError(f"write_dirs must be a list of at most {MAX_WRITE_DIRS} project-relative folders")
+    write_dirs = []
+    for w in wds:
+        w = str(_project_write_dir(rr, w, "write_dirs entry", must_exist=True))
+        if w not in write_dirs:
+            write_dirs.append(w)
     try:
         ig = subprocess.run(["git", "-C", str(rr), "check-ignore", "-q", "--", str(rel)], capture_output=True, timeout=10)
         if ig.returncode == 1:
@@ -230,7 +283,7 @@ def load_project_config(root):
     except (OSError, subprocess.TimeoutExpired):
         pass
     out = {"init_script": str(init_real), "init_takes_build_dir": bool(raw.get("init_takes_build_dir", True)),
-           "build_dir": str(bd_real), "machine": None, "distro": None}
+           "build_dir": str(bd_real), "write_dirs": write_dirs, "machine": None, "distro": None}
     for k in ("machine", "distro"):
         v = raw.get(k)
         if v is not None:
@@ -259,8 +312,13 @@ def load_project_config(root):
     return out
 
 
+def _test_mode():
+    """Test hooks (NIU_BITBAKE_HOST_CONFIG, NIU_BITBAKE_HEARTBEAT_S) count only with an isolated events DB (NIU_EVENTS_DB)."""
+    return bool(os.environ.get("NIU_EVENTS_DB"))
+
+
 def host_config_path():
-    if os.environ.get("NIU_BITBAKE_HOST_CONFIG"):
+    if os.environ.get("NIU_BITBAKE_HOST_CONFIG") and _test_mode():
         return Path(os.environ["NIU_BITBAKE_HOST_CONFIG"])
     p = SHARED / "bitbake-host.json"
     return p if p.exists() else SHARED / "bitbake-host.template.json"
@@ -276,8 +334,10 @@ def _check_extra_dirs(dirs):
         p = Path(os.path.realpath(d))
         if not p.is_dir():
             raise BitbakeError(f"extra_write_dirs entry is not an existing directory: {d[:80]}")
-        if p == Path("/") or p == home or _within(WS, p) or _within(p, WS) or _within(p, state) or _within(state, p):
-            raise BitbakeError(f"extra_write_dirs entry not allowed (root, home, workspace or niu state): {d[:80]}")
+        rel = p.relative_to(home).parts if _within(p, home) and p != home else ()
+        if (p == Path("/") or _within(home, p) or _within(WS, p) or _within(p, WS) or _within(p, state) or _within(state, p)
+                or (rel and (rel[0].startswith(".") or rel[0] == "bin"))):
+            raise BitbakeError(f"extra_write_dirs entry not allowed (root, home or above, ~/.* or ~/bin, workspace or niu state): {d[:80]}")
         out.append(str(p))
     return out
 
@@ -354,7 +414,8 @@ def _env(pcfg, hcfg):
     except Exception:  # noqa: BLE001
         user = os.environ.get("USER") or "user"
     env = {"HOME": home, "USER": user, "LOGNAME": os.environ.get("LOGNAME") or user, "PATH": "/usr/local/bin:/usr/bin:/bin",
-           "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TERM": "dumb", "SHELL": "/bin/bash"}
+           "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TERM": "dumb", "SHELL": "/bin/bash",
+           "PYTHONDONTWRITEBYTECODE": "1"}  # layers are read-only in the sandbox: no __pycache__ attempts
     passthrough = ["BB_NUMBER_THREADS", "PARALLEL_MAKE"]
     if pcfg.get("machine"):
         env["MACHINE"] = pcfg["machine"]
@@ -374,17 +435,140 @@ def _env(pcfg, hcfg):
     return env
 
 
+SOCKET_ROOTS = ("/run", "/var/run")
+SOCKET_SKIP = ("/run/media", "/var/run/media")  # removable media mounts: never walked
+SOCKET_EXPLICIT = ("/run/docker.sock", "/var/run/docker.sock", "/run/containerd/containerd.sock", "/var/run/containerd/containerd.sock",
+                   "/run/podman/podman.sock", "/var/run/podman/podman.sock", "/run/dbus/system_bus_socket",
+                   "/var/run/dbus/system_bus_socket", "/run/snapd.socket", "/run/snapd-snap.socket")
+# Name-resolution sockets left reachable: glibc's nss-resolve (systemd-resolved's varlink API) and nscd answer lookups
+# only, and a host whose nsswitch.conf resolves through them (no reachable stub resolver) has no DNS without them.
+RESOLVER_SOCKETS = ("/run/systemd/resolve/io.systemd.Resolve", "/run/nscd/socket")
+
+
+def _is_sock(p):
+    try:
+        return stat.S_ISSOCK(os.lstat(p).st_mode)
+    except OSError:
+        return False
+
+
+def _real_parent(p):
+    """p with its parent directory resolved (the last component, a socket, is never a symlink here)."""
+    return os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))
+
+
+def _writable(pcfg, hcfg):
+    """The folders bound writable into the sandbox: build_dir, the project's write_dirs, the host's extra_write_dirs."""
+    out = [pcfg["build_dir"]] if pcfg.get("build_dir") else []
+    return out + list(pcfg.get("write_dirs", [])) + list(hcfg.get("extra_write_dirs", []))
+
+
+def _mask_refused(p, root, writable):
+    """A mask that would hide / , the project, a folder above it, or a writable folder (or one above it): never applied."""
+    p = os.path.realpath(p)
+    return p == "/" or _within(root, p) or any(_within(w, p) for w in writable)
+
+
+def _runtime_dirs(keep=()):
+    """This user's runtime dirs (session D-Bus, user docker/podman, keyrings): masked with a tmpfs. A symlinked
+    XDG_RUNTIME_DIR is resolved; a dir that is /, $HOME or above it, or holds a folder in `keep`, is never masked."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    out = []
+    for d in (f"/run/user/{os.getuid()}", os.environ.get("XDG_RUNTIME_DIR") or ""):
+        if not d.startswith("/") or "\x00" in d:
+            continue
+        d = os.path.realpath(d)
+        if not os.path.isdir(d) or d == "/" or _within(home, d) or any(_within(k, d) for k in keep):
+            continue
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def host_sockets(skip=(), max_depth=6, limit=20000):
+    """Unix sockets under /run and /var/run (bounded walk: lstat only, symlinks never followed, other mounts and /run/media
+    not entered), plus well-known daemon sockets (docker, containerd, podman, system D-Bus). Paths under `skip` are left
+    out. Sorted, de-duplicated."""
+    found, seen, count = set(), set(), 0
+    skip = [os.path.realpath(s) for s in skip]
+    for top in SOCKET_ROOTS:
+        if os.path.islink(top) or not os.path.isdir(top):
+            continue  # /var/run -> /run: walked once, through the real path
+        try:
+            dev = os.lstat(top).st_dev
+        except OSError:
+            continue
+        stack = [(top, 0)]
+        while stack and count < limit:
+            d, depth = stack.pop()
+            if d in seen or d in SOCKET_SKIP or any(_within(d, s) for s in skip):
+                continue
+            seen.add(d)
+            try:
+                it = os.scandir(d)
+            except OSError:
+                continue
+            with it:
+                for e in it:
+                    count += 1
+                    if count >= limit:
+                        break
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISSOCK(st.st_mode):
+                        found.add(e.path)
+                    elif stat.S_ISDIR(st.st_mode) and depth < max_depth and st.st_dev == dev:
+                        stack.append((e.path, depth + 1))
+    for p in SOCKET_EXPLICIT + RESOLVER_SOCKETS:  # resolver sockets too, so a truncated walk never leaves them open with network off
+        if _is_sock(p):
+            found.add(_real_parent(p))  # bwrap cannot mount on a path through a symlink (/var/run -> /run)
+    return sorted(p for p in found if not any(_within(p, s) for s in skip))
+
+
+def _ssh_agent_socket(pcfg, hcfg):
+    """SSH_AUTH_SOCK as passed into the build (network on only): an absolute path to a socket, or None."""
+    p = os.environ.get("SSH_AUTH_SOCK", "")
+    if not pcfg.get("network", True) or "SSH_AUTH_SOCK" not in hcfg.get("env_passthrough", []):
+        return None
+    if not p.startswith("/") or "\x00" in p or not _is_sock(p):
+        return None
+    return _real_parent(p)
+
+
 def sandbox_args(root, pcfg, hcfg, masks):
-    """bubblewrap arguments (pure apart from existence checks). masks: [("dir"|"file", path) | path].
-    Order matters: the workspace tmpfs comes before the project bind, masks come last."""
+    """bubblewrap arguments (pure apart from existence checks and the /run socket walk). masks: [("dir"|"file", path) | path].
+    The project is bound READ-ONLY; only build_dir, the project's write_dirs and the host's extra_write_dirs are writable,
+    so a build cannot plant hooks, git config, .mcp.json, CLAUDE.md or anything else that runs later outside the sandbox.
+    Order matters: the workspace tmpfs, then the read-only project, then the writable folders; masks come last."""
     root = str(root)
-    a = ["--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session",
-         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-         "--tmpfs", str(WS), "--bind", root, root]
-    for d in hcfg.get("extra_write_dirs", []):
-        a += ["--bind", d, d]
+    writable = _writable(pcfg, hcfg)
+    a = ["--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session"]
+    if not pcfg.get("network", True):
+        a.append("--unshare-net")  # no network at all; also cuts abstract unix sockets (X11, some D-Bus)
+    a += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+          "--tmpfs", str(WS), "--ro-bind", root, root]
+    for d in writable:
+        if os.path.isdir(d):  # the runner creates build_dir first; a missing one fails the build visibly
+            a += ["--bind", d, d]
+    # host IPC: the user's runtime dirs (session D-Bus, rootless docker/podman) and every unix socket under /run
+    # (docker.sock, containerd, system D-Bus, ...). /run itself stays (resolv.conf points into it).
+    rdirs = _runtime_dirs(keep=[root, *writable])
+    for d in rdirs:
+        a += ["--tmpfs", d]
+    ssh = _ssh_agent_socket(pcfg, hcfg)
+    if ssh and any(_within(ssh, d) for d in rdirs):
+        a += ["--ro-bind", ssh, ssh]  # the agent socket, for ssh fetches; nothing else from the runtime dir
+    # resolver sockets stay reachable only with network on: with network off they would be a DNS exfiltration channel
+    resolver = {_real_parent(r) for r in RESOLVER_SOCKETS} if pcfg.get("network", True) else set()
+    for s in host_sockets(skip=rdirs):
+        if s != ssh and s not in resolver:
+            a += ["--ro-bind", "/dev/null", s]
 
     def mask(kind, p):
+        if _mask_refused(p, root, writable):
+            return
         if kind == "dir":
             a.extend(["--tmpfs", p])
         else:
@@ -443,7 +627,8 @@ def compute_masks(root, pcfg, hcfg, limit=200_000):
                     masks.append(("file", p))
     except (OSError, ValueError):
         pass
-    skip = {os.path.realpath(pcfg["build_dir"]), str(root / ".git")}
+    # build output, downloads and sstate are not walked (huge, and written by the build anyway)
+    skip = {os.path.realpath(pcfg["build_dir"]), str(root / ".git"), *(os.path.realpath(w) for w in pcfg.get("write_dirs", []))}
     seen = 0
     for dp, dns, fns in os.walk(root, followlinks=False):
         dns[:] = [d for d in dns if os.path.join(dp, d) not in skip and not os.path.islink(os.path.join(dp, d))]
@@ -464,18 +649,35 @@ def compute_masks(root, pcfg, hcfg, limit=200_000):
             if not line or line.startswith("/") or ".." in Path(line).parts:
                 continue
             for m in globmod.glob(str(root / line), recursive=True):
+                if os.path.islink(m):
+                    # hide what the link shows, wherever it points: mask its resolved target (bwrap cannot mount
+                    # through an absolute symlink, it resolves those against its own setup root)
+                    t = os.path.realpath(m)
+                    if os.path.isdir(t):
+                        masks.append(("dir", t))
+                    elif os.path.exists(t):
+                        masks.append(("file", t))
+                    else:
+                        notes.append("a protected-paths symlink has no target and is not masked")
+                    continue
                 if not _within(os.path.realpath(m), root):
                     continue
-                if os.path.isdir(m) and not os.path.islink(m):
+                if os.path.isdir(m):
                     masks.append(("dir", m))
                 elif os.path.isfile(m):
                     masks.append(("file", m))
-    # de-duplicate, keep order; a masked directory covers its contents
+    # de-duplicate, keep order; a masked directory covers its contents. Never mask /, the project or a folder above it,
+    # or a writable folder or one above it (a protected-paths symlink may point anywhere): note it instead.
     out, seen_p = [], set()
+    writable = _writable(pcfg, hcfg)
     for k, p in masks:
-        if p not in seen_p:
-            seen_p.add(p)
-            out.append((k, p))
+        if p in seen_p:
+            continue
+        seen_p.add(p)
+        if _mask_refused(p, str(root), writable):
+            notes.append("a protected path resolves to /, the project, a writable folder or a folder above one; it is not masked")
+            continue
+        out.append((k, p))
     return out, notes
 
 
@@ -519,13 +721,26 @@ def new_job_id():
     return f"bb-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
 
 
+def _job_order(d, name):
+    """Sort key: job.json "created"; for an unreadable job, the second encoded in the id. The random suffix only breaks
+    exact ties, so two jobs started in the same second keep their real order."""
+    c = _read_job(d / name).get("created")
+    if isinstance(c, (int, float)) and not isinstance(c, bool):
+        return (float(c), name)
+    try:
+        return (time.mktime(time.strptime(name[3:18], "%Y%m%d-%H%M%S")), name)
+    except (ValueError, OverflowError):
+        return (0.0, name)
+
+
 def _jobs(root):
-    """Job ids of this project, oldest first."""
+    """Job ids of this project, oldest first (by creation time, not by name)."""
     d = project_dir(root)
     try:
-        return sorted(n for n in os.listdir(d) if RE_JOB.fullmatch(n) and (d / n).is_dir() and not (d / n).is_symlink())
+        names = [n for n in os.listdir(d) if RE_JOB.fullmatch(n) and (d / n).is_dir() and not (d / n).is_symlink()]
     except OSError:
         return []
+    return sorted(names, key=lambda n: _job_order(d, n))
 
 
 def _job_dir(root, job_id):
@@ -1103,12 +1318,15 @@ class _Console:
     def __init__(self, jd, cap_bytes):
         self.fd = os.open(Path(jd) / "console.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         self.cap, self.written, self.buf = cap_bytes, 0, b""
+        self.head = b""  # the first bytes of the current attempt: bwrap's own setup errors land here
         self.tail = collections.deque(maxlen=5000)
         self.capped = False
         self.done = self.total = self.errors = self.warnings = 0
         self.running = collections.deque(maxlen=5)
 
     def feed(self, chunk):
+        if len(self.head) < 8192:
+            self.head += chunk[:8192 - len(self.head)]
         if not self.capped:
             room = self.cap - self.written
             os.write(self.fd, chunk[:room])
@@ -1145,6 +1363,20 @@ class _Console:
         os.close(self.fd)
 
 
+RE_BWRAP_ERR = re.compile(rb"^bwrap: ([^\n]{1,300})", re.M)
+RE_BWRAP_RACE = re.compile(r"^Can't (create file|mkdir|find source path|bind mount)\b.*? (/var)?/run/")
+
+
+def bwrap_setup_error(head):
+    """(message, retryable) for bwrap's own setup error in the first output bytes, else (None, False). Retryable: a mount on
+    a /run path failed, typically a host socket that vanished between the socket walk and the sandbox setup."""
+    m = RE_BWRAP_ERR.search(head or b"")
+    if not m:
+        return None, False
+    msg = m.group(1).decode("utf-8", errors="replace")
+    return msg, bool(RE_BWRAP_RACE.search(msg))
+
+
 def _killpg(pgid, sig):
     try:
         os.killpg(pgid, sig)
@@ -1174,7 +1406,9 @@ def _dash(hcfg, job_id, root, event, tool=None, summary=""):
 
 
 def _heartbeat_s(hcfg):
-    """hcfg["heartbeat_s"]; NIU_BITBAKE_HEARTBEAT_S (tests) is honoured only below the 120 s floor."""
+    """hcfg["heartbeat_s"]; NIU_BITBAKE_HEARTBEAT_S (tests, with NIU_EVENTS_DB set) is honoured only below the 120 s floor."""
+    if not _test_mode():
+        return hcfg.get("heartbeat_s", DEFAULT_HOST["heartbeat_s"])
     try:
         v = float(os.environ.get("NIU_BITBAKE_HEARTBEAT_S", ""))
         if 1 <= v < 120:
@@ -1245,67 +1479,92 @@ def run_job(job_dir, lock_fd):
         if ok is False and not dash_warned[0]:
             dash_warned[0] = True
             _rlog(jd, "niu-dash event not written (events DB unavailable); the build continues")
+    p = None
     try:
         pcfg, hcfg = load_project_config(root), load_host_config()
-        masks, mnotes = compute_masks(root, pcfg, hcfg) if hcfg["sandbox"] == "bwrap" else ([], [])
-        for n in mnotes + pcfg["notes"]:
+        bwrap = hcfg["sandbox"] == "bwrap"
+        if bwrap:
+            os.makedirs(pcfg["build_dir"], exist_ok=True)  # bound writable into the read-only project, so it must exist
+        for n in pcfg["notes"]:
             _rlog(jd, n)
-        argv, env = build_command(root, pcfg, hcfg, job["target"], job.get("task"), job.get("force"), job.get("keep_going"), masks)
         con = _Console(jd, int(hcfg["console_cap_mb"] * (1 << 20)))
-        p = subprocess.Popen(argv, cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
         deadline = time.monotonic() + pcfg["max_hours"] * 3600
         grace = hcfg["cancel_grace_s"]
-        cancel_at, stage, last_prog = None, 0, 0.0
         # first heartbeat on the first iteration (node turns "working" at once); SessionStart came from start()
         hb_s, last_hb, last_id = _heartbeat_s(hcfg), float("-inf"), time.monotonic()
-        rfd = p.stdout.fileno()
-        while True:
-            r, _, _ = select.select([rfd], [], [], 1.0)
-            chunk = os.read(rfd, 65536) if r else b""
-            if chunk:
+        for attempt in (1, 2):
+            # masks and the /run socket list are taken right before the sandbox is set up (and again on a retry)
+            masks, mnotes = compute_masks(root, pcfg, hcfg) if bwrap else ([], [])
+            if attempt == 1:
+                for n in mnotes:
+                    _rlog(jd, n)
+            argv, env = build_command(root, pcfg, hcfg, job["target"], job.get("task"), job.get("force"), job.get("keep_going"), masks)
+            con.head = b""
+            t_run = time.monotonic()
+            p = subprocess.Popen(argv, cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+            cancel_at, stage, last_prog = None, 0, 0.0
+            rfd = p.stdout.fileno()
+            while True:
+                r, _, _ = select.select([rfd], [], [], 1.0)
+                chunk = os.read(rfd, 65536) if r else b""
+                if chunk:
+                    con.feed(chunk)
+                now = time.monotonic()
+                if cancel_at is None and (flags["cancel"] or (jd / "cancel.request").exists()):
+                    cancel_at, reason = now, "cancelled"
+                elif cancel_at is None and now > deadline:
+                    cancel_at, reason = now, "timed_out"
+                if cancel_at is not None:
+                    waited = now - cancel_at
+                    steps = [(0, signal.SIGINT), (grace[0], signal.SIGINT), (grace[0] + grace[1], signal.SIGTERM),
+                             (grace[0] + grace[1] + grace[2], signal.SIGKILL)]
+                    while stage < len(steps) and waited >= steps[stage][0]:
+                        _killpg(p.pid, steps[stage][1])
+                        stage += 1
+                if now - last_prog >= 30:
+                    last_prog = now
+                    _write_json(jd / "progress.json", con.snapshot())
+                if now - last_hb >= hb_s:
+                    last_hb = now
+                    dash("PreToolUse", tool=ne.HEARTBEAT_TOOL, summary=_progress_line(con.snapshot()))
+                if now - last_id >= IDENTITY_REFRESH_S:
+                    last_id = now
+                    dash("UserPromptSubmit", summary=_identity(job["target"], job.get("task")))
+                if p.poll() is not None and not chunk:
+                    break
+            for _ in range(20):  # drain what is left; a daemonized bitbake server may keep the pipe open, so do not wait for EOF
+                r, _, _ = select.select([rfd], [], [], 0.1)
+                if not r:
+                    break
+                chunk = os.read(rfd, 65536)
+                if not chunk:
+                    break
                 con.feed(chunk)
-            now = time.monotonic()
-            if cancel_at is None and (flags["cancel"] or (jd / "cancel.request").exists()):
-                cancel_at, reason = now, "cancelled"
-            elif cancel_at is None and now > deadline:
-                cancel_at, reason = now, "timed_out"
-            if cancel_at is not None:
-                waited = now - cancel_at
-                steps = [(0, signal.SIGINT), (grace[0], signal.SIGINT), (grace[0] + grace[1], signal.SIGTERM),
-                         (grace[0] + grace[1] + grace[2], signal.SIGKILL)]
-                while stage < len(steps) and waited >= steps[stage][0]:
-                    _killpg(p.pid, steps[stage][1])
-                    stage += 1
-            if now - last_prog >= 30:
-                last_prog = now
-                _write_json(jd / "progress.json", con.snapshot())
-            if now - last_hb >= hb_s:
-                last_hb = now
-                dash("PreToolUse", tool=ne.HEARTBEAT_TOOL, summary=_progress_line(con.snapshot()))
-            if now - last_id >= IDENTITY_REFRESH_S:
-                last_id = now
-                dash("UserPromptSubmit", summary=_identity(job["target"], job.get("task")))
-            if p.poll() is not None and not chunk:
-                break
-        for _ in range(20):  # drain what is left; a daemonized bitbake server may keep the pipe open, so do not wait for EOF
-            r, _, _ = select.select([rfd], [], [], 0.1)
-            if not r:
-                break
-            chunk = os.read(rfd, 65536)
-            if not chunk:
-                break
-            con.feed(chunk)
-        rc = p.returncode
-        _killpg(p.pid, signal.SIGKILL)
-        try:
-            p.stdout.close()
-        except OSError:
-            pass
+            rc = p.returncode
+            _killpg(p.pid, signal.SIGKILL)
+            try:
+                p.stdout.close()
+            except OSError:
+                pass
+            berr, retry = bwrap_setup_error(con.head) if bwrap and rc != 0 else (None, False)
+            if berr:
+                _rlog(jd, f"bwrap setup error (attempt {attempt}): {berr}")
+            if retry and attempt == 1 and reason is None and time.monotonic() - t_run < 60:
+                _rlog(jd, "a mount on /run failed during sandbox setup (a socket may have vanished); retrying once with a fresh socket list")
+                con.feed(b"\n[niu-bitbake: sandbox setup failed, retrying once]\n")
+                continue
+            break
         state = "succeeded" if rc == 0 else (reason or "failed")
     except (BitbakeError, OSError, ValueError) as e:
+        if p is not None:
+            _killpg(p.pid, signal.SIGKILL)  # never leave a build running behind a failed runner
         _rlog(jd, f"runner error: {str(e)[:300]}")
         state = "failed"
+    except BaseException:
+        if p is not None:
+            _killpg(p.pid, signal.SIGKILL)
+        raise
     finally:
         if con:
             try:

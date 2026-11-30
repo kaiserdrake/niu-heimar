@@ -173,8 +173,11 @@ def run_bitbake(name, a):
             argv.append("--refresh")
     else:
         argv, timeout = ["cancel", f"--job={a['job_id']}"], 60
-    r = subprocess.run([sys.executable, str(BITBAKE), *argv, "--json", f"--cwd={ROOT}"],
-                       capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    try:
+        r = subprocess.run([sys.executable, str(BITBAKE), *argv, "--json", f"--cwd={ROOT}"],
+                           capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except OSError as e:
+        return f"niu-bitbake could not be run: {e.strerror or type(e).__name__}", True
     try:
         res = json.loads(r.stdout)
     except ValueError:

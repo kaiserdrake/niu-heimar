@@ -1708,6 +1708,40 @@ function hostChecks() {
   }
   return "host ok";
 }
+function localRunChecks() {
+  const fail = (m) => { throw new Error("local runs: " + m); };
+  const run = (c) => vm.runInContext(c, ctx);
+  const saved = run("JSON.stringify(STATE.sessions)"), ended0 = run('$("ended").checked');
+  try {
+    // A bitbake build under its caller: named "Yocto build", failed outcome marks it failed; a niu-agent run never shows its exit reason.
+    run(`(() => {
+      const p = { ...JSON.parse(JSON.stringify(STATE.sessions[0])), id: "par-1", local: null, subagents: [], messages: [], chain: null, state: "idle", ended: false, child_busy: true, last: STATE.now };
+      const kid = (id, local, outcome) => ({ id, local, parent_session: "par-1", task: local === "bitbake" ? "busybox" : "search", state: "ended", ended: true, outcome, first: STATE.now - 72, last: STATE.now - 60, subagents: [], messages: [] });
+      STATE.sessions = [p, kid("bb-1", "bitbake", "failed"), kid("la-1", "gpt-oss:20b", "other")];
+      $("ended").checked = true;
+    })()`);
+    const g = run("graphLayout([STATE.sessions[0]], 0, 0)");
+    const bb = g.nodes.find((n) => n.id === "bb-1"), la = g.nodes.find((n) => n.id === "la-1"), root = g.nodes.find((n) => n.id === "par-1");
+    if (!bb || bb.label !== "Yocto build") fail("bitbake kid label: " + (bb && bb.label));
+    if (!bb.failed || !/failed in 12s/.test(bb.sub)) fail("bitbake failed outcome: " + bb.failed + " " + bb.sub);
+    if (!la || la.failed || /other/.test(la.sub) || !/done in 12s/.test(la.sub)) fail("niu-agent exit reason leaked: " + (la && la.sub));
+    // An idle parent with a live build shows as waiting on it (yellow), not idle (gray).
+    if (!root.waiting || !/waiting on build/.test(root.sub) || /build running/.test(root.sub)) fail("idle parent with build: " + root.waiting + " " + root.sub);
+    if (run("viewState(STATE.sessions[0])") !== "waiting") fail("idle parent viewState not waiting");
+    run(`STATE.sessions[0].state = "working"`);
+    const w = run("graphLayout([STATE.sessions[0]], 0, 0)").nodes.find((n) => n.id === "par-1");
+    if (w.waiting || !/ · build running/.test(w.sub)) fail("working parent with build: " + w.waiting + " " + w.sub);
+    run(`STATE.sessions[0].state = "idle"`);
+    run(`STATE.sessions[1].outcome = "succeeded"`);
+    const ok = run("graphLayout([STATE.sessions[0]], 0, 0)").nodes.find((n) => n.id === "bb-1");
+    if (ok.failed || !/succeeded in 12s/.test(ok.sub)) fail("bitbake success outcome: " + ok.sub);
+    run(`STATE.sessions[0].child_busy = false`);
+    if (/build running/.test(run("sessSub(STATE.sessions[0])"))) fail("build running shown without child_busy");
+  } finally {
+    run(`STATE.sessions = ${saved}; $("ended").checked = ${ended0}`);
+  }
+  return "local runs ok";
+}
 (async () => {
   try {
     console.log(vm.runInContext(src, ctx, { filename: "app.js" }));
@@ -1715,6 +1749,7 @@ function hostChecks() {
     console.log(timelineChecks());
     console.log(flagChecks());
     console.log(hostChecks());
+    console.log(localRunChecks());
     if (process.argv[4]) console.log(await researchChecks(JSON.parse(fs.readFileSync(process.argv[4], "utf8"))));
     if (process.argv[4]) console.log(await researchStatusChecks(JSON.parse(fs.readFileSync(process.argv[4], "utf8")), fs.readFileSync(process.argv[2], "utf8")));
     if (process.argv[6]) console.log(await usageChecks(JSON.parse(fs.readFileSync(process.argv[6], "utf8"))));
