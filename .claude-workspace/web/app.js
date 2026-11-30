@@ -23,7 +23,8 @@ const TOOL_CLASS = (t) => String(t || "").startsWith("mcp__niu-local") ? "local"
   : ["WebFetch", "WebSearch"].includes(t) ? "web" : "other";
 const reducedMotion = () => $("calm").checked || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 const HOST = () => STATE?.host || "workspace";
-const dl = (d, host) => d === "(workspace)" ? (host || HOST()) : (d || "?");
+// The (workspace) bucket is WORKSPACE, never a machine name; the machine shows in its own hostbadge. `host` is ignored.
+const dl = (d, host) => d === "(workspace)" ? "WORKSPACE" : (d || "?");
 // Several machines (this hub plus paired ones): show which host a session, event or doc belongs to. host null = this hub.
 const multiHost = () => (STATE?.hosts?.length || 0) > 1;
 const hostName = (host) => host || HOST();
@@ -854,7 +855,7 @@ function renderToday() {
   $("today").innerHTML = `<span title="Sessions active today"><b>${t.sessions}</b> today</span>` +
     `<span title="${esc(top || "no subagent runs yet")}"><b>${t.subagent_runs}</b> runs</span>` +
     `<span title="Editing sessions that ran both mandatory reviewers"><b>${t.reviewed}/${t.edited}</b> reviewed</span>` +
-    (t.flagged_projects.length ? `<span class="bad" title="${esc("Release sessions without both reviewers: " + t.flagged_projects.map((x) => x.replace("(workspace)", HOST())).join(", "))}">⚠ <b>${t.flagged_projects.length}</b> unreviewed</span>` : "");
+    (t.flagged_projects.length ? `<span class="bad" title="${esc("Release sessions without both reviewers: " + t.flagged_projects.map((x) => x.replace("(workspace)", "WORKSPACE")).join(", "))}">⚠ <b>${t.flagged_projects.length}</b> unreviewed</span>` : "");
 }
 
 // Session-start events carry JSON (title, model, local agent); show it as words.

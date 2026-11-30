@@ -36,14 +36,14 @@ def tree_lines(sessions, now, domain=None, show_ended=False):
             continue
         if s["ended"] and not show_ended:
             continue
-        # (workspace) is named after its machine, so each machine gets its own group
+        # (workspace) shows as WORKSPACE; each machine still gets its own group, tagged with its host
         by_dom.setdefault((s["domain"], s.get("host") if s["domain"] == "(workspace)" else None), {}).setdefault(s["project"], []).append(s)
     if not by_dom:
         return [[("  no active sessions in the workspace", "muted")]]
     state_style = {"working": "ok", "waiting": "warn", "idle": "muted", "ended": "muted", "stale": "warn"}
     state_icon = {"working": "● working", "waiting": "◐ waiting for you", "idle": "○ idle", "ended": "✓ ended", "stale": "? stale"}
     for (dom, dhost), projects in by_dom.items():
-        out.append([(show_domain(dom, dhost), "domain")])
+        out.append([(show_domain(dom), "domain"), *([(f" [{dhost or host_label()}]", "tag")] if multi and dom == "(workspace)" else [])])
         plist = list(projects.items())
         for pi, (proj, sess) in enumerate(plist):
             plast = pi == len(plist) - 1

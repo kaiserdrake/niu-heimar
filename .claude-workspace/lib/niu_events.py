@@ -53,9 +53,13 @@ def host_label() -> str:
     return name[:1].upper() + name[1:] if name else "(workspace)"
 
 
+WORKSPACE_LABEL = "WORKSPACE"
+
+
 def show_domain(d: str, host=None) -> str:
-    """Display name of a domain; the (workspace) domain is named after the machine it lives on."""
-    return (host or host_label()) if d == "(workspace)" else (d or "?")
+    """Display name of a domain. The (workspace) bucket (sessions at the workspace root) is WORKSPACE, never a machine
+    name: the host is shown separately. `host` is accepted for older callers and ignored."""
+    return WORKSPACE_LABEL if d == "(workspace)" else (d or "?")
 
 
 def is_remote(x) -> bool:

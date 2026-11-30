@@ -1697,8 +1697,8 @@ function hostChecks() {
     run(`STATE.hosts = ["hub", "laptop"]; ACTIONS = []; renderActions()`);
     run(`STATE.sessions[0].host = null; renderSessions()`);
     if (!els.get("sessions").innerHTML.includes(`data-dismiss="${run("STATE.sessions[0].id")}"`)) fail("dismiss missing for local stale session");
-    if (run(`dl("(workspace)", "laptop")`) !== "laptop") fail("dl(d, host)");
-    if (run(`dl("(workspace)", null)`) !== run("HOST()")) fail("dl(d, null)");
+    if (run(`dl("(workspace)", "laptop")`) !== "WORKSPACE") fail("dl(d, host)");
+    if (run(`dl("(workspace)", null)`) !== "WORKSPACE") fail("dl(d, null)");
     if (run(`dl("proj", "laptop")`) !== "proj") fail("dl keeps plain domains");
     if (!/this host and paired machines/.test(textOf(run("tokCounted()")))) fail("token note");
     run(`STATE.hosts = ["hub"]`);
