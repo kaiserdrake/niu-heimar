@@ -188,7 +188,10 @@ EFFORTS = frozenset("low medium high xhigh max".split())
 BUILTIN = [("general-purpose", "All tools; complex multi-step work and code changes."),
            ("Explore", "Read-only search of the codebase."), ("Plan", "Read-only research for plan mode.")]
 LOCAL_TOOLS = [("local_search", "search"), ("local_diff_review", "diff review"), ("local_ask", "Q&A"),
-               ("local_logs", "logs"), ("local_ci", "CI"), ("local_git", "git"), ("local_status", "status")]
+               ("local_logs", "logs"), ("local_ci", "CI"), ("local_git", "git"),
+               ("local_bitbake_start", "build"), ("local_bitbake_status", "build status"),
+               ("local_bitbake_summary", "build summary"), ("local_bitbake_cancel", "build cancel"),
+               ("local_status", "status")]
 FLOW_SKILLS = ("develop", "dual-review", "document")
 _READ_CAP = 4000
 _MODEL_RE = re.compile(r"[A-Za-z0-9._:\[\]-]{1,60}")

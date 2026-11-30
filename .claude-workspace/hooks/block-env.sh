@@ -22,7 +22,7 @@ under_ws() { [[ "$1" == "$WS" || "$1" == "$WS"/* ]]; }
 # Web dashboard credentials, the research-dispatch token and its config are for the user, not agents.
 # The config names the URL the token is sent to, so editing it would redirect the token.
 # Same for the multi-machine registry (machines.json) and the forwarder's token, state and config.
-if grep -Eq 'web-sessions\.json|research-dispatch\.t|research-dispatch\.topics\.token|niu-heimar/\*|read_token|research(\.template)?\.json|machines\.json|forward-token|forward\.db|forward(\.template)?\.json' <<<"$targets"; then
+if grep -Eq 'web-sessions\.json|research-dispatch\.t|research-dispatch\.topics\.token|niu-heimar/\*|read_token|research(\.template)?\.json|machines\.json|forward-token|forward\.db|forward(\.template)?\.json|bitbake-host\.json|niu-heimar/bitbake/' <<<"$targets"; then
   echo "BLOCKED by workspace policy: dashboard device credentials, the research-dispatch token and the research config are off-limits to agents." >&2
   exit 2
 fi

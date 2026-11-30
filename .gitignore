@@ -30,6 +30,7 @@
 /.claude-workspace/ollama.json
 /.claude-workspace/forward.json
 /.claude-workspace/discord.json
+/.claude-workspace/bitbake-host.json
 /.claude-workspace/research.json
 /.mcp.json
 /.claude/settings.local.json

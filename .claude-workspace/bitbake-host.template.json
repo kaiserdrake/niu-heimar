@@ -1,0 +1,19 @@
+{
+  "sandbox": "bwrap",
+  "extra_write_dirs": [],
+  "hide_paths": ["~/.claude", "~/.config/gh", "~/.config/glab-cli", "~/.docker/config.json"],
+  "private_domains": ["internal", "lan", "local", "corp", "intranet", "home.arpa", "ts.net"],
+  "public_hosts": ["github.com", "gitlab.com", "git.yoctoproject.org", "downloads.yoctoproject.org", "git.openembedded.org",
+                   "sourceware.org", "ftp.gnu.org", "kernel.org", "git.kernel.org", "cdn.kernel.org", "sourceforge.net",
+                   "pypi.org", "files.pythonhosted.org", "crates.io", "static.crates.io", "proxy.golang.org"],
+  "env_passthrough": ["http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSH_AUTH_SOCK"],
+  "nice": 19,
+  "ionice_class": 2,
+  "ionice_level": 7,
+  "max_hours_cap": 48,
+  "single_build_per_machine": true,
+  "min_free_gb": 50,
+  "keep_jobs": 20,
+  "console_cap_mb": 64,
+  "cancel_grace_s": [60, 30, 10]
+}
