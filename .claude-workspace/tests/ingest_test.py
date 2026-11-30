@@ -136,6 +136,31 @@ check("abcdef" not in s and "\x1b" not in s and "\x07" not in s, f"headers/contr
 ni.ingest_events(con, L, [ev(32, "Stop", summary="not json")])
 check(con.execute("SELECT summary FROM events WHERE src_id=32").fetchone()[0] == "", "Stop non-JSON summary dropped")
 
+# Stop background-work snapshot: allow-list, clamp, ids; hostile values dropped
+ids9 = ["a1", "bad id!", "../x", 7, None] + [f"a{i}" for i in range(2, 10)] + ["a1"]
+bgs = {
+    50: {"model": "m", "bg": {"shell": 3, "agent": 1, "ids": ids9, "evil": "x", "other": 10 ** 9, "command": "curl secret"}},
+    51: {"model": "m", "bg": {}},
+    52: {"model": "m", "bg": "x"},
+    53: {"bg": {"shell": -4, "agent": True, "other": 1e9, "ids": "a1"}},
+    54: {"bg": {"shell": "3", "agent": 2.0, "other": None, "ids": [{"a": 1}, ["a2"], "x" * 81]}},
+    55: {"bg": [1, 2]},
+}
+ni.ingest_events(con, L, [ev(k, "Stop", summary=json.dumps(v)) for k, v in bgs.items()]
+                 + [ev(56, "SubagentStop", summary=json.dumps({"model": "m", "bg": {"shell": 1}}))])
+got = {r[0]: r[1] for r in con.execute("SELECT src_id, summary FROM events WHERE src_id BETWEEN 50 AND 56")}
+check(json.loads(got[50]) == {"model": "m", "bg": {"shell": 3, "agent": 1, "other": 99,
+                                                    "ids": ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]}},
+      f"bg rebuilt: clamped, <=8 valid ids, no extra keys: {got[50]}")
+check("evil" not in got[50] and "curl" not in got[50] and "bad id" not in got[50], f"bg hostile keys dropped: {got[50]}")
+check(json.loads(got[51]) == {"model": "m", "bg": {}}, f"bg {{}} kept: {got[51]}")
+check(json.loads(got[52]) == {"model": "m"}, f"non-dict bg dropped: {got[52]}")
+check(json.loads(got[53]) == {"bg": {}}, f"negative/bool/float/non-list ids dropped: {got[53]}")
+check(json.loads(got[54]) == {"bg": {}}, f"string/float/None counts and non-string ids dropped: {got[54]}")
+check(got[55] == "", f"list bg dropped: {got[55]!r}")
+check(json.loads(got[56]) == {"model": "m"}, f"SubagentStop bg dropped: {got[56]}")
+check(ni._summary("Stop", json.dumps({"model": "m"})) == '{"model":"m"}', "Stop without bg unchanged")
+
 # many rows: capped
 many = [ev(1000 + i) for i in range(ni.MAX_ROWS["events"] + 7)]
 r = ni.ingest_events(con, L, many)

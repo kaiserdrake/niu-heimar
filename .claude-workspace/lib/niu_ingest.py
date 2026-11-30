@@ -109,8 +109,37 @@ def _summary(event, raw):
                     continue
                 if v:
                     out[k] = v
+        if event == "Stop":
+            bg = _bg(d.get("bg"))
+            if bg is not None:
+                out["bg"] = bg
         return json.dumps(out, separators=(",", ":")) if out else ""
     return _line(raw, 120)
+
+
+def _bg(v):
+    """Stop's background-work snapshot rebuilt from the allow-list: shell/agent/other ints clamped to 0..99, at most 8
+    NAME_RE subagent ids. {} is kept ("nothing in flight"); a non-dict is dropped (None)."""
+    if not isinstance(v, dict):
+        return None
+    out = {}
+    for k in ("shell", "agent", "other"):
+        n = v.get(k)
+        if isinstance(n, int) and not isinstance(n, bool):
+            n = max(0, min(n, 99))
+            if n:
+                out[k] = n
+    ids = v.get("ids")
+    if isinstance(ids, list):
+        ok = []
+        for i in ids[:50]:
+            if isinstance(i, str) and NAME_RE.fullmatch(i) and i not in ok:
+                ok.append(i)
+                if len(ok) == 8:
+                    break
+        if ok:
+            out["ids"] = ok
+    return out
 
 
 def valid_event(row, now=None):

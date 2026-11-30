@@ -181,6 +181,29 @@ for _ in $(seq 100); do ev PostToolUse "" "" Edit "{\"file_path\":\"$FIX/src/x.p
 [[ "$(nsnap)" == "2" ]] && ok || bad "non-design Edits snapshotted"
 echo "  (100 non-design events: $(( ($(date +%s%N) - t0) / 1000000 )) ms)"
 
+# Stop with background_tasks: counts per kind + subagent ids only, never command/description text
+stopsum() { python3 -c "import sqlite3,sys;r=sqlite3.connect(sys.argv[1]).execute(\"select summary from events where session_id=? and event='Stop' order by id desc limit 1\",(sys.argv[2],)).fetchone();print(r[0] if r else 'NOROW')" "$NIU_EVENTS_DB" "$1"; }
+rowall() { python3 -c "import sqlite3,sys;print(sqlite3.connect(sys.argv[1]).execute('select * from events where session_id=?',(sys.argv[2],)).fetchall())" "$NIU_EVENTS_DB" "$1"; }
+stopbg() { jq -nc --arg c "$FIX/src" --arg s "$1" --argjson bt "$2" '{hook_event_name:"Stop",session_id:$s,cwd:$c,background_tasks:$bt}' | "$SH/hooks/agent-events.py"; }
+stopbg sess-bg1 '[{"id":"b1","type":"shell","status":"running","command":"curl -H '"'"'Authorization: Bearer x'"'"'","description":"secret desc"},{"id":"a1","type":"subagent","status":"running","description":"secret agent work"}]' \
+  && ok || bad "Stop with background_tasks exit code"
+[[ "$(stopsum sess-bg1)" == '{"bg":{"shell":1,"agent":1,"ids":["a1"]}}' ]] && ok || bad "Stop bg summary: $(stopsum sess-bg1)"
+row="$(rowall sess-bg1)"
+hasnt "$row" "secret"; hasnt "$row" "curl"; hasnt "$row" "Bearer"
+stopbg sess-bg2 '[]'
+[[ "$(stopsum sess-bg2)" == '{"bg":{}}' ]] && ok || bad "Stop with empty background_tasks: $(stopsum sess-bg2)"
+stopbg sess-bg3 '[{"type":"monitor"},{"type":"teammate"},{"type":"subagent","id":"bad id!"},{"type":5},"junk",null,{"type":"shell"}]'
+[[ "$(stopsum sess-bg3)" == '{"bg":{"shell":1,"agent":1,"other":3}}' ]] && ok || bad "Stop bg kinds/bad ids: $(stopsum sess-bg3)"
+for bt in '"oops"' '{"type":"shell"}' '42' 'null'; do
+  stopbg sess-bg4 "$bt" && ok || bad "malformed background_tasks $bt exit code"
+  [[ "$(stopsum sess-bg4)" == "" ]] && ok || bad "malformed background_tasks $bt recorded: $(stopsum sess-bg4)"
+done
+SID=sess-bg5 ev Stop
+[[ "$(stopsum sess-bg5)" == "" ]] && ok || bad "Stop without background_tasks changed: $(stopsum sess-bg5)"
+jq -nc --arg c "$FIX/src" '{hook_event_name:"SubagentStop",session_id:"sess-bg6",cwd:$c,agent_id:"a1",agent_type:"x",background_tasks:[{"type":"shell"}]}' | "$SH/hooks/agent-events.py"
+[[ "$(python3 -c "import sqlite3,sys;print(sqlite3.connect(sys.argv[1]).execute(\"select summary from events where session_id='sess-bg6'\").fetchone()[0])" "$NIU_EVENTS_DB")" == "" ]] \
+  && ok || bad "SubagentStop must not record bg"
+
 # Malformed input never fails
 echo 'not json' | "$SH/hooks/agent-events.py" && ok || bad "malformed input exit code"
 

@@ -38,7 +38,7 @@ h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px; } h3 { font-size: 12px
 .counters { display: flex; gap: 6px; flex-wrap: wrap; }
 .counters span { font-size: 12.5px; color: var(--muted); padding: 2px 10px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); }
 .counters b { color: var(--text); font-variant-numeric: tabular-nums; }
-.counters .hot b { color: var(--ok); } .counters .wait b { color: var(--warn); }
+.counters .hot b { color: var(--ok); } .counters .wait b { color: var(--warn); } .counters .bgc b { color: var(--accent); }
 .controls { margin-left: auto; display: flex; gap: 8px; align-items: center; }
 select, input, button { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; }
 button { cursor: pointer; transition: border-color .15s, background .15s, transform .1s; }
@@ -81,11 +81,16 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 .pill { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
 .pill.st-working { background: var(--ok-bg); color: var(--ok); } .pill.st-waiting, .pill.st-stale { background: var(--warn-bg); color: var(--warn); }
 .pill.st-idle, .pill.st-ended { background: var(--bg); color: var(--muted); }
+/* background: the session's turn ended while work it started runs on its own (blue, slow pulse; not "needs you") */
+.sess.st-background::before { background: var(--accent); animation: bgpulse 3s ease-in-out infinite; }
+.pill.st-background { background: var(--accent-bg); color: var(--accent); }
+@keyframes bgpulse { 50% { opacity: .35; } }
 .cur { font-family: var(--mono); font-size: 12px; color: var(--muted); margin: 4px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
 .chip { font-size: 11.5px; border: 1px solid var(--border); border-radius: 6px; padding: 1px 7px; display: flex; gap: 5px; align-items: center; background: var(--card); }
 .chip.run { border-color: var(--ok); background: linear-gradient(90deg, var(--ok-bg), var(--card), var(--ok-bg)); background-size: 200% 100%; animation: shimmer 2.2s linear infinite; }
 .chip.pend { border-style: dashed; color: var(--muted); }
+.chip.run.bg { border-style: dashed; border-color: var(--accent); background: var(--accent-bg); animation: none; }
 @keyframes shimmer { to { background-position: -200% 0; } }
 .src { font-size: 10px; text-transform: uppercase; letter-spacing: .03em; font-weight: 600; }
 .src-project { color: var(--project); } .src-domain { color: var(--domain); } .src-shared { color: var(--shared); } .src-builtin, .src-user { color: var(--builtin); }
@@ -127,6 +132,8 @@ svg .lbl { font-size: 11px; fill: var(--muted); }
 .gnode .halo { fill: none; stroke: var(--ok); stroke-width: 2; opacity: 0; }
 .gnode.running .halo { animation: halo 1.8s ease-out infinite; }
 .gnode.waiting .halo { stroke: var(--warn); animation: halo 1.2s ease-out infinite; }
+.gnode.background .box { stroke: var(--accent); stroke-width: 2; }
+.gnode.background .halo { stroke: var(--accent); animation: halo 3s ease-out infinite; }
 @keyframes halo { 0% { opacity: .55; stroke-width: 2; } 100% { opacity: 0; stroke-width: 12; } }
 .gnode .badge { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
 .gnode .badge.src-project { fill: var(--project); } .gnode .badge.src-domain { fill: var(--domain); } .gnode .badge.src-shared { fill: var(--shared); }
@@ -154,10 +161,10 @@ svg .lbl { font-size: 11px; fill: var(--muted); }
 .toolpop { font-size: 11px; font-weight: 600; animation: rise 1.4s ease-out forwards; }
 @keyframes rise { 0% { opacity: 0; translate: 0 4px; } 15% { opacity: 1; } 100% { opacity: 0; translate: 0 -18px; } }
 .calm .gnode, .calm .gedge, .calm .gflow { transition: none; }
-.calm .gnode.enter, .calm .gflow.active, .calm .gnode .halo, .calm .bar.anim, .calm .chip.run, .calm .dot.on { animation: none; }
+.calm .gnode.enter, .calm .gflow.active, .calm .gnode .halo, .calm .bar.anim, .calm .chip.run, .calm .dot.on, .calm .sess.st-background::before { animation: none; }
 @media (prefers-reduced-motion: reduce) {
   .gnode, .gedge, .gflow { transition: none; }
-  .gnode.enter, .gflow.active, .gnode .halo, .bar.anim, .chip.run, .dot.on { animation: none; }
+  .gnode.enter, .gflow.active, .gnode .halo, .bar.anim, .chip.run, .dot.on, .sess.st-background::before { animation: none; }
 }
 
 /* timeline */

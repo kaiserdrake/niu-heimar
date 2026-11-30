@@ -367,6 +367,97 @@ check(to_json(build(agent_end, T + 2), agent_end, T + 2)["sessions"][0]["outcome
 fb = [E(0, "SessionStart", "c2"), E(1, "PreToolUse", "c2", tool="mcp__niu-local__local_status", tuid="ls"),
       E(2, "SessionStart", "bb-x", s=BB)]
 check(build(fb, T + 3)["bb-x"].get("parent_tool") == "local_status", "bitbake run falls back to another open niu-local call")
+check(bss["caller"]["bg"]["build"] == 1 and bss["caller"]["bg_busy"] and bss["caller"]["child_busy"],
+      f"a live build is background work of its caller: {bss['caller']['bg']}")
+check(by["caller"]["bg"]["build"] == 1 and by["caller"]["bg_busy"] is True, "bg.build exported with child_busy")
+check(lj["caller"]["bg"]["build"] == 0 and lj["caller"]["bg_busy"] is False, "a stale build is no background work")
+
+# ---------- background work reported at Stop (shells, background subagents) ----------
+from niu_state import BG_REPORT_CAP_SECS, STALE_SECS  # noqa: E402
+
+
+def STOP(dt, sid, bg=None):
+    return E(dt, "Stop", sid, s=_json.dumps({"model": "claude-opus-5-5", **({} if bg is None else {"bg": bg})}))
+
+
+# 1. a background shell reported at Stop: idle + bg_busy until the report cap runs out
+sh = [E(0, "SessionStart", "b1"), E(1, "UserPromptSubmit", "b1"), STOP(2, "b1", {"shell": 1})]
+b1 = build(sh, T + 60)["b1"]
+check(b1["state"] == "idle" and b1["bg_busy"] and b1["bg"]["shell"] == 1 and b1["bg"]["reported"] == T + 2
+      and b1["bg"]["since"] == T + 2, f"reported background shell: {b1['state']} {b1['bg']}")
+check(b1["model"] == "claude-opus-5-5", "Stop with bg still records the model")
+late = build(sh, T + 2 + BG_REPORT_CAP_SECS + 1)["b1"]
+check(not late["bg_busy"] and late["bg"]["shell"] == 0 and late["state"] == "idle", f"report expires after the cap: {late['bg']}")
+check(build(sh, T + 2 + BG_REPORT_CAP_SECS)["b1"]["bg_busy"], "report still counts right at the cap")
+js1 = next(s for s in to_json(build(sh, T + 60), sh, T + 60)["sessions"] if s["id"] == "b1")
+check(js1["bg_busy"] is True and js1["bg"]["shell"] == 1 and js1["child_busy"] is False, f"to_json bg fields: {js1['bg']}")
+
+# 2. the next prompt clears the report; a later Stop with bg={} says nothing is running
+sh2 = sh + [E(3, "UserPromptSubmit", "b1")]
+check(not build(sh2, T + 4)["b1"]["bg_busy"], "UserPromptSubmit clears the report")
+sh2 += [STOP(5, "b1", {})]
+b1b = build(sh2, T + 6)["b1"]
+check(b1b["state"] == "idle" and not b1b["bg_busy"], f"Stop bg={{}} -> no background work: {b1b['bg']}")
+check(not build(sh + [E(3, "SessionEnd", "b1")], T + 4)["b1"]["bg_busy"], "SessionEnd clears the report")
+check(not build(sh + [E(3, "SessionStart", "b1")], T + 4)["b1"]["bg_busy"], "SessionStart clears the report")
+check(build([E(0, "SessionStart", "o"), STOP(1, "o", {"other": 2})], T + 2)["o"]["bg"]["other"] == 2, "other background tasks count")
+
+# 3. a background subagent named by id stays open; its tool calls keep the parent idle; SubagentStop clears it
+ag = [E(0, "SessionStart", "b3"), E(1, "UserPromptSubmit", "b3"), E(2, "SubagentStart", "b3", aid="a1", at="Explore"),
+      STOP(3, "b3", {"agent": 1, "ids": ["a1"]})]
+b3 = build(ag, T + 4)["b3"]
+a1 = b3["subagents"]["a1"]
+check(a1["stop"] is None and a1["bg"] and b3["state"] == "idle" and b3["bg"]["agent"] == 1 and b3["bg_busy"],
+      f"background subagent stays open: stop={a1['stop']} bg={a1['bg']} {b3['state']} {b3['bg']}")
+check(b3["bg"]["since"] == T + 2 and b3["bg"]["reported"] is None, f"bg since = agent start: {b3['bg']}")
+ag2 = ag + [E(10, "PreToolUse", "b3", aid="a1", at="Explore", tool="Grep", s="x"), E(11, "PostToolUse", "b3", aid="a1", at="Explore", tool="Grep")]
+b3b = build(ag2, T + 12)["b3"]
+check(b3b["state"] == "idle" and b3b["subagents"]["a1"]["last"] == T + 11 and b3b["subagents"]["a1"]["tools"],
+      f"background subagent's tools keep the parent idle: {b3b['state']}")
+js3 = next(s for s in to_json(build(ag2, T + 12), ag2, T + 12)["sessions"] if s["id"] == "b3")
+check(js3["subagents"][0]["bg"] is True and js3["subagents"][0]["stop"] is None, "subagents[].bg exported")
+b3c = build(ag2 + [E(13, "SubagentStop", "b3", aid="a1", at="Explore")], T + 14)["b3"]
+check(b3c["bg"]["agent"] == 0 and not b3c["bg_busy"], f"SubagentStop clears bg.agent: {b3c['bg']}")
+# ...and the agent reporting back re-invokes the parent: working, then the next Stop restates the truth
+b3d = build(ag2 + [E(13, "SubagentStop", "b3", aid="a1"), E(14, "UserPromptSubmit", "b3")], T + 15)["b3"]
+check(b3d["state"] == "working", "the background agent reporting back makes the parent work again")
+
+# 4. count-only snapshot (no ids): the N most recently started open subagents stay open, the rest close
+cnt = [E(0, "SessionStart", "b4"), E(1, "UserPromptSubmit", "b4"), E(2, "SubagentStart", "b4", aid="old", at="Explore"),
+       E(3, "SubagentStart", "b4", aid="new", at="Explore"), STOP(4, "b4", {"agent": 1})]
+b4 = build(cnt, T + 5)["b4"]
+check(b4["subagents"]["new"]["stop"] is None and b4["subagents"]["new"]["bg"], "count fallback keeps the most recent open")
+check(b4["subagents"]["old"]["stop"] == T + 4 and not b4["subagents"]["old"]["bg"], "count fallback closes the others")
+# ids that don't match any hook agent id also fall back to the count
+b4i = build(cnt[:-1] + [STOP(4, "b4", {"agent": 1, "ids": ["zz"]})], T + 5)["b4"]
+check(b4i["subagents"]["new"]["stop"] is None and b4i["subagents"]["old"]["stop"] == T + 4, "unknown ids fall back to the count")
+# a later Stop that no longer lists the agent closes it
+b4l = build(cnt + [E(5, "UserPromptSubmit", "b4"), STOP(6, "b4", {})], T + 7)["b4"]
+check(b4l["subagents"]["new"]["stop"] == T + 6 and not b4l["bg_busy"], "a later snapshot without the agent closes it")
+
+# 5. legacy Stop (no bg) closes every subagent, exactly as before
+leg = cnt[:-1] + [STOP(4, "b4")]
+b5 = build(leg, T + 5)["b4"]
+check(all(sb["stop"] == T + 4 and not sb["bg"] for sb in b5["subagents"].values()) and not b5["bg_busy"]
+      and b5["bg"] == {"build": 0, "agent": 0, "shell": 0, "other": 0, "since": None, "reported": None},
+      f"legacy Stop closes all subagents: {b5['bg']}")
+leg2 = cnt[:-1] + [E(4, "Stop", "b4", s="")]
+check(all(sb["stop"] == T + 4 for sb in build(leg2, T + 5)["b4"]["subagents"].values()), "Stop without summary closes all")
+bad = cnt[:-1] + [STOP(4, "b4", "x")]
+check(all(sb["stop"] == T + 4 for sb in build(bad, T + 5)["b4"]["subagents"].values()) and not build(bad, T + 5)["b4"]["bg_busy"],
+      "a non-dict bg is no snapshot")
+legw = leg + [E(10, "PreToolUse", "b4", aid="new", at="Explore", tool="Grep")]
+check(build(legw, T + 11)["b4"]["state"] == "working", "legacy: a closed subagent's late tool call still flips the parent to working")
+
+# 6. a quiet background subagent stops counting; a live one keeps a non-idle parent from going stale
+q = build(ag, T + 3 + STALE_SECS + 5)["b3"]
+check(q["bg"]["agent"] == 0 and not q["bg_busy"], f"a background agent quiet > 30 min no longer counts: {q['bg']}")
+wk = [E(0, "SessionStart", "b6"), E(1, "UserPromptSubmit", "b6"), E(2, "SubagentStart", "b6", aid="a1", at="Explore"),
+      STOP(3, "b6", {"agent": 1, "ids": ["a1"]}), E(4, "Notification", "b6", s="permission")]
+wk += [E(5 + i * 1200, "PreToolUse", "b6", aid="a1", at="Explore", tool="Read") for i in range(1, 40)]
+nowk = T + 5 + 39 * 1200 + 60
+b6 = build(wk, nowk)["b6"]
+check(b6["state"] == "waiting" and b6["bg"]["agent"] == 1, f"background agent calls don't clear waiting; parent not stale: {b6['state']}")
 
 print(f"live: {passed} passed, {failed} failed")
 os.system(f"rm -rf {tmp}")

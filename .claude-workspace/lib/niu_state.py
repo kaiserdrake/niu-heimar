@@ -16,10 +16,15 @@ MAX_TICKS = 400
 
 def new_sub(e):
     return {"type": e["agent_type"] or "subagent", "start": e["ts"], "stop": None, "current": None,
-            "tools": [], "task": "", "parent": None, "model": None, "model_req": None, "model_ctx": None}
+            "tools": [], "task": "", "parent": None, "model": None, "model_req": None, "model_ctx": None,
+            "last": e["ts"], "bg": False}
 
 
 STALE_SECS = 30 * 60
+# Background shells/tasks Claude Code reported at a Stop count as running for at most this long (no completion event).
+BG_REPORT_CAP_SECS = 2 * 3600
+# A background subagent with no events for this long is treated as gone.
+BG_AGENT_QUIET_SECS = STALE_SECS
 # A session waiting for the user (permission prompt, question) stays "needs you" much longer before it counts as gone.
 WAITING_STALE_SECS = 12 * 3600
 
@@ -56,6 +61,29 @@ def load(since_secs):
 
 
 SYSTEM_SESSIONS = {"web"}  # events written by the dashboard itself (e.g. PR merges): feed only, not a session
+
+
+def _bg_count(v):
+    return min(max(v, 0), 99) if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
+def _close_subs(s, ts, bg):
+    """Stop: close the session's open subagents, except those Claude Code reported as still running in the
+    background (`bg` = the Stop summary's snapshot: by id, else the N most recently started). No snapshot = close all."""
+    open_ = [(aid, sb) for aid, sb in s["subagents"].items() if sb["stop"] is None]
+    keep = set()
+    if isinstance(bg, dict):
+        ids = bg.get("ids") if isinstance(bg.get("ids"), list) else []
+        keep = {aid for aid, _ in open_ if aid in ids}
+        n = _bg_count(bg.get("agent"))
+        if not keep and n:  # ids missing or not the hook's agent ids: fall back to the count
+            keep = {aid for aid, _ in sorted(open_, key=lambda kv: -kv[1]["start"])[:n]}
+    for aid, sb in open_:
+        if aid in keep:
+            sb["bg"] = True
+        else:
+            sb["stop"], sb["current"] = ts, None
+            s["ran"].add(sb["type"])
 
 
 def _session_info(summary):
@@ -149,6 +177,10 @@ def build(events, now):
             if s["state"] != st:
                 s["state"], s["since"] = st, e["ts"]
 
+        if ev in ("SessionStart", "UserPromptSubmit", "SessionEnd"):
+            s.pop("bg_report", None)  # the re-invocation (or the next Stop) restates what runs in the background
+        # a background subagent's own tool calls say nothing about the parent's turn
+        bg_sub = bool(sub and sub.get("bg") and sub["stop"] is None)
         if ev in ("SessionStart", "UserPromptSubmit"):
             info = _session_info(e["summary"])
             for k in ("title", "model", "local", "task"):
@@ -172,6 +204,8 @@ def build(events, now):
             if aid and sub is None:  # tool call from a subagent we missed the start of
                 sub = s["subagents"][aid] = new_sub(e)
             target = sub if sub else s
+            if sub:
+                sub["last"] = e["ts"]
             if not sub and e["tool"] == "Skill" and "develop" in (e["summary"] or ""):
                 s.setdefault("develop_at", e["ts"])
             ticks = target.setdefault("tools", [])
@@ -189,14 +223,16 @@ def build(events, now):
                 s["edited"] = True
             if not s["release"]:
                 s["release"] = performs_release([e])
-            if s["state"] in ("idle", "waiting"):
+            if s["state"] in ("idle", "waiting") and not bg_sub:
                 set_state("working")
         elif ev == "PostToolUse":
             target = sub if sub else s
+            if sub:
+                sub["last"] = e["ts"]
             cur = target.get("current")
             if cur and (not e["tool_use_id"] or cur[3] == e["tool_use_id"]):
                 target["current"] = None
-            if s["state"] == "waiting":
+            if s["state"] == "waiting" and not bg_sub:
                 set_state("working")
         elif ev == "SubagentStart" and aid:
             sub = s["subagents"][aid] = new_sub(e)
@@ -216,27 +252,45 @@ def build(events, now):
             s["note"] = e["summary"]
         elif ev == "Stop":
             set_state("idle")
-            s["model"] = _session_info(e["summary"]).get("model") or s.get("model")
+            info = _session_info(e["summary"])
+            s["model"] = info.get("model") or s.get("model")
             s["current"] = None
-            for sb in s["subagents"].values():
-                if sb["stop"] is None:
-                    sb["stop"], sb["current"] = e["ts"], None
-                    s["ran"].add(sb["type"])
+            bg = info.get("bg") if isinstance(info, dict) else None
+            _close_subs(s, e["ts"], bg)
+            s.pop("bg_report", None)
+            if isinstance(bg, dict):
+                shell, other = _bg_count(bg.get("shell")), _bg_count(bg.get("other"))
+                if shell or other:
+                    s["bg_report"] = {"ts": e["ts"], "shell": shell, "other": other}
         elif ev == "SessionEnd":
             s["ended"] = True
             s["dismissed"] = (e["summary"] or "").startswith("dismissed")
             if s.get("local") == "bitbake":  # niu-agent runs end with Claude Code's exit reason, not an outcome
                 s["outcome"] = (e["summary"] or "")[:20] or None
             set_state("ended")
-    # A session waiting on a live local run (e.g. an hours-long bitbake build) is not stale.
-    kid_last = {}
+    # Background work of a session whose own turn may have ended: live local runs it started (e.g. an hours-long
+    # bitbake build), background subagents still running, and background shells/tasks reported at its last Stop.
+    # A session waiting on a live local run or a background subagent is not stale.
+    kid_last, kid_n, kid_first = {}, {}, {}
     for s in sessions.values():
         p = s.get("parent_session")
         if p and s.get("local") and not s["ended"] and now - s["last"] <= STALE_SECS:
             kid_last[p] = max(kid_last.get(p, 0), s["last"])
+            kid_n[p] = kid_n.get(p, 0) + 1
+            kid_first[p] = min(kid_first.get(p, s["first"]), s["first"])
     for s in sessions.values():
-        s["child_busy"] = s["id"] in kid_last
-        quiet = now - max(s["last"], kid_last.get(s["id"], 0))
+        sid = s["id"]
+        agents = [sb for sb in s["subagents"].values()
+                  if sb.get("bg") and sb["stop"] is None and now - sb.get("last", sb["start"]) <= BG_AGENT_QUIET_SECS]
+        rep = s.get("bg_report")
+        rep = rep if rep and now - rep["ts"] <= BG_REPORT_CAP_SECS else None
+        starts = ([kid_first[sid]] if sid in kid_first else []) + [sb["start"] for sb in agents] + ([rep["ts"]] if rep else [])
+        s["bg"] = {"build": kid_n.get(sid, 0), "agent": len(agents), "shell": rep["shell"] if rep else 0,
+                   "other": rep["other"] if rep else 0, "since": min(starts) if starts else None,
+                   "reported": rep["ts"] if rep else None}
+        s["bg_busy"] = bool(starts)
+        s["child_busy"] = sid in kid_last
+        quiet = now - max([s["last"], kid_last.get(sid, 0)] + [sb.get("last", sb["start"]) for sb in agents])
         if not s["ended"] and s["state"] != "idle" and quiet > (WAITING_STALE_SECS if s["state"] == "waiting" else STALE_SECS):
             s["state"] = "stale"
         s["flagged"] = s["release"] and s["edited"] and s["state"] in ("idle", "ended", "stale") and not all(m in s["ran"] for m in MANDATORY)
@@ -416,7 +470,7 @@ def to_json(sessions, events, now, domain=None, show_ended=True, feed_n=60, host
                 "start": sb["start"], "stop": sb["stop"], "task": sb.get("task", ""),
                 "parent": sb.get("parent") or s["id"],
                 "current": list(sb["current"][:3]) if sb["current"] else None,
-                "tools": sb.get("tools", []),
+                "tools": sb.get("tools", []), "bg": bool(sb.get("bg")),
                 **agent_model_for(s, sb),
             })
         ran_or_running = s["ran"] | {sb["type"] for sb in s["subagents"].values()}
@@ -433,6 +487,7 @@ def to_json(sessions, events, now, domain=None, show_ended=True, feed_n=60, host
             "title": s.get("title"), "model": s.get("model"), "task": s.get("task"),
             "parent_session": s.get("parent_session"), "parent_tool": s.get("parent_tool"), "query": s.get("query"),
             "outcome": s.get("outcome"), "child_busy": bool(s.get("child_busy")),
+            "bg": s.get("bg"), "bg_busy": bool(s.get("bg_busy")),
             **(lambda ch: {"chain": ch, "pipeline": develop_stages(s, ch)})(chain(s, kids_of.get(s["id"], []))),
         })
     feed = []

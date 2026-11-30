@@ -45,6 +45,39 @@ def model_from_transcript(path):
     return None
 
 
+BG_KIND = {"shell": "shell", "subagent": "agent"}  # every other background task type counts as "other"
+
+
+def bg_snapshot(data):
+    """{"shell": n, "agent": n, "other": n, "ids": [...]} from Stop's background_tasks, or None if absent/malformed.
+
+    Only counts per kind and NAME_RE-valid subagent ids: never the command, description or prompt of a task.
+    {} means "reported, nothing in flight".
+    """
+    try:
+        from niu_events import NAME_RE
+
+        tasks = data.get("background_tasks")
+        if not isinstance(tasks, list):
+            return None
+        out, ids = {"shell": 0, "agent": 0, "other": 0}, []
+        for t in tasks[:200]:
+            if not isinstance(t, dict):
+                continue
+            typ = t.get("type")
+            k = BG_KIND.get(typ, "other") if isinstance(typ, str) else "other"
+            out[k] += 1
+            tid = t.get("id")
+            if k == "agent" and isinstance(tid, str) and NAME_RE.fullmatch(tid) and tid not in ids and len(ids) < 8:
+                ids.append(tid)
+        out = {k: min(v, 99) for k, v in out.items() if v}
+        if ids:
+            out["ids"] = ids
+        return out
+    except Exception:  # a malformed field never breaks the hook
+        return None
+
+
 def summarize(tool, ti, project_dir):
     from niu_events import redact
 
@@ -126,7 +159,12 @@ def main():
     elif event in ("Stop", "SubagentStop"):
         # Model actually used (last assistant message): the session's current model, or the subagent's.
         m = model_from_transcript(data.get("agent_transcript_path") if event == "SubagentStop" else data.get("transcript_path"))
-        summary = json.dumps({"model": m}, separators=(",", ":")) if m else ""
+        info = {"model": m} if m else {}
+        if event == "Stop":  # background work still in flight when the turn ended (counts + subagent ids only)
+            bg = bg_snapshot(data)
+            if bg is not None:
+                info["bg"] = bg
+        summary = json.dumps(info, separators=(",", ":")) if info else ""
 
     con = connect()
     with con:

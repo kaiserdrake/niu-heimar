@@ -191,6 +191,8 @@ the PR panel with **Open/Merge** buttons, and today's stats.
 ```
 Open `http://127.0.0.1:8765` on this machine.
 
+A session whose turn has ended but still has background work shows as **background** in blue (a slow pulse; none in calm mode or with reduced motion), not idle or gray. Yellow **waiting** stays reserved for sessions that need you. Background work is a running `local_bitbake` build ("build running"), background subagents ("N background agents") and background commands or tasks that Claude Code reported at its last Stop ("N background commands · reported 40m ago"). Only counts and subagent ids are recorded, from the Stop hook's `background_tasks`, never command text. Background commands have no completion event, so they clear when Claude is next woken (UserPromptSubmit) or after a 2-hour cap. The header shows a separate "N background" counter when any session has such work; the "waiting" count is unchanged.
+
 **From other devices (Tailscale):** the server only listens on localhost. Publish it to your tailnet once:
 ```bash
 sudo tailscale set --operator=$USER
