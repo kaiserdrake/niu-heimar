@@ -4,7 +4,7 @@ HIGH, MEDIUM, LOW = 3, 2, 1
 
 
 def _label(domain, project, host):
-    d = host if domain == "(workspace)" else domain
+    d = "WORKSPACE" if domain == "(workspace)" else domain
     return f"{d}/{project}" if project else d
 
 

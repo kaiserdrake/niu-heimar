@@ -8,6 +8,8 @@ from pathlib import Path
 
 tmp = tempfile.mkdtemp()
 os.environ["NIU_EVENTS_DB"] = str(Path(tmp) / "events.db")
+# The fixtures use "Vanaheim" as a satellite; pin the hub label so the test passes on a host really named Vanaheim.
+os.environ["NIU_HOST_LABEL"] = "Hub"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from niu_events import connect  # noqa: E402
 from niu_state import LiveState, build, load, to_json  # noqa: E402
@@ -295,7 +297,7 @@ check([s["id"] for s in vj["sessions"]] == ["van1"] and {f["host"] for f in vj["
 hj = to_json(mss, mm, RT + 5, host=host_label())
 check([s["id"] for s in hj["sessions"]] == ["hub1"] and {f["host"] for f in hj["feed"]} == {None}, "host == host_label() means hub rows")
 check(to_json(mss, mm, RT + 5, host="Nope")["sessions"] == [], "unknown host -> nothing")
-check(show_domain("(workspace)", "Vanaheim") == "Vanaheim" and show_domain("(workspace)") == host_label(), "(workspace) label per host")
+check(show_domain("(workspace)", "Vanaheim") == "WORKSPACE" and show_domain("(workspace)") == "WORKSPACE", "(workspace) is WORKSPACE, not a host name")
 
 # same project_dir key on two hosts stays distinct; a remote open niu-local call never links a hub session
 two = [R(0, "SessionStart", "x1", "Vanaheim"), R(0, "SessionStart", "x2", None)]

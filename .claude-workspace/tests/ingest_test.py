@@ -95,7 +95,7 @@ os.environ["NIU_EVENTS_DB"] = str(Path(tmp) / "events.db")
 con = ne.connect()
 
 # ---------- helpers ----------
-check(ne.show_domain("(workspace)", "Vana") == "Vana" and ne.show_domain("(workspace)") == ne.host_label()
+check(ne.show_domain("(workspace)", "Vana") == "WORKSPACE" and ne.show_domain("(workspace)") == "WORKSPACE"
       and ne.show_domain("WORK", "x") == "WORK", "show_domain host arg")
 check(ne.is_remote({"host": "A"}) and not ne.is_remote({"host": None}) and not ne.is_remote({}) and not ne.is_remote({"host": ""}),
       "is_remote on dicts")
