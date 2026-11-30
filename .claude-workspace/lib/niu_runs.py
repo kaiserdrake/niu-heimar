@@ -15,7 +15,7 @@ from pathlib import Path
 
 import niu_ollama as no
 
-RUN_TASKS = {"logs", "ci", "git"}
+RUN_TASKS = {"logs", "ci", "git", "bitbake"}
 HOOKS = no.SHARED / "hooks"
 DEFAULT_TIMEOUTS = {"docker": 20, "gh": 60, "git": 30}
 DEFAULT_CAP_BYTES = 2_000_000
@@ -228,7 +228,12 @@ def _preflight(argv, cwd):
         raise RunError(f"refused: {argv[0]} is not an allowed program")
     if argv[0] == "docker" and (len(argv) < 2 or argv[1] not in ("ps", "logs")):
         raise RunError(f"refused: docker {argv[1] if len(argv) > 1 else ''} is not an allowed subcommand")
-    payload = json.dumps({"tool_name": "Bash", "cwd": str(cwd), "tool_input": {"command": shlex.join(argv)}})
+    guard_check(shlex.join(argv), cwd)
+
+
+def guard_check(cmdline, cwd):
+    """Run a rendered command line through the same hooks an agent's Bash call would face (block-env.sh, live-stack guard)."""
+    payload = json.dumps({"tool_name": "Bash", "cwd": str(cwd), "tool_input": {"command": cmdline}})
     try:
         r = subprocess.run(["bash", str(HOOKS / "block-env.sh")], input=payload, text=True, capture_output=True, timeout=10)
     except subprocess.TimeoutExpired:
@@ -507,6 +512,9 @@ def gather_git(args, ctx):
 
 def gather(task, args, cwd, cfg):
     """Run the fixed commands for a task. Returns {'text','commands','redactions','notes','keep'} or raises RunError."""
+    if task == "bitbake":
+        import niu_bitbake  # lazy: only the bitbake task needs it
+        return niu_bitbake.gather(args, cwd, cfg)
     ctx = Ctx(cwd, cfg)
     text, keep = {"logs": gather_logs, "ci": gather_ci, "git": gather_git}[task](args, ctx)
     if len(text) > ctx.cap:  # total cap across all commands, applied BEFORE redaction (bounds regex work and memory)

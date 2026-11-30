@@ -12,7 +12,8 @@
         "ask": "gpt-oss:20b",
         "logs": "gpt-oss:20b",
         "ci": "gpt-oss:20b",
-        "git": "gpt-oss:20b"
+        "git": "gpt-oss:20b",
+        "bitbake": "gpt-oss:20b"
       },
       "allowed_domains": [
         "*"
@@ -32,7 +33,8 @@
         "ask": "qwen2.5-coder:3b",
         "logs": "qwen2.5-coder:3b",
         "ci": "qwen2.5-coder:3b",
-        "git": "qwen2.5-coder:3b"
+        "git": "qwen2.5-coder:3b",
+        "bitbake": "qwen2.5-coder:3b"
       },
       "allowed_domains": [
         "*"
@@ -47,11 +49,12 @@
     "ask": 240,
     "logs": 180,
     "ci": 300,
-    "git": 240
+    "git": 240,
+    "bitbake": 300
   },
   "max_output_chars": 8000,
   "lite_context_chars": 14000,
-  "notes": "Agent mode needs a model whose tool calls Ollama parses for Claude Code. Tested on Ollama 0.30.10: gpt-oss:20b works (accurate file:line answers); qwen3-coder:30b printed tool calls as text; qwen3:14b works but is less precise. logs/ci/git tasks always use digest mode: the server runs a fixed read-only command and the model gets only the redacted text (no tools).",
+  "notes": "Agent mode needs a model whose tool calls Ollama parses for Claude Code. Tested on Ollama 0.30.10: gpt-oss:20b works (accurate file:line answers); qwen3-coder:30b printed tool calls as text; qwen3:14b works but is less precise. logs/ci/git tasks always use digest mode: the server runs a fixed read-only command and the model gets only the redacted text (no tools). bitbake (local_bitbake_summary) is a digest task too: set models.bitbake to auto:digest on a lite endpoint, and allow the WORK domain there.",
   "run_timeouts": {
     "docker": 20,
     "gh": 60,

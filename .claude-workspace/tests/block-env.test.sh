@@ -126,5 +126,11 @@ a Bash "$Q" '{"command":"ls src data"}'
 a Bash "$Q" '{"command":"grep -r total src/"}'
 a Read "$P" "{\"file_path\":\"$P/.vault.pass\"}"   # other projects: not protected unless listed
 
+# bitbake: host config and raw job consoles are user-only; the template stays readable
+b Read "$P" '{"file_path":"/ws/.claude-workspace/bitbake-host.json"}'
+b Edit "$P" '{"file_path":"/ws/.claude-workspace/bitbake-host.json"}'
+b Bash "$P" '{"command":"cat ~/.local/state/niu-heimar/bitbake/x/console.log"}'
+a Read "$P" '{"file_path":"/ws/.claude-workspace/bitbake-host.template.json"}'
+
 echo "block-env: $pass passed, $fail failed"
 ((fail == 0))

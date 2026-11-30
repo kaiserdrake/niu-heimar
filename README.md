@@ -107,6 +107,23 @@ CLAUDE.md                     common rules (inherited by every project)
     same guard hooks. These sessions appear on the dashboard tagged `local · <model>`.
   - **Lite mode** (local CPU, the fallback): gathers context itself (`git grep` / `git diff`, honouring the guard and
     `protected-paths`) and makes one `/api/chat` call. A full agent loop is too slow for a 3B model on CPU.
+  - **Build tool** `local_bitbake_start`, `_status`, `_summary` and `_cancel` (`lib/niu_bitbake.py`, CLI `niu-bitbake`) run
+    allowlisted Yocto builds of the current project. Unlike the other digest tools, this one **writes**. `start` returns a
+    job id at once and the build runs detached; follow it with `status`. Recipe code runs in a bubblewrap sandbox (`bwrap`
+    must be installed). Only the project (including its build dir) and the host config's `extra_write_dirs` are writable.
+    `/` is read-only, and the rest of the workspace, the niu state dir, `~/.claude`, the endpoint key files, `.env*` files and
+    `protected-paths` are masked. Network is on by default. `~/.ssh` and `~/.netrc` stay visible to the build so that
+    corporate fetches work. `start` and `cancel` always ask for permission.
+    - **Project config** `<project>/.claude/bitbake.json` sets `init_script` (`oe-init-build-env` or `init-build-env`),
+      `build_dir`, `machine`, `distro`, and the allowed `targets` and `tasks`. A target or task that is not listed is refused. Example:
+      `{"version": 1, "init_script": "layers/poky/oe-init-build-env", "build_dir": "build", "machine": "<machine>", "targets": ["<image>"], "tasks": ["build", "fetch"]}`
+    - **Host config** `.claude-workspace/bitbake-host.json` (gitignored) replaces `bitbake-host.template.json` when it exists;
+      missing keys take the same defaults. Use it for `private_domains` (your company mirrors), `extra_write_dirs` and limits.
+      `"sandbox": "none"` turns confinement off, so set it only yourself.
+    - **One manual step:** in the machine's own gitignored `ollama.json`, add `"bitbake": "auto:digest"` to `models` of a
+      lite endpoint, and allow the WORK domain on that endpoint. Without it, summaries are "unavailable".
+    - Summaries are written by a local model from redacted failing-task logs. They are untrusted output. Raw logs are never returned.
+    - **Known limits:** masked files read as permission denied (EACCES) inside the sandbox, so a build that needs one fails visibly. Under bwrap, cancel may not stop bitbake gracefully; escalation to a hard kill and the sandbox teardown still end the build in about 2 minutes. The first real-Yocto check on a new machine is a `-c fetch` run.
 - **Endpoints** are in `.claude-workspace/ollama.template.json`. Copy it to `ollama.json` (gitignored) to change models
   or modes, or override the URLs with `OLLAMA_REMOTE_BASE_URL` / `OLLAMA_LOCAL_BASE_URL`. The GPU box comes first, with
   automatic fallback to the local CPU.

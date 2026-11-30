@@ -288,6 +288,9 @@ LITE_SYSTEM = {
           "For PR diffs, list findings most severe first with file:line. At most 40 lines.",
     "git": "Summarize this git history/diff/blame: what changed, by whom, when and why (from messages), with short SHAs and "
            "file:line. At most 30 lines.",
+    "bitbake": "Summarize this failed Yocto/bitbake build: which recipe:task failed, the root-cause error lines (file:line if present), "
+               "whether it is a fetch, parse, configure, compile, install, packaging or sandbox (read-only filesystem) problem, and "
+               "the likely fix. Quote at most 5 short lines. Never reproduce secrets or hostnames. At most 40 lines.",
 }
 
 

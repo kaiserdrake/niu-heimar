@@ -1,0 +1,6 @@
+# Fake oe-init-build-env for tests: sourced as `. oe-init-build-env BUILDDIR`.
+# Puts the directory holding this script (and the fake `bitbake` next to it) first on PATH, then creates and enters $1.
+_niu_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PATH="$_niu_here:$PATH"
+unset _niu_here
+mkdir -p -- "$1" && cd -- "$1"

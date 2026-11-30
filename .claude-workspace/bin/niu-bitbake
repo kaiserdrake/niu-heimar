@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""niu-bitbake: detached, sandboxed Yocto builds for the current project (backs the local_bitbake_* MCP tools).
+
+Usage:
+  niu-bitbake start   --target=T [--task=X] [--force] [--keep-going] [--focus=F] [--cwd DIR] [--json]
+  niu-bitbake status  [--job=ID] [--cwd DIR] [--json]
+  niu-bitbake summary [--job=ID] [--refresh] [--focus=F] [--cwd DIR] [--json]
+  niu-bitbake cancel  --job=ID [--cwd DIR] [--json]
+  niu-bitbake _run    --job-dir=D --lock-fd=N     internal: the detached runner started by `start`
+
+With --json stdout is one object {"ok": bool, "text": str, "data": {...}}; otherwise it is human text. Raw build logs are
+never printed. Config: <project>/.claude/bitbake.json (per project) and bitbake-host.json (per machine, guard-protected).
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import niu_bitbake as nb  # noqa: E402
+import niu_ollama as no  # noqa: E402
+
+
+def _cap():
+    try:
+        return int(no.load_config().get("max_output_chars", 8000))
+    except (OSError, ValueError):
+        return 8000
+
+
+def _head(d):
+    return f"[local_bitbake · {d.get('job_id')} · {d.get('facts', d.get('state'))} · sandbox {d.get('sandbox')}]"
+
+
+def _text_start(d):
+    t = (f"[local_bitbake · {d['job_id']} · {d['state']} · sandbox {d.get('sandbox')}]\n"
+         "Build started in the background. Follow it with local_bitbake_status.")
+    return t + "".join(f"\nnote: {n}" for n in d.get("notes") or [])
+
+
+def _text_status(d):
+    out = []
+    if not d.get("configured"):
+        out.append(str(d.get('error') or 'not configured'))
+    else:
+        out.append(f"project {d.get('project')}: targets {', '.join(d.get('targets') or []) or '(none)'}"
+                   f"{' (any recipe allowed)' if d.get('allow_any_recipe') else ''}; tasks {', '.join(d.get('tasks') or []) or '(none)'}; "
+                   f"force {'on' if d.get('allow_force') else 'off'}; network {'on' if d.get('network') else 'off'}; "
+                   f"max {d.get('max_hours')}h; sandbox {d.get('sandbox')}")
+    if d.get("host_config_error"):
+        out.append(f"host config problem: {d['host_config_error']}")
+    j = d.get("job")
+    if j:
+        line = _head(j)
+        if j.get("cancelling"):
+            line += " · cancelling"
+        out.append(line)
+        pr = j.get("progress") or {}
+        if pr.get("running"):
+            out.append("running: " + ", ".join(pr["running"]))
+        out.append(f"summary: {j.get('summary_state')}")
+        out += [f"note: {n}" for n in j.get("notes") or []]
+    elif d.get("message"):
+        out.append(d["message"])
+    return "\n".join(out)
+
+
+def _text_summary(d):
+    out = [_head(d)]
+    s = d.get("summary")
+    if s:
+        if s.get("mode") == "facts" or not s.get("endpoint"):
+            out.append(str(s.get("answer") or ""))
+        else:
+            out.append(f"[{s.get('label') or s.get('endpoint')} · {s.get('model')} · {s.get('mode')} mode · {s.get('seconds')}s]"
+                       f" · redacted {s.get('redactions', 0)}")
+            out += [f"note: {n}" for n in s.get("notes") or []]
+            out.append("")
+            out.append(str(s.get("answer") or ""))
+    if d.get("message"):
+        out.append(d["message"])
+    return "\n".join(out).strip()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="niu-bitbake", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("start")
+    p.add_argument("--target", required=True)
+    p.add_argument("--task")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--keep-going", dest="keep_going", action="store_true")
+    p.add_argument("--focus")
+    p = sub.add_parser("status")
+    p.add_argument("--job")
+    p = sub.add_parser("summary")
+    p.add_argument("--job")
+    p.add_argument("--refresh", action="store_true")
+    p.add_argument("--focus")
+    p = sub.add_parser("cancel")
+    p.add_argument("--job", required=True)
+    for p in sub.choices.values():
+        p.add_argument("--cwd")
+        p.add_argument("--json", action="store_true")
+    p = sub.add_parser("_run")
+    p.add_argument("--job-dir", dest="job_dir", required=True)
+    p.add_argument("--lock-fd", dest="lock_fd", required=True)
+    args = ap.parse_args()
+
+    if args.cmd == "_run":
+        # NIU_BITBAKE_MACHINE_FD (machine lock) is inherited; it only has to stay open for the life of the runner.
+        sys.exit(nb.run_job(args.job_dir, args.lock_fd))
+
+    ok, data, text = True, {}, ""
+    try:
+        root = nb.project_root(Path(args.cwd or os.getcwd()).resolve())
+        if args.cmd == "start":
+            data = nb.start(root, args.target, args.task, args.force, args.keep_going, args.focus)
+            text = _text_start(data)
+        elif args.cmd == "status":
+            data = nb.status(root, args.job)
+            text = _text_status(data)
+        elif args.cmd == "summary":
+            data = nb.summary(root, args.job, args.refresh, args.focus)
+            text = _text_summary(data)
+            ok = data.get("summary_state") != "failed"
+        else:
+            data = nb.cancel(root, args.job)
+            text = f"[local_bitbake · {data['job_id']} · cancelling]\nCancel requested. Check local_bitbake_status."
+    except nb.BitbakeError as e:
+        ok, text = False, str(e)
+    cap = _cap()
+    if len(text) > cap:
+        text = text[:cap] + "\n[truncated]"
+    if args.json:
+        print(json.dumps({"ok": ok, "text": text, "data": data}, default=str))
+    else:
+        print(text)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
