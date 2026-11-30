@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/kaiserdrake/niu-heimar/compare/niu-heimar-v1.1.0...niu-heimar-v1.2.0) (2026-11-30)
+
+
+### Features
+
+* **bitbake:** show long-running builds in niu-dash ([#108](https://github.com/kaiserdrake/niu-heimar/issues/108)) ([3415507](https://github.com/kaiserdrake/niu-heimar/commit/34155076b2d2e6ca80b863ede7255ed54223e30a))
+
 ## [1.1.0](https://github.com/kaiserdrake/niu-heimar/compare/niu-heimar-v1.0.0...niu-heimar-v1.1.0) (2026-11-30)
 
 
