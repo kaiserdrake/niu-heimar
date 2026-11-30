@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.3.0](https://github.com/kaiserdrake/niu-heimar/compare/niu-heimar-v1.2.0...niu-heimar-v1.3.0) (2026-11-30)
+
+
+### Features
+
+* **niu-dash:** show sessions waiting on background work ([#112](https://github.com/kaiserdrake/niu-heimar/issues/112)) ([0506805](https://github.com/kaiserdrake/niu-heimar/commit/0506805a4a77c9cdb95a57596946446d8d8f313b))
+
+
+### Bug Fixes
+
+* **bitbake:** harden the build sandbox from the release review ([#110](https://github.com/kaiserdrake/niu-heimar/issues/110)) ([d95c271](https://github.com/kaiserdrake/niu-heimar/commit/d95c2717c4c8fd4dc526541a88d015be48f56d9d))
+
 ## [1.2.0](https://github.com/kaiserdrake/niu-heimar/compare/niu-heimar-v1.1.0...niu-heimar-v1.2.0) (2026-11-30)
 
 
