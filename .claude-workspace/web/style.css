@@ -123,6 +123,7 @@ svg .lbl { font-size: 11px; fill: var(--muted); }
 .gnode.running .box { stroke: var(--ok); stroke-width: 2; }
 .gnode.waiting .box { stroke: var(--warn); stroke-width: 2; }
 .gnode.done .box { fill: var(--bg); }
+.gnode.done.failed .box { stroke: var(--bad); } .gnode.done.failed .sub { fill: var(--bad); }
 .gnode .halo { fill: none; stroke: var(--ok); stroke-width: 2; opacity: 0; }
 .gnode.running .halo { animation: halo 1.8s ease-out infinite; }
 .gnode.waiting .halo { stroke: var(--warn); animation: halo 1.2s ease-out infinite; }

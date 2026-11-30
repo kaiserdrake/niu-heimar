@@ -43,21 +43,25 @@ const visible = () => (STATE?.sessions || []).filter((s) => $("ended").checked |
 const trunc = (s, n) => (s = String(s || ""), s.length > n ? s.slice(0, n - 1) + "…" : s);
 const projLabel = (s) => s.project || (s.domain === "(workspace)" ? "niu-heimar config" : "(domain root)");
 const TASK_NAME = { search: "search agent", diff: "diff reviewer", ask: "Q&A agent", local_search: "search agent",
-  local_diff_review: "diff reviewer", local_ask: "Q&A agent" };
+  local_diff_review: "diff reviewer", local_ask: "Q&A agent", local_bitbake_start: "Yocto build" };
+// Outcomes of a local run (SessionEnd summary) that mean it did not succeed.
+const FAILED_OUTCOMES = new Set(["failed", "timed_out", "lost"]);
 const shortModel = (m) => String(m || "").replace(/^claude-/, "").replace(/-\d{8}$/, "");
 // Name: the session's own title, or what it is (local agent task / Claude session + short id).
 function sessName(s) {
+  if (s.local === "bitbake") return "Yocto build";
   if (s.local) return `Local ${TASK_NAME[s.task] || TASK_NAME[s.parent_tool] || "agent"}`;
   return s.title || `Claude session ${s.id.slice(0, 4)}`;
 }
 // Details line: where it runs and on which model.
 function sessSub(s) {
   if (s.local) return `${s.local} · ${STATE_LABEL[s.state] || s.state}`;
+  const busy = s.child_busy ? " · build running" : "";
   const bits = [s.title ? projLabel(s) : `${projLabel(s)}`, dl(s.domain, s.host)];
   if (s.domain === "(workspace)") bits.splice(1, 1);
   if (s.model) bits.push(shortModel(s.model));
   bits.push(`${STATE_LABEL[s.state] || s.state}${s.current ? ` · ${s.current[0]}` : ""}`);
-  return bits.join(" · ");
+  return bits.join(" · ") + busy;
 }
 function svg(tag, attrs, text) {
   const el = document.createElementNS(SVGNS, tag);
@@ -210,7 +214,7 @@ function renderSessions() {
       const need = ACT_BY.session.get(s.id);
       const needTag = need ? `<span class="needtag ${need.priority >= 3 ? "" : "mid"}" title="${esc(need.title)}">needs you</span>` : "";
       html += `<div class="sess st-${esc(s.state)} ${s.flagged ? "flag" : ""} ${need ? `needs-you ${need.priority >= 3 ? "high" : ""}` : ""}" data-sid="${esc(s.id)}">
-        <div class="top"><span class="proj" title="${esc(sessName(s))}"><span class="wspill">${esc(dl(s.domain, s.host))}</span>${multiHost() ? `<span class="hostbadge" title="Machine">${esc(hostName(s.host))}</span>` : ""}${esc(sessName(s))} ${s.local ? `<span class="localtag" title="Agent running on a local Ollama model">local · ${esc(s.local)}</span>` : ""} ${needTag}</span>
+        <div class="top"><span class="proj" title="${esc(sessName(s))}"><span class="wspill">${esc(dl(s.domain, s.host))}</span>${multiHost() ? `<span class="hostbadge" title="Machine">${esc(hostName(s.host))}</span>` : ""}${esc(sessName(s))} ${s.local ? `<span class="localtag" title="${s.local === "bitbake" ? "Yocto build run by local_bitbake on this machine" : "Agent running on a local Ollama model"}">local · ${esc(s.local)}</span>` : ""} ${needTag}</span>
         <span class="pill st-${esc(s.state)}">${esc(STATE_LABEL[s.state] || s.state)} · ${dur(STATE.now - s.since)}</span></div>
         <div class="muted small">${esc(projLabel(s))}${s.model ? ` · ${esc(shortModel(s.model))}` : ""}${s.local && s.query ? ` · “${esc(trunc(s.query, 50))}”` : ""} · ${esc(s.id.slice(0, 8))}${s.chain?.review_rounds ? ` · <b title="Rounds in which a mandatory reviewer ran">${s.chain.review_rounds} review round${s.chain.review_rounds === 1 ? "" : "s"}</b>` : ""}${s.release ? ` · <span class="reltag" title="This session performed a release (gh release, git tag, release-please or /dual-review)">release${["security-reviewer", "test-reviewer"].every((m) => s.ran.includes(m)) ? " ✓ reviewed" : ""}</span>` : ""}</div>
         ${s.pipeline ? `<div class="pipe" aria-label="/develop progress">${s.pipeline.map((p) =>
@@ -350,7 +354,8 @@ function graphLayout(list, cw, ch) {
           const l = c.localSession, live = !l.ended;
           const child = place(l.id, depth + 1, {
             kind: "local", sid: l.id, label: sessName(l), source: "local", running: live && l.state === "working", done: !live,
-            sub: `${l.local} · ${live ? (l.current ? `${l.current[0]}: ${l.current[1]}` : STATE_LABEL[l.state] || l.state) : `done in ${dur(l.last - l.first)}`}`,
+            failed: !live && FAILED_OUTCOMES.has(l.outcome),
+            sub: `${l.local} · ${live ? (l.current ? `${l.current[0]}: ${l.current[1]}` : STATE_LABEL[l.state] || l.state) : `${l.outcome || "done"} in ${dur(l.last - l.first)}`}`,
             localModel: l.local, stage: id === s.id ? STAGE.local : 0,
           });
           edges.push({ id: `${id}>${l.id}`, a: node, b: child, label: l.query || l.task, active: live, kind: "local" });
@@ -462,6 +467,7 @@ function graphNode(n) {
   g.classList.toggle("running", !!n.running);
   g.classList.toggle("waiting", !!n.waiting);
   g.classList.toggle("done", !!n.done);
+  g.classList.toggle("failed", !!n.failed);
   g.classList.remove("leave");
   g.dataset.sid = n.sid || ""; g.dataset.aid = n.aid || "";
   const [badge, name, sub, bar] = [g.querySelector(".badge"), g.querySelector(".name"), g.querySelector(".sub"), g.querySelector(".bar")];
@@ -897,9 +903,9 @@ const AM = { sid: null, cache: new Map(), failed: null, loading: null, nodes: ne
 const AM_FLOW = { designer: "develop", implementer: "develop", "security-reviewer": "dual-review", "test-reviewer": "dual-review", "doc-writer": "document" };
 const AM_SKILLS = ["develop", "dual-review", "document"];
 const AM_BUILTIN = ["general-purpose", "Explore", "Plan"];
-const AM_LOCAL_TASK = { search: "local_search", diff: "local_diff_review", ask: "local_ask" };
+const AM_LOCAL_TASK = { search: "local_search", diff: "local_diff_review", ask: "local_ask", bitbake: "local_bitbake_start" };
 const amCluster = (type) => AM_FLOW[type] || "agent";
-const amLocalTool = (l) => AM_LOCAL_TASK[l.task] || (l.parent_tool && l.parent_tool.startsWith("local_") ? l.parent_tool : AM_LOCAL_TASK[l.parent_tool]) || "local_ask";
+const amLocalTool = (l) => (l.local === "bitbake" ? AM_LOCAL_TASK.bitbake : AM_LOCAL_TASK[l.task]) || (l.parent_tool && l.parent_tool.startsWith("local_") ? l.parent_tool : AM_LOCAL_TASK[l.parent_tool]) || "local_ask";
 const amHm = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 
 function amReset(sid) {

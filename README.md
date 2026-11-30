@@ -123,6 +123,7 @@ CLAUDE.md                     common rules (inherited by every project)
     - **One manual step:** in the machine's own gitignored `ollama.json`, add `"bitbake": "auto:digest"` to `models` of a
       lite endpoint, and allow the WORK domain on that endpoint. Without it, summaries are "unavailable".
     - Summaries are written by a local model from redacted failing-task logs. They are untrusted output. Raw logs are never returned.
+    - In niu-dash (also on the hub, for a satellite's builds) each build shows as a "Yocto build" node under the session that started it, with a progress line (task counts and the running `recipe:do_task`) and its outcome when it ends. Set `"dash_events": false` in the host config to turn this off.
     - **Known limits:** masked files read as permission denied (EACCES) inside the sandbox, so a build that needs one fails visibly. Under bwrap, cancel may not stop bitbake gracefully; escalation to a hard kill and the sandbox teardown still end the build in about 2 minutes. The first real-Yocto check on a new machine is a `-c fetch` run.
 - **Endpoints** are in `.claude-workspace/ollama.template.json`. Copy it to `ollama.json` (gitignored) to change models
   or modes, or override the URLs with `OLLAMA_REMOTE_BASE_URL` / `OLLAMA_LOCAL_BASE_URL`. The GPU box comes first, with

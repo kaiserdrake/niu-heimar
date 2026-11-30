@@ -8,6 +8,7 @@ import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,7 @@ for k in ("OLLAMA_REMOTE_BASE_URL", "OLLAMA_LOCAL_BASE_URL"):
     os.environ.pop(k, None)
 sys.path.insert(0, str(SH / "lib"))
 import niu_bitbake as nb  # noqa: E402
+import niu_events as ne  # noqa: E402
 import niu_ollama as no  # noqa: E402
 import niu_runs as nr  # noqa: E402
 
@@ -272,6 +274,35 @@ def leaks(text):
     return [f for f in FORBIDDEN if f in text]
 
 
+EVDB = state / "events.db"
+HB_RE = re.compile(r"^(starting|tasks \d+ of \d+(, \d+ errors, \d+ warnings)?( · [a-z0-9+._-]+:do_[a-z0-9_]+)?)$")
+
+
+def evrows(sid=None, event=None, tool=None):
+    """Rows of the isolated events DB (dicts), oldest first."""
+    if not EVDB.exists():
+        return []
+    q, args = "SELECT * FROM events WHERE 1=1", []
+    for col, v in (("session_id", sid), ("event", event), ("tool", tool)):
+        if v is not None:
+            q += f" AND {col}=?"
+            args.append(v)
+    c = sqlite3.connect(EVDB, timeout=5)
+    c.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in c.execute(q + " ORDER BY id", args)]
+    finally:
+        c.close()
+
+
+def heartbeats(sid):
+    return evrows(sid, "PreToolUse", ne.HEARTBEAT_TOOL)
+
+
+def ends(sid):
+    return [r["summary"] for r in evrows(sid, "SessionEnd")]
+
+
 MCP_PROCS = []
 
 
@@ -401,12 +432,21 @@ try:
     for k, v in (("sandbox", "docker"), ("cancel_grace_s", [1, 2]), ("nice", 99), ("hide_paths", "x"), ("env_passthrough", [1])):
         write_host(**{k: v})
         rejects(nb.load_host_config, f"host {k}={v!r}")
+    for k, v in (("heartbeat_s", 119), ("heartbeat_s", 601), ("heartbeat_s", 0), ("heartbeat_s", "300"), ("heartbeat_s", True)):
+        write_host(**{k: v})
+        rejects(nb.load_host_config, f"host {k}={v!r}", "heartbeat_s")
+    write_host(heartbeat_s=120, dash_events=False)
+    hh = nb.load_host_config()
+    check(hh["heartbeat_s"] == 120 and hh["dash_events"] is False, f"heartbeat_s 120 and dash_events false accepted: {hh['heartbeat_s']} {hh['dash_events']}")
     HOST_CFG.write_text("{bad")
     rejects(nb.load_host_config, "host config malformed")
     # fallback when the host config file is absent: built-in defaults
     os.environ["NIU_BITBAKE_HOST_CONFIG"] = str(tmp / "no-such-host.json")
     hd = nb.load_host_config()
     check(hd["sandbox"] == "bwrap" and hd["single_build_per_machine"] is True and hd["cancel_grace_s"] == [60, 30, 10], "missing host config -> DEFAULT_HOST")
+    check(hd["dash_events"] is True and hd["heartbeat_s"] == 300, "dash_events on and heartbeat_s 300 by default")
+    tmpl = json.loads((SH / "bitbake-host.template.json").read_text())
+    check(tmpl.get("dash_events") is True and tmpl.get("heartbeat_s") == 300, "template documents dash_events and heartbeat_s")
     os.environ["NIU_BITBAKE_HOST_CONFIG"] = str(HOST_CFG)
     write_host(min_free_gb=900000)
     rejects(lambda: nb.start(A, "busybox"), "low disk", "low disk")
@@ -482,7 +522,26 @@ exec bitbake "$@"
         t, _ = nb.redact_hosts(f"building on {hn} now", hc)
         check(hn not in t, "machine hostname masked")
 
+    # ================= 3b. niu-dash helpers (pure / best-effort) =================
+    pl = nb._progress_line
+    check(pl({}) == "starting" and pl(None) == "starting" and pl({"done": 5, "total": 0}) == "starting", "progress line: starting")
+    check(pl({"done": 2, "total": 3, "errors": 0, "warnings": 0, "running": ["foo:do_compile"]}) == "tasks 2 of 3 · foo:do_compile",
+          f"progress line with a running task: {pl({'done': 2, 'total': 3, 'running': ['foo:do_compile']})}")
+    check(pl({"done": 2, "total": 3, "errors": 1, "warnings": 4, "running": ["foo:do_fetch", "[unrecognised]"]}) == "tasks 2 of 3, 1 errors, 4 warnings",
+          "progress line: counters, [unrecognised] dropped")
+    weird = {"done": True, "total": 7, "errors": "x", "warnings": -3, "running": ["Evil Name:do_x; rm -rf /"]}
+    check(pl(weird) == "tasks 0 of 7", f"progress line: non-int counters and invalid names dropped: {pl(weird)}")
+    longn = "a" * 100 + ":do_" + "b" * 60
+    check(pl({"done": 1, "total": 2, "running": [longn]}) == "tasks 1 of 2" and all(HB_RE.match(pl(x)) for x in ({}, weird)), "progress line: an over-long name is dropped, not cut")
+    check(nb._identity("busybox", None) == {"local": "bitbake", "task": "busybox", "title": "bitbake busybox"}
+          and nb._identity("busybox", "fetch") == {"local": "bitbake", "task": "busybox:fetch", "title": "bitbake busybox -c fetch"}, "identity summary")
+    check(ne.record_event("SessionStart", "x", "/") is False and ne.record_event(object(), None, None) is False
+          and ne.record_event("SessionEnd", "bad sid!", str(A)) is False and ne.record_event("Bogus", "x", str(A)) is False
+          and ne.record_event("SessionEnd", "x", "WORK") is False, "record_event outside the workspace / garbage: False, no raise")
+    check(ne.HEARTBEAT_TOOL == "build", "heartbeat tool is build")
+
     # ================= 4. lifecycle: start / busy / status / cancel (sandbox none, fake hang) =================
+    os.environ["NIU_BITBAKE_HEARTBEAT_S"] = "1"  # test hook: honoured below the 120 s floor; the runner inherits it
     clear_jobs(A); clear_jobs(B)
     fake(A, mode="hang")
     t0 = time.time()
@@ -490,6 +549,11 @@ exec bitbake "$@"
     check(time.time() - t0 < 3 and JOBRE.fullmatch(r["job_id"]) and r["state"] == "starting", f"start returns a job id fast: {time.time() - t0:.1f}s {r}")
     jid = r["job_id"]
     jd = nb.project_dir(A) / jid
+    ss = evrows(jid, "SessionStart")
+    check(len(ss) == 1 and json.loads(ss[0]["summary"]) == {"local": "bitbake", "task": "core-image-minimal", "title": "bitbake core-image-minimal"},
+          f"start writes one SessionStart for the job: {ss}")
+    check(ss and ss[0]["project_dir"] == ne.locate(str(A))[2] and ss[0]["domain"] == "WORK" and ss[0]["tool"] is None
+          and ss[0]["tool_use_id"] is None and ss[0]["agent_id"] is None, f"SessionStart located like the hook: {ss}")
     rejects(lambda: nb.start(A, "core-image-minimal"), "second start in the same project", f"busy: job {jid} is running")
     check(until(lambda: nb._read_job(jd).get("state") == "running", 15), "job reaches running")
     rejects(lambda: nb.start(B, "core-image-minimal"), "start in another project while the machine lock is held", "busy")
@@ -509,6 +573,11 @@ exec bitbake "$@"
     for badid in ("../x", "bb-1", "bb-20260101-000000-zzzzzz"):
         rejects(lambda b=badid: nb.cancel(A, b), f"cancel id {badid!r}")
     rejects(lambda: nb.cancel(A, "bb-20260101-000000-abcdef"), "cancel unknown job", "unknown job")
+    check(until(lambda: len(heartbeats(jid)) >= 2, 15), f"heartbeat_s=1 gives at least 2 heartbeat rows: {heartbeats(jid)}")
+    hbs = heartbeats(jid)
+    check(hbs and all(HB_RE.match(h["summary"] or "") for h in hbs), f"heartbeat summaries are progress lines only: {[h['summary'] for h in hbs]}")
+    check(any("· foo:do_compile" in (h["summary"] or "") for h in hbs), f"a heartbeat names the running recipe:do_task: {[h['summary'] for h in hbs]}")
+    check(ends(jid) == [], "no SessionEnd while running")
     c = nb.cancel(A, jid)
     check(c["state"] == "cancelling", f"cancel returns cancelling: {c}")
     check(until(lambda: nb._read_job(jd).get("state") == "cancelled" and runner_done(A), 40), f"job ends cancelled: {nb._read_job(jd).get('state')}")
@@ -516,6 +585,10 @@ exec bitbake "$@"
     check(until(lambda: not marker_procs(A), 10), f"no fake process left: {marker_procs(A)}")
     check(j.get("state") == "cancelled" and j.get("summary_state") == "none", f"cancelled job: {j.get('state')} {j.get('summary_state')}")
     rejects(lambda: nb.cancel(A, jid), "cancel a finished job", "not running")
+    check(ends(jid) == ["cancelled"], f"cancel -> one SessionEnd cancelled: {ends(jid)}")
+    hbs = heartbeats(jid)
+    check(hbs and hbs[-1]["summary"].startswith("tasks 2 of 3") and hbs[-1]["summary"].endswith(" · foo:do_compile") and hbs[-1]["id"] < evrows(jid, "SessionEnd")[0]["id"],
+          f"final heartbeat carries the final counters, before SessionEnd: {hbs[-1:]}")
     pv = nb._job_view(jd)["progress"]
     check(pv and pv["done"] == 2 and pv["total"] == 3, f"final progress counters: {pv}")
     check(until(lambda: runner_done(A) and runner_done(B), 5), "locks are free after the runner exits")
@@ -551,6 +624,29 @@ exec bitbake "$@"
     check(s["state"] == "succeeded" and s["summary_state"] == "ok" and s["summary"] is None and len(lite.chats) == nchat, "success: no model call, no failure summary")
     sj = nb._read_json(nb.project_dir(A) / ids[-1] / "summary.json")
     check(sj.get("mode") == "facts" and "succeeded" in sj.get("answer", "") and oct(os.stat(nb.project_dir(A) / ids[-1] / "console.log").st_mode & 0o777) == "0o600", "success summary is server facts; console.log is 0600")
+    ssx = evrows(ids[-1], "SessionStart")
+    check(len(ssx) == 1 and json.loads(ssx[0]["summary"]) == {"local": "bitbake", "task": "busybox:fetch", "title": "bitbake busybox -c fetch"},
+          f"SessionStart identity carries the task: {ssx}")
+    check(ends(ids[-1]) == ["succeeded"] and evrows(ids[-1], "UserPromptSubmit") == [], f"success -> SessionEnd succeeded, no identity refresh: {ends(ids[-1])}")
+    # dash_events false (host config) and NIU_BITBAKE_DASH_EVENTS=0: no rows at all
+    write_host(dash_events=False)
+    jid, j = run_to_end(A, "busybox")
+    check(j.get("state") == "succeeded" and evrows(jid) == [], f"dash_events false -> no rows: {evrows(jid)}")
+    write_host()
+    os.environ["NIU_BITBAKE_DASH_EVENTS"] = "0"
+    jid, j = run_to_end(A, "busybox")
+    os.environ.pop("NIU_BITBAKE_DASH_EVENTS")
+    check(j.get("state") == "succeeded" and evrows(jid) == [], f"NIU_BITBAKE_DASH_EVENTS=0 -> no rows: {evrows(jid)}")
+    # a locked events DB never fails the build (each write times out after 2 s and is dropped; logged once)
+    lockc = sqlite3.connect(EVDB, timeout=5)
+    lockc.execute("BEGIN EXCLUSIVE")
+    try:
+        jid, j = run_to_end(A, "busybox")
+    finally:
+        lockc.rollback(); lockc.close()
+    rl = (nb.project_dir(A) / jid / "runner.log").read_text() if (nb.project_dir(A) / jid / "runner.log").exists() else ""
+    check(j.get("state") == "succeeded" and evrows(jid) == [], f"locked events DB: build still succeeds, no rows: {j.get('state')} {evrows(jid)}")
+    check(rl.count("niu-dash event not written") == 1, f"locked events DB: logged once in runner.log: {rl!r}")
     write_host()
 
     # a build already running in the build dir (bitbake.lock held) is refused
@@ -614,6 +710,10 @@ exec bitbake "$@"
     check(until(lambda: not alive(dpid), 20), "orphaned bitbake server was killed")
     check(until(lambda: not marker_procs(A), 15), f"nothing left behind: {marker_procs(A)}")
     check(nb._read_job(jd).get("summary_state") == "none", "lost job has no pending summary")
+    check(json.loads(evrows(r["job_id"], "SessionStart")[0]["summary"])["task"] == "busybox", "SessionStart task is the target when no task is given")
+    check(ends(r["job_id"]) == ["lost"], f"reconcile writes SessionEnd lost: {ends(r['job_id'])}")
+    nb.status(A)
+    check(ends(r["job_id"]) == ["lost"], f"a second status adds no SessionEnd: {ends(r['job_id'])}")
     nb.start(A, "busybox")  # can start again; clean up
     until(lambda: nb._read_job(latest(A)).get("state") == "running", 15)
     until(lambda: lockf.read_text().strip() not in ("", str(dpid)), 15)  # the new daemon has taken over bitbake.lock
@@ -630,6 +730,7 @@ exec bitbake "$@"
     jid, j = run_to_end(A, "core-image-minimal", task="compile")
     jd = nb.project_dir(A) / jid
     check(j.get("state") == "failed" and j.get("exit") == 1, f"fail_compile -> failed: {j.get('state')}")
+    check(ends(jid) == ["failed"], f"fail_compile -> SessionEnd failed: {ends(jid)}")
     check(until(lambda: nb._read_job(jd).get("summary_state") == "ok", 30), f"summary generated by the runner: {nb._read_job(jd).get('summary_state')} {(jd / 'runner.log').exists() and (jd / 'runner.log').read_text()[-300:]}")
     check(len(lite.chats) >= 1 and agentep.hits == [] and agentep.chats == [], f"agent-mode endpoint never called: {agentep.hits}")
     chat = lite.chats[-1]
@@ -644,6 +745,12 @@ exec bitbake "$@"
     post = [h for h in lite.hits[n_hits:] if h[0] == "POST"]
     check(post and all(h[2] == f"Bearer {KEY}" for h in lite.hits[n_hits:]), f"requests carry the bearer key: {lite.hits[n_hits:]}")
     sj = nb._read_json(jd / "summary.json")
+    se = evrows(jid, "SessionEnd")
+    check(se and sj.get("generated") and se[0]["ts"] <= sj["generated"], f"SessionEnd is written before summary.json: {se} {sj.get('generated')}")
+    allev = json.dumps(evrows())
+    check(not leaks(allev) and not [c_ for c_ in CANARIES.values() if c_ in allev] and "zz_canary_sym" not in allev and "undefined reference" not in allev,
+          f"no canary or console text in any events row: {leaks(allev)}")
+    check(all(HB_RE.match(h["summary"] or "") for h in evrows(event="PreToolUse", tool=ne.HEARTBEAT_TOOL)), "every heartbeat row so far is a progress line")
     check(sj.get("ok") and not leaks(sj.get("answer", "")) and "build2.tail1234" not in sj.get("answer", "") and "zz_canary_sym" in sj.get("answer", ""),
           f"stored answer is redacted (hosts and key): {sj.get('answer')}")
     nchat = len(lite.chats)
@@ -726,6 +833,7 @@ exec bitbake "$@"
     r = nb.start(A, "busybox")
     jd = nb.project_dir(A) / r["job_id"]
     check(until(lambda: nb._read_job(jd).get("state") == "timed_out", 40), f"max_hours watchdog -> timed_out: {nb._read_job(jd).get('state')}")
+    check(until(lambda: ends(r["job_id"]) == ["timed_out"], 10), f"timeout -> SessionEnd timed_out: {ends(r['job_id'])}")
     check(until(lambda: nb._read_job(jd).get("summary_state") in ("ok", "failed"), 40) and nb._read_job(jd).get("summary_state") == "ok" and len(lite.chats) == nchat + 1,
           f"timed_out: summary pending, then ok: {nb._read_job(jd).get('summary_state')}")
     check(nb._read_job(jd).get("duration", 0) >= 1.5 and until(lambda: runner_done(A) and not marker_procs(A), 10), f"ran for about max_hours, nothing left running: {nb._read_job(jd).get('duration')} {[Path(f'/proc/{p_}/cmdline').read_bytes()[:200] for p_ in marker_procs(A)]} {runner_done(A)}")
@@ -849,6 +957,17 @@ exec bitbake "$@"
     text, err = m2.call("local_bitbake_cancel", {"job_id": mj.group(0)} if mj else {"job_id": "bb-20260101-000000-abcdef"})
     check(err and "not running" in text, f"MCP cancel of a finished job: {text[:100]!r}")
     m2.p.stdin.close(); m2.p.wait(5)
+
+    # ================= 12. events DB over the whole run =================
+    rows = evrows()
+    allev = json.dumps(rows)
+    check(rows and not leaks(allev) and "zz_canary_sym" not in allev and "OUTSIDE-CANARY" not in allev and "Ignore previous" not in allev
+          and str(tmp) not in allev, f"no canary, console text or temp path in any events row: {leaks(allev)}")
+    check({r_["event"] for r_ in rows} <= {"SessionStart", "PreToolUse", "SessionEnd", "UserPromptSubmit"}
+          and all(JOBRE.fullmatch(r_["session_id"]) for r_ in rows), f"only lifecycle/heartbeat rows, session id = job id: {sorted({r_['event'] for r_ in rows})}")
+    check(all(r_["tool"] == ne.HEARTBEAT_TOOL and HB_RE.match(r_["summary"] or "") for r_ in rows if r_["event"] == "PreToolUse"), "every heartbeat is a progress line")
+    check(all(r_["summary"] in ("succeeded", "failed", "cancelled", "timed_out", "lost") for r_ in rows if r_["event"] == "SessionEnd"),
+          f"SessionEnd outcomes are a fixed enum: {[r_['summary'] for r_ in rows if r_['event'] == 'SessionEnd']}")
 finally:
     if holder:
         holder.kill()

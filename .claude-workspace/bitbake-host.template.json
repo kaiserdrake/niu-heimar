@@ -15,5 +15,7 @@
   "min_free_gb": 50,
   "keep_jobs": 20,
   "console_cap_mb": 64,
-  "cancel_grace_s": [60, 30, 10]
+  "cancel_grace_s": [60, 30, 10],
+  "dash_events": true,
+  "heartbeat_s": 300
 }

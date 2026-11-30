@@ -4,8 +4,10 @@ This is the one niu-local tool that is NOT read-only: bitbake writes tmp/, sstat
 The write surface is stated and enforced by a bubblewrap sandbox (read-only /, writable project + user-approved dirs,
 secrets masked); argv is built only from validated values and never goes through a shell with caller input.
 
-State lives in files under <state>/bitbake/<project-key>/<job-id>/ (not in the events DB). The detached runner holds
-flock()s for the whole build, so locks cannot go stale and jobs survive an MCP server restart.
+Job state lives in files under <state>/bitbake/<project-key>/<job-id>/; the job's lifecycle and progress are also mirrored
+into the events DB as a synthetic local run for niu-dash (session id = job id; only validated names and counters, see
+_dash). The detached runner holds flock()s for the whole build, so locks cannot go stale and jobs survive an MCP server
+restart.
 """
 import collections
 import fcntl
@@ -27,6 +29,7 @@ import sys
 import time
 from pathlib import Path
 
+import niu_events as ne
 import niu_ollama as no
 import niu_runs as nr
 
@@ -65,7 +68,9 @@ DEFAULT_HOST = {
     "nice": 19, "ionice_class": 2, "ionice_level": 7,
     "max_hours_cap": 48, "single_build_per_machine": True, "min_free_gb": 50,
     "keep_jobs": 20, "console_cap_mb": 64, "cancel_grace_s": [60, 30, 10],
+    "dash_events": True, "heartbeat_s": 300,
 }
+IDENTITY_REFRESH_S = 6 * 3600  # re-send the run's identity so a build longer than the dashboard window keeps its name
 GTLDS = {"com", "net", "org", "io", "dev", "app", "cloud", "info", "biz", "edu", "gov", "mil", "int", "xyz", "tech", "online",
          "site", "store", "co"}
 EXAMPLE = ('{"version": 1, "init_script": "layers/poky/oe-init-build-env", "build_dir": "build", "machine": "qemux86-64", '
@@ -301,6 +306,9 @@ def load_host_config():
     if not (isinstance(g, list) and len(g) == 3 and all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 3600 for x in g)):
         raise BitbakeError("host config: cancel_grace_s must be three numbers")
     hc["single_build_per_machine"] = bool(hc["single_build_per_machine"])
+    # at most 600 s: always well under the dashboard's 1800 s stale rule
+    hc["heartbeat_s"] = _num(hc["heartbeat_s"], "heartbeat_s", 120, 600, integer=True)
+    hc["dash_events"] = bool(hc["dash_events"])
     hc["_source"] = p.name
     return hc
 
@@ -604,6 +612,7 @@ def reconcile(root):
             j = _read_job(d)
             if j.get("state") in ACTIVE:
                 j = _update_job(d, state="lost", ended=time.time(), summary_state="none")
+                _dash(None, i, root, "SessionEnd", summary="lost")
                 _cleanup_orphans(j)
     finally:
         os.close(fd)
@@ -715,6 +724,8 @@ def start(root, target, task=None, force=False, keep_going=False, focus=None):
                "sandbox": hcfg["sandbox"], "build_dir": pcfg["build_dir"], "uid": os.getuid(), "summary_state": "none",
                "display": "bitbake " + shlex.join(bitbake_args(target, task, force, keep_going)), "notes": pcfg["notes"]}
         _write_json(jd / "job.json", job)
+        # inside the caller's open local_bitbake_start call, so niu-dash parents the run to it; closed before Popen
+        _dash(hcfg, job_id, root, "SessionStart", summary=_identity(target, task))
         env = dict(os.environ)
         env.pop("NIU_BITBAKE_MACHINE_FD", None)
         if mfd is not None:
@@ -724,6 +735,7 @@ def start(root, target, task=None, force=False, keep_going=False, focus=None):
                              stderr=subprocess.DEVNULL, close_fds=True, pass_fds=tuple(fds), env=env)
         except OSError as e:
             _update_job(jd, state="failed", ended=time.time(), notes=[f"runner could not start: {e}"])
+            _dash(hcfg, job_id, root, "SessionEnd", summary="failed")
             raise BitbakeError(f"runner could not start: {e}")
         return {"job_id": job_id, "state": "starting", "sandbox": hcfg["sandbox"], "notes": pcfg["notes"]}
     finally:
@@ -1140,6 +1152,64 @@ def _killpg(pgid, sig):
         pass
 
 
+# ---------- niu-dash mirror (synthetic local run in the events DB) ----------
+
+def _dash_on(hcfg):
+    if os.environ.get("NIU_BITBAKE_DASH_EVENTS") == "0":
+        return False
+    if hcfg is None:
+        hcfg = load_host_config()
+    return bool(hcfg.get("dash_events", True))
+
+
+def _dash(hcfg, job_id, root, event, tool=None, summary=""):
+    """Best-effort events row for niu-dash (session id = job id). None when dash_events is off, else whether it was
+    written. Never raises. Callers pass only validated names, counters and fixed-enum outcomes."""
+    try:
+        if not _dash_on(hcfg):
+            return None
+        return ne.record_event(event, job_id, str(root), tool=tool, summary=summary)
+    except Exception:  # noqa: BLE001 - never fail a build over a dashboard row
+        return False
+
+
+def _heartbeat_s(hcfg):
+    """hcfg["heartbeat_s"]; NIU_BITBAKE_HEARTBEAT_S (tests) is honoured only below the 120 s floor."""
+    try:
+        v = float(os.environ.get("NIU_BITBAKE_HEARTBEAT_S", ""))
+        if 1 <= v < 120:
+            return v
+    except ValueError:
+        pass
+    return hcfg.get("heartbeat_s", DEFAULT_HOST["heartbeat_s"])
+
+
+def _identity(target, task):
+    """SessionStart / identity-refresh summary from check_request-validated target and task."""
+    return {"local": "bitbake", "task": target + (f":{task}" if task else ""),
+            "title": "bitbake " + target + (f" -c {task}" if task else "")}
+
+
+def _progress_line(snap):
+    """Pure: `tasks D of T[, E errors, W warnings][ · recipe:do_task]` or `starting`, at most 120 chars.
+    Built from integers and at most one RE_RUNNING_NAME-validated name; never any console text."""
+    snap = snap if isinstance(snap, dict) else {}
+
+    def n(k):
+        v = snap.get(k)
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+    if not n("total"):
+        return "starting"
+    line = f"tasks {n('done')} of {n('total')}"
+    if n("errors") or n("warnings"):
+        line += f", {n('errors')} errors, {n('warnings')} warnings"
+    running = snap.get("running")
+    name = running[-1] if isinstance(running, list) and running else None
+    if isinstance(name, str) and RE_RUNNING_NAME.fullmatch(name) and len(line) + 3 + len(name) <= 120:
+        line += f" · {name}"
+    return line[:120]
+
+
 def _final_facts(job, con):
     return (f"{job['display']}: {job['state']} after {_dur(job.get('duration') or 0)}; tasks {con.done} of {con.total}, "
             f"{con.errors} errors, {con.warnings} warnings.")
@@ -1166,8 +1236,15 @@ def run_job(job_dir, lock_fd):
     root = Path(job["project"])
     t0 = time.time()
     job = _update_job(jd, state="running", pid=os.getpid(), pid_start=_pid_start(os.getpid()), started=t0)
-    con = None
+    con = hcfg = None
     state, rc, reason = "failed", None, None
+    dash_warned = [False]
+
+    def dash(event, **kw):  # a failed write is logged once per job and never retried
+        ok = _dash(hcfg, job["id"], root, event, **kw)
+        if ok is False and not dash_warned[0]:
+            dash_warned[0] = True
+            _rlog(jd, "niu-dash event not written (events DB unavailable); the build continues")
     try:
         pcfg, hcfg = load_project_config(root), load_host_config()
         masks, mnotes = compute_masks(root, pcfg, hcfg) if hcfg["sandbox"] == "bwrap" else ([], [])
@@ -1180,6 +1257,8 @@ def run_job(job_dir, lock_fd):
         deadline = time.monotonic() + pcfg["max_hours"] * 3600
         grace = hcfg["cancel_grace_s"]
         cancel_at, stage, last_prog = None, 0, 0.0
+        # first heartbeat on the first iteration (node turns "working" at once); SessionStart came from start()
+        hb_s, last_hb, last_id = _heartbeat_s(hcfg), float("-inf"), time.monotonic()
         rfd = p.stdout.fileno()
         while True:
             r, _, _ = select.select([rfd], [], [], 1.0)
@@ -1201,6 +1280,12 @@ def run_job(job_dir, lock_fd):
             if now - last_prog >= 30:
                 last_prog = now
                 _write_json(jd / "progress.json", con.snapshot())
+            if now - last_hb >= hb_s:
+                last_hb = now
+                dash("PreToolUse", tool=ne.HEARTBEAT_TOOL, summary=_progress_line(con.snapshot()))
+            if now - last_id >= IDENTITY_REFRESH_S:
+                last_id = now
+                dash("UserPromptSubmit", summary=_identity(job["target"], job.get("task")))
             if p.poll() is not None and not chunk:
                 break
         for _ in range(20):  # drain what is left; a daemonized bitbake server may keep the pipe open, so do not wait for EOF
@@ -1231,8 +1316,11 @@ def run_job(job_dir, lock_fd):
     ended = time.time()
     job = _update_job(jd, state=state, exit=rc, ended=ended, duration=round(ended - t0, 1),
                       summary_state="pending" if state in ("failed", "timed_out") else "none")
-    _cleanup_orphans(job)
     prog = con.snapshot() if con else {}
+    # before the (possibly minutes-long) failure summary, so the dashboard shows the outcome at once
+    dash("PreToolUse", tool=ne.HEARTBEAT_TOOL, summary=_progress_line(prog))
+    dash("SessionEnd", summary=state)
+    _cleanup_orphans(job)
     if state in ("failed", "timed_out"):
         try:
             _store_summary(jd, _agent_summary(root, job["id"]))
