@@ -169,6 +169,49 @@ def redact(text: str) -> str:
     return text
 
 
+HEARTBEAT_TOOL = "build"  # tool of the synthetic PreToolUse progress rows niu_bitbake writes (no mcp__ prefix: never a Claude tool)
+_JSON_CAPS = {"title": 80, "local": 60, "task": 120}  # the identity fields of a synthetic SessionStart / UserPromptSubmit
+_SYNTHETIC_EVENTS = frozenset(("SessionStart", "UserPromptSubmit", "PreToolUse", "SessionEnd"))
+_SID_RE = re.compile(r"[A-Za-z0-9_-]{1,80}")  # what niu_ingest / niu-dash accept
+
+
+def _one_line(text, cap):
+    text = "".join(" " if c in "\r\n\t" else c for c in str(text))
+    text = "".join(c for c in text if unicodedata.category(c)[0] != "C")
+    return redact(text)[:cap]
+
+
+def record_event(event, session_id, cwd, tool=None, summary="", ts=None) -> bool:
+    """Best-effort insert of one synthetic event row (used by niu_bitbake). Never raises; False when nothing was written.
+
+    `summary` is a plain string (redacted, one line, capped at 120 chars) or, for SessionStart / UserPromptSubmit, a dict
+    whose title/local/task fields are capped and stored as compact JSON. No pruning: the hook owns retention."""
+    try:
+        if (event not in _SYNTHETIC_EVENTS or not isinstance(session_id, str) or not _SID_RE.fullmatch(session_id)
+                or not isinstance(cwd, str) or not os.path.isabs(cwd) or (tool is not None and not NAME_RE.fullmatch(str(tool)))):
+            return False
+        domain, project, pdir = locate(cwd)
+        if not domain:
+            return False
+        if isinstance(summary, dict):
+            d = {k: _one_line(summary[k], cap).strip() for k, cap in _JSON_CAPS.items() if isinstance(summary.get(k), str)}
+            summary = json.dumps({k: v for k, v in d.items() if v}, separators=(",", ":"))
+        else:
+            summary = _one_line(summary or "", 120)
+        con = connect()
+        try:
+            with con:
+                con.execute(
+                    "INSERT INTO events(ts,event,session_id,domain,project,project_dir,agent_id,agent_type,tool,tool_use_id,summary)"
+                    " VALUES(?,?,?,?,?,?,NULL,NULL,?,NULL,?)",
+                    (time.time() if ts is None else float(ts), str(event), str(session_id), domain, project, pdir, tool, summary))
+        finally:
+            con.close()
+        return True
+    except Exception:  # noqa: BLE001 - a dashboard row must never break a build
+        return False
+
+
 def agent_source(project_dir: str, agent_type: str) -> str:
     """Where an agent definition comes from: project, domain, shared, user or builtin."""
     if not agent_type:

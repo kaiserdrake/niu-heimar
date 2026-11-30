@@ -160,6 +160,37 @@ try:
 except ValueError:
     check(True, "bad label raises")
 
+# ---------- synthetic bitbake run rows (niu_bitbake via ne.record_event) pass valid_event unchanged ----------
+os.environ["NIU_EVENTS_DB"] = str(Path(tmp) / "satellite-bb.db")
+BB = "bb-20261130-101500-a1b2c3"
+bb_cwd = str(ne.WS / "PERSONAL" / "app")
+ident = {"local": "bitbake", "task": "busybox:fetch", "title": "bitbake busybox -c fetch"}
+check(ne.record_event("SessionStart", BB, bb_cwd, summary=ident, ts=NOW - 30), "record_event SessionStart")
+for i, line in enumerate(("starting", "tasks 1234 of 5678 · busybox:do_compile", "tasks 2 of 3, 1 errors, 4 warnings")):
+    check(ne.record_event("PreToolUse", BB, bb_cwd, tool=ne.HEARTBEAT_TOOL, summary=line, ts=NOW - 20 + i), f"record_event heartbeat {i}")
+check(ne.record_event("UserPromptSubmit", BB, bb_cwd, summary=ident, ts=NOW - 10), "record_event identity refresh")
+for i, outcome in enumerate(("succeeded", "failed", "cancelled", "timed_out", "lost")):
+    check(ne.record_event("SessionEnd", BB, bb_cwd, summary=outcome, ts=NOW - 5 + i * 0.1), f"record_event SessionEnd {outcome}")
+sc = ne.connect()
+bb_rows = [dict(r) for r in sc.execute("SELECT * FROM events ORDER BY id")]
+sc.close()
+os.environ["NIU_EVENTS_DB"] = str(Path(tmp) / "events.db")
+check(len(bb_rows) == 10 and all(r["project_dir"] == bb_cwd and r["domain"] == "PERSONAL" and r["project"] == "app" for r in bb_rows),
+      f"synthetic rows located like the hook: {bb_rows[:1]}")
+fwd = [{**r, "src_id": 9000 + r["id"], "project_dir": "PERSONAL/app"} for r in bb_rows]  # the shape niu_forward sends (ws-relative pdir)
+outs = [ni.valid_event(r) for r in fwd]
+check(all(o is not None for o in outs), f"every synthetic bitbake row passes valid_event: {[r['event'] for r, o in zip(fwd, outs) if o is None]}")
+if all(o is not None for o in outs):
+    check(all(o["summary"] == r["summary"] and o["tool"] == r["tool"] and o["session_id"] == BB for o, r in zip(outs, fwd)),
+          f"summaries, tool and session id survive unchanged: {[(o['event'], o['summary']) for o in outs]}")
+    check(json.loads(outs[0]["summary"]) == ident and json.loads(outs[4]["summary"]) == ident, "SessionStart / identity refresh rebuilt with local, task, title intact")
+    check([o["tool"] for o in outs[1:4]] == ["build"] * 3 and outs[2]["summary"] == "tasks 1234 of 5678 · busybox:do_compile", "heartbeat rows: tool build, progress line")
+    check([o["summary"] for o in outs[5:]] == ["succeeded", "failed", "cancelled", "timed_out", "lost"], "SessionEnd outcomes intact")
+r = ni.ingest_events(con, L, fwd)
+check(r == {"accepted": 10, "skipped": 0}, f"synthetic bitbake rows ingested: {r}")
+check(con.execute("SELECT COUNT(*) FROM events WHERE session_id=? AND host=? AND project_dir=?", (BB, L, f"{L}:PERSONAL/app")).fetchone()[0] == 10,
+      "stored under the satellite label with the prefixed project_dir")
+
 # ---------- designs ----------
 r = ni.ingest_designs(con, L, [doc()])
 check(r == {"accepted": 1, "skipped": 0}, f"design accepted: {r}")

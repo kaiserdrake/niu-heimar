@@ -253,6 +253,37 @@ try:
     check(js["totals"]["messages"] == EXPECT["messages"] and js["totals"]["input"] == EXPECT["input"],
           f"tokens not double counted after the re-send: {js['totals']}")
 
+    # ---------- a local_bitbake build (synthetic local run) on the satellite: parented and working on the hub ----------
+    CALLER, JOB = str(uuid.uuid4()), "bb-20261130-120000-abc123"
+
+    def add_row(event, sid, tool=None, summary="", tuid=None, dt=0.0):
+        sat.execute(f"INSERT INTO events({COLS}) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (time.time() - 5 + dt, event, sid, "PERSONAL", "app", str(PDIR), None, None, tool, tuid, summary))
+        sat.commit()
+
+    add_row("SessionStart", CALLER, dt=0.0)
+    add_row("UserPromptSubmit", CALLER, dt=0.1)
+    add_row("PreToolUse", CALLER, "mcp__niu-local__local_bitbake_start", "busybox", "tb1", dt=0.2)
+    add_row("SessionStart", JOB, summary=json.dumps({"local": "bitbake", "task": "busybox", "title": "bitbake busybox"}), dt=0.3)
+    add_row("PostToolUse", CALLER, "mcp__niu-local__local_bitbake_start", "", "tb1", dt=0.4)
+    add_row("Stop", CALLER, dt=0.5)
+    add_row("PreToolUse", JOB, "build", "tasks 12 of 345 · busybox:do_compile", dt=0.6)
+    time.sleep(2)
+    res = fw.once()
+    check(res["error"] is None and res["events"] == 7, f"bitbake rows forwarded: {res}")
+    st, _, js, _ = req("GET", "/api/state?host=Vanaheim")
+    bys = {s["id"]: s for s in sessions_of(js)}
+    k = bys.get(JOB) or {}
+    check(k.get("host") == "Vanaheim" and k.get("local") == "bitbake" and k.get("task") == "busybox",
+          f"the build is a Vanaheim local run on the hub: {k.get('host')} {k.get('local')} {k.get('task')}")
+    check(k.get("parent_session") == CALLER and k.get("parent_tool") == "local_bitbake_start",
+          f"the build is parented to its caller on the hub: {k.get('parent_session')} {k.get('parent_tool')}")
+    check(k.get("state") == "working" and (k.get("current") or [None, None])[:2] == ["build", "tasks 12 of 345 · busybox:do_compile"],
+          f"the build is working with its progress line: {k.get('state')} {k.get('current')}")
+    check(bys.get(CALLER, {}).get("child_busy") is True, "the caller shows a build running")
+    check(not any(f.get("tool") == "build" for f in (js or {}).get("feed", [])), "heartbeat rows stay out of the hub feed")
+    cur_bb = fw.state.get("events")
+
     # ---------- revoke: the forwarder is refused ----------
     inject_pair("Asgard", "87654321")  # a second machine keeps the ingest routes alive (401, not 404, for a revoked token)
     st, _, js, _ = req("POST", "/api/machine/pair", {"code": "87654321"})
@@ -263,7 +294,7 @@ try:
     time.sleep(2)
     res = fw.once()
     check(res.get("refused") is True and res["error"] == "http_401", f"revoked machine is refused: {res}")
-    check(fw.state.get("events") == 6, "cursor unchanged when refused")
+    check(fw.state.get("events") == cur_bb, "cursor unchanged when refused")
 finally:
     if srv and srv.poll() is None:
         stop_hub()

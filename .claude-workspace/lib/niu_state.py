@@ -5,7 +5,11 @@ import threading
 import time
 from datetime import datetime
 
+import niu_events
 from niu_events import EDIT_TOOLS, MANDATORY, agent_model, agent_source, connect, host_label, project_agents
+
+# Progress heartbeat rows of a synthetic local run (a local_bitbake build): PreToolUse with this tool name.
+HEARTBEAT_TOOL = getattr(niu_events, "HEARTBEAT_TOOL", "build")
 
 MAX_TICKS = 400
 
@@ -154,11 +158,13 @@ def build(events, now):
             s["ended"] = False
             if s.get("local"):
                 # A niu-agent run started while a session had a niu-local tool call open in this project:
-                # that session is its caller.
-                for call in reversed(open_local.get(s["project_dir"], [])):
-                    if call["sid"] != sid and e["ts"] >= call["ts"] - 2:
-                        s["parent_session"], s["parent_tool"], s["query"] = call["sid"], call["tool"], call["query"]
-                        break
+                # that session is its caller. A bitbake build prefers an open local_bitbake_start call.
+                calls = [c for c in reversed(open_local.get(s["project_dir"], [])) if c["sid"] != sid and e["ts"] >= c["ts"] - 2]
+                if s["local"] == "bitbake":
+                    calls = [c for c in calls if c["tool"] == "local_bitbake_start"] + calls
+                if calls:
+                    call = calls[0]
+                    s["parent_session"], s["parent_tool"], s["query"] = call["sid"], call["tool"], call["query"]
             set_state("idle")
         elif ev == "UserPromptSubmit":
             set_state("working")
@@ -219,9 +225,18 @@ def build(events, now):
         elif ev == "SessionEnd":
             s["ended"] = True
             s["dismissed"] = (e["summary"] or "").startswith("dismissed")
+            if s.get("local"):
+                s["outcome"] = (e["summary"] or "")[:20] or None
             set_state("ended")
+    # A session waiting on a live local run (e.g. an hours-long bitbake build) is not stale.
+    kid_last = {}
     for s in sessions.values():
-        quiet = now - s["last"]
+        p = s.get("parent_session")
+        if p and s.get("local") and not s["ended"] and now - s["last"] <= STALE_SECS:
+            kid_last[p] = max(kid_last.get(p, 0), s["last"])
+    for s in sessions.values():
+        s["child_busy"] = s["id"] in kid_last
+        quiet = now - max(s["last"], kid_last.get(s["id"], 0))
         if not s["ended"] and s["state"] != "idle" and quiet > (WAITING_STALE_SECS if s["state"] == "waiting" else STALE_SECS):
             s["state"] = "stale"
         s["flagged"] = s["release"] and s["edited"] and s["state"] in ("idle", "ended", "stale") and not all(m in s["ran"] for m in MANDATORY)
@@ -417,6 +432,7 @@ def to_json(sessions, events, now, domain=None, show_ended=True, feed_n=60, host
             "waits": s.get("waits", []), "messages": s.get("messages", []), "local": s.get("local"),
             "title": s.get("title"), "model": s.get("model"), "task": s.get("task"),
             "parent_session": s.get("parent_session"), "parent_tool": s.get("parent_tool"), "query": s.get("query"),
+            "outcome": s.get("outcome"), "child_busy": bool(s.get("child_busy")),
             **(lambda ch: {"chain": ch, "pipeline": develop_stages(s, ch)})(chain(s, kids_of.get(s["id"], []))),
         })
     feed = []
@@ -425,6 +441,8 @@ def to_json(sessions, events, now, domain=None, show_ended=True, feed_n=60, host
             continue
         if not _host_ok(e.get("host"), host):
             continue
+        if e["event"] == "PreToolUse" and e["tool"] == HEARTBEAT_TOOL:
+            continue  # build progress heartbeats would flood the feed
         feed.append({**{k: e[k] for k in ("ts", "event", "session_id", "domain", "project", "agent_id", "agent_type", "tool", "summary")},
                      "host": e.get("host") or None})
         if len(feed) >= feed_n:

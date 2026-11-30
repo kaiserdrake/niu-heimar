@@ -312,6 +312,60 @@ legacy = [{k: v for k, v in e.items() if k != "host"} for e in mm if not e["host
 check(build(legacy, RT + 5)["hub1"]["host"] is None and to_json(build(legacy, RT + 5), legacy, RT + 5)["feed"][0]["host"] is None,
       "events without a host column (old DB) are hub rows")
 
+# ---------- local_bitbake builds as synthetic local runs (parenting, heartbeats, outcome, parent liveness, feed) ----------
+BB = _json.dumps({"local": "bitbake", "task": "busybox", "title": "bitbake busybox"})
+bb = [
+    E(0, "SessionStart", "caller"), E(1, "UserPromptSubmit", "caller"),
+    E(2, "SessionStart", "other"), E(3, "UserPromptSubmit", "other"),
+    E(4, "PreToolUse", "caller", tool="mcp__niu-local__local_bitbake_start", tuid="bt", s="busybox"),
+    E(5, "PreToolUse", "other", tool="mcp__niu-local__local_search", tuid="os", s="where"),  # opened later, still open
+    E(6, "SessionStart", "bb-20261130-120000-abcdef", s=BB),
+    E(7, "PostToolUse", "caller", tool="mcp__niu-local__local_bitbake_start", tuid="bt"),
+    E(8, "PreToolUse", "bb-20261130-120000-abcdef", tool="build", s="starting"),
+    E(9, "Stop", "caller"),
+]
+bss = build(bb, T + 10)
+kid = bss["bb-20261130-120000-abcdef"]
+check((kid.get("parent_session"), kid.get("parent_tool")) == ("caller", "local_bitbake_start"),
+      f"bitbake run prefers the open local_bitbake_start call: {kid.get('parent_session')} {kid.get('parent_tool')}")
+check(kid["state"] == "working" and kid["current"][:2] == ("build", "starting"), f"first heartbeat -> working: {kid['state']}")
+
+# heartbeat every 25 min for 3 h keeps the kid working; the parent (quiet the whole time) is not stale and shows child_busy
+hb = list(bb) + [E(10 + i * 1500, "PreToolUse", "bb-20261130-120000-abcdef", tool="build", s=f"tasks {i} of 99")
+                 for i in range(1, 8)]
+# a parent that was working (not idle) with no own events for ~3 h
+hb = [e for e in hb if not (e["session_id"] == "caller" and e["event"] == "Stop")]
+now3 = T + 10 + 7 * 1500 + 60
+hj = to_json(build(hb, now3), hb, now3)
+by = {s["id"]: s for s in hj["sessions"]}
+check(by["bb-20261130-120000-abcdef"]["state"] == "working", f"heartbeats keep the build working: {by['bb-20261130-120000-abcdef']['state']}")
+check(by["caller"]["state"] == "working" and by["caller"]["child_busy"] is True,
+      f"parent with a live build is not stale: {by['caller']['state']} {by['caller']['child_busy']}")
+check(by["other"]["state"] == "stale" and by["other"]["child_busy"] is False, f"unrelated quiet session still goes stale: {by['other']['state']}")
+check(not any(f["event"] == "PreToolUse" and f["tool"] == "build" for f in hj["feed"]), "heartbeat rows are not in the feed")
+check(any(f["event"] == "SessionStart" and f["session_id"] == "bb-20261130-120000-abcdef" for f in hj["feed"]),
+      "the build's SessionStart is still in the feed")
+
+# the kid goes stale (heartbeats stop for > 30 min) -> the parent can go stale again
+later = now3 + 3600
+lj = {s["id"]: s for s in to_json(build(hb, later), hb, later)["sessions"]}
+check(lj["bb-20261130-120000-abcdef"]["state"] == "stale" and lj["caller"]["state"] == "stale" and not lj["caller"]["child_busy"],
+      f"stale build no longer keeps the parent alive: {lj['caller']['state']}")
+
+# the build ends with an outcome; ended kids do not keep the parent alive
+done = hb + [E(10 + 7 * 1500 + 30, "SessionEnd", "bb-20261130-120000-abcdef", s="failed")]
+dj = {s["id"]: s for s in to_json(build(done, now3), done, now3)["sessions"]}
+check(dj["bb-20261130-120000-abcdef"]["outcome"] == "failed" and dj["bb-20261130-120000-abcdef"]["ended"], "SessionEnd failed -> outcome")
+check(dj["caller"]["state"] == "stale" and not dj["caller"]["child_busy"], f"ended build no longer keeps the parent alive: {dj['caller']['state']}")
+check(dj["caller"]["outcome"] is None and dj["other"]["outcome"] is None, "Claude sessions have no outcome")
+plain_end = [E(0, "SessionStart", "c"), E(1, "SessionEnd", "c", s="other")]
+check(to_json(build(plain_end, T + 2), plain_end, T + 2)["sessions"][0]["outcome"] is None, "outcome only for local runs")
+
+# without an open local_bitbake_start call the bitbake run falls back to any open niu-local call
+fb = [E(0, "SessionStart", "c2"), E(1, "PreToolUse", "c2", tool="mcp__niu-local__local_status", tuid="ls"),
+      E(2, "SessionStart", "bb-x", s=BB)]
+check(build(fb, T + 3)["bb-x"].get("parent_tool") == "local_status", "bitbake run falls back to another open niu-local call")
+
 print(f"live: {passed} passed, {failed} failed")
 os.system(f"rm -rf {tmp}")
 sys.exit(1 if failed else 0)
