@@ -53,14 +53,18 @@ function sessName(s) {
   if (s.local) return `Local ${TASK_NAME[s.task] || TASK_NAME[s.parent_tool] || "agent"}`;
   return s.title || `Claude session ${s.id.slice(0, 4)}`;
 }
+// A quiet session whose local build is still running is waiting on that build: show it as waiting (yellow), not idle.
+const buildWait = (s) => !!s.child_busy && !s.ended && (s.state === "idle" || s.state === "stale");
+const viewState = (s) => buildWait(s) ? "waiting" : s.state;
+const viewLabel = (s) => buildWait(s) ? "waiting on build" : (STATE_LABEL[s.state] || s.state);
 // Details line: where it runs and on which model.
 function sessSub(s) {
   if (s.local) return `${s.local} · ${STATE_LABEL[s.state] || s.state}`;
-  const busy = s.child_busy ? " · build running" : "";
+  const busy = s.child_busy && !buildWait(s) ? " · build running" : "";
   const bits = [s.title ? projLabel(s) : `${projLabel(s)}`, dl(s.domain, s.host)];
   if (s.domain === "(workspace)") bits.splice(1, 1);
   if (s.model) bits.push(shortModel(s.model));
-  bits.push(`${STATE_LABEL[s.state] || s.state}${s.current ? ` · ${s.current[0]}` : ""}`);
+  bits.push(`${viewLabel(s)}${s.current ? ` · ${s.current[0]}` : ""}`);
   return bits.join(" · ") + busy;
 }
 function svg(tag, attrs, text) {
@@ -213,9 +217,9 @@ function renderSessions() {
         s.pending.map((p) => `<span class="chip pend">○ ${esc(p.type)} <span class="src src-${esc(p.source)}">${esc(p.source)}</span></span>`).join("");
       const need = ACT_BY.session.get(s.id);
       const needTag = need ? `<span class="needtag ${need.priority >= 3 ? "" : "mid"}" title="${esc(need.title)}">needs you</span>` : "";
-      html += `<div class="sess st-${esc(s.state)} ${s.flagged ? "flag" : ""} ${need ? `needs-you ${need.priority >= 3 ? "high" : ""}` : ""}" data-sid="${esc(s.id)}">
+      html += `<div class="sess st-${esc(viewState(s))} ${s.flagged ? "flag" : ""} ${need ? `needs-you ${need.priority >= 3 ? "high" : ""}` : ""}" data-sid="${esc(s.id)}">
         <div class="top"><span class="proj" title="${esc(sessName(s))}"><span class="wspill">${esc(dl(s.domain, s.host))}</span>${multiHost() ? `<span class="hostbadge" title="Machine">${esc(hostName(s.host))}</span>` : ""}${esc(sessName(s))} ${s.local ? `<span class="localtag" title="${s.local === "bitbake" ? "Yocto build run by local_bitbake on this machine" : "Agent running on a local Ollama model"}">local · ${esc(s.local)}</span>` : ""} ${needTag}</span>
-        <span class="pill st-${esc(s.state)}">${esc(STATE_LABEL[s.state] || s.state)} · ${dur(STATE.now - s.since)}</span></div>
+        <span class="pill st-${esc(viewState(s))}">${esc(viewLabel(s))} · ${dur(STATE.now - s.since)}</span></div>
         <div class="muted small">${esc(projLabel(s))}${s.model ? ` · ${esc(shortModel(s.model))}` : ""}${s.local && s.query ? ` · “${esc(trunc(s.query, 50))}”` : ""} · ${esc(s.id.slice(0, 8))}${s.chain?.review_rounds ? ` · <b title="Rounds in which a mandatory reviewer ran">${s.chain.review_rounds} review round${s.chain.review_rounds === 1 ? "" : "s"}</b>` : ""}${s.release ? ` · <span class="reltag" title="This session performed a release (gh release, git tag, release-please or /dual-review)">release${["security-reviewer", "test-reviewer"].every((m) => s.ran.includes(m)) ? " ✓ reviewed" : ""}</span>` : ""}</div>
         ${s.pipeline ? `<div class="pipe" aria-label="/develop progress">${s.pipeline.map((p) =>
           `<span class="stg ${esc(p.status)}" title="${esc(`${p.stage}: ${p.status}${p.at ? ` · ${hhmmss(p.at)}` : ""}`)}">${p.status === "done" ? "✓" : p.status === "active" ? "●" : p.status === "skipped" ? "–" : "○"} ${esc(p.stage)}</span>`).join('<span class="stg-sep">›</span>')}</div>` : ""}
@@ -354,8 +358,8 @@ function graphLayout(list, cw, ch) {
           const l = c.localSession, live = !l.ended;
           const child = place(l.id, depth + 1, {
             kind: "local", sid: l.id, label: sessName(l), source: "local", running: live && l.state === "working", done: !live,
-            failed: !live && FAILED_OUTCOMES.has(l.outcome),
-            sub: `${l.local} · ${live ? (l.current ? `${l.current[0]}: ${l.current[1]}` : STATE_LABEL[l.state] || l.state) : `${l.outcome || "done"} in ${dur(l.last - l.first)}`}`,
+            failed: !live && l.local === "bitbake" && FAILED_OUTCOMES.has(l.outcome),
+            sub: `${l.local} · ${live ? (l.current ? `${l.current[0]}: ${l.current[1]}` : STATE_LABEL[l.state] || l.state) : `${(l.local === "bitbake" && l.outcome) || "done"} in ${dur(l.last - l.first)}`}`,
             localModel: l.local, stage: id === s.id ? STAGE.local : 0,
           });
           edges.push({ id: `${id}>${l.id}`, a: node, b: child, label: l.query || l.task, active: live, kind: "local" });
@@ -371,7 +375,7 @@ function graphLayout(list, cw, ch) {
       return node;
     };
     const root = place(s.id, 0, {
-      kind: "session", sid: s.id, label: sessName(s), source: s.local ? "local" : "session", running: s.state === "working", waiting: s.state === "waiting",
+      kind: "session", sid: s.id, label: sessName(s), source: s.local ? "local" : "session", running: s.state === "working", waiting: viewState(s) === "waiting",
       sub: sessSub(s), localModel: s.local || null,
     });
     // Hand-offs: the session passes each finished step's result to the next step(s).

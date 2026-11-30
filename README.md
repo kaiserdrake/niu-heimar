@@ -110,21 +110,38 @@ CLAUDE.md                     common rules (inherited by every project)
   - **Build tool** `local_bitbake_start`, `_status`, `_summary` and `_cancel` (`lib/niu_bitbake.py`, CLI `niu-bitbake`) run
     allowlisted Yocto builds of the current project. Unlike the other digest tools, this one **writes**. `start` returns a
     job id at once and the build runs detached; follow it with `status`. Recipe code runs in a bubblewrap sandbox (`bwrap`
-    must be installed). Only the project (including its build dir) and the host config's `extra_write_dirs` are writable.
-    `/` is read-only, and the rest of the workspace, the niu state dir, `~/.claude`, the endpoint key files, `.env*` files and
-    `protected-paths` are masked. Network is on by default. `~/.ssh` and `~/.netrc` stay visible to the build so that
-    corporate fetches work. `start` and `cancel` always ask for permission.
+    must be installed). `/` **and the project itself are read-only**. Only the project's `build_dir`, its `write_dirs`
+    and the host config's `extra_write_dirs` are writable, so a build cannot plant git hooks or config (also in submodules,
+    nested repos and `.repo/`), `.mcp.json`, `CLAUDE.md`, `.envrc` or anything else that runs later outside the sandbox.
+    The rest of the workspace, the niu state dir, `~/.claude`, the endpoint key files, `.env*` files and
+    `protected-paths` are masked (a protected symlink is masked at its target; one that resolves to `/`, the project, a
+    writable folder or a folder above one is refused with a note). Host IPC is cut off: `/run/user/<uid>` and a
+    (resolved) `XDG_RUNTIME_DIR` (session D-Bus, rootless docker/podman) are an empty tmpfs, and every unix socket under `/run`
+    (docker, containerd, podman, system D-Bus; other mounts and `/run/media` are not walked) is covered with `/dev/null`.
+    With network on, only the name-resolution sockets (systemd-resolved's `io.systemd.Resolve`, nscd) stay reachable,
+    because a host that resolves through them has no DNS otherwise; with network off they are masked too, so they can't
+    be used to send data out through DNS lookups. Network is on by default;
+    `"network": false` in the project config adds a private network namespace. `~/.ssh`, `~/.netrc` and the SSH agent socket
+    (`SSH_AUTH_SOCK`, when network is on) stay visible to the build so that corporate fetches work. `start` and `cancel` always ask for permission.
     - **Project config** `<project>/.claude/bitbake.json` sets `init_script` (`oe-init-build-env` or `init-build-env`),
       `build_dir`, `machine`, `distro`, and the allowed `targets` and `tasks`. A target or task that is not listed is refused. Example:
       `{"version": 1, "init_script": "layers/poky/oe-init-build-env", "build_dir": "build", "machine": "<machine>", "targets": ["<image>"], "tasks": ["build", "fetch"]}`
+      If `DL_DIR` or `SSTATE_DIR` live in the project but outside `build_dir`, list them in `"write_dirs": ["downloads", "sstate-cache"]`
+      (at most 8). Each entry, like `build_dir`, must be a project-relative folder inside the project (not its root, no symlink
+      out of it), not under `.git`, `.claude` or `.repo`, not guard-protected, and must not hold a `.git`, `.repo`, `.claude`,
+      `.hg` or `.svn` within its top three levels; `write_dirs` entries must already exist, `build_dir` is created by the runner.
     - **Host config** `.claude-workspace/bitbake-host.json` (gitignored) replaces `bitbake-host.template.json` when it exists;
       missing keys take the same defaults. Use it for `private_domains` (your company mirrors), `extra_write_dirs` and limits.
-      `"sandbox": "none"` turns confinement off, so set it only yourself.
+      `"sandbox": "none"` turns confinement off, so set it only yourself. `extra_write_dirs` refuses `/`, your home and its
+      parents, `~/.*` (including `~/.cache`) and `~/bin`, the workspace and the niu state dir: for a shared download or sstate
+      cache use a folder outside the dot-dirs (for example `~/yocto-cache`) or a project `write_dirs` entry. `hide_paths` masks
+      credential dirs and files (`~/.aws`, `~/.kube`, `~/.gnupg`, `~/.docker`, keyrings, `~/.password-store`, `~/.Xauthority`,
+      `~/.ICEauthority`) by default.
     - **One manual step:** in the machine's own gitignored `ollama.json`, add `"bitbake": "auto:digest"` to `models` of a
       lite endpoint, and allow the WORK domain on that endpoint. Without it, summaries are "unavailable".
     - Summaries are written by a local model from redacted failing-task logs. They are untrusted output. Raw logs are never returned.
     - In niu-dash (also on the hub, for a satellite's builds) each build shows as a "Yocto build" node under the session that started it, with a progress line (task counts and the running `recipe:do_task`) and its outcome when it ends. Set `"dash_events": false` in the host config to turn this off.
-    - **Known limits:** masked files read as permission denied (EACCES) inside the sandbox, so a build that needs one fails visibly. Under bwrap, cancel may not stop bitbake gracefully; escalation to a hard kill and the sandbox teardown still end the build in about 2 minutes. The first real-Yocto check on a new machine is a `-c fetch` run.
+    - **Known limits:** masked files read as permission denied (EACCES) inside the sandbox, so a build that needs one fails visibly. Under bwrap, cancel may not stop bitbake gracefully; escalation to a hard kill and the sandbox teardown still end the build in about 2 minutes. The first real-Yocto check on a new machine is a `-c fetch` run. With network on, abstract unix sockets (X11's `@/tmp/.X11-unix/*`, some D-Bus buses) are still reachable because they belong to the network namespace; the build gets no `DISPLAY` or `DBUS_*` variables, and `"network": false` closes them. Sockets created under `/run` after the build started are not masked; if one vanishes while the sandbox is set up, the runner logs bwrap's error in `runner.log` and retries once. Python in the read-only layers cannot write `__pycache__` (the build runs with `PYTHONDONTWRITEBYTECODE=1`). A build can still write anything below `build_dir` and `write_dirs`, including `CLAUDE.md` files and repositories deeper than three levels (bitbake's own git checkouts under `tmp/work`); don't run git or Claude from inside those folders. A `build_dir` that gains a `.git` near its top is refused on the next start.
 - **Endpoints** are in `.claude-workspace/ollama.template.json`. Copy it to `ollama.json` (gitignored) to change models
   or modes, or override the URLs with `OLLAMA_REMOTE_BASE_URL` / `OLLAMA_LOCAL_BASE_URL`. The GPU box comes first, with
   automatic fallback to the local CPU.

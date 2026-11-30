@@ -360,6 +360,8 @@ check(dj["caller"]["state"] == "stale" and not dj["caller"]["child_busy"], f"end
 check(dj["caller"]["outcome"] is None and dj["other"]["outcome"] is None, "Claude sessions have no outcome")
 plain_end = [E(0, "SessionStart", "c"), E(1, "SessionEnd", "c", s="other")]
 check(to_json(build(plain_end, T + 2), plain_end, T + 2)["sessions"][0]["outcome"] is None, "outcome only for local runs")
+agent_end = [E(0, "SessionStart", "la", s=_json.dumps({"local": "gpt-oss:20b", "task": "search"})), E(1, "SessionEnd", "la", s="other")]
+check(to_json(build(agent_end, T + 2), agent_end, T + 2)["sessions"][0]["outcome"] is None, "niu-agent exit reason is not an outcome")
 
 # without an open local_bitbake_start call the bitbake run falls back to any open niu-local call
 fb = [E(0, "SessionStart", "c2"), E(1, "PreToolUse", "c2", tool="mcp__niu-local__local_status", tuid="ls"),

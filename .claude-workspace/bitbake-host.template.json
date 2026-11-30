@@ -1,7 +1,8 @@
 {
   "sandbox": "bwrap",
   "extra_write_dirs": [],
-  "hide_paths": ["~/.claude", "~/.config/gh", "~/.config/glab-cli", "~/.docker/config.json"],
+  "hide_paths": ["~/.claude", "~/.config/gh", "~/.config/glab-cli", "~/.docker", "~/.aws", "~/.kube", "~/.gnupg",
+                 "~/.local/share/keyrings", "~/.password-store", "~/.Xauthority", "~/.ICEauthority"],
   "private_domains": ["internal", "lan", "local", "corp", "intranet", "home.arpa", "ts.net"],
   "public_hosts": ["github.com", "gitlab.com", "git.yoctoproject.org", "downloads.yoctoproject.org", "git.openembedded.org",
                    "sourceware.org", "ftp.gnu.org", "kernel.org", "git.kernel.org", "cdn.kernel.org", "sourceforge.net",

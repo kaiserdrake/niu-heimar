@@ -225,7 +225,7 @@ def build(events, now):
         elif ev == "SessionEnd":
             s["ended"] = True
             s["dismissed"] = (e["summary"] or "").startswith("dismissed")
-            if s.get("local"):
+            if s.get("local") == "bitbake":  # niu-agent runs end with Claude Code's exit reason, not an outcome
                 s["outcome"] = (e["summary"] or "")[:20] or None
             set_state("ended")
     # A session waiting on a live local run (e.g. an hours-long bitbake build) is not stale.

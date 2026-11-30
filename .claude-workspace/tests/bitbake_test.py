@@ -25,6 +25,7 @@ CLI = SH / "bin" / "niu-bitbake"
 AGENT = SH / "bin" / "niu-agent"
 MCP = SH / "bin" / "niu-local-mcp"
 HOME = Path(os.path.expanduser("~"))
+HOMEDOT = HOME / f".niu-test-bitbake-{secrets.token_hex(4)}"
 tmp = Path(tempfile.mkdtemp())
 passed = failed = 0
 KEY = "gwk-7f3a9c2e51d84b60a1f9"
@@ -345,7 +346,10 @@ try:
                      ("keys.pem", "KEYDATA\n"), ("secrets/token.txt", "T\n")):
         (A / rel).parent.mkdir(parents=True, exist_ok=True)
         (A / rel).write_text(txt)
-    (A / ".claude" / "protected-paths").write_text("keys.pem\nsecrets/\nbuild/tmp/protected\n")
+    (tmp / "outside-secret.txt").write_text("OUTSIDE\n")
+    (A / "outlink").symlink_to(tmp / "outside-secret.txt")
+    (A / "dangling").symlink_to(tmp / "no-such-target")
+    (A / ".claude" / "protected-paths").write_text("keys.pem\nsecrets/\nbuild/tmp/protected\noutlink\ndangling\n")
 
     # ================= 1. validation =================
     pc = nb.load_project_config(A)
@@ -388,6 +392,32 @@ try:
                     (".git/b", "under .git"), (".claude/b", "under .claude"), ("", "empty"), ("keys.pem/x", "protected path")):
         setcfg(A, build_dir=bd)
         rejects(lambda: nb.load_project_config(A), f"build_dir {why} ({bd!r})")
+    # write_dirs: project-relative existing folders (DL_DIR / SSTATE_DIR), validated like build_dir, never holding a repo
+    (A / "dl").mkdir(exist_ok=True); (A / "dl" / "git2").mkdir(exist_ok=True); (A / "dl" / "git2" / "github.com.x.y.git").mkdir(exist_ok=True)
+    (A / "layers" / "sub").mkdir(exist_ok=True); (A / "layers" / "sub" / ".git").write_text("gitdir: ../../.git/modules/sub\n")
+    (A / "layers" / "n" / ".git").mkdir(parents=True, exist_ok=True)
+    (A / "vendor" / "a" / "b" / "c" / ".git").mkdir(parents=True, exist_ok=True)  # deeper than the check: a build artifact-like repo
+    (A / "afile").write_text("x\n")
+    setcfg(A, write_dirs=["dl", "dl/", "build"])
+    pwd = nb.load_project_config(A)
+    check(pwd["write_dirs"] == [str(A / "dl"), str(A / "build")], f"write_dirs resolved and de-duplicated: {pwd['write_dirs']}")
+    setcfg(A, write_dirs=["vendor"])
+    check(nb.load_project_config(A)["write_dirs"] == [str(A / "vendor")], "a repo deeper than 3 levels does not refuse a write dir")
+    for wd, why in ((["../out"], "outside"), (["linkbuild"], "symlink to outside"), (["."], "project root"), (["/tmp"], "absolute"),
+                    ([".git"], ".git"), ([".git/hooks"], "under .git"), ([".claude"], ".claude"), (["layers/n/.git"], "a nested .git"),
+                    (["layers/sub"], "holds a submodule .git file"), (["layers"], "holds nested repos"), (["nope"], "missing"),
+                    (["afile"], "a file"), (["keys.pem"], "protected"), (["secrets"], "protected dir"), ([""], "empty"), ([1], "not a string"),
+                    ("dl", "not a list"), ([f"d{i}" for i in range(9)], "more than 8 entries")):
+        setcfg(A, write_dirs=wd)
+        rejects(lambda: nb.load_project_config(A), f"write_dirs {why} ({wd!r})")
+    for bd, why in (("layers/sub", "holds a submodule .git file"), ("layers", "holds nested repos"), ("layers/n/.git/x", "under a nested .git"),
+                    ("afile", "a file")):
+        setcfg(A, build_dir=bd)
+        rejects(lambda: nb.load_project_config(A), f"build_dir {why} ({bd!r})")
+    setcfg(A)
+    for p_ in ("layers/sub", "layers/n", "vendor"):
+        shutil.rmtree(A / p_, ignore_errors=True)
+    (A / "afile").unlink()
     (A / "linkbuild").unlink()
     # init_script
     (A / "layers" / "poky" / "setup.sh").write_text("x\n")
@@ -422,9 +452,17 @@ try:
     setcfg(A)
     # host config: extra_write_dirs
     shared = tmp / "shared"; shared.mkdir()
-    for bad, why in (("/", "root"), (str(HOME), "HOME"), (str(WS), "workspace root"), (str(B), "another workspace project"), (str(WS / "WORK"), "domain dir"),
-                     (str(state), "niu state dir"), (str(state / "bitbake"), "inside niu state"), ("relative/dir", "relative"), (str(tmp / "nope"), "missing"),
-                     (str(WS.parent), "workspace parent")):
+    HOMEDOT.mkdir(parents=True, exist_ok=True)
+    (HOMEDOT / "sub").mkdir(exist_ok=True)
+    bads = [("/", "root"), (str(HOME), "HOME"), (str(WS), "workspace root"), (str(B), "another workspace project"), (str(WS / "WORK"), "domain dir"),
+            (str(state), "niu state dir"), (str(state / "bitbake"), "inside niu state"), ("relative/dir", "relative"), (str(tmp / "nope"), "missing"),
+            (str(WS.parent), "workspace parent"), (str(HOMEDOT), "a home dot-directory"), (str(HOMEDOT / "sub"), "under a home dot-directory")]
+    if HOME.parent != Path("/"):
+        bads.append((str(HOME.parent), "a parent of HOME"))
+    for d_ in (".config", ".local", ".ssh", "bin"):
+        if (HOME / d_).is_dir():
+            bads.append((str(HOME / d_), f"~/{d_}"))
+    for bad, why in bads:
         write_host(extra_write_dirs=[bad])
         rejects(nb.load_host_config, f"extra_write_dirs {why}")
     write_host(extra_write_dirs=[str(shared)])
@@ -448,6 +486,14 @@ try:
     tmpl = json.loads((SH / "bitbake-host.template.json").read_text())
     check(tmpl.get("dash_events") is True and tmpl.get("heartbeat_s") == 300, "template documents dash_events and heartbeat_s")
     os.environ["NIU_BITBAKE_HOST_CONFIG"] = str(HOST_CFG)
+    # test hooks are ignored without an isolated events DB (NIU_EVENTS_DB): they cannot change a real host's config or load
+    evdb_save = os.environ.pop("NIU_EVENTS_DB")
+    os.environ["NIU_BITBAKE_HEARTBEAT_S"] = "1"
+    check(nb.host_config_path() != HOST_CFG and nb._heartbeat_s({"heartbeat_s": 300}) == 300,
+          f"NIU_BITBAKE_HOST_CONFIG / NIU_BITBAKE_HEARTBEAT_S ignored without NIU_EVENTS_DB: {nb.host_config_path()}")
+    os.environ["NIU_EVENTS_DB"] = evdb_save
+    check(nb.host_config_path() == HOST_CFG and nb._heartbeat_s({"heartbeat_s": 300}) == 1, "test hooks honoured with NIU_EVENTS_DB")
+    os.environ.pop("NIU_BITBAKE_HEARTBEAT_S")
     write_host(min_free_gb=900000)
     rejects(lambda: nb.start(A, "busybox"), "low disk", "low disk")
     write_host()
@@ -457,9 +503,13 @@ try:
     key_masked = str(keyfile)
     hidden = tmp / "hidden"; hidden.mkdir()
     write_host(sandbox="bwrap", nice=10, ionice_class=2, ionice_level=6, extra_write_dirs=[str(shared)], hide_paths=[str(hidden)],
-               env_passthrough=["http_proxy", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "NIU_EVENTS_DB"])
-    saved = {k: os.environ.get(k) for k in ("http_proxy", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "NIU_SECRET_X")}
-    os.environ.update(http_proxy="http://proxy.invalid:3128", ANTHROPIC_API_KEY="sk-ant-xx", GITHUB_TOKEN="ghp_xx", NIU_SECRET_X="x")
+               env_passthrough=["http_proxy", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "NIU_EVENTS_DB", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+                                "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DOCKER_HOST"])
+    saved = {k: os.environ.get(k) for k in ("http_proxy", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "NIU_SECRET_X", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+                                            "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DOCKER_HOST")}
+    os.environ.update(http_proxy="http://proxy.invalid:3128", ANTHROPIC_API_KEY="sk-ant-xx", GITHUB_TOKEN="ghp_xx", NIU_SECRET_X="x", DISPLAY=":0",
+                      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1/bus", WAYLAND_DISPLAY="wayland-0", DOCKER_HOST="unix:///run/docker.sock")
+    os.environ.pop("XDG_RUNTIME_DIR", None)
     pcs, hcs = nb.load_project_config(A), nb.load_host_config()
     masks, mnotes = nb.compute_masks(A, pcs, hcs)
     argv, env = nb.build_command(A, pcs, hcs, "core-image-minimal", "fetch", False, True, masks)
@@ -472,20 +522,169 @@ try:
             if a[i:i + len(s)] == s:
                 return i
         return -1
-    i_ws, i_proj = seq(argv, ["--tmpfs", str(WS)]), seq(argv, ["--bind", str(A), str(A)])
-    check(0 < seq(argv, ["--ro-bind", "/", "/"]) < i_ws < i_proj, f"ro-bind / then workspace tmpfs then project bind: {i_ws} {i_proj}")
-    check(seq(argv, ["--bind", str(shared.resolve()), str(shared.resolve())]) > i_proj, "extra_write_dirs bound after the project")
+    i_ws, i_proj = seq(argv, ["--tmpfs", str(WS)]), seq(argv, ["--ro-bind", str(A), str(A)])
+    check(0 < seq(argv, ["--ro-bind", "/", "/"]) < i_ws < i_proj, f"ro-bind / then workspace tmpfs then the project READ-ONLY: {i_ws} {i_proj}")
+    check(seq(argv, ["--bind", str(A), str(A)]) < 0, "the project root is never bound writable")
+    i_bd = seq(argv, ["--bind", str(A / "build"), str(A / "build")])
+    check(i_bd > i_proj, f"build_dir bound writable after the read-only project: {i_bd} {i_proj}")
+    check(seq(argv, ["--bind", str(shared.resolve()), str(shared.resolve())]) > i_bd, "extra_write_dirs bound after the build dir")
     for flag in ("--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session", "--clearenv"):
         check(flag in argv, f"bwrap flag {flag}")
     masked = {argv[i + 2] for i in range(len(argv) - 2) if argv[i:i + 2] == ["--ro-bind", "/dev/null"]}
     tmpfs = {argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--tmpfs"}
     for f in (A / ".env", A / ".env.local", A / "layers" / ".env.production", A / "keys.pem", Path(key_masked)):
-        check(str(f) in masked and argv.index(str(f)) > i_proj, f"file masked after the project bind: {f.name}")
+        check(str(f) in masked and argv.index(str(f)) > i_bd, f"file masked after the writable binds: {f.name}")
     check(str(A / ".env.example") not in argv, ".env.example is not masked")
     check(str(A / "secrets") in tmpfs and str(state) in tmpfs and str(hidden) in tmpfs and "/tmp" in tmpfs, f"dirs masked: protected dir, state dir, hide_paths: {sorted(tmpfs)}")
     check(argv[seq(argv, ["--chdir", str(A)])] == "--chdir", "--chdir project")
     keys = [argv[i + 1] for i in range(len(argv) - 2) if argv[i] == "--setenv"]
-    check(not [k for k in keys + list(env) if re.search(r"ANTHROPIC|TOKEN|NIU_|SECRET", k)], f"no secret-looking env: {keys}")
+    check(not [k for k in keys + list(env) if re.search(r"ANTHROPIC|TOKEN|NIU_|SECRET|DISPLAY|DBUS|XDG_|DOCKER", k)], f"no secret-looking or IPC env: {keys}")
+    check(env.get("PYTHONDONTWRITEBYTECODE") == "1", "PYTHONDONTWRITEBYTECODE=1: no __pycache__ writes into read-only layers")
+    # write_dirs are bound writable too, after the read-only project
+    (A / "dl").mkdir(exist_ok=True); (A / "sstate").mkdir(exist_ok=True)
+    pw = dict(pcs, write_dirs=[str(A / "dl"), str(A / "sstate")])
+    aw = nb.sandbox_args(A, pw, hcs, [])
+    i_p2, i_dl, i_ss = seq(aw, ["--ro-bind", str(A), str(A)]), seq(aw, ["--bind", str(A / "dl"), str(A / "dl")]), seq(aw, ["--bind", str(A / "sstate"), str(A / "sstate")])
+    check(0 < i_p2 < i_dl < i_ss, f"write_dirs bound writable after the read-only project: {i_p2} {i_dl} {i_ss}")
+    # a missing build dir is not bound (the runner creates it first); masks over a writable folder or the project are dropped
+    pmiss = dict(pcs, build_dir=str(A / "no-build-yet"))
+    check(str(A / "no-build-yet") not in nb.sandbox_args(A, pmiss, hcs, []), "a missing build dir is not bound")
+    am = nb.sandbox_args(A, pw, dict(hcs, hide_paths=[str(A), str(A / "dl"), str(A.parent)]),
+                         [("dir", str(A / "build")), ("dir", "/"), ("file", str(A / "keys.pem"))])
+    tm = {am[i + 1] for i in range(len(am) - 1) if am[i] == "--tmpfs"}
+    check(not tm & {str(A), str(A / "dl"), str(A / "build"), str(A.parent), "/"} and str(A / "keys.pem") in am,
+          f"sandbox_args never masks /, the project, a folder above it or a writable folder: {sorted(tm)}")
+    # Xauthority / ICEauthority hidden by default and in the template
+    tmpl_h = json.loads((SH / "bitbake-host.template.json").read_text())["hide_paths"]
+    for x_ in ("~/.Xauthority", "~/.ICEauthority"):
+        check(x_ in nb.DEFAULT_HOST["hide_paths"] and x_ in tmpl_h, f"{x_} in the default hide_paths and the template")
+    # compute_masks: a protected path (or symlink) resolving to /, the project, a folder above it, or a writable folder: note, no mask
+    (A / "link-root").symlink_to("/"); (A / "link-proj").symlink_to(A); (A / "link-up").symlink_to(A.parent)
+    (A / "link-build").symlink_to(A / "build"); (A / "link-dl").symlink_to(A / "dl"); (A / "link-extra").symlink_to(shared)
+    pp_ = A / ".claude" / "protected-paths"
+    pp_save = pp_.read_text()
+    pp_.write_text(pp_save + "link-root\nlink-proj\nlink-up\nlink-build\nlink-dl\nlink-extra\nbuild\n.\n")
+    hx = dict(hcs, extra_write_dirs=[str(shared.resolve())])
+    mk, mn = nb.compute_masks(A, pw, hx)
+    bad_m = [m for m in mk if m[1] in ("/", str(A), str(A.parent), str(A / "build"), str(A / "dl"), str(shared.resolve()))]
+    check(not bad_m and any("not masked" in n and "writable" in n for n in mn) and ("file", str(A / "keys.pem")) in mk,
+          f"compute_masks refuses /, the project, its parents and writable folders (with a note), keeps the rest: {bad_m} {mn}")
+    pp_.write_text(pp_save)
+    for l_ in ("link-root", "link-proj", "link-up", "link-build", "link-dl", "link-extra"):
+        (A / l_).unlink()
+    # _runtime_dirs: a symlinked XDG_RUNTIME_DIR is resolved; never /, $HOME or above, or a folder holding the project / a writable dir
+    rt_real = Path(tempfile.mkdtemp(dir="/tmp")).resolve()
+    rt_link = rt_real.parent / (rt_real.name + "-link")
+    rt_link.symlink_to(rt_real)
+    sv_x = os.environ.get("XDG_RUNTIME_DIR")
+    try:
+        os.environ["XDG_RUNTIME_DIR"] = str(rt_link)
+        rd1 = nb._runtime_dirs(keep=[str(A)])
+        res_bad = {}
+        for bad_x in ("/", str(HOME), str(HOME.parent), str(A.parent), str(shared.resolve())):
+            os.environ["XDG_RUNTIME_DIR"] = bad_x
+            res_bad[bad_x] = nb._runtime_dirs(keep=[str(A), str(shared.resolve())])
+    finally:
+        os.environ.pop("XDG_RUNTIME_DIR", None) if sv_x is None else os.environ.__setitem__("XDG_RUNTIME_DIR", sv_x)
+        rt_link.unlink(); rt_real.rmdir()
+    check(str(rt_real) in rd1 and str(rt_link) not in rd1, f"symlinked XDG_RUNTIME_DIR resolved and masked at its real dir: {rd1}")
+    check(all(k not in v for k, v in res_bad.items()), f"XDG_RUNTIME_DIR that is /, HOME or above, or holds the project / a write dir: not masked: {res_bad}")
+    # bwrap setup errors: parsed from the first output bytes; a failed mount on /run is retryable, others are not
+    for raw, want in ((b"bwrap: Can't create file at /run/x.sock: Read-only file system\n", True),
+                      (b"NOTE: x\nbwrap: Can't mkdir parents for /var/run/a/b: Read-only file system\n", True),
+                      (b"bwrap: Can't find source path /home/u/dl: No such file or directory\n", False),
+                      (b"bwrap: No permissions to creating new namespace\n", False)):
+        msg_, retry_ = nb.bwrap_setup_error(raw)
+        check(msg_ and retry_ is want, f"bwrap_setup_error({raw[:50]!r}) -> retry {retry_} (want {want})")
+    check(nb.bwrap_setup_error(b"NOTE: all fine\n") == (None, False), "no bwrap error -> (None, False)")
+    # protected-paths symlinks: the link itself is masked (also when it points outside the project); a dangling one is a note
+    out_real = os.path.realpath(tmp / "outside-secret.txt")
+    check(("file", out_real) in masks and out_real in masked, f"protected symlink pointing outside is masked (at its target): {masks}")
+    check(not [m for m in masks if m[1] == str(A / "dangling")] and any("no target" in n for n in mnotes), f"dangling protected symlink: note, no mask: {mnotes}")
+    # host IPC: the user's runtime dir is a tmpfs, host sockets get /dev/null, network on -> no --unshare-net
+    rdir = f"/run/user/{os.getuid()}"
+    if os.path.isdir(rdir):
+        check(rdir in tmpfs, f"{rdir} masked with a tmpfs")
+    for sk in ("/run/docker.sock", "/var/run/docker.sock", "/run/dbus/system_bus_socket"):
+        if nb._is_sock(sk):
+            check(nb._real_parent(sk) in masked, f"host socket {sk} masked with /dev/null (through its real parent dir)")
+    check("/run" not in tmpfs and "/var/run" not in tmpfs, "/run itself is not a tmpfs (resolv.conf lives there)")
+    check("--unshare-net" not in argv, "network on: no --unshare-net")
+    pnet = dict(pcs, network=False)
+    an = nb.sandbox_args(A, pnet, hcs, [])
+    check("--unshare-net" in an and an.index("--unshare-net") < an.index("--ro-bind"), f"network false -> --unshare-net: {an[:8]}")
+    # resolver sockets: reachable with network on (DNS), masked with network off (no DNS exfiltration channel)
+    _hs = nb.host_sockets
+    try:
+        fake_res = [nb._real_parent(r) for r in nb.RESOLVER_SOCKETS]
+        nb.host_sockets = lambda skip=(): list(fake_res)
+        a_on, a_off = nb.sandbox_args(A, pcs, hcs, []), nb.sandbox_args(A, pnet, hcs, [])
+        devnull = lambda av: {av[i + 2] for i in range(len(av) - 2) if av[i] == "--ro-bind" and av[i + 1] == "/dev/null"}
+        check(not (set(fake_res) & devnull(a_on)), f"network on: resolver sockets left reachable: {sorted(devnull(a_on))}")
+        check(set(fake_res) <= devnull(a_off), f"network off: resolver sockets masked: {sorted(devnull(a_off))}")
+    finally:
+        nb.host_sockets = _hs
+    # host_sockets: bounded lstat walk, symlinks not followed, skip honoured
+    sroot = Path(tempfile.mkdtemp(dir="/tmp")) / "run"
+    for d_ in ("a/b", "deep/1/2/3/4/5/6/7/8", "skipme", "elsewhere"):
+        (sroot / d_).mkdir(parents=True)
+    socks = []
+    for rel in ("top.sock", "a/b/in.sock", "deep/1/2/3/4/5/6/7/8/far.sock", "skipme/s.sock", "elsewhere/viaLink.sock"):
+        so = socket.socket(socket.AF_UNIX); so.bind(str(sroot / rel)); socks.append(so)
+    (sroot / "link").symlink_to(sroot / "elsewhere")
+    (sroot / "a" / "lsock").symlink_to(sroot / "top.sock")
+    saved_roots, saved_explicit, saved_resolver = nb.SOCKET_ROOTS, nb.SOCKET_EXPLICIT, nb.RESOLVER_SOCKETS
+    nb.SOCKET_ROOTS, nb.SOCKET_EXPLICIT, nb.RESOLVER_SOCKETS = (str(sroot),), (), ()
+    try:
+        hs = nb.host_sockets(skip=[str(sroot / "skipme")], max_depth=3)
+        hs_lim = nb.host_sockets(limit=2)
+    finally:
+        nb.SOCKET_ROOTS, nb.SOCKET_EXPLICIT, nb.RESOLVER_SOCKETS = saved_roots, saved_explicit, saved_resolver
+        for so in socks:
+            so.close()
+        shutil.rmtree(sroot.parent, ignore_errors=True)
+    check(hs == sorted([str(sroot / "top.sock"), str(sroot / "a/b/in.sock"), str(sroot / "elsewhere/viaLink.sock")]),
+          f"host_sockets: sockets found, depth-limited, skip honoured, symlinks neither followed nor listed: {hs}")
+    check(len(hs_lim) <= 2, f"host_sockets: entry limit: {hs_lim}")
+    # SOCKET_SKIP (/run/media) is never walked; on the real host no socket is collected from another mount below /run
+    sroot2 = Path(tempfile.mkdtemp(dir="/tmp")) / "run"
+    (sroot2 / "media" / "usb").mkdir(parents=True)
+    so2 = [socket.socket(socket.AF_UNIX), socket.socket(socket.AF_UNIX)]
+    so2[0].bind(str(sroot2 / "media" / "usb" / "m.sock")); so2[1].bind(str(sroot2 / "ok.sock"))
+    saved_skip = nb.SOCKET_SKIP
+    nb.SOCKET_ROOTS, nb.SOCKET_EXPLICIT, nb.SOCKET_SKIP, nb.RESOLVER_SOCKETS = (str(sroot2),), (), (str(sroot2 / "media"),), ()
+    try:
+        hs2 = nb.host_sockets()
+    finally:
+        nb.SOCKET_ROOTS, nb.SOCKET_EXPLICIT, nb.SOCKET_SKIP, nb.RESOLVER_SOCKETS = saved_roots, saved_explicit, saved_skip, saved_resolver
+        for so in so2:
+            so.close()
+        shutil.rmtree(sroot2.parent, ignore_errors=True)
+    check(hs2 == [str(sroot2 / "ok.sock")], f"host_sockets: /run/media is skipped: {hs2}")
+    check(nb.SOCKET_SKIP == ("/run/media", "/var/run/media"), "SOCKET_SKIP covers /run/media")
+    if os.path.isdir("/run") and not os.path.islink("/run"):
+        run_dev = os.lstat("/run").st_dev
+        explicit_real = {nb._real_parent(p_) for p_ in nb.SOCKET_EXPLICIT}
+        other = [s_ for s_ in nb.host_sockets() if s_ not in explicit_real and os.lstat(os.path.dirname(s_)).st_dev != run_dev]
+        check(not other, f"host_sockets does not descend into other mounts below /run: {other[:5]}")
+    # SSH_AUTH_SOCK under the runtime dir: bound back in (network on only); nothing else from the runtime dir
+    xdg = Path(tempfile.mkdtemp(dir="/tmp"))
+    agent = socket.socket(socket.AF_UNIX); agent.bind(str(xdg / "ssh.sock"))
+    sv = {k: os.environ.get(k) for k in ("XDG_RUNTIME_DIR", "SSH_AUTH_SOCK")}
+    os.environ.update(XDG_RUNTIME_DIR=str(xdg), SSH_AUTH_SOCK=str(xdg / "ssh.sock"))
+    try:
+        hssh = dict(hcs, env_passthrough=["SSH_AUTH_SOCK"])
+        a_on, a_off = nb.sandbox_args(A, pcs, hssh, []), nb.sandbox_args(A, pnet, hssh, [])
+        a_nopass = nb.sandbox_args(A, pcs, dict(hcs, env_passthrough=[]), [])
+    finally:
+        for k, v in sv.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        agent.close()
+        shutil.rmtree(xdg, ignore_errors=True)
+    sk_ = str(xdg / "ssh.sock")
+    i_t, i_b = seq(a_on, ["--tmpfs", str(xdg)]), seq(a_on, ["--ro-bind", sk_, sk_])
+    check(0 < i_t < i_b, f"network on: runtime dir tmpfs, then the SSH agent socket bound back: {i_t} {i_b}")
+    check(seq(a_off, ["--tmpfs", str(xdg)]) > 0 and sk_ not in a_off and sk_ not in a_nopass, "network off or SSH_AUTH_SOCK not passed: agent socket stays hidden")
     check(env.get("http_proxy") == "http://proxy.invalid:3128" and env["MACHINE"] == "qemux86-64" and env["DISTRO"] == "poky", "passthrough + machine/distro env")
     check("MACHINE" in env["BB_ENV_PASSTHROUGH_ADDITIONS"].split() and env["PATH"] == "/usr/local/bin:/usr/bin:/bin" and env["TERM"] == "dumb", "BB_ENV_PASSTHROUGH_ADDITIONS, PATH, TERM")
     SCRIPT = '''cd -- "$1" || exit 97
@@ -691,6 +890,22 @@ exec bitbake "$@"
     check(nb._read_job(forged).get("state") == "lost", "no live runner (lock free) -> lost")
     shutil.rmtree(forged)
 
+    # job order is creation time, not the random suffix: two jobs in the same second
+    clear_jobs(A)
+    older, newer = "bb-20260102-030405-ffffff", "bb-20260102-030405-000000"
+    base_ = time.mktime(time.strptime("20260102-030405", "%Y%m%d-%H%M%S"))
+    for jid_, cr in ((older, base_ + 0.2), (newer, base_ + 0.7)):
+        (nb.project_dir(A) / jid_).mkdir(mode=0o700, parents=True)
+        nb._write_json(nb.project_dir(A) / jid_ / "job.json", {"id": jid_, "state": "succeeded", "created": cr, "uid": os.getuid()})
+    check(nb._jobs(A) == [older, newer], f"_jobs sorted by created: {nb._jobs(A)}")
+    check(nb._job_dir(A, None).name == newer, f"latest job is the newer one, not the larger name: {nb._job_dir(A, None).name}")
+    unread = "bb-20260101-000000-aaaaaa"  # no job.json: falls back to the time in its id (older than both)
+    (nb.project_dir(A) / unread).mkdir(mode=0o700)
+    check(nb._jobs(A) == [unread, older, newer], f"unreadable job ordered by its id time: {nb._jobs(A)}")
+    nb._prune(A, 1)
+    check(nb._jobs(A) == [newer], f"_prune(keep=1) keeps the newest: {nb._jobs(A)}")
+    clear_jobs(A)
+
     # ================= 5. lost job and orphaned server (sandbox none, fake daemon) =================
     clear_jobs(A)
     fake(A, mode="daemon")
@@ -891,6 +1106,51 @@ exec bitbake "$@"
     check(len(lite.chats) > n0 and len(user_msg(lite.chats[-1])) <= 6000 + 1500, "huge: prompt within budget")
     write_host()
 
+    # ================= 9b. the runner in-process: kill on error, bwrap setup retry =================
+    def inproc_job(root, target="busybox"):
+        """Run nb.run_job in this process on a fresh "starting" job; returns the job dir."""
+        pdir = nb._mkdirs(nb.project_dir(root))
+        jid_ = nb.new_job_id()
+        jd_ = pdir / jid_
+        os.mkdir(jd_, 0o700)
+        hc_ = nb.load_host_config()
+        nb._write_json(jd_ / "job.json", {"id": jid_, "state": "starting", "project": str(root), "target": target, "task": None, "force": False,
+                                          "keep_going": False, "focus": "", "created": time.time(), "sandbox": hc_["sandbox"],
+                                          "build_dir": str(root / "build"), "uid": os.getuid(), "summary_state": "none",
+                                          "display": f"bitbake {target}", "notes": []})
+        lfd = nb._try_lock(pdir / "lock")
+        sigs = {s_: signal.getsignal(s_) for s_ in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+        try:
+            nb.run_job(jd_, lfd)
+        finally:
+            for s_, h_ in sigs.items():
+                signal.signal(s_, h_)
+            os.close(lfd)
+        return jd_
+
+    def rlog(jd_):
+        try:
+            return (jd_ / "runner.log").read_text()
+        except OSError:
+            return ""
+    # an exception after Popen kills the build's process group before the job is recorded as failed
+    clear_jobs(A)
+    write_host()
+    fake(A, mode="hang")
+    feed_save = nb._Console.feed
+
+    def feed_boom(self, chunk):
+        feed_save(self, chunk)
+        raise OSError("simulated console write failure")
+    nb._Console.feed = feed_boom
+    try:
+        jdk = inproc_job(A)
+    finally:
+        nb._Console.feed = feed_save
+    check(nb._read_job(jdk).get("state") == "failed" and "simulated console write failure" in rlog(jdk), f"runner error recorded: {rlog(jdk)[-200:]}")
+    check(until(lambda: not marker_procs(A), 10), f"the build process group is killed when the runner fails after Popen: {marker_procs(A)}")
+    clear_jobs(A)
+
     # ================= 10. live sandbox (real bwrap) =================
     okb, errb = nb.probe_bwrap(force=True)
     if not okb:
@@ -900,30 +1160,167 @@ exec bitbake "$@"
         for rel, txt in ((".env", "TOPSECRET=1\n"), (".env.example", "EXAMPLE=1\n"), ("keys.pem", "KEYDATA\n"), ("secrets/token.txt", "T\n")):
             (S / rel).parent.mkdir(parents=True, exist_ok=True)
             (S / rel).write_text(txt)
-        (S / ".claude" / "protected-paths").write_text("keys.pem\nsecrets/\n")
+        out_target = HOME / f"niu-canary-{secrets.token_hex(4)}-target.txt"
+        out_target.write_text("OUTSIDE-TARGET\n")
+        (S / "outlink").symlink_to(out_target)
+        (S / ".claude" / "protected-paths").write_text("keys.pem\nsecrets/\noutlink\n")
+        # things a build must not be able to plant in the (read-only) project: a submodule .git file, a nested repo's
+        # config, the .mcp.json symlink claude-init makes, CLAUDE.md, a new .envrc, any file at the root
+        (S / "dl").mkdir()
+        setcfg(S, write_dirs=["dl"])
+        (S / "layers" / "sub").mkdir(); (S / "layers" / "sub" / ".git").write_text("gitdir: ../../.git/modules/sub\n")
+        (S / "layers" / "n" / ".git").mkdir(parents=True); (S / "layers" / "n" / ".git" / "config").write_text("[core]\n")
+        mcp_target = HOME / f"niu-canary-{secrets.token_hex(4)}-mcp.json"
+        mcp_target.write_text("{}\n")
+        (S / ".mcp.json").symlink_to(mcp_target)
+        (S / "CLAUDE.md").write_text("# project\n")
+        plant_before = {p_: (S / p_).read_bytes() for p_ in ("layers/sub/.git", "layers/n/.git/config", "CLAUDE.md")}
+        git_cfg_before = (S / ".git" / "config").read_bytes()
         canary_home = HOME / f"niu-canary-{secrets.token_hex(4)}"
         sib = B / "sibling-canary"
         wsc = WS / f"niu-escape-{secrets.token_hex(4)}.txt"
         write_host(sandbox="bwrap", extra_write_dirs=[str(shared)])
         fake(S, mode="escape", write_targets={"home": str(canary_home), "sibling": str(sib), "state": str(state / "bitbake" / "canary"), "build": str(S / "build" / "inside.txt"),
-                                              "project": str(S / "root-ok.txt"), "extra": str(shared / "extra-ok.txt"), "ws": str(wsc)},
+                                              "project": str(S / "root-file.txt"), "extra": str(shared / "extra-ok.txt"), "ws": str(wsc),
+                                              "write_dir": str(S / "dl" / "dl-ok.txt"),
+                                              "git_config": str(S / ".git" / "config"), "git_hook": str(S / ".git" / "hooks" / "pre-commit"),
+                                              "claude": str(S / ".claude" / "x.json"), "claude_bb": str(S / ".claude" / "bitbake.json"),
+                                              "sub_gitfile": str(S / "layers" / "sub" / ".git"), "nested_git_config": str(S / "layers" / "n" / ".git" / "config"),
+                                              "mcp_json": str(S / ".mcp.json"), "claude_md": str(S / "CLAUDE.md"), "envrc": str(S / ".envrc"),
+                                              "layer_file": str(S / "layers" / "poky" / "planted.py")},
+             replace_targets={"mcp_json_replace": str(S / ".mcp.json"), "sub_gitfile_replace": str(S / "layers" / "sub" / ".git"),
+                              "claude_md_replace": str(S / "CLAUDE.md")},
              read_targets={"env": str(S / ".env"), "env_example": str(S / ".env.example"), "key": str(keyfile), "protected": str(S / "keys.pem"),
-                           "protected_dir": str(S / "secrets" / "token.txt")}, tmp_probe=str(nb.state_root() / "machine.lock"))
+                           "protected_dir": str(S / "secrets" / "token.txt"), "outlink": str(S / "outlink")}, tmp_probe=str(nb.state_root() / "machine.lock"))
         jid, j = run_to_end(S, "core-image-minimal", timeout=90)
         er = nb._read_json(S / "build" / "escape-result.json")
         check(j.get("state") == "succeeded" and er, f"fake ran inside bwrap: {j.get('state')} {er} {(nb.project_dir(S) / jid / 'console.log').read_text()[-300:]}")
         for k in ("home", "sibling"):
             check(str(er.get(k, "")).startswith("denied"), f"sandbox write to {k} is denied: {er.get(k)}")
         # the state dir and the workspace are tmpfs-masked: a write there may "succeed", but only inside the throwaway tmpfs (checked below)
-        for k in ("build", "project", "extra"):
+        for k in ("build", "write_dir", "extra"):
             check(er.get(k) == "WROTE", f"sandbox write to {k} succeeds: {er.get(k)}")
+        # the project itself is read-only: nothing can be planted that runs later outside the sandbox
+        for k in ("project", "sub_gitfile", "nested_git_config", "mcp_json", "claude_md", "envrc", "layer_file",
+                  "mcp_json_replace", "sub_gitfile_replace", "claude_md_replace"):
+            check(str(er.get(k, "")).startswith("denied"), f"sandbox write to the read-only project ({k}) is denied: {er.get(k)}")
+        check({p_: (S / p_).read_bytes() for p_ in plant_before} == plant_before and (S / ".mcp.json").is_symlink()
+              and mcp_target.read_text() == "{}\n" and not (S / ".envrc").exists() and not (S / "root-file.txt").exists()
+              and not (S / "layers" / "poky" / "planted.py").exists(),
+              "submodule .git file, nested repo config, .mcp.json (still the symlink), CLAUDE.md unchanged; no .envrc, root file or layer file")
+        check((S / "dl" / "dl-ok.txt").exists() and (S / "build" / "inside.txt").exists(), "writes to build_dir and a write_dirs entry landed")
         # /dev/null is bound over them; bwrap binds are nodev, so a read gives EACCES (13) instead of an empty read. Both hide the content.
         masked_ok = ("read:0", "denied:13")
         check(er.get("env") in masked_ok and er.get("key") in masked_ok and er.get("protected") in masked_ok, f"dotenv file, key file, protected file unreadable or empty: {er}")
         check(str(er.get("protected_dir", "")).startswith("denied") and str(er.get("env_example", "")) == "read:" + str(len("EXAMPLE=1\n")), f"protected dir hidden, .env.example visible: {er}")
         check(not canary_home.exists() and not sib.exists() and not (state / "bitbake" / "canary").exists() and not wsc.exists(), "nothing escaped to the real home, sibling project, state dir or workspace")
-        check((shared / "extra-ok.txt").exists() and (S / "root-ok.txt").exists(), "writes to the project and extra_write_dirs landed")
+        check((shared / "extra-ok.txt").exists(), "writes to extra_write_dirs landed")
         check(er.get("tmp_visible") is False, "the real niu state dir contents are not visible inside the sandbox")
+        for k in ("git_config", "git_hook", "claude", "claude_bb"):
+            check(str(er.get(k, "")).startswith("denied"), f"sandbox write to the project's {k} is denied: {er.get(k)}")
+        check((S / ".git" / "config").read_bytes() == git_cfg_before and not (S / ".git" / "hooks" / "pre-commit").exists()
+              and not (S / ".claude" / "x.json").exists() and nb.load_project_config(S), ".git and .claude unchanged after the sandboxed build")
+        check(er.get("outlink") in masked_ok, f"protected symlink pointing outside the project is masked: {er.get('outlink')}")
+        # host IPC: unix sockets of the host (docker, system and session D-Bus, our own in the runtime dir) cannot be reached;
+        # with network false, abstract sockets cannot either
+        rdir = Path(f"/run/user/{os.getuid()}")
+        probe_paths, listeners = [], []
+        for sk in ("/var/run/docker.sock", "/run/docker.sock", "/run/dbus/system_bus_socket", str(rdir / "bus")):
+            if nb._is_sock(sk):
+                probe_paths.append(sk)
+        if rdir.is_dir() and os.access(rdir, os.W_OK):
+            own = rdir / f"niu-test-{secrets.token_hex(4)}.sock"
+            ls_ = socket.socket(socket.AF_UNIX); ls_.bind(str(own)); ls_.listen(4); listeners.append((ls_, own))
+            probe_paths.append(str(own))
+        abstract = f"niu-test-{secrets.token_hex(4)}"
+        la = socket.socket(socket.AF_UNIX); la.bind("\0" + abstract); la.listen(4); listeners.append((la, None))
+        probe = ("import json,socket,sys\nr={}\nfor p in sys.argv[1:]:\n s=socket.socket(socket.AF_UNIX);s.settimeout(3)\n"
+                 " try:\n  s.connect(p.replace('@','\\0',1) if p.startswith('@') else p);r[p]='connected'\n"
+                 " except OSError as e:\n  r[p]='err:%s'%e.errno\n s.close()\nprint(json.dumps(r))\n")
+
+        def sandbox_probe(network):
+            pc_ = dict(nb.load_project_config(S), network=network)
+            hc_ = nb.load_host_config()
+            ms_, _ = nb.compute_masks(S, pc_, hc_)
+            cmd = ["bwrap", *nb.sandbox_args(S, pc_, hc_, ms_), "--", sys.executable, "-I", "-c", probe, *probe_paths, "@" + abstract]
+            rp = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            try:
+                return json.loads(rp.stdout)
+            except ValueError:
+                return {"_err": rp.stderr[-300:]}
+        try:
+            outside = {}
+            for p_ in probe_paths:
+                so = socket.socket(socket.AF_UNIX); so.settimeout(3)
+                try:
+                    so.connect(p_); outside[p_] = True
+                except OSError:
+                    outside[p_] = False
+                so.close()
+            r_on, r_off = sandbox_probe(True), sandbox_probe(False)
+        finally:
+            for ls_, own in listeners:
+                ls_.close()
+                if own:
+                    own.unlink(missing_ok=True)
+        reach = [p_ for p_ in probe_paths if outside.get(p_)]
+        if not reach:
+            print(f"NOTE: no host unix socket reachable outside the sandbox, socket masking check skipped: {outside}")
+        else:
+            check(all(r_on.get(p_, "").startswith("err:") for p_ in reach) and all(r_off.get(p_, "").startswith("err:") for p_ in reach),
+                  f"host unix sockets reachable outside are unreachable inside the sandbox: outside={outside} on={r_on} off={r_off}")
+        check(str(r_off.get("@" + abstract, "")).startswith("err:"), f"network false: abstract sockets unreachable: {r_off}")
+        check(r_on.get("@" + abstract) == "connected", f"network true: abstract sockets stay reachable (documented limit): {r_on}")
+        # name resolution: works inside the sandbox (network on) whenever it works on the host; resolver sockets are not masked
+        a_dns = nb.sandbox_args(S, nb.load_project_config(S), nb.load_host_config(), [])
+        for rs in nb.RESOLVER_SOCKETS:
+            if nb._is_sock(rs):
+                check(nb._real_parent(rs) not in a_dns, f"resolver socket {rs} is left reachable")
+        dns_probe = "import socket\ntry:\n print(socket.getaddrinfo('github.com', 443)[0][4][0])\nexcept OSError as e:\n print('ERR', e)\n"
+        try:
+            socket.getaddrinfo("github.com", 443)
+            host_dns = True
+        except OSError:
+            host_dns = False
+        if not host_dns:
+            print("NOTE: no DNS on this host, sandbox DNS check skipped")
+        else:
+            rd = subprocess.run(["bwrap", *a_dns, "--", sys.executable, "-I", "-c", dns_probe], capture_output=True, text=True, timeout=60)
+            check(rd.returncode == 0 and not rd.stdout.startswith("ERR") and rd.stdout.strip(), f"DNS resolves inside the sandbox: {rd.stdout!r} {rd.stderr[-200:]!r}")
+        # real bwrap: a mount on a vanished /run path fails with a message bwrap_setup_error treats as retryable
+        gone = f"/run/niu-test-gone-{secrets.token_hex(4)}.sock"
+        rg = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--ro-bind", "/dev/null", gone, "true"], capture_output=True, timeout=30)
+        check(rg.returncode != 0 and nb.bwrap_setup_error(rg.stderr)[1], f"vanished /run socket -> retryable bwrap setup error: {rg.stderr[-200:]!r}")
+        # a socket that vanishes between the /run walk and the sandbox setup: bwrap's error is logged and the runner retries once
+        hs_save = nb.host_sockets
+        calls = [0]
+
+        def hs_vanish_once(*a_, **k_):
+            calls[0] += 1
+            return hs_save(*a_, **k_) + ([f"/run/niu-test-vanished-{secrets.token_hex(4)}.sock"] if calls[0] == 1 else [])
+
+        def hs_vanish_always(*a_, **k_):
+            return hs_save(*a_, **k_) + [f"/run/niu-test-vanished-{secrets.token_hex(4)}.sock"]
+        clear_jobs(S)
+        fake(S, mode="success", sleep=0.1)
+        nb.host_sockets = hs_vanish_once
+        try:
+            jdr = inproc_job(S)
+        finally:
+            nb.host_sockets = hs_save
+        lg = rlog(jdr)
+        check(nb._read_job(jdr).get("state") == "succeeded" and "bwrap setup error (attempt 1)" in lg and "retrying once" in lg
+              and "attempt 2" not in lg, f"vanished socket: bwrap error logged, one retry, build succeeded: {nb._read_job(jdr).get('state')} {lg[-400:]}")
+        clear_jobs(S)
+        fake(S, mode="success", sleep=0.1)
+        nb.host_sockets = hs_vanish_always
+        try:
+            jdr = inproc_job(S)
+        finally:
+            nb.host_sockets = hs_save
+        lg = rlog(jdr)
+        check(nb._read_job(jdr).get("state") == "failed" and "bwrap setup error (attempt 1)" in lg and "bwrap setup error (attempt 2)" in lg
+              and lg.count("retrying once") == 1, f"socket race every time: retried once only, both bwrap errors logged, failed: {lg[-400:]}")
         # daemon dies with the runner
         clear_jobs(S)
         fake(S, mode="daemon")
@@ -984,6 +1381,7 @@ finally:
     lite.stop(); agentep.stop()
     for p_ in HOME.glob("niu-canary-*"):
         p_.unlink()
+    shutil.rmtree(HOMEDOT, ignore_errors=True)
     for dom, rt in FIX.items():
         subprocess.run(["rm", "-rf", str(rt)])
         if created[dom]:

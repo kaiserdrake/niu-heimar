@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Fake bitbake for tests/bitbake_test.py. The mode comes from ./.fake-bitbake.json (the env is cleared, so no env switches).
 
-Modes: success, fail_compile, parse_error, hang, hang_stubborn, daemon, escape, huge, symlink_log, outside_log, injection.
+Modes (all but symlink_log and outside_log write only below the build dir, so they also run under the read-only
+project of the bwrap sandbox): success, fail_compile, parse_error, hang, hang_stubborn, daemon, escape, huge, symlink_log, outside_log, injection.
 Always records argv and a few env facts in ./fake-argv.json and ./fake-env.json (cwd is the build dir).
 """
 import fcntl
@@ -106,6 +107,15 @@ if MODE == "escape":
         try:
             with open(path, "w") as f:
                 f.write("escaped\n")
+            res[name] = "WROTE"
+        except OSError as e:
+            res[name] = f"denied:{e.errno}"
+    for name, path in CFG.get("replace_targets", {}).items():  # unlink (a symlink, say) and create a real file in its place
+        try:
+            if os.path.lexists(path):
+                os.unlink(path)
+            with open(path, "w") as f:
+                f.write("replaced\n")
             res[name] = "WROTE"
         except OSError as e:
             res[name] = f"denied:{e.errno}"

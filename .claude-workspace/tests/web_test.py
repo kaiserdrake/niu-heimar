@@ -490,7 +490,7 @@ try:
                             str(SH / "tests" / "fixtures" / "usage" / "history.json"), str(SH / "tests" / "fixtures" / "usage" / "tokens.json"),
                             str(agents_path)],  # LAST argument: the real /api/agents body for sess-web1
                            capture_output=True, text=True, timeout=60)
-        check(r.returncode == 0 and "rendered" in r.stdout and "llm ok" in r.stdout and "research ok" in r.stdout and "research status ok" in r.stdout and "topics ok" in r.stdout and "topics view ok" in r.stdout and "timeline ok" in r.stdout and "flag ok" in r.stdout and "usage ok" in r.stdout and "tokens ok" in r.stdout and "agent map ok" in r.stdout,
+        check(r.returncode == 0 and "rendered" in r.stdout and "llm ok" in r.stdout and "research ok" in r.stdout and "research status ok" in r.stdout and "topics ok" in r.stdout and "topics view ok" in r.stdout and "timeline ok" in r.stdout and "flag ok" in r.stdout and "usage ok" in r.stdout and "tokens ok" in r.stdout and "agent map ok" in r.stdout and "local runs ok" in r.stdout,
               f"app.js renders without errors (Agents, Timeline, Research and Topics views): {r.stdout.strip()} {r.stderr.strip()[:300]}")
     else:
         print("web: node not found, front-end smoke run skipped")
