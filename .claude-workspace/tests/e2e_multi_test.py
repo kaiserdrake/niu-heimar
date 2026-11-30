@@ -268,9 +268,14 @@ try:
     add_row("PostToolUse", CALLER, "mcp__niu-local__local_bitbake_start", "", "tb1", dt=0.4)
     add_row("Stop", CALLER, dt=0.5)
     add_row("PreToolUse", JOB, "build", "tasks 12 of 345 · busybox:do_compile", dt=0.6)
+    # a satellite session whose turn ended with a background command reported by Claude Code (Stop summary "bg")
+    BGS = str(uuid.uuid4())
+    add_row("SessionStart", BGS, dt=0.7)
+    add_row("UserPromptSubmit", BGS, dt=0.8)
+    add_row("Stop", BGS, summary=json.dumps({"model": "claude-opus-5-5", "bg": {"shell": 1}}), dt=0.9)
     time.sleep(2)
     res = fw.once()
-    check(res["error"] is None and res["events"] == 7, f"bitbake rows forwarded: {res}")
+    check(res["error"] is None and res["events"] == 10, f"bitbake and background rows forwarded: {res}")
     st, _, js, _ = req("GET", "/api/state?host=Vanaheim")
     bys = {s["id"]: s for s in sessions_of(js)}
     k = bys.get(JOB) or {}
@@ -281,6 +286,11 @@ try:
     check(k.get("state") == "working" and (k.get("current") or [None, None])[:2] == ["build", "tasks 12 of 345 · busybox:do_compile"],
           f"the build is working with its progress line: {k.get('state')} {k.get('current')}")
     check(bys.get(CALLER, {}).get("child_busy") is True, "the caller shows a build running")
+    check((bys.get(CALLER, {}).get("bg") or {}).get("build") == 1 and bys.get(CALLER, {}).get("bg_busy") is True,
+          f"the caller's build is background work: {bys.get(CALLER, {}).get('bg')}")
+    bgs = bys.get(BGS) or {}
+    check(bgs.get("state") == "idle" and bgs.get("bg_busy") is True and (bgs.get("bg") or {}).get("shell") == 1
+          and bgs.get("model") == "claude-opus-5-5", f"a satellite Stop with bg gives the hub session bg_busy: {bgs.get('state')} {bgs.get('bg')}")
     check(not any(f.get("tool") == "build" for f in (js or {}).get("feed", [])), "heartbeat rows stay out of the hub feed")
     cur_bb = fw.state.get("events")
 

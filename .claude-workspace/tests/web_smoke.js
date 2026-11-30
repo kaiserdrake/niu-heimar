@@ -1725,18 +1725,47 @@ function localRunChecks() {
     if (!bb || bb.label !== "Yocto build") fail("bitbake kid label: " + (bb && bb.label));
     if (!bb.failed || !/failed in 12s/.test(bb.sub)) fail("bitbake failed outcome: " + bb.failed + " " + bb.sub);
     if (!la || la.failed || /other/.test(la.sub) || !/done in 12s/.test(la.sub)) fail("niu-agent exit reason leaked: " + (la && la.sub));
-    // An idle parent with a live build shows as waiting on it (yellow), not idle (gray).
-    if (!root.waiting || !/waiting on build/.test(root.sub) || /build running/.test(root.sub)) fail("idle parent with build: " + root.waiting + " " + root.sub);
-    if (run("viewState(STATE.sessions[0])") !== "waiting") fail("idle parent viewState not waiting");
+    // An idle parent with a live build shows the background state (blue), not idle (gray) and not "waiting for you".
+    if (root.waiting || !root.background || !/build running/.test(root.sub) || /waiting/.test(root.sub)) fail("idle parent with build: " + root.waiting + " " + root.background + " " + root.sub);
+    if (run("viewState(STATE.sessions[0])") !== "background") fail("idle parent viewState not background");
+    if (run("viewLabel(STATE.sessions[0])") !== "build running") fail("idle parent label: " + run("viewLabel(STATE.sessions[0])"));
     run(`STATE.sessions[0].state = "working"`);
     const w = run("graphLayout([STATE.sessions[0]], 0, 0)").nodes.find((n) => n.id === "par-1");
-    if (w.waiting || !/ · build running/.test(w.sub)) fail("working parent with build: " + w.waiting + " " + w.sub);
+    if (w.waiting || w.background || !/ · build running/.test(w.sub)) fail("working parent with build: " + w.waiting + " " + w.sub);
     run(`STATE.sessions[0].state = "idle"`);
     run(`STATE.sessions[1].outcome = "succeeded"`);
     const ok = run("graphLayout([STATE.sessions[0]], 0, 0)").nodes.find((n) => n.id === "bb-1");
     if (ok.failed || !/succeeded in 12s/.test(ok.sub)) fail("bitbake success outcome: " + ok.sub);
     run(`STATE.sessions[0].child_busy = false`);
     if (/build running/.test(run("sessSub(STATE.sessions[0])"))) fail("build running shown without child_busy");
+    // Background work reported at the end of the turn (server fields bg / bg_busy).
+    run(`(() => { const p = STATE.sessions[0]; Object.assign(p, { state: "idle", child_busy: false, bg_busy: true, since: STATE.now - 5000,
+      bg: { build: 0, agent: 2, shell: 1, other: 0, since: STATE.now - 2400, reported: STATE.now - 2400 },
+      subagents: [{ id: "ag-1", type: "Explore", source: "builtin", start: STATE.now - 2500, stop: null, task: "<b>scan</b>", current: null, tools: [], bg: true }] }); })()`);
+    if (run("viewState(STATE.sessions[0])") !== "background") fail("bg_busy idle viewState");
+    const lbl = run("viewLabel(STATE.sessions[0])");
+    if (lbl !== "2 background agents · 1 background command · reported 40m00s ago") fail("bg label: " + lbl);
+    run(`STATE.sessions[0].bg = { build: 0, agent: 0, shell: 0, other: 3, since: STATE.now - 60, reported: STATE.now - 60 }`);
+    if (run("viewLabel(STATE.sessions[0])") !== "3 background tasks · reported 1m00s ago") fail("bg other label: " + run("viewLabel(STATE.sessions[0])"));
+    run(`STATE.sessions[0].bg = { build: 0, agent: 1, shell: 0, other: 0, since: STATE.now - 2500, reported: null }`);
+    if (run("viewLabel(STATE.sessions[0])") !== "1 background agent") fail("bg agent label: " + run("viewLabel(STATE.sessions[0])"));
+    run(`$("ended").checked = false; renderSessions(); renderCounters();`);
+    const card = (run(`$("sessions").innerHTML`).split('<div class="sess ').find((x) => x.includes('data-sid="par-1"')) || "");
+    if (!/^st-background /.test(card)) fail("card class: " + card.slice(0, 80));
+    // the pill counts from bg.since (41m40s) and carries the explanation as its tooltip
+    if (!/<span class="pill st-background" title="Claude&#39;s turn ended; this work runs on its own\.[^"]*">1 background agent · 41m40s<\/span>/.test(card)) fail("pill: " + card);
+    if (!card.includes('<span class="chip run bg" title="background agent: &lt;b&gt;scan&lt;/b&gt;">') || card.includes("<b>scan")) fail("bg chip: " + card);
+    const counters = () => run(`$("counters").innerHTML`);
+    if (!counters().includes('<span class="bgc" title="Sessions whose turn ended while background work runs"><b>1</b> background</span>') || !/<b>0<\/b> waiting/.test(counters())) fail("counters with background: " + counters());
+    // a session waiting for the user stays waiting (and counts as waiting) even with background work
+    run(`STATE.sessions[0].state = "waiting"; renderCounters();`);
+    if (run("viewState(STATE.sessions[0])") !== "waiting" || !/<b>1<\/b> waiting/.test(counters()) || /bgc/.test(counters())) fail("waiting + bg: " + counters());
+    // no background work: no counter, plain idle
+    run(`Object.assign(STATE.sessions[0], { state: "idle", bg_busy: false, bg: { build: 0, agent: 0, shell: 0, other: 0, since: null, reported: null } }); renderCounters();`);
+    if (run("viewState(STATE.sessions[0])") !== "idle" || /background/.test(counters())) fail("no bg counter: " + counters());
+    // ended sessions are never background
+    run(`Object.assign(STATE.sessions[0], { state: "ended", ended: true, bg_busy: true })`);
+    if (run("viewState(STATE.sessions[0])") !== "ended") fail("ended with bg");
   } finally {
     run(`STATE.sessions = ${saved}; $("ended").checked = ${ended0}`);
   }

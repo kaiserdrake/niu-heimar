@@ -17,7 +17,7 @@ const store = {
 let STATE = null, PRS = null, ME = { paired: false }, ES = null, SELECTED = null, LAST_FEED_TS = 0, CLOCK_OFFSET = 0;
 let RESEARCH = null, RS_OFFSET = 0, RS_TIMER = 0;
 let ACTIONS = [], SEEN_ACTIONS = null, ACT_BY = { session: new Map(), pr: new Map() };
-const STATE_LABEL = { working: "working", waiting: "waiting for you", idle: "idle", ended: "ended", stale: "stale" };
+const STATE_LABEL = { working: "working", waiting: "waiting for you", idle: "idle", ended: "ended", stale: "stale", background: "background" };
 const TOOL_CLASS = (t) => String(t || "").startsWith("mcp__niu-local") ? "local" : t === "Bash" ? "bash" : ["Read", "Grep", "Glob"].includes(t) ? "read"
   : ["Edit", "MultiEdit", "Write", "NotebookEdit"].includes(t) ? "edit" : ["Agent", "Task", "SendMessage"].includes(t) ? "agent"
   : ["WebFetch", "WebSearch"].includes(t) ? "web" : "other";
@@ -53,14 +53,29 @@ function sessName(s) {
   if (s.local) return `Local ${TASK_NAME[s.task] || TASK_NAME[s.parent_tool] || "agent"}`;
   return s.title || `Claude session ${s.id.slice(0, 4)}`;
 }
-// A quiet session whose local build is still running is waiting on that build: show it as waiting (yellow), not idle.
-const buildWait = (s) => !!s.child_busy && !s.ended && (s.state === "idle" || s.state === "stale");
-const viewState = (s) => buildWait(s) ? "waiting" : s.state;
-const viewLabel = (s) => buildWait(s) ? "waiting on build" : (STATE_LABEL[s.state] || s.state);
+// Background work: live local builds, background subagents, and background commands/tasks Claude Code reported
+// at the end of the turn. A quiet session with any of it shows "background" (blue), never "waiting for you".
+const bgBusy = (s) => !!(s.bg_busy || s.child_busy);
+const bgWait = (s) => bgBusy(s) && !s.ended && (s.state === "idle" || s.state === "stale");
+const viewState = (s) => bgWait(s) ? "background" : s.state;
+const BG_TIP = "Claude's turn ended; this work runs on its own. Commands are as reported by Claude Code at the end of the turn.";
+// "build running · 2 agents · 1 background command · reported 40m ago": the non-zero parts of s.bg.
+function bgLabel(s) {
+  const b = s.bg || {}, n = (k) => Math.max(0, Number(b[k]) || 0), parts = [];
+  const builds = n("build") || (s.child_busy ? 1 : 0), agents = n("agent"), shell = n("shell"), other = n("other");
+  const ago = b.reported != null ? ` · reported ${dur(STATE.now - b.reported)} ago` : "";
+  if (builds) parts.push(builds === 1 ? "build running" : `${builds} builds running`);
+  if (agents) parts.push(`${agents} background agent${agents === 1 ? "" : "s"}`);
+  if (shell) parts.push(`${shell} background command${shell === 1 ? "" : "s"}`);
+  if (other) parts.push(`${other} background task${other === 1 ? "" : "s"}`);
+  if (!parts.length) return "background work";
+  return parts.join(" · ") + (shell || other ? ago : "");
+}
+const viewLabel = (s) => bgWait(s) ? bgLabel(s) : (STATE_LABEL[s.state] || s.state);
 // Details line: where it runs and on which model.
 function sessSub(s) {
   if (s.local) return `${s.local} · ${STATE_LABEL[s.state] || s.state}`;
-  const busy = s.child_busy && !buildWait(s) ? " · build running" : "";
+  const busy = bgBusy(s) && !bgWait(s) && !s.ended ? ` · ${bgLabel(s)}` : "";
   const bits = [s.title ? projLabel(s) : `${projLabel(s)}`, dl(s.domain, s.host)];
   if (s.domain === "(workspace)") bits.splice(1, 1);
   if (s.model) bits.push(shortModel(s.model));
@@ -195,10 +210,12 @@ function renderCounters() {
   const live = STATE.sessions.filter((s) => !gone(s));
   const subs = live.reduce((n, s) => n + s.subagents.filter((a) => !a.stop).length, 0);
   const waiting = live.filter((s) => s.state === "waiting").length;
+  const bgn = STATE.sessions.filter((s) => viewState(s) === "background").length;
   const green = (PRS?.repos || []).reduce((n, r) => n + r.prs.filter((p) => p.green && !p.release).length, 0);
   $("counters").innerHTML = `<span title="Live sessions"><b>${live.length}</b> sessions</span>` +
     `<span class="${subs ? "hot" : ""}" title="Agents running now"><b>${subs}</b> running</span>` +
     `<span class="${waiting ? "wait" : ""}" title="Sessions waiting for you"><b>${waiting}</b> waiting</span>` +
+    (bgn ? `<span class="bgc" title="Sessions whose turn ended while background work runs"><b>${bgn}</b> background</span>` : "") +
     `<span title="Pull requests ready to merge"><b>${green}</b> PR${green === 1 ? "" : "s"} ready</span>`;
 }
 
@@ -212,14 +229,14 @@ function renderSessions() {
     for (const s of ss) {
       const cur = s.state === "waiting" && s.note ? `waiting: ${s.note}` : s.current ? `▸ ${s.current[0]}: ${s.current[1]}` : "";
       const chips = s.subagents.filter((a) => !a.stop || STATE.now - a.stop < 600).map((a) =>
-        `<span class="chip ${a.stop ? "" : "run"}" title="${esc(a.task)}">${a.stop ? "✓" : "●"} ${esc(a.type)} <span class="src src-${esc(a.source)}">${esc(a.source)}</span>` +
+        `<span class="chip ${a.stop ? "" : "run"}${!a.stop && a.bg ? " bg" : ""}" title="${esc(!a.stop && a.bg ? `background agent${a.task ? `: ${a.task}` : ""}` : a.task)}">${a.stop ? "✓" : "●"} ${esc(a.type)} <span class="src src-${esc(a.source)}">${esc(a.source)}</span>` +
         `${!a.stop && a.current ? ` <span class="muted">${esc(a.current[0])}</span>` : ""}</span>`).join("") +
         s.pending.map((p) => `<span class="chip pend">○ ${esc(p.type)} <span class="src src-${esc(p.source)}">${esc(p.source)}</span></span>`).join("");
       const need = ACT_BY.session.get(s.id);
       const needTag = need ? `<span class="needtag ${need.priority >= 3 ? "" : "mid"}" title="${esc(need.title)}">needs you</span>` : "";
       html += `<div class="sess st-${esc(viewState(s))} ${s.flagged ? "flag" : ""} ${need ? `needs-you ${need.priority >= 3 ? "high" : ""}` : ""}" data-sid="${esc(s.id)}">
         <div class="top"><span class="proj" title="${esc(sessName(s))}"><span class="wspill">${esc(dl(s.domain, s.host))}</span>${multiHost() ? `<span class="hostbadge" title="Machine">${esc(hostName(s.host))}</span>` : ""}${esc(sessName(s))} ${s.local ? `<span class="localtag" title="${s.local === "bitbake" ? "Yocto build run by local_bitbake on this machine" : "Agent running on a local Ollama model"}">local · ${esc(s.local)}</span>` : ""} ${needTag}</span>
-        <span class="pill st-${esc(viewState(s))}">${esc(viewLabel(s))} · ${dur(STATE.now - s.since)}</span></div>
+        <span class="pill st-${esc(viewState(s))}"${bgWait(s) ? ` title="${esc(BG_TIP)}"` : ""}>${esc(viewLabel(s))} · ${dur(STATE.now - (bgWait(s) && s.bg?.since ? s.bg.since : s.since))}</span></div>
         <div class="muted small">${esc(projLabel(s))}${s.model ? ` · ${esc(shortModel(s.model))}` : ""}${s.local && s.query ? ` · “${esc(trunc(s.query, 50))}”` : ""} · ${esc(s.id.slice(0, 8))}${s.chain?.review_rounds ? ` · <b title="Rounds in which a mandatory reviewer ran">${s.chain.review_rounds} review round${s.chain.review_rounds === 1 ? "" : "s"}</b>` : ""}${s.release ? ` · <span class="reltag" title="This session performed a release (gh release, git tag, release-please or /dual-review)">release${["security-reviewer", "test-reviewer"].every((m) => s.ran.includes(m)) ? " ✓ reviewed" : ""}</span>` : ""}</div>
         ${s.pipeline ? `<div class="pipe" aria-label="/develop progress">${s.pipeline.map((p) =>
           `<span class="stg ${esc(p.status)}" title="${esc(`${p.stage}: ${p.status}${p.at ? ` · ${hhmmss(p.at)}` : ""}`)}">${p.status === "done" ? "✓" : p.status === "active" ? "●" : p.status === "skipped" ? "–" : "○"} ${esc(p.stage)}</span>`).join('<span class="stg-sep">›</span>')}</div>` : ""}
@@ -376,7 +393,7 @@ function graphLayout(list, cw, ch) {
     };
     const root = place(s.id, 0, {
       kind: "session", sid: s.id, label: sessName(s), source: s.local ? "local" : "session", running: s.state === "working", waiting: viewState(s) === "waiting",
-      sub: sessSub(s), localModel: s.local || null,
+      background: viewState(s) === "background", sub: sessSub(s), localModel: s.local || null,
     });
     // Hand-offs: the session passes each finished step's result to the next step(s).
     for (const h of s.chain?.handoffs || []) {
@@ -470,6 +487,7 @@ function graphNode(n) {
   g.classList.toggle("localnode", !!n.localModel);
   g.classList.toggle("running", !!n.running);
   g.classList.toggle("waiting", !!n.waiting);
+  g.classList.toggle("background", !!n.background);
   g.classList.toggle("done", !!n.done);
   g.classList.toggle("failed", !!n.failed);
   g.classList.remove("leave");
