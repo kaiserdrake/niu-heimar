@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.1](https://github.com/kaiserdrake/niu-heimar/compare/niu-heimar-v1.3.0...niu-heimar-v1.3.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **develop:** write project proposals to the main checkout, not a worktree ([#113](https://github.com/kaiserdrake/niu-heimar/issues/113)) ([9b907b3](https://github.com/kaiserdrake/niu-heimar/commit/9b907b38fbb4357a551bf711f58222127757ec58))
+
 ## [1.3.0](https://github.com/kaiserdrake/niu-heimar/compare/niu-heimar-v1.2.0...niu-heimar-v1.3.0) (2026-11-30)
 
 
