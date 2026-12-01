@@ -22,6 +22,15 @@ implement without guessing, and that the user can approve or correct in a couple
 4. **Write the design proposal** to `.claude-proposals/<yyyy-mm-dd>-<short-slug>.md` at the project root (in the
    workspace repo, that is the workspace root). Never write to `docs/design/`, which belongs to the project's humans.
    Never write anywhere else, and never edit source files.
+   - **Use the proposal directory the orchestrator gives you** (`/develop` passes an absolute path). Otherwise work it
+     out as below.
+   - **In a git worktree** (the working directory is under `.claude/worktrees/<name>/`, or its `.git` is a file reading
+     `gitdir: <main>/.git/worktrees/<name>`), the project root is the **main checkout** (`<main>`), not the worktree.
+     Proposals in linked projects are git-excluded and belong to no branch, so a worktree copy is lost when the
+     worktree is removed and the dashboard never lists it. Write to `<main>/.claude-proposals/`, even if the main
+     checkout has uncommitted changes or is on another branch.
+   - Exception: the **workspace repo** itself (its root has `.claude-workspace/`) tracks proposals and ships them with
+     the branch, so there the worktree's own root is correct.
 
 ## Design document template
 ```markdown
