@@ -1428,14 +1428,19 @@ async function amChecks(catFile) {
     { name: "Explore", source: "builtin", model: "inherit", effort: null, description: "Search." },
     { name: "Plan", source: "builtin", model: "inherit", effort: null, description: "Plan." }],
     skills: [{ name: "develop", source: "shared", flow: true, description: "d" }, { name: "dual-review", source: "shared", flow: true, description: "r" }, { name: "document", source: "shared", flow: true, description: "w" }, { name: "other", source: "shared", flow: false, description: "o" }],
-    local_tools: ["local_search", "local_diff_review", "local_ask", "local_logs", "local_ci", "local_git", "local_status"].map((n) => ({ name: n, description: n, available: true })), generated_at: 1 };
+    local_tools: ["local_search", "local_diff_review", "local_ask", "local_logs", "local_ci", "local_git", "local_status", "local_bitbake_status", "local_bitbake_log", "local_bitbake_sstate", "local_bitbake_recipes", "local_bitbake_cancel"].map((n) => ({ name: n, description: n, available: true })), generated_at: 1 };
   const last = process.argv[process.argv.length - 1];
   const cat = /agents\.json$/.test(last) ? JSON.parse(fs.readFileSync(last, "utf8")) : fixture;
+  cat.local_tools = fixture.local_tools;   // a fixed 12-tool niu-local catalog, so the collapse / expand counts are exact
   const realFetch = ctx.fetch;
   const calls = [];
   ctx.fetch = (url) => { calls.push(String(url)); return Promise.resolve({ ok: true, json: () => Promise.resolve(cat) }); };
   ctx.TP_TRAP = true;   // the whole agent map is built with h() / svg(): any innerHTML write throws
   const packets = [], realPacket = ctx.packet;
+  // the chip's open state lives in localStorage ("niu.am.open"); the stub's getItem always returns null, so give it a memory
+  const lsm = new Map(), lsReal = [ctx.localStorage.getItem, ctx.localStorage.setItem];
+  ctx.localStorage.getItem = (k) => (lsm.has(k) ? lsm.get(k) : null);
+  ctx.localStorage.setItem = (k, v) => { lsm.set(k, v); (globalThis.LS_SET ||= []).push([k, v]); };
   try {
     run(`(() => {
       const s0 = STATE.sessions[0], t = STATE.now;
@@ -1443,7 +1448,8 @@ async function amChecks(catFile) {
       s0.ended = false; s0.state = "working"; s0.pipeline = null; s0.waits = [t - 400];
       s0.subagents = [
         { id: "am-t", type: "test-reviewer", source: "shared", start: t - 300, stop: t - 100, tools: [[t - 200, "Bash"]], parent: s0.id, model: null, model_src: null, task: "" },
-        { id: "am-s", type: "security-reviewer", source: "shared", start: t - 60, stop: null, tools: [], parent: s0.id, model: null, model_src: null, task: "" }];
+        { id: "am-s", type: "security-reviewer", source: "shared", start: t - 60, stop: null, tools: [], parent: s0.id, model: null, model_src: null, task: "" },
+        { id: "am-i", type: "implementer", source: "shared", start: t - 90, stop: t - 70, tools: [], parent: s0.id, model: null, model_src: null, task: "" }];
       s0.tools = [[t - 30, "mcp__niu-local__local_search"], [t - 20, "Edit"]];
       renderGraph();
       globalThis.AM_G0 = JSON.stringify([[...G.nodes.keys()], [...G.edges.keys()]]);
@@ -1453,19 +1459,23 @@ async function amChecks(catFile) {
     if (!calls.some((u) => u === "/api/agents?sid=" + encodeURIComponent(sid))) fail("catalog not fetched: " + calls);
     if (!els.get("details").classList.contains("wide") || els.get("details").hidden) fail("panel not wide / visible");
     const nodes = run("AM.nodes");
-    for (const a of cat.agents) if (!nodes.has("a:" + a.name)) fail("no node for catalog agent " + a.name);
-    for (const t of cat.local_tools) if (!nodes.has("l:" + t.name)) fail("no node for local tool " + t.name);
+    // flow agents (and the used ones) are always drawn; unused builtin agents and unused niu-local tools collapse into one chip each
+    const flowAg = ["designer", "implementer", "security-reviewer", "test-reviewer", "doc-writer"];
+    for (const a of cat.agents) if (flowAg.includes(a.name) !== nodes.has("a:" + a.name)) fail("node for catalog agent " + a.name + " should be " + flowAg.includes(a.name));
+    for (const t of cat.local_tools) if ((t.name === "local_search") !== nodes.has("l:" + t.name)) fail("node for local tool " + t.name);
+    if (!nodes.has("more:agent") || !nodes.has("more:local")) fail("collapse chips missing");
     if (!/\bused\b/.test(cls(nodes.get("a:test-reviewer"))) || !/\brunning\b/.test(cls(nodes.get("a:security-reviewer")))) fail("reviewer states: " + cls(nodes.get("a:test-reviewer")) + " / " + cls(nodes.get("a:security-reviewer")));
     if (nodes.has("a:designer") && !/\bavail\b/.test(cls(nodes.get("a:designer")))) fail("designer should be available");
     if (!/\bused\b/.test(cls(run('AM.edges.get("d:dual-review>a:test-reviewer").base')))) fail("dual-review edge not used");
-    if (!/\bavail\b/.test(cls(run('AM.edges.get("d:agent>a:Explore").base')))) fail("unused edge should be avail");
+    if (!/\bavail\b/.test(cls(run('AM.edges.get("d:agent>more:agent").base')))) fail("unused edge should be avail");
     // /document: doc-writer sits under its own dispatcher, not under the Agent tool
     if (cat.agents.some((a) => a.name === "doc-writer")) {
-      if (!run('AM.edges.has("main>d:document") && AM.edges.has("d:document>a:doc-writer") && AM.edges.has("a:doc-writer>out")')) fail("document flow edges missing");
+      if (!run('AM.edges.has("main>d:document") && AM.edges.has("d:document>a:doc-writer") && AM.edges.has("d:document>a:doc-writer")')) fail("document flow edges missing");
       if (run('AM.edges.has("d:agent>a:doc-writer")')) fail("doc-writer drawn under the Agent tool");
       if (!/\/document/.test(textOf(nodes.get("d:document"))) || !/haiku/.test(textOf(nodes.get("a:doc-writer")))) fail("document dispatcher / doc-writer labels: " + textOf(nodes.get("a:doc-writer")));
     }
-    if (!/\bavail\b/.test(cls(nodes.get("a:Explore"))) || !/available/.test(textOf(nodes.get("a:Explore")))) fail("Explore should be dimmed 'available'");
+    if (!/3 available/.test(textOf(nodes.get("more:agent"))) || !/builtin/.test(textOf(nodes.get("more:agent")))) fail("agent chip text: " + textOf(nodes.get("more:agent")));
+    if (!/11 available/.test(textOf(nodes.get("more:local")))) fail("local chip text: " + textOf(nodes.get("more:local")));
     // activity
     const rows = run("AM.rows");
     const rt = rows.find((r) => r.text === "test-reviewer · Bash"), rl = rows.find((r) => /^local_search/.test(r.text));
@@ -1494,15 +1504,64 @@ async function amChecks(catFile) {
     run('amFocus("a:test-reviewer")');
     if (!kidsOf(els.get("amfeed")).some((e) => /\bon\b/.test(cls(e))) || !/\bfocus\b/.test(cls(nodes.get("a:test-reviewer")))) fail("node click did not mark rows");
     run('amFocus("a:test-reviewer")');
+    // compact map: no result node, collapse, expand, rows resolve, height
+    const rowsResolve = (what) => {
+      const rs = run("AM.rows"), E = run("AM.edges"), N = run("AM.nodes");
+      if (!rs.length) fail("no rows " + what);
+      for (const r of rs) {
+        for (const e of r.edges) if (!E.has(e)) fail(`row "${r.text}" edge ${e} not drawn (${what})`);
+        for (const n of r.nodes) if (!N.has(n)) fail(`row "${r.text}" node ${n} not drawn (${what})`);
+      }
+    };
+    const noOut = () => { if (run("AM.nodes").has("out") || [...run("AM.edges").keys()].some((k) => /(^|>)out$/.test(k))) fail("an 'out' node or edge is drawn"); };
+    noOut();
+    rowsResolve("collapsed");
+    {
+      const lnodes = () => [...run("AM.nodes").keys()].filter((k) => k.startsWith("l:"));
+      const fireN = (id, type, ev) => (run("AM.nodes").get(id)._ls[type] || []).forEach((f) => f(ev));
+      const enter = { key: "Enter", preventDefault() {} };
+      if (lnodes().join() !== "l:local_search" || [...run("AM.nodes").keys()].filter((k) => k === "more:local").length !== 1) fail("collapse: " + lnodes());
+      if (nodes.get("more:local").getAttribute("aria-expanded") !== "false" || nodes.get("more:local").getAttribute("role") !== "button" || nodes.get("more:local").getAttribute("tabindex") !== "0") fail("chip aria / focusable");
+      if (!/\bused\b/.test(cls(nodes.get("l:local_search"))) || !/\bused\b/.test(cls(nodes.get("a:test-reviewer"))) || !run('AM.edges.has("d:local>l:local_search")')) fail("used nodes must be drawn in full");
+      if (run("AM.model.H") > 360 || run("AM.model.W") !== 760) fail("collapsed size " + run("AM.model.W") + "x" + run("AM.model.H"));
+      // done row: the path back to Main
+      const done = run("AM.rows").find((r) => r.text.startsWith("test-reviewer done"));
+      if (!done || !done.edges.includes("d:dual-review>a:test-reviewer") || !done.edges.includes("main>d:dual-review") || !done.nodes.includes("main")) fail("done row path: " + JSON.stringify(done));
+      run(`amSelect(${JSON.stringify(done.key)})`);
+      if (!/\bhl\b/.test(cls(run('AM.edges.get("main>d:dual-review").base'))) || !/\bhl\b/.test(cls(nodes.get("main")))) fail("done row did not highlight the path to Main");
+      run("AM.sel = null; amApply()");
+      const impl = run("AM.rows").find((r) => r.text === "implementer started");
+      if (!impl || !impl.edges.includes("gate:approve>a:implementer")) fail("implementer row edge: " + JSON.stringify(impl));
+      // expand by click
+      fireN("more:local", "click", {});
+      if (JSON.parse(lsm.get("niu.am.open")).join() !== "local") fail("open state not stored: " + lsm.get("niu.am.open"));
+      if (lnodes().length !== 12 || !run("AM.nodes").has("grid:local") || nodes.get("more:local").getAttribute("aria-expanded") !== "true") fail("expand: " + lnodes().length);
+      if ([...run("AM.edges").keys()].filter((k) => k.startsWith("d:local>l:")).length !== 1 || ![...run("AM.edges").keys()].includes("more:local>grid:local")) fail("grid members must have no edges of their own");
+      if (run("AM.model.H") > 540 || run("AM.model.W") !== 760) fail("expanded size " + run("AM.model.H"));
+      if (!/\bcell\b/.test(cls(nodes.get("l:local_logs")))) fail("grid member is not a small cell");
+      noOut(); rowsResolve("expanded");
+      run("showDetails(SELECTED, true)");
+      if (lnodes().length !== 12) fail("a refresh lost the open state");
+      // focus on a grid member is cleared when it collapses; Enter closes the chip
+      run('amFocus("l:local_logs")');
+      if (run("AM.focus") !== "l:local_logs") fail("focus on a grid member");
+      fireN("more:local", "keydown", enter);
+      if (lnodes().join() !== "l:local_search" || run("AM.focus") !== null || nodes.get("more:local").getAttribute("aria-expanded") !== "false" || JSON.parse(lsm.get("niu.am.open")).length) fail("Enter did not collapse / clear focus");
+      rowsResolve("collapsed again");
+    }
     // isolation: the Agent interactions graph is untouched
     if (run("JSON.stringify([[...G.nodes.keys()], [...G.edges.keys()]])") !== run("AM_G0")) fail("opening the map changed the interactions graph");
     // live animation
-    ctx.packet = (pid, c, o) => { packets.push([pid, c, o && o.layer]); };
+    ctx.packet = (pid, c, o) => { packets.push([pid, c, o && o.layer, o && o.reverse]); };
     const addSub = (type, id) => run(`STATE.sessions[0].subagents.push({ id: ${JSON.stringify(id)}, type: ${JSON.stringify(type)}, source: "builtin", start: STATE.now, stop: null, tools: [], parent: STATE.sessions[0].id, model: null, model_src: null, task: "" }); showDetails(SELECTED, true)`);
     addSub("Explore", "am-x");
     const pid = (id) => run(`AM.edges.get(${JSON.stringify(id)}).pid`);
     if (packets.length < 2 || packets[0][0] !== pid("main>d:agent") || packets[0][1] !== "spawn" || packets[1][0] !== pid("d:agent>a:Explore")) fail("spawn packets: " + JSON.stringify(packets));
     if (packets[0][2] !== run("AM.pk")) fail("packets not drawn into the map's own layer");
+    packets.length = 0;
+    // a result goes back along the kid's incoming edge, then dispatcher -> Main (no end node)
+    run(`STATE.sessions[0].subagents.find((a) => a.id === "am-s").stop = STATE.now; showDetails(SELECTED, true)`);
+    if (packets.length < 2 || packets[0][0] !== pid("d:dual-review>a:security-reviewer") || packets[0][1] !== "result" || packets[0][3] !== true || packets[1][0] !== pid("main>d:dual-review") || packets[1][3] !== true) fail("result packets: " + JSON.stringify(packets));
     packets.length = 0;
     run('$("calm").checked = true'); addSub("Plan", "am-y");
     if (packets.length) fail("packets drawn with Reduce motion on");
@@ -1530,6 +1589,7 @@ async function amChecks(catFile) {
     if (/\.(children|childNodes)\.(filter|find|findIndex|map|some|every|reduce|slice|indexOf|includes)\(/.test(sect)) fail("DOM collection used as an array in the agent map");
   } finally {
     ctx.TP_TRAP = false; ctx.packet = realPacket; ctx.fetch = realFetch;
+    [ctx.localStorage.getItem, ctx.localStorage.setItem] = lsReal;
     run(`(() => { const s0 = STATE.sessions[0], v = globalThis.AM_SAVED; if (v) { s0.subagents = v.subagents; s0.tools = v.tools; s0.ended = v.ended; s0.state = v.state; s0.pipeline = v.pipeline; } $("details").hidden = true; SELECTED = null; })()`);
   }
   return "agent map ok";

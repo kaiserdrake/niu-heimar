@@ -730,6 +730,17 @@ dialog textarea { font-family: var(--mono); resize: vertical; }
 .amnode .sub { font-size: 10px; }
 .amnode.small .name { font-size: 10.5px; }
 .amnode .amgate { stroke-linejoin: round; }
+.amnode.more { opacity: .9; }
+.amnode.more .ambox { fill: var(--bg2); stroke-dasharray: 3 3; }
+.amnode.more .name { font-size: 11px; }
+.amnode.more .sub { font-size: 10px; }
+.amnode.more:hover .ambox, .amnode.more:focus-visible .ambox { stroke: var(--accent); stroke-width: 2; }
+.amnode.amgroup { pointer-events: none; opacity: 1; }
+.amnode.amgroup .ambox { fill: color-mix(in srgb, var(--card) 40%, transparent); stroke: var(--border); stroke-width: 1; stroke-dasharray: 4 3; }
+.amnode.amgroup .name { font-size: 10.5px; font-weight: 600; fill: var(--muted); }
+.amnode.cell .badge, .amnode.cell .mdl { display: none; }
+.amnode.cell .name { font-size: 10.5px; }
+.amnode.cell .sub { font-size: 9.5px; }
 .amedge { fill: none; stroke: var(--border); stroke-width: 1.5; transition: stroke .3s, opacity .3s; }
 .amedge.used { stroke: color-mix(in srgb, var(--spawn) 45%, var(--border)); }
 .amedge.avail { stroke-dasharray: 4 4; opacity: .45; }
