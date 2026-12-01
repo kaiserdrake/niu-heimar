@@ -308,9 +308,10 @@ addEventListener("scroll", () => { TIP.hidden = true; }, true);
 
 // ---------- animated interaction graph ----------
 // The SVG is built once and updated in place, so transitions and flows keep running between updates.
-const G = { root: null, layers: {}, nodes: new Map(), edges: new Map(), seen: new Map(), first: true, ids: 0 };
+const G = { root: null, layers: {}, nodes: new Map(), frames: new Map(), edges: new Map(), seen: new Map(), first: true, ids: 0 };
 const MSG_TTL = 45; // seconds a SendMessage edge stays on the graph
 const NW = 210, NH = 52, XG = 90, YG = 16, PAD = 16;
+const FH = 20, FP = 6; // phase frame: header height, padding
 
 function graphInit() {
   if (G.root) return;
@@ -324,7 +325,7 @@ function graphInit() {
   root.append(defs);
   G.zoom = svg("g", { class: "zoom" });
   root.append(G.zoom);
-  for (const k of ["edges", "packets", "nodes", "fx"]) { G.layers[k] = svg("g", { class: `layer-${k}` }); G.zoom.append(G.layers[k]); }
+  for (const k of ["frames", "edges", "packets", "nodes", "fx"]) { G.layers[k] = svg("g", { class: `layer-${k}` }); G.zoom.append(G.layers[k]); }
   $("graph").textContent = "";
   $("graph").append(root);
   G.root = root;
@@ -342,10 +343,10 @@ function localKids() {
 }
 
 function graphLayout(list, cw, ch) {
-  let y = PAD; const nodes = [], edges = [], trees = [];
+  let y = PAD; const nodes = [], edges = [], frames = [], trees = [];
   const lk = localKids();
   for (const s of list) {
-    const n0 = nodes.length, e0 = edges.length, y0 = y;
+    const n0 = nodes.length, e0 = edges.length, f0 = frames.length, y0 = y;
     const kids = {};
     for (const a of s.subagents) (kids[a.parent] ||= []).push(a);
     for (const l of lk[s.id] || []) (kids[s.id] ||= []).push({ localSession: l });
@@ -354,21 +355,46 @@ function graphLayout(list, cw, ch) {
     const hasAgents = (kids[s.id] || []).length > 0;
     if (hasAgents) for (const st of (s.chain?.steps || []).filter((x) => x.kind === "implement")) (kids[s.id] ||= []).push({ implStep: st });
     const startOf = (c) => c.localSession ? c.localSession.first : c.implStep ? c.implStep.start : c.start;
-    if (kids[s.id]) kids[s.id].sort((a, b) => startOf(a) - startOf(b));
+    // Chain groups (steps that ran in parallel): order the session's children by group, then start, so a group is contiguous.
+    const gix = new Map();
+    (s.chain?.groups || []).forEach((grp, i) => grp.forEach((sid) => gix.set(sid, i)));
+    const gOf = (c) => c.localSession ? undefined : gix.get(c.implStep ? c.implStep.id : c.id);
+    if (kids[s.id]) kids[s.id].sort((a, b) => (gOf(a) ?? Infinity) - (gOf(b) ?? Infinity) || startOf(a) - startOf(b));
+    const gcount = new Map(), anchor = new Map();
+    for (const c of kids[s.id] || []) { const g = gOf(c); if (g !== undefined) gcount.set(g, (gcount.get(g) || 0) + 1); }
     // Steps of the session stair-step to the right in pipeline order: design, implement, local review, review.
     const IND = 24, STAGE = { designer: 0, implement: 1, implementer: 1, local: 2, "security-reviewer": 3, "test-reviewer": 3 };
+    const gstage = new Map(); // members of a framed group line up on the group's smallest stage
+    for (const c of kids[s.id] || []) {
+      const g = gOf(c);
+      if (g === undefined || gcount.get(g) < 2) continue;
+      const st = c.implStep ? STAGE.implement : (STAGE[c.type] ?? 0);
+      gstage.set(g, Math.min(gstage.get(g) ?? Infinity, st));
+    }
     const place = (id, depth, info) => {
       const node = { id, col: depth, x: PAD + depth * (NW + XG) + (info.stage || 0) * IND, y, ...info };
       nodes.push(node);
       const children = kids[id] || [];
       if (!children.length) y += NH + YG;
+      let fr = null;
+      const closeFrame = () => {
+        const xs = fr.members.map((m) => m.x), bottom = y - YG;
+        Object.assign(fr, { x: Math.min(...xs) - FP, w: NW + 2 * FP + (Math.max(...xs) - Math.min(...xs)), y: fr.y0, h: bottom - fr.y0 + FP,
+          title: `Phase ${fr.gi + 1} · ${fr.members.length} in parallel`,
+          running: fr.members.some((m) => m.running), done: fr.members.every((m) => m.done) });
+        frames.push(fr); anchor.set(fr.gi, fr); y += FP; fr = null;
+      };
       for (const c of children) {
+        const g = id === s.id ? gOf(c) : undefined, framed = g !== undefined && gcount.get(g) >= 2;
+        if (fr && fr.gi !== g) closeFrame();
+        if (!fr && framed) { fr = { id: `ph:${s.id}:${c.implStep ? c.implStep.id : c.id}`, kind: "frame", col: depth + 1, gi: g, y0: y, members: [] }; y += FH; }
+        const keep = (n) => { if (g === undefined) return; if (framed) fr.members.push(n); else anchor.set(g, n); };
         if (c.implStep) {
           const st = c.implStep, live = st.end == null;
-          place(st.id, depth + 1, {
-            kind: "step", sid: s.id, label: "Implement", stage: STAGE.implement, source: "session", running: live && s.state === "working", done: !live,
+          keep(place(st.id, depth + 1, {
+            kind: "step", sid: s.id, label: "Implement", stage: framed ? gstage.get(g) : STAGE.implement, source: "session", running: live && s.state === "working", done: !live,
             sub: `${st.edits} edit${st.edits === 1 ? "" : "s"} by the session${live ? "" : ` · ${dur(Math.max(0, st.end - st.start))}`}`,
-          });
+          }));
           continue;
         }
         if (c.localSession) {
@@ -384,21 +410,29 @@ function graphLayout(list, cw, ch) {
         }
         const child = place(c.id, depth + 1, {
           kind: "sub", sid: s.id, aid: c.id, label: c.type, source: c.source, running: !c.stop, done: !!c.stop,
-          stage: id === s.id ? (STAGE[c.type] ?? 0) : 0, model: c.model, modelSrc: c.model_src,
+          stage: id === s.id ? (framed ? gstage.get(g) : STAGE[c.type] ?? 0) : 0, model: c.model, modelSrc: c.model_src,
           sub: (rounds.get(c.id) ? `round ${rounds.get(c.id)} · ` : "") + (c.stop ? `done in ${dur(c.stop - c.start)}` : c.current ? `${c.current[0]}: ${c.current[1]}` : `running ${dur(STATE.now - c.start)}`),
         });
         edges.push({ id: `${id}>${c.id}`, a: node, b: child, label: c.task, active: !c.stop, kind: "spawn" });
+        keep(child);
       }
+      if (fr) closeFrame();
       return node;
     };
     const root = place(s.id, 0, {
       kind: "session", sid: s.id, label: sessName(s), source: s.local ? "local" : "session", running: s.state === "working", waiting: viewState(s) === "waiting",
       background: viewState(s) === "background", sub: sessSub(s), localModel: s.local || null,
     });
-    // Hand-offs: the session passes each finished step's result to the next step(s).
+    // Hand-offs: one per phase boundary, between phase anchors (frame or single node). Deduped here so
+    // a server that still sends every pair of two groups draws a single arrow.
+    const drawn = new Set();
     for (const h of s.chain?.handoffs || []) {
-      const a = nodes.find((n) => n.id === h.from), b = nodes.find((n) => n.id === h.to);
-      if (a && b) edges.push({ id: `${h.from}=>${h.to}`, a, b, label: h.label, kind: "handoff" });
+      const ga = gix.get(h.from), gb = gix.get(h.to);
+      if (ga === undefined || gb === undefined || ga === gb || drawn.has(`${ga}>${gb}`)) continue;
+      const a = anchor.get(ga), b = anchor.get(gb);
+      if (!a || !b) continue;
+      drawn.add(`${ga}>${gb}`);
+      edges.push({ id: `${h.from}=>${h.to}`, a, b, label: h.label, kind: "handoff" });
     }
     // A message is a moment, not a state: show its edge and recipient only for MSG_TTL s after it was sent
     // (the state keeps the whole list so the flow-packet bookkeeping below can index into it).
@@ -409,8 +443,8 @@ function graphLayout(list, cw, ch) {
       edges.push({ id: `${from.id}>${ext.id}`, a: from, b: nodes.find((n) => n.id === ext.id), kind: "msg" });
     });
     y += YG;
-    const tn = nodes.slice(n0), te = edges.slice(e0);
-    trees.push({ nodes: tn, y0, h: y - y0, w: Math.max(...tn.map((n) => n.x + NW)) + (te.some((e) => e.kind === "handoff") ? HB + 120 : 0) });
+    const tn = nodes.slice(n0), te = edges.slice(e0), tf = frames.slice(f0);
+    trees.push({ nodes: tn, frames: tf, y0, h: y - y0, w: Math.max(...tn.map((n) => n.x + NW), ...tf.map((f) => f.x + f.w)) + (te.some((e) => e.kind === "handoff") ? HB + 120 : 0) });
   }
   // Pack session trees into columns to use the panel's width: pick the column count with the largest zoom.
   const GAP = 40;
@@ -433,24 +467,27 @@ function graphLayout(list, cw, ch) {
     for (const t of col.trees) {
       const dy = cy - t.y0;
       for (const n of t.nodes) { n.x += x0; n.y += dy; }
+      for (const f of t.frames) { f.x += x0; f.y += dy; }
       cy += t.h;
     }
     x0 += col.w + GAP;
   }
-  return { nodes, edges, W: Math.max(best.W, 400), H: best.H };
+  return { nodes, edges, frames, W: Math.max(best.W, 400), H: best.H };
 }
 
 const edgePath = (a, b) => {
-  const x1 = a.x + NW, y1 = a.y + NH / 2, x2 = b.x - 4, y2 = b.y + NH / 2, mx = (x1 + x2) / 2;
+  const x1 = a.x + (a.w ?? NW), y1 = a.y + (a.h ?? NH) / 2, x2 = b.x - 4, y2 = b.y + NH / 2, mx = (x1 + x2) / 2;
   return `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`;
 };
 // Hand-off between steps stacked in the same column: a bracket on the right-hand side, from one step to the next.
 const HB = 46;
 const handoffPath = (a, b) => {
   if (a.col !== b.col) return edgePath(a, b);
-  const xa = a.x + NW, xb = b.x + NW, xr = Math.max(xa, xb) + HB, y1 = a.y + NH * 0.66, y2 = b.y + NH * 0.34;
+  const xa = a.x + (a.w ?? NW), xb = b.x + (b.w ?? NW), xr = Math.max(xa, xb) + HB;
+  const y1 = handoffY1(a), y2 = b.y + NH * 0.34; // lower right of the earlier phase to upper right of the later one
   return `M${xa},${y1} C${xr},${y1} ${xr},${y2} ${xb + 4},${y2}`;
 };
+const handoffY1 = (a) => a.y + (a.h ?? NH) - NH * 0.34;
 
 // Slide a node to its new position (attribute transform, so it scales with the zoom group).
 function moveNode(g, x, y) {
@@ -507,6 +544,27 @@ function graphNode(n) {
   n.el = g;
 }
 
+// A phase frame: a dashed box around the members of a parallel group, updated in place like a node.
+function graphFrame(f) {
+  let g = G.frames.get(f.id);
+  if (!g) {
+    g = svg("g", { class: "gframe" });
+    g.setAttribute("transform", `translate(${f.x},${f.y})`); g._pos = { x: f.x, y: f.y };
+    g.append(svg("rect", { class: "fbox", rx: 12 }));
+    g.append(svg("text", { class: "ftitle", x: 10, y: 14 }));
+    G.layers.frames.append(g);
+    G.frames.set(f.id, g);
+  }
+  moveNode(g, f.x, f.y);
+  const r = g.querySelector(".fbox");
+  r.setAttribute("width", f.w); r.setAttribute("height", f.h);
+  g.querySelector(".ftitle").textContent = f.title;
+  g.classList.toggle("running", !!f.running);
+  g.classList.toggle("done", !!f.done);
+  g.classList.remove("leave");
+  f.el = g;
+}
+
 function graphEdge(e) {
   let rec = G.edges.get(e.id);
   if (!rec) {
@@ -527,8 +585,8 @@ function graphEdge(e) {
   rec.label.textContent = trunc(e.label, 22);
   rec.label.setAttribute("class", `elabel ${hand ? "hlabel" : ""}`);
   if (hand) {
-    rec.label.setAttribute("x", Math.max(e.a.x, e.b.x) + NW + HB + 6);
-    rec.label.setAttribute("y", (e.a.y + e.b.y) / 2 + NH / 2 + 4);
+    rec.label.setAttribute("x", Math.max(e.a.x + (e.a.w ?? NW), e.b.x + (e.b.w ?? NW)) + HB + 6);
+    rec.label.setAttribute("y", (handoffY1(e.a) + e.b.y + NH * 0.34) / 2 + 4);
   } else {
     rec.label.setAttribute("x", e.a.x + NW + 8);
     rec.label.setAttribute("y", e.b.y + NH / 2 - 7);
@@ -619,19 +677,23 @@ function renderGraph() {
   const shown = new Set(visible().map((s) => s.id));
   const list = visible().filter((s) => !(s.local && s.parent_session && shown.has(s.parent_session))).slice(0, 10);
   if (!list.length) {
-    G.root = null; G.nodes.clear(); G.edges.clear(); G.seen.clear(); G.first = true;
+    G.root = null; G.nodes.clear(); G.frames.clear(); G.edges.clear(); G.seen.clear(); G.first = true;
     $("graph").innerHTML = `<div class="empty">&nbsp;&nbsp;No agent activity yet. Start a Claude session in the workspace.</div>`;
     return;
   }
   graphInit();
   const gbox = $("graph");
-  const { nodes, edges, W, H } = graphLayout(list, (gbox.clientWidth || 0) - 12, (gbox.clientHeight || 0) - 12);
+  const { nodes, edges, frames, W, H } = graphLayout(list, (gbox.clientWidth || 0) - 12, (gbox.clientHeight || 0) - 12);
   const box = $("graph"), cw = (box.clientWidth || W) - 12, ch = (box.clientHeight || H) - 12;
   G.fit = Math.max(0.55, Math.min(1.15, cw / W, ch / H)); G.W = W; G.H = H;
   graphZoomApply();
   $("graph").classList.toggle("calm", reducedMotion());
 
   const live = new Set();
+  for (const f of frames) { graphFrame(f); live.add(f.id); }
+  for (const [id, g] of G.frames) if (!live.has(id)) {
+    g.classList.add("leave"); G.frames.delete(id); setTimeout(() => g.remove(), 450);
+  }
   for (const n of nodes) { graphNode(n); live.add(n.id); }
   for (const [id, g] of G.nodes) if (!live.has(id)) {
     g.classList.add("leave"); G.nodes.delete(id); setTimeout(() => g.remove(), 450);

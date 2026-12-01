@@ -168,6 +168,9 @@ def build(events, now):
             }
         s["last"] = e["ts"]
         ev, aid = e["event"], e["agent_id"]
+        if ev == "SubagentStop" and aid and not e["agent_type"] and aid not in s["subagents"]:
+            # Claude Code's hidden helper agents: a bare stop, never a start or tool call (heuristic). Keep the raw row only.
+            continue
         if s.get("dismissed") and ev != "SessionEnd":
             # dismissed from the dashboard, but it was alive after all: show it again
             s["ended"], s["dismissed"], s["state"], s["since"] = False, False, "working", e["ts"]
@@ -317,7 +320,7 @@ def today_stats(sessions, now):
 
 
 REVIEWERS = ("security-reviewer", "test-reviewer")
-HANDOFF_LABEL = {"designer": "design", "implement": "code changes", "security-reviewer": "verdict",
+HANDOFF_LABEL = {"designer": "design", "implement": "code changes", "implementer": "code changes", "security-reviewer": "verdict",
                  "test-reviewer": "verdict", "diff": "findings", "search": "findings", "ask": "answer"}
 
 
@@ -362,10 +365,11 @@ def chain(s, local_kids):
     for a, b in zip(groups, groups[1:]):
         if any(m["end"] is None for m in a):
             continue
-        pairs = [(x, y) for x in a for y in b][:6]
-        for x, y in pairs:
-            handoffs.append({"from": x["id"], "to": y["id"], "label": HANDOFF_LABEL.get(x["name"], "result"),
-                             "at": y["start"]})
+        # one hand-off per phase boundary: the member whose completion released the next phase -> its first member
+        src, dst = max(a, key=lambda m: m["end"]), b[0]
+        labels = {HANDOFF_LABEL.get(m["name"], "result") for m in a}
+        handoffs.append({"from": src["id"], "to": dst["id"], "label": labels.pop() if len(labels) == 1 else "results",
+                         "at": dst["start"]})
     return {"steps": steps, "groups": [[m["id"] for m in g] for g in groups], "handoffs": handoffs,
             "review_rounds": rounds}
 
