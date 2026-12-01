@@ -9,8 +9,17 @@ You are the orchestrator. Run these steps in order and keep the user informed wi
 Never commit, push, or open a merge request without asking.
 
 ## 1. Design (designer agent, Opus)
-- Launch the `designer` subagent with the user's request verbatim, plus any constraints from the conversation.
-- When it returns, check that the proposal exists under `.claude-proposals/` and that nothing else changed
+- Work out the proposal directory first, and pass it to the designer as an absolute path:
+  - **Linked project:** the main checkout's root, even when you are in a git worktree, because proposals are
+    git-excluded, belong to no branch, and a worktree copy is lost when the worktree is removed and never shows on the
+    dashboard. Get it with
+    `dirname "$(git rev-parse --path-format=absolute --git-common-dir)"`, then append `/.claude-proposals`.
+    Uncommitted changes or another branch in the main checkout don't matter, because the file is untracked.
+  - **Workspace repo** (root has `.claude-workspace/`): the current checkout's root (`git rev-parse --show-toplevel`),
+    worktree included, because proposals are tracked there and ship with the branch.
+- Launch the `designer` subagent with the user's request verbatim, the proposal directory, and any constraints from
+  the conversation.
+- When it returns, check that the proposal exists in that directory and that nothing else changed
   (`git status --porcelain`; in projects the proposal itself is git-excluded and won't show). If the designer touched
   other files, revert them and say so.
 
