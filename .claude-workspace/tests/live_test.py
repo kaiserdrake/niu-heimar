@@ -12,7 +12,7 @@ os.environ["NIU_EVENTS_DB"] = str(Path(tmp) / "events.db")
 os.environ["NIU_HOST_LABEL"] = "Hub"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from niu_events import connect  # noqa: E402
-from niu_state import LiveState, build, load, to_json  # noqa: E402
+from niu_state import LiveState, build, load, to_json, today_stats  # noqa: E402
 
 passed = failed = 0
 
@@ -166,7 +166,7 @@ hand = {(h["from"], h["to"]): h["label"] for h in dev["chain"]["handoffs"]}
 impl_id = groups[1][0]
 check(hand.get(("d1", impl_id)) == "design", "designer → implement carries the design")
 check(hand.get((impl_id, "ldiff")) == "code changes", "implement → local diff review carries code changes")
-check(hand.get(("ldiff", "r1")) == "findings" and hand.get(("ldiff", "r2")) == "findings", "local review → both reviewers")
+check(hand.get(("ldiff", "r1")) == "findings" and ("ldiff", "r2") not in hand, "local review → one hand-off into the reviewer phase")
 check(not any(k[0] in ("r1", "r2") for k in hand), "no hand-off out of reviewers still running")
 
 run += [E(120, "SubagentStop", "dev", aid="r1", at="security-reviewer"), E(125, "SubagentStop", "dev", aid="r2", at="test-reviewer"),
@@ -458,6 +458,34 @@ wk += [E(5 + i * 1200, "PreToolUse", "b6", aid="a1", at="Explore", tool="Read") 
 nowk = T + 5 + 39 * 1200 + 60
 b6 = build(wk, nowk)["b6"]
 check(b6["state"] == "waiting" and b6["bg"]["agent"] == 1, f"background agent calls don't clear waiting; parent not stale: {b6['state']}")
+
+# ---------- phantom helper stops and one hand-off per phase boundary ----------
+ph = [E(0, "SessionStart", "ph"), E(1, "SubagentStart", "ph", aid="d1", at="designer"),
+      E(2, "SubagentStop", "ph", aid="d1", at="designer"), E(3, "SubagentStop", "ph", aid="h1")]
+pss = build(ph, T + 5)
+p1 = pss["ph"]
+check("h1" not in p1["subagents"] and p1["ran"] == {"designer"}, "phantom stop ignored")
+pch = to_json(pss, ph, T + 5)["sessions"][0]["chain"]
+check(all("h1" not in g for g in pch["groups"]) and all(x["id"] != "h1" for x in pch["steps"]), "phantom stop not in chain")
+check(today_stats(pss, T + 5)["subagent_runs"] == 1, "phantom stop not counted in today stats")
+check(any(r.get("agent_id") == "h1" for r in to_json(pss, ph, T + 5)["feed"]), "phantom raw row still in the feed")
+dm = [E(0, "SessionStart", "dm"), E(1, "SessionEnd", "dm", s="dismissed"), E(2, "SubagentStop", "dm", aid="h9")]
+check(build(dm, T + 3)["dm"]["ended"] is True, "phantom stop does not revive a dismissed session")
+rs = [E(0, "SessionStart", "rs"), E(1, "PreToolUse", "rs", aid="x1", tool="Read"), E(2, "SubagentStop", "rs", aid="x1")]
+rss = build(rs, T + 3)["rs"]
+check(rss["subagents"].get("x1", {}).get("stop") is not None and "subagent" in rss["ran"], "stop with tool events kept")
+ty = [E(0, "SessionStart", "ty"), E(1, "SubagentStop", "ty", aid="y1", at="Explore")]
+check("y1" in build(ty, T + 2)["ty"]["subagents"], "typed stop without start kept")
+pp = [E(0, "SessionStart", "pp"), E(1, "UserPromptSubmit", "pp"),
+      E(2, "SubagentStart", "pp", aid="d1", at="designer"), E(5, "SubagentStop", "pp", aid="d1", at="designer")]
+for n, (st_, en) in enumerate([(10, 20), (10.5, 21), (11, 25), (11.5, 22)], 1):
+    pp += [E(st_, "SubagentStart", "pp", aid=f"i{n}", at="implementer"), E(en, "SubagentStop", "pp", aid=f"i{n}", at="implementer")]
+for n, (st_, en) in enumerate([(30, 40), (30.5, 41)], 1):
+    pp += [E(st_, "SubagentStart", "pp", aid=f"r{n}", at="security-reviewer"), E(en, "SubagentStop", "pp", aid=f"r{n}", at="security-reviewer")]
+pch = to_json(build(pp, T + 50), pp, T + 50)["sessions"][0]["chain"]
+check(pch["groups"] == [["d1"], ["i1", "i2", "i3", "i4"], ["r1", "r2"]], f"phases grouped: {pch['groups']}")
+check([(h["from"], h["to"], h["label"]) for h in pch["handoffs"]] == [("d1", "i1", "design"), ("i3", "r1", "code changes")],
+      f"one hand-off per phase boundary: {pch['handoffs']}")
 
 print(f"live: {passed} passed, {failed} failed")
 os.system(f"rm -rf {tmp}")

@@ -1771,6 +1771,58 @@ function localRunChecks() {
   }
   return "local runs ok";
 }
+function phaseChecks() {
+  const fail = (m) => { throw new Error("phases: " + m); };
+  const run = (c) => vm.runInContext(c, ctx);
+  const saved = run("JSON.stringify(STATE.sessions)"), ended0 = run('$("ended").checked');
+  try {
+    // designer, then 4 parallel implementers (i3 ends last), then 2 parallel reviewers.
+    run(`(() => {
+      const t = STATE.now, sub = (id, type, a, b) => ({ id, type, source: "shared", start: t - a, stop: t - b, tools: [], parent: "ph-1", model: null, model_src: null, task: "", current: null });
+      const subs = [sub("d1", "designer", 900, 800), sub("i1", "implementer", 700, 400), sub("i2", "implementer", 699, 380), sub("i3", "implementer", 698, 300),
+        sub("i4", "implementer", 697, 350), sub("r1", "test-reviewer", 250, 100), sub("r2", "security-reviewer", 249, 90)];
+      const step = (id, kind) => ({ id, kind, name: id, start: 0, end: 1 });
+      const p = { ...JSON.parse(JSON.stringify(STATE.sessions[0])), id: "ph-1", local: null, subagents: subs, messages: [], state: "idle", ended: false, child_busy: false, last: t,
+        chain: { steps: subs.map((x) => step(x.id, x.type)), groups: [["d1"], ["i1", "i2", "i3", "i4"], ["r1", "r2"]],
+          handoffs: [{ from: "d1", to: "i1", label: "design", at: t - 700 }, { from: "i3", to: "r1", label: "code changes", at: t - 250 }] } };
+      STATE.sessions = [p];
+      $("ended").checked = true;
+    })()`);
+    const lay = () => run("graphLayout([STATE.sessions[0]], 0, 0)");
+    const g = lay();
+    if (g.frames.length !== 2) fail("frame count " + g.frames.length);
+    const titles = g.frames.map((f) => f.title).join("|");
+    if (titles !== "Phase 2 · 4 in parallel|Phase 3 · 2 in parallel") fail("titles: " + titles);
+    const inside = (n, f) => n.x >= f.x && n.y >= f.y && n.x + 210 <= f.x + f.w && n.y + 52 <= f.y + f.h;
+    for (const [fi, ids] of [[0, ["i1", "i2", "i3", "i4"]], [1, ["r1", "r2"]]]) for (const id of ids) {
+      const n = g.nodes.find((x) => x.id === id);
+      if (!n || !inside(n, g.frames[fi])) fail(`${id} not inside its frame`);
+    }
+    const d1 = g.nodes.find((x) => x.id === "d1");
+    if (g.frames.some((f) => inside(d1, f) || (d1.y >= f.y && d1.y < f.y + f.h))) fail("single-member group framed");
+    const ho = (gg) => gg.edges.filter((e) => e.kind === "handoff");
+    if (ho(g).length !== 2) fail("handoff count " + ho(g).length);
+    const [h1, h2] = ho(g);
+    if (h1.a.id !== d1.id || h1.b !== g.frames[0] || h2.a !== g.frames[0] || h2.b !== g.frames[1]) fail("handoff anchors");
+    // old pairwise input (4x2 = 8 entries, plus d1 to every implementer) still yields one arrow per boundary
+    run(`(() => { const hs = []; const t = STATE.now;
+      for (const i of ["i1", "i2", "i3", "i4"]) { hs.push({ from: "d1", to: i, label: "design", at: t }); for (const r of ["r1", "r2"]) hs.push({ from: i, to: r, label: "result", at: t }); }
+      STATE.sessions[0].chain.handoffs = hs; })()`);
+    if (run("STATE.sessions[0].chain.handoffs.length") !== 12) fail("old fixture size");
+    if (ho(lay()).length !== 2) fail("old pairwise handoffs not deduped: " + ho(lay()).length);
+    // frames are updated in place
+    run("renderGraph()");
+    const f1 = run("[...G.frames.values()]");
+    run("STATE.now += 5; renderGraph()");
+    const f2 = run("[...G.frames.values()]");
+    if (f1.length !== 2 || f2.length !== 2 || f1.some((x, i) => x !== f2[i])) fail("frames not kept in place: " + f1.length + "/" + f2.length);
+    run(`STATE.sessions = ${saved}; $("ended").checked = ${ended0}; renderGraph()`);
+    if (run('[...G.frames.keys()].some((k) => k.startsWith("ph:ph-1:"))')) fail("frames not removed after fixture dropped");
+  } finally {
+    run(`STATE.sessions = ${saved}; $("ended").checked = ${ended0}`);
+  }
+  return "phases ok";
+}
 (async () => {
   try {
     console.log(vm.runInContext(src, ctx, { filename: "app.js" }));
@@ -1779,6 +1831,7 @@ function localRunChecks() {
     console.log(flagChecks());
     console.log(hostChecks());
     console.log(localRunChecks());
+    console.log(phaseChecks());
     if (process.argv[4]) console.log(await researchChecks(JSON.parse(fs.readFileSync(process.argv[4], "utf8"))));
     if (process.argv[4]) console.log(await researchStatusChecks(JSON.parse(fs.readFileSync(process.argv[4], "utf8")), fs.readFileSync(process.argv[2], "utf8")));
     if (process.argv[6]) console.log(await usageChecks(JSON.parse(fs.readFileSync(process.argv[6], "utf8"))));
