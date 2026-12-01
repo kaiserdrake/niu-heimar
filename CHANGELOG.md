@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.3](https://github.com/kaiserdrake/niu-heimar/compare/niu-heimar-v1.3.2...niu-heimar-v1.3.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* **niu-dash:** fold same-agent runs of a phase into one box ([#118](https://github.com/kaiserdrake/niu-heimar/issues/118)) ([5bff0c1](https://github.com/kaiserdrake/niu-heimar/commit/5bff0c1ac2c4e91915af2b2cd1e368800a1ab433))
+
 ## [1.3.2](https://github.com/kaiserdrake/niu-heimar/compare/niu-heimar-v1.3.1...niu-heimar-v1.3.2) (2026-12-01)
 
 
