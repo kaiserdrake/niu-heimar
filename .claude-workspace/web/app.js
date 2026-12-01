@@ -981,7 +981,8 @@ function renderFeed() {
 // ---------- session agent map ----------
 // All agents a session could use (from /api/agents), drawn as dashed boxes; the ones that ran are solid and the running
 // ones pulse. The recent-activity list below maps each row to nodes and edges. Everything is built with h() / svg().
-const AW = 120, AH = 48, AGX = 10, ALW = 104, ALH = 38, AMW = 760, APAD = 14;
+const AW = 120, AH = 48, ALW = 104, AMW = 760, APAD = 14;
+const ACW = AW + 12, ACG = 14, AP = AH + 10, ACH = 30, ACELL = 30, AGAP = 8;   // column width / gap, row pitch, chip and grid-cell height, grid gap
 const AM = { sid: null, cache: new Map(), failed: null, loading: null, nodes: new Map(), edges: new Map(), seen: null, first: true,
   sel: null, focus: null, rows: [], ids: 0, root: null, pk: null, fx: null, note: null, model: null, selObj: null };
 const AM_FLOW = { designer: "develop", implementer: "develop", "security-reviewer": "dual-review", "test-reviewer": "dual-review", "doc-writer": "document" };
@@ -1063,14 +1064,31 @@ function amModel(s, cat) {
       tip: [name, d ? d.description : "definition not found", `${d?.source || t?.source || "?"} · ${label}`, hint].join("\n") };
   };
   const clusters = [];
-  const dispatcher = (c, kids, used) => {
+  const dispatcher = (c, kids, used, extra) => {
     const sk = skill(c);
-    const run = kids.some((k) => k.running);
+    const run = (extra?.kids || kids).some((k) => k.running);
     const isSkill = AM_SKILLS.includes(c);
     const d = add({ id: `d:${c}`, kind: "disp", label: isSkill ? `/${c}` : c === "agent" ? "Agent tool" : "niu-local", source: isSkill ? "skill" : c === "local" ? "local" : "session",
       sub: run ? "running" : used ? "used" : "available", used, running: run,
       tip: [isSkill ? `/${c}` : c === "agent" ? "Agent tool" : "niu-local MCP", sk?.description || (c === "agent" ? "Starts a subagent" : c === "local" ? "Ollama-backed tools" : ""), "dispatcher"].join("\n") });
-    clusters.push({ id: c, disp: d, kids });
+    clusters.push({ id: c, disp: d, kids, chip: null, frame: null, grid: [], ...extra });
+  };
+  // The agent and niu-local clusters draw only used or running nodes; the rest collapse into one chip that opens a grid.
+  const openSet = new Set(Array.isArray(store.get("niu.am.open", [])) ? store.get("niu.am.open", []) : []);
+  const collapse = (c, all) => {
+    const kids = all.filter((n) => n.used || n.running), free = all.filter((n) => !n.used && !n.running), open = openSet.has(c);
+    const x = { kids, chip: null, frame: null, grid: [] };
+    for (const n of kids) add(n);
+    if (!free.length) return x;
+    const name = c === "local" ? "niu-local" : free.every((n) => AM_BUILTIN.includes(n.label)) ? "builtin" : "agents", na = free.filter((n) => n.unavail).length;
+    const hint = open ? "click to hide" : "click to show";
+    x.chip = add({ id: `more:${c}`, kind: "more", cluster: c, label: `${name} · ${free.length} available`, sub: hint, used: false, running: false, open,
+      tip: [free.map((n) => n.label).join(", "), na ? `${na} not in this domain` : "", hint].filter(Boolean).join("\n") });
+    if (open) {
+      x.frame = add({ id: `grid:${c}`, kind: "group", label: c === "local" ? "niu-local tools" : "agents", used: false, running: false });
+      x.grid = free.map((n) => add({ ...n, small: true, cell: true }));
+    }
+    return x;
   };
   // /develop: designer -> approval -> implementer
   const dev = ["designer", "implementer"].filter((n) => catAgents.has(n) || types.has(n)).map(agentNode);
@@ -1090,73 +1108,106 @@ function amModel(s, cat) {
   if (docs.length) { docs.forEach(add); dispatcher("document", docs, docs.some((k) => k.used) || feedHas(/\bdocument\b/)); }
   const other = [...AM_BUILTIN.filter((n) => catAgents.has(n)), ...[...catAgents.keys()].filter((n) => !AM_FLOW[n] && !AM_BUILTIN.includes(n)),
     ...[...types.keys()].filter((n) => !AM_FLOW[n] && !catAgents.has(n))].filter((n, i, a) => a.indexOf(n) === i).map(agentNode);
-  if (other.length) { other.forEach(add); dispatcher("agent", other, other.some((k) => k.used) || s.tools.some(([, t]) => t === "Agent" || t === "Task")); }
+  if (other.length) dispatcher("agent", null, other.some((k) => k.used) || s.tools.some(([, t]) => t === "Agent" || t === "Task"), collapse("agent", other));
   const lnames = [...(cat?.local_tools || []).map((t) => t.name), ...ltools.keys()].filter((n, i, a) => a.indexOf(n) === i);
   const lnodes = lnames.map((n) => {
     const d = (cat?.local_tools || []).find((t) => t.name === n), t = ltools.get(n), unavail = d && d.available === false;
-    return { id: `l:${n}`, kind: "local", label: n, source: "local", sub: t?.running ? "running" : t ? `used ${t.n}×` : unavail ? "not in this domain" : "available", used: !!t, running: !!t?.running, small: n === "local_status",
+    return { id: `l:${n}`, kind: "local", label: n, source: "local", sub: t?.running ? "running" : t ? `used ${t.n}×` : unavail ? "not in this domain" : "available", used: !!t, running: !!t?.running, small: n === "local_status", unavail: !t && !!unavail,
       tip: [n, d?.description || "", unavail ? "not available in this domain" : "niu-local tool"].join("\n") };
   });
-  if (lnodes.length) { lnodes.forEach(add); dispatcher("local", lnodes, lnodes.some((k) => k.used)); }
-  const usedKid = nodes.some((n) => (n.kind === "agent" || n.kind === "local") && n.used);
-  add({ id: "out", kind: "out", label: "Integrate & report", source: "session", sub: "main session", used: usedKid, running: false, tip: "Main session\nIntegrates the results and reports" });
-  // edges
-  const edges = [], eadd = (a, b, kind) => {
+  if (lnodes.length) dispatcher("local", null, lnodes.some((k) => k.used), collapse("local", lnodes));
+  // edges: `route` says how amPath draws them; the result of a kid goes back along its incoming edge, so there is no end node.
+  const edges = [], eadd = (a, b, route, kind) => {
     const A = byId.get(a), B = byId.get(b);
     if (!A || !B) return;
-    edges.push({ id: `${a}>${b}`, a, b, kind: kind || (A.kind === "local" || B.kind === "local" || a === "d:local" ? "local" : ""),
-      state: A.used && B.used ? "used" : "avail", active: !!B.running && A.id !== "user" && b !== "out" });
+    edges.push({ id: `${a}>${b}`, a, b, route, kind: kind || (A.kind === "local" || B.kind === "local" || a === "d:local" || a === "more:local" ? "local" : ""),
+      state: A.used && B.used ? "used" : "avail", active: !!B.running && A.id !== "user" });
   };
-  eadd("user", "main");
+  eadd("user", "main", "row");
   for (const c of clusters) {
-    eadd("main", c.disp.id);
+    eadd("main", c.disp.id, "bus");
     if (c.id === "develop") {
       const ids = c.kids.map((k) => k.id);
-      eadd(c.disp.id, ids[0]);
-      for (let i = 0; i + 1 < ids.length; i++) eadd(ids[i], ids[i + 1]);
-      eadd(ids[ids.length - 1], "out");
-      if (byId.has("gate:approve")) { eadd("gate:approve", "user", "approval"); }
-    } else for (const k of c.kids) { eadd(c.disp.id, k.id); eadd(k.id, "out"); }
+      eadd(c.disp.id, ids[0], "tree");
+      for (let i = 0; i + 1 < ids.length; i++) eadd(ids[i], ids[i + 1], "chain");
+      if (byId.has("gate:approve")) eadd("gate:approve", "user", "approval", "approval");
+    } else for (const k of c.kids) eadd(c.disp.id, k.id, "tree");
+    if (c.chip) eadd(c.disp.id, c.chip.id, "tree");
+    if (c.frame) eadd(c.chip.id, c.frame.id, "drop");
   }
-  return { nodes, byId, edges, clusters };
+  return { nodes, byId, edges, clusters, eid: new Set(edges.map((e) => e.id)) };
 }
 
+// The edge that ends at a node (a result goes back along it); a node that is not drawn falls back to its cluster's chip edge.
+function amIn(m, id) {
+  const e = m.edges.find((x) => x.b === id && x.route !== "approval");
+  if (e) return e.id;
+  const c = id.startsWith("l:") ? "local" : id.startsWith("a:") ? amCluster(id.slice(2)) : null;
+  return c && m.eid.has(`d:${c}>more:${c}`) ? `d:${c}>more:${c}` : null;
+}
+// Path of a result: the kid's incoming edge, then Main -> dispatcher.
+const amBack = (m, id, c) => [amIn(m, id), `main>d:${c}`].filter((x) => x && m.eid.has(x));
+
+// Items [{ w, ... }] into rows no wider than maxW.
+function amPack(items, maxW, gap) {
+  const rows = []; let cur = { items: [], w: 0 };
+  for (const it of items) {
+    if (cur.items.length && cur.w + gap + it.w > maxW) { rows.push(cur); cur = { items: [], w: 0 }; }
+    cur.w += (cur.items.length ? gap : 0) + it.w; cur.items.push(it);
+  }
+  if (cur.items.length) rows.push(cur);
+  return rows;
+}
+
+// Main on top (You to its left), the clusters as columns under it, open grids in a band below the tallest column.
 function amLayout(m) {
   const place = (n, x, y, w, h) => Object.assign(n, { x, y, w, h });
-  let y = APAD;
-  place(m.byId.get("user"), AMW / 2 - AW - 20, y, AW, AH);
-  place(m.byId.get("main"), AMW / 2 + 20, y, AW, AH);
-  y += AH + 40;
-  for (const c of m.clusters) {
-    const loc = c.id === "local";
-    c.cw = loc ? ALW : AW; c.ch = loc ? ALH : AH;
-    c.cols = c.id === "develop" ? c.kids.length : loc ? 2 : Math.min(3, c.kids.length);
-    c.w = Math.max(AW, c.cols * c.cw + (c.cols - 1) * AGX);
-  }
-  const bands = []; let cur = { cs: [], w: 0 };
-  for (const c of m.clusters) {
-    if (cur.cs.length && cur.w + 24 + c.w > AMW - 2 * APAD) { bands.push(cur); cur = { cs: [], w: 0 }; }
-    cur.w += (cur.cs.length ? 24 : 0) + c.w; cur.cs.push(c);
-  }
-  if (cur.cs.length) bands.push(cur);
-  for (const b of bands) {
-    let x = (AMW - b.w) / 2, bottom = y;
-    for (const c of b.cs) {
-      place(c.disp, x + (c.w - AW) / 2, y, AW, AH);
-      const ky = y + AH + 34, rows = Math.ceil(c.kids.length / c.cols), rowW = c.cols * c.cw + (c.cols - 1) * AGX, kx = x + (c.w - rowW) / 2;
-      c.kids.forEach((k, i) => place(k, kx + (i % c.cols) * (c.cw + AGX), ky + Math.floor(i / c.cols) * (c.ch + 10), c.cw, c.ch));
-      bottom = Math.max(bottom, ky + rows * c.ch + (rows - 1) * 10);
-      x += c.w + 24;
+  const main = place(m.byId.get("main"), AMW / 2 - AW / 2, APAD, AW, AH);
+  place(m.byId.get("user"), main.x - AW - 40, APAD, AW, AH);
+  let y = APAD + AH + 28, bottom = y;
+  for (const row of amPack(m.clusters.map((c) => ({ c, w: ACW })), AMW - 2 * APAD, ACG)) {
+    let x = (AMW - row.w) / 2, rb = y;
+    for (const { c } of row.items) {
+      place(c.disp, x + 12, y, AW, AH);
+      const ky = y + AH + 16, n = c.kids.length;
+      c.kids.forEach((k, i) => place(k, x + 12, ky + i * AP, AW, AH));
+      let cb = n ? ky + (n - 1) * AP + AH : y + AH;
+      if (c.chip) { place(c.chip, x + 12, ky + n * AP, AW, ACH); cb = ky + n * AP + ACH; }
+      rb = Math.max(rb, cb);
+      x += ACW + ACG;
     }
-    y = bottom + 40;
+    bottom = Math.max(bottom, rb);
+    y = rb + 24;
   }
-  place(m.byId.get("out"), AMW / 2 - AW / 2, y, AW, AH);
-  m.W = AMW; m.H = y + AH + APAD;
+  const open = m.clusters.filter((c) => c.frame);
+  for (const c of open) {
+    const cols = Math.min(c.id === "local" ? 4 : 3, c.grid.length), rows = Math.ceil(c.grid.length / cols);
+    c.frame.w = cols * ALW + (cols - 1) * AGAP + 20; c.frame.h = 26 + rows * (ACELL + AGAP) - AGAP + 10; c.cols = cols;
+  }
+  y = bottom + 24;
+  for (const row of amPack(open.map((c) => ({ c, w: c.frame.w })), AMW - 2 * APAD, 12)) {
+    let x = (AMW - row.w) / 2, rb = y;
+    for (const { c } of row.items) {
+      place(c.frame, x, y, c.frame.w, c.frame.h);
+      c.grid.forEach((k, i) => place(k, x + 10 + (i % c.cols) * (ALW + AGAP), y + 26 + Math.floor(i / c.cols) * (ACELL + AGAP), ALW, ACELL));
+      rb = Math.max(rb, y + c.frame.h);
+      x += c.frame.w + 12;
+    }
+    bottom = Math.max(bottom, rb);
+    y = rb + 12;
+  }
+  m.W = AMW; m.H = bottom + APAD;
 }
 
-// Vertical cubic from the bottom-centre of a to the top-centre of b; a straight line inside a row.
-function amPath(a, b) {
-  const cx = (n) => n.x + n.w / 2;
+// Orthogonal routes, always drawn parent -> child so a result packet is the same path reversed: a row link, a bar above the columns,
+// a trunk down the column's left edge with an elbow into the kid, a straight chain, the approval edge up the left margin, a drop to a grid.
+function amPath(a, b, route) {
+  const cx = (n) => n.x + n.w / 2, cy = (n) => n.y + n.h / 2;
+  if (route === "bus") { const by = b.y - 14; return `M${cx(a)},${a.y + a.h} L${cx(a)},${by} L${cx(b)},${by} L${cx(b)},${b.y}`; }
+  if (route === "tree") { const tx = Math.min(a.x, b.x) - 7; return `M${a.x},${cy(a)} L${tx},${cy(a)} L${tx},${cy(b)} L${b.x},${cy(b)}`; }
+  if (route === "chain") return `M${cx(a)},${a.y + a.h} L${cx(b)},${b.y}`;
+  if (route === "approval") return `M${a.x},${cy(a)} L${APAD / 2},${cy(a)} L${APAD / 2},${cy(b)} L${b.x},${cy(b)}`;
+  if (route === "drop") { const my = b.y - 12; return `M${cx(a)},${a.y + a.h} L${cx(a)},${my} L${cx(b)},${my} L${cx(b)},${b.y}`; }
   if (Math.abs(a.y - b.y) < 4) {
     const r = a.x < b.x, y = a.y + a.h / 2;
     return `M${r ? a.x + a.w : a.x},${y} L${r ? b.x : b.x + b.w},${b.y + b.h / 2}`;
@@ -1168,35 +1219,72 @@ function amPath(a, b) {
 function amNode(n) {
   let g = AM.nodes.get(n.id);
   if (!g) {
-    g = svg("g", { class: "amnode", tabindex: "0", role: "button", "data-node": n.id });
-    if (n.kind === "gate") g.append(svg("polygon", { class: "ambox amgate", points: `${n.w / 2},2 ${n.w - 2},${n.h / 2} ${n.w / 2},${n.h - 2} 2,${n.h / 2}` }));
-    else g.append(svg("rect", { class: "amhalo", width: n.w, height: n.h, rx: 9 }), svg("rect", { class: "ambox", width: n.w, height: n.h, rx: 9 }));
-    // Keep the four text elements in a list: an SVG element's `children` is an HTMLCollection (no filter/find).
+    g = svg("g", { class: "amnode", tabindex: n.kind === "group" ? "-1" : "0", "data-node": n.id });
+    if (n.kind !== "group") g.setAttribute("role", "button");
+    g.amBox = [];
+    if (n.kind === "gate") g.amBox.push(svg("polygon", { class: "ambox amgate" }));
+    else if (n.kind === "group") g.amBox.push(svg("rect", { class: "ambox", rx: 10 }));
+    else g.amBox.push(svg("rect", { class: "amhalo", rx: 9 }), svg("rect", { class: "ambox", rx: 9 }));
+    g.append(...g.amBox);
+    // Keep the text elements in a list: an SVG element's `children` is an HTMLCollection (no filter/find).
     const texts = [];
-    for (const [c, x, y, extra] of [["badge", 8, 13], ["lbl mdl", n.w - 8, 13, { "text-anchor": "end" }], ["name", 8, 28], ["lbl sub", 8, 41]]) {
-      const t = svg("text", { class: `am${c.split(" ")[0]} ${c}`, x, y, ...(extra || {}) });
-      texts.push(t); g.append(t);
-    }
-    if (n.kind === "gate") for (const t of texts) { t.setAttribute("x", n.w / 2); t.setAttribute("text-anchor", "middle"); }
+    const spec = n.kind === "more" ? ["amname name", "amname name"] : n.kind === "group" ? ["amname name"] : ["badge", "lbl mdl", "name", "lbl sub"];
+    for (const c of spec) { const t = svg("text", { class: c.includes(" ") ? `am${c.split(" ")[0]} ${c}` : `am${c} ${c}` }); texts.push(t); g.append(t); }
     g.amText = texts;
-    g.addEventListener("click", () => { amFocus(n.id); if (n.id === "a:designer") dsOpenSession(); });
-    g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); amFocus(n.id); } });
+    if (n.kind === "more") {
+      const cl = n.cluster, tog = () => amToggle(cl);
+      g.addEventListener("click", tog);
+      g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); tog(); } });
+    } else if (n.kind !== "group") {
+      g.addEventListener("click", () => { amFocus(n.id); if (n.id === "a:designer") dsOpenSession(); });
+      g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); amFocus(n.id); } });
+    }
     AM.layers.nodes.append(g);
     AM.nodes.set(n.id, g);
   }
   g.setAttribute("transform", `translate(${n.x},${n.y})`);
   const st = n.running ? "running" : n.used ? "used" : "avail";
-  g.setAttribute("class", `amnode ${st}${n.kind === "gate" ? " gate" : ""}${n.small ? " small" : ""}${n.kind === "local" ? " alocal" : ""}`);
-  g.setAttribute("data-tip", n.id === "a:designer" && dsSessDocs(AM.sid).length ? `${n.tip}\nclick to open the design` : n.tip);
+  g.setAttribute("class", n.kind === "group" ? "amnode amgroup" : `amnode ${n.kind === "more" ? "avail more" : st}${n.kind === "gate" ? " gate" : ""}${n.small ? " small" : ""}${n.cell ? " cell" : ""}${n.kind === "local" ? " alocal" : ""}`);
+  for (const b of g.amBox) {
+    if (b.tagName === "polygon") b.setAttribute("points", `${n.w / 2},2 ${n.w - 2},${n.h / 2} ${n.w / 2},${n.h - 2} 2,${n.h / 2}`);
+    else { b.setAttribute("width", n.w); b.setAttribute("height", n.h); }
+  }
+  g.setAttribute("data-tip", n.id === "a:designer" && dsSessDocs(AM.sid).length ? `${n.tip}\nclick to open the design` : n.tip || "");
+  if (n.kind === "more") {
+    g.setAttribute("aria-expanded", String(!!n.open));
+    g.setAttribute("aria-label", `${n.label}, ${n.sub}`);
+    const [l1, l2] = g.amText, [a, b] = n.label.split(" · ");
+    l1.textContent = `${n.open ? "−" : "+"} ${a}`; l2.textContent = b || "";
+    l1.setAttribute("x", 10); l1.setAttribute("y", 13); l2.setAttribute("x", 10); l2.setAttribute("y", 25);
+    l2.setAttribute("class", "amlbl lbl sub");
+    n.el = g;
+    return;
+  }
+  if (n.kind === "group") {
+    g.amText[0].textContent = n.label; g.amText[0].setAttribute("x", 10); g.amText[0].setAttribute("y", 17);
+    n.el = g;
+    return;
+  }
   g.setAttribute("aria-label", `${n.label}, ${n.sub}`);
   const [badge, mdl, name, sub] = g.amText;
-  badge.textContent = n.kind === "gate" ? "" : n.source === "session" || n.source === "builtin" ? n.source : n.source;
+  const pos = (t, x, y, anchor) => { t.setAttribute("x", n.kind === "gate" ? n.w / 2 : x); t.setAttribute("y", y); t.setAttribute("text-anchor", n.kind === "gate" ? "middle" : anchor); };
+  if (n.cell) { pos(badge, 6, 11, "start"); pos(mdl, n.w - 6, 11, "end"); pos(name, 6, 13, "start"); pos(sub, 6, 25, "start"); }
+  else { pos(badge, 8, 13, "start"); pos(mdl, n.w - 8, 13, "end"); pos(name, 8, 28, "start"); pos(sub, 8, 41, "start"); }
+  badge.textContent = n.kind === "gate" ? "" : n.source;
   badge.setAttribute("class", `ambadge badge src-${n.source}`);
   mdl.textContent = trunc(n.model ? (n.model.length ? shortModel(n.model) : "") : "", 18);
   mdl.setAttribute("class", `amlbl lbl mdl${n.guess ? " guess" : ""}`);
-  name.textContent = trunc(n.label, n.small ? 12 : 17);
+  name.textContent = trunc(n.label, n.small ? 14 : 17);
   sub.textContent = trunc(n.sub, 21);
   n.el = g;
+}
+
+// Open or close a cluster's grid; the state is one per-browser setting, so it survives refreshes and other sessions.
+function amToggle(c) {
+  const set = new Set(store.get("niu.am.open", []));
+  if (set.has(c)) set.delete(c); else set.add(c);
+  store.set("niu.am.open", [...set]);
+  if (SELECTED) showDetails(SELECTED, true);
 }
 
 function amEdge(e, m) {
@@ -1207,7 +1295,7 @@ function amEdge(e, m) {
     AM.layers.edges.append(rec.base, rec.flow);
     AM.edges.set(e.id, rec);
   }
-  const d = amPath(m.byId.get(e.a), m.byId.get(e.b));
+  const d = amPath(m.byId.get(e.a), m.byId.get(e.b), e.route);
   rec.base.setAttribute("d", d); rec.flow.setAttribute("d", d);
   rec.kind = e.kind; rec.state = e.state; rec.active = e.active;
   rec.base.setAttribute("marker-end", `url(#${e.active ? "am-ar-active" : e.kind === "local" ? "am-ar-local" : "am-ar"})`);
@@ -1216,13 +1304,14 @@ function amEdge(e, m) {
 }
 
 // Rows of the activity list: newest 40, each with the nodes and edges it highlights.
-function amActivity(s) {
+function amActivity(s, m) {
   const rows = [], byId = new Map(s.subagents.map((a) => [a.id, a]));
   const sess = new Map(STATE.sessions.map((x) => [x.id, x]));
   const feed = STATE.feed.filter((e) => e.session_id === s.id);
   const sumFor = (ts, tool, aid) => feed.find((e) => Math.abs(e.ts - ts) <= 1.5 && e.tool === tool && (aid ? e.agent_id === aid : !e.agent_id))?.summary || "";
-  const spawn = (t) => { const c = amCluster(t); return { nodes: ["main", `d:${c}`, `a:${t}`], edges: [`main>d:${c}`, `d:${c}>a:${t}`] }; };
-  const row = (key, ts, text, r) => rows.push({ key, ts, text, nodes: r.nodes || [], edges: r.edges || [] });
+  const spawn = (t) => { const c = amCluster(t); return { nodes: ["main", `d:${c}`, `a:${t}`], edges: [`main>d:${c}`, amIn(m, `a:${t}`)] }; };
+  // Only ids that are drawn: a row never points at a missing node or edge.
+  const row = (key, ts, text, r) => rows.push({ key, ts, text, nodes: (r.nodes || []).filter((x) => m.byId.has(x)), edges: (r.edges || []).filter((x) => x && m.eid.has(x)) });
   const claimed = new Set();
   s.tools.slice(-120).forEach(([ts, tool], i) => {
     const key = `t:main:${ts}:${i}`, sum = sumFor(ts, tool);
@@ -1239,7 +1328,7 @@ function amActivity(s) {
     }
     if (String(tool).startsWith("mcp__niu-local__")) {
       const t = tool.split("__").pop();
-      return row(key, ts, `${t}${sum ? ` ${trunc(sum, 60)}` : ""}`, { nodes: ["main", "d:local", `l:${t}`], edges: ["main>d:local", `d:local>l:${t}`] });
+      return row(key, ts, `${t}${sum ? ` ${trunc(sum, 60)}` : ""}`, { nodes: ["main", "d:local", `l:${t}`], edges: ["main>d:local", amIn(m, `l:${t}`)] });
     }
     if (tool === "AskUserQuestion") {
       const done = s.subagents.some((a) => a.type === "designer" && a.stop && a.stop <= ts + 1);
@@ -1250,17 +1339,17 @@ function amActivity(s) {
   });
   for (const a of s.subagents) {
     const t = a.type, c = amCluster(t);
-    a.tools.slice(-30).forEach(([ts, tool], i) => row(`t:${a.id}:${ts}:${i}`, ts, `${t} · ${tool}${sumFor(ts, tool, a.id) ? ` ${trunc(sumFor(ts, tool, a.id), 60)}` : ""}`, { nodes: [`a:${t}`], edges: [`d:${c}>a:${t}`] }));
-    row(`s:${a.id}`, a.start, `${t} started`, { nodes: [`a:${t}`], edges: [`d:${c}>a:${t}`] });
-    if (a.stop) row(`e:${a.id}`, a.stop, `${t} done in ${dur(a.stop - a.start)}`, { nodes: [`a:${t}`, "out"], edges: [`a:${t}>out`] });
+    a.tools.slice(-30).forEach(([ts, tool], i) => row(`t:${a.id}:${ts}:${i}`, ts, `${t} · ${tool}${sumFor(ts, tool, a.id) ? ` ${trunc(sumFor(ts, tool, a.id), 60)}` : ""}`, { nodes: [`a:${t}`], edges: [amIn(m, `a:${t}`)] }));
+    row(`s:${a.id}`, a.start, `${t} started`, { nodes: [`a:${t}`], edges: [amIn(m, `a:${t}`)] });
+    if (a.stop) row(`e:${a.id}`, a.stop, `${t} done in ${dur(a.stop - a.start)}`, { nodes: [`a:${t}`, `d:${c}`, "main"], edges: amBack(m, `a:${t}`, c) });
   }
   for (const l of localKids()[s.id] || []) {
     const t = amLocalTool(l), what = `${TASK_NAME[t] || "local agent"}${l.query ? `: “${trunc(l.query, 50)}”` : ""}`;
-    row(`l:${l.id}:s`, l.first, what, { nodes: [`l:${t}`], edges: [`d:local>l:${t}`] });
-    if (l.ended) row(`l:${l.id}:e`, l.last, `${TASK_NAME[t] || "local agent"} done`, { nodes: [`l:${t}`, "out"], edges: [`l:${t}>out`] });
+    row(`l:${l.id}:s`, l.first, what, { nodes: [`l:${t}`], edges: [amIn(m, `l:${t}`)] });
+    if (l.ended) row(`l:${l.id}:e`, l.last, `${TASK_NAME[t] || "local agent"} done`, { nodes: [`l:${t}`, "d:local", "main"], edges: amBack(m, `l:${t}`, "local") });
   }
   s.waits.slice(-10).forEach((ts) => row(`w:${ts}`, ts, "waiting for you", { nodes: ["user", "main"], edges: ["user>main"] }));
-  for (const hf of s.chain?.handoffs || []) row(`h:${hf.from}:${hf.to}`, hf.at, `hand-off: ${amNodeOf(hf.from, byId, sess).label} → ${amNodeOf(hf.to, byId, sess).label}`, amHand(hf, byId, sess));
+  for (const hf of s.chain?.handoffs || []) row(`h:${hf.from}:${hf.to}`, hf.at, `hand-off: ${amNodeOf(hf.from, byId, sess).label} → ${amNodeOf(hf.to, byId, sess).label}`, amHand(hf, byId, sess, m));
   return rows.sort((a, b) => b.ts - a.ts).slice(0, 40);
 }
 function amNodeOf(id, byId, sess) {
@@ -1270,13 +1359,13 @@ function amNodeOf(id, byId, sess) {
   if (l && l.local) { const t = amLocalTool(l); return { id: `l:${t}`, label: t, local: true }; }
   return { id: "main", label: "main" };
 }
-function amHand(hf, byId, sess) {
+function amHand(hf, byId, sess, m) {
   const f = amNodeOf(hf.from, byId, sess), t = amNodeOf(hf.to, byId, sess);
   if (f.type === "designer" && t.type === "implementer") return { nodes: [f.id, "gate:approve", t.id], edges: [`${f.id}>gate:approve`, `gate:approve>${t.id}`] };
   const nodes = [f.id, t.id], edges = [];
-  if (f.id !== "main") edges.push(`${f.id}>out`);
-  if (t.type) edges.push(`d:${amCluster(t.type)}>${t.id}`); else if (t.local) edges.push(`d:local>${t.id}`);
-  return { nodes, edges };
+  if (f.id !== "main") edges.push(amIn(m, f.id));
+  if (t.id !== "main") edges.push(amIn(m, t.id));
+  return { nodes, edges: edges.filter((x, i) => x && edges.indexOf(x) === i) };
 }
 
 // Highlight: a selected row lights its nodes and edges and fades the rest; a focused node only lights itself.
@@ -1287,7 +1376,7 @@ function amApply() {
     const base = (g.getAttribute("class") || "").split(" ").filter((c) => !["hl", "fade", "focus"].includes(c));
     if (nodes) base.push(nodes.has(id) ? (row ? "hl" : "focus") : (row ? "fade" : ""));
     g.setAttribute("class", base.filter(Boolean).join(" "));
-    g.setAttribute("aria-pressed", String(AM.focus === id));
+    if (!id.startsWith("more:") && !id.startsWith("grid:")) g.setAttribute("aria-pressed", String(AM.focus === id));
   }
   for (const [id, r] of AM.edges) {
     const on = !!edges?.has(id);
@@ -1351,31 +1440,32 @@ function amFeed() {
 }
 
 // Live sessions only, and never on the first paint: spawn packets go main -> dispatcher -> agent, tool calls burst on the agent,
-// results go agent -> end node.
+// results go back along the kid's incoming edge and then dispatcher -> Main (the same paths, reversed).
 function amAnimate(s, m) {
   const subs = new Map(s.subagents.map((a) => [a.id, { stop: !!a.stop, n: a.tools.length }]));
   const lk = localKids()[s.id] || [];
   const cur = { subs, loc: new Map(lk.map((l) => [l.id, !!l.ended])), hand: new Set((s.chain?.handoffs || []).map((x) => `${x.from}>${x.to}`)), tools: s.tools.length };
   const prev = AM.seen; AM.seen = cur;
   if (!prev || AM.first || gone(s) || reducedMotion()) { AM.first = false; return; }
-  const pk = (id, cls, delay) => { const e = AM.edges.get(id); if (e) packet(e.pid, cls, { layer: AM.pk, delay }); };
+  const pk = (id, cls, delay, reverse) => { const e = id && AM.edges.get(id); if (e) packet(e.pid, cls, { layer: AM.pk, delay, reverse: !!reverse }); };
+  const back = (id, c) => { pk(amIn(m, id), "result", 0, true); pk(`main>d:${c}`, "result", 500, true); };
   const fx = (id, tool) => { const n = m.byId.get(id); if (n) burst(n, TOOL_CLASS(tool), tool, { layer: AM.fx, w: n.w, h: n.h }); };
   for (const a of s.subagents) {
     const p = prev.subs.get(a.id), c = amCluster(a.type);
-    if (!p) { pk(`main>d:${c}`, "spawn", 0); pk(`d:${c}>a:${a.type}`, "spawn", 450); }
+    if (!p) { pk(`main>d:${c}`, "spawn", 0); pk(amIn(m, `a:${a.type}`), "spawn", 450); }
     else {
       const k = Math.min(3, a.tools.length - p.n);
       for (const [, tool] of k > 0 ? a.tools.slice(-k) : []) fx(`a:${a.type}`, tool);
     }
-    if (a.stop && !(p ? p.stop : false)) pk(`a:${a.type}>out`, "result", 0);
+    if (a.stop && !(p ? p.stop : false)) back(`a:${a.type}`, c);
   }
   for (const l of lk) {
     const t = amLocalTool(l);
-    if (!prev.loc.has(l.id)) pk(`d:local>l:${t}`, "local", 0);
-    if (l.ended && prev.loc.get(l.id) === false) pk(`l:${t}>out`, "result", 0);
+    if (!prev.loc.has(l.id)) pk(amIn(m, `l:${t}`), "local", 0);
+    if (l.ended && prev.loc.get(l.id) === false) back(`l:${t}`, "local");
   }
   const sess = new Map(STATE.sessions.map((x) => [x.id, x])), byId = new Map(s.subagents.map((a) => [a.id, a]));
-  for (const hf of s.chain?.handoffs || []) if (!prev.hand.has(`${hf.from}>${hf.to}`)) { const e = amHand(hf, byId, sess).edges.find((x) => AM.edges.has(x)); if (e) pk(e, "handoff", 0); }
+  for (const hf of s.chain?.handoffs || []) if (!prev.hand.has(`${hf.from}>${hf.to}`)) { const e = amHand(hf, byId, sess, m).edges.find((x) => AM.edges.has(x)); if (e) pk(e, "handoff", 0); }
   const k = Math.min(3, s.tools.length - prev.tools);
   for (const [, tool] of k > 0 ? s.tools.slice(-k) : []) fx("main", tool);
 }
@@ -1395,7 +1485,8 @@ function amRender(s) {
   for (const [id, r] of [...AM.edges]) if (!live.has(id)) { r.base.remove(); r.flow.remove(); AM.edges.delete(id); }
   AM.note.textContent = cat ? (cat.skills || []).filter((k) => !k.flow).length ? `Other skills: ${(cat.skills || []).filter((k) => !k.flow).map((k) => k.name).join(", ")}` : ""
     : AM.failed === s.id ? "Available agents could not be loaded." : "Loading available agents…";
-  AM.rows = amActivity(s);
+  if (AM.focus && !AM.nodes.has(AM.focus)) AM.focus = null;
+  AM.rows = amActivity(s, m);
   if (AM.sel && !AM.rows.some((r) => r.key === AM.sel)) AM.sel = null;
   amFeed();
   amAnimate(s, m);
