@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.2](https://github.com/kaiserdrake/niu-heimar/compare/niu-heimar-v1.3.1...niu-heimar-v1.3.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **niu-dash:** compact the session agent map ([#117](https://github.com/kaiserdrake/niu-heimar/issues/117)) ([73cd53e](https://github.com/kaiserdrake/niu-heimar/commit/73cd53e83ec005f3862e67bce3eb02e504625647))
+* **niu-dash:** drop hidden helper subagent stops and draw phases in the agent graph ([#115](https://github.com/kaiserdrake/niu-heimar/issues/115)) ([08083e9](https://github.com/kaiserdrake/niu-heimar/commit/08083e9957029b8834fc57c6222353ca8932a5c7))
+
 ## [1.3.1](https://github.com/kaiserdrake/niu-heimar/compare/niu-heimar-v1.3.0...niu-heimar-v1.3.1) (2026-12-01)
 
 
