@@ -342,8 +342,37 @@ function localKids() {
   return out;
 }
 
+// Same-type subagents of one phase fold into a single node; the ids of groups the viewer expanded are kept per browser.
+const UNFOLD = new Set((() => { const v = store.get("niu.graph.unfold", []); return Array.isArray(v) ? v.filter((x) => typeof x === "string").slice(-200) : []; })());
+function unfoldSave() { store.set("niu.graph.unfold", [...UNFOLD].slice(-200)); }
+function unfoldToggle(id, on) {
+  if (on ?? !UNFOLD.has(id)) { UNFOLD.delete(id); UNFOLD.add(id); } else UNFOLD.delete(id);
+  while (UNFOLD.size > 200) UNFOLD.delete(UNFOLD.values().next().value);
+  unfoldSave(); renderGraph();
+}
+// "P3 backend" -> "P3"; consecutive numbers of one prefix collapse to a range ("P5–P8").
+function foldPieces(tasks) {
+  const toks = tasks.map((t) => /^(?:Piece\s*)?([A-Z]{0,2})(\d+)(?=[\s:.,;–-]|$)/.exec(String(t || "").trim()));
+  if (!toks.length || toks.some((m) => !m)) return String(tasks[0] || "").trim();
+  const items = toks.map((m) => ({ p: m[1], n: Number(m[2]) })).sort((a, b) => (a.p < b.p ? -1 : a.p > b.p ? 1 : a.n - b.n));
+  const out = [];
+  for (let i = 0; i < items.length;) {
+    let j = i; while (j + 1 < items.length && items[j + 1].p === items[i].p && items[j + 1].n <= items[j].n + 1) j++;
+    out.push(j - i >= 1 && items[j].n > items[i].n ? `${items[i].p}${items[i].n}–${items[j].p}${items[j].n}` : `${items[i].p}${items[i].n}`);
+    i = j + 1;
+  }
+  return out.join(", ");
+}
+function foldNodeInfo(f, sid) {
+  const ms = f.members, run = ms.filter((m) => !m.stop), pieces = foldPieces(ms.map((m) => m.task));
+  const sub = `${pieces} · ${run.length ? `${run.length} running` : `done in ${dur(Math.max(...ms.map((m) => m.stop - m.start)))}`}`;
+  const tip = [`${ms[0].type} ×${ms.length}`, ...ms.map((m) => `${trunc(m.task || m.id, 60)} · ${m.stop ? `done in ${dur(m.stop - m.start)}` : `running ${dur(STATE.now - m.start)}`}`)].join("\n");
+  return { kind: "sub", sid, aid: "", foldId: f.id, label: `${ms[0].type} ×${ms.length}`, source: ms[0].source, running: run.length > 0, done: !run.length,
+    model: ms[0].model, modelSrc: ms[0].model_src, sub, tip };
+}
+
 function graphLayout(list, cw, ch) {
-  let y = PAD; const nodes = [], edges = [], frames = [], trees = [];
+  let y = PAD; const nodes = [], edges = [], frames = [], trees = [], foldMap = new Map();
   const lk = localKids();
   for (const s of list) {
     const n0 = nodes.length, e0 = edges.length, f0 = frames.length, y0 = y;
@@ -363,6 +392,14 @@ function graphLayout(list, cw, ch) {
     const gcount = new Map(), anchor = new Map();
     for (const c of kids[s.id] || []) { const g = gOf(c); if (g !== undefined) gcount.set(g, (gcount.get(g) || 0) + 1); }
     // Steps of the session stair-step to the right in pipeline order: design, implement, local review, review.
+    // Same-type subagents inside a framed group (no nested children of their own) fold into one node.
+    const foldOf = new Map(), byGT = new Map();
+    for (const c of kids[s.id] || []) {
+      const g = gOf(c);
+      if (g === undefined || gcount.get(g) < 2 || c.implStep || c.localSession || kids[c.id]) continue;
+      const k = `${g}|${c.type}`; if (!byGT.has(k)) byGT.set(k, []); byGT.get(k).push(c);
+    }
+    for (const ms of byGT.values()) if (ms.length >= 2) { const f = { id: `fold:${s.id}:${ms[0].id}`, members: ms }; for (const m of ms) foldOf.set(m.id, f); }
     const IND = 24, STAGE = { designer: 0, implement: 1, implementer: 1, local: 2, "security-reviewer": 3, "test-reviewer": 3 };
     const gstage = new Map(); // members of a framed group line up on the group's smallest stage
     for (const c of kids[s.id] || []) {
@@ -380,14 +417,15 @@ function graphLayout(list, cw, ch) {
       const closeFrame = () => {
         const xs = fr.members.map((m) => m.x), bottom = y - YG;
         Object.assign(fr, { x: Math.min(...xs) - FP, w: NW + 2 * FP + (Math.max(...xs) - Math.min(...xs)), y: fr.y0, h: bottom - fr.y0 + FP,
-          title: `Phase ${fr.gi + 1} · ${fr.members.length} in parallel`,
+          title: `Phase ${fr.gi + 1} · ${fr.count} in parallel`, unfold: fr.folds.filter((f) => UNFOLD.has(f.id)).map((f) => f.id),
           running: fr.members.some((m) => m.running), done: fr.members.every((m) => m.done) });
         frames.push(fr); anchor.set(fr.gi, fr); y += FP; fr = null;
       };
       for (const c of children) {
         const g = id === s.id ? gOf(c) : undefined, framed = g !== undefined && gcount.get(g) >= 2;
         if (fr && fr.gi !== g) closeFrame();
-        if (!fr && framed) { fr = { id: `ph:${s.id}:${c.implStep ? c.implStep.id : c.id}`, kind: "frame", col: depth + 1, gi: g, y0: y, members: [] }; y += FH; }
+        if (!fr && framed) { fr = { id: `ph:${s.id}:${c.implStep ? c.implStep.id : c.id}`, kind: "frame", col: depth + 1, gi: g, y0: y, members: [], count: 0, folds: [] }; y += FH; }
+        if (framed) fr.count++;
         const keep = (n) => { if (g === undefined) return; if (framed) fr.members.push(n); else anchor.set(g, n); };
         if (c.implStep) {
           const st = c.implStep, live = st.end == null;
@@ -407,6 +445,19 @@ function graphLayout(list, cw, ch) {
           });
           edges.push({ id: `${id}>${l.id}`, a: node, b: child, label: l.query || l.task, active: live, kind: "local" });
           continue;
+        }
+        const fold = foldOf.get(c.id);
+        if (fold && framed) {
+          if (fold.members[0] === c && !fr.folds.includes(fold)) fr.folds.push(fold);
+          if (!UNFOLD.has(fold.id)) {
+            if (fold.members[0] !== c) { foldMap.set(c.id, { node: fold.id, edge: `${id}>${fold.id}` }); continue; }
+            const ms = fold.members, tasks = ms.map((m) => m.task || "");
+            const fchild = place(fold.id, depth + 1, { ...foldNodeInfo(fold, s.id), stage: gstage.get(g) });
+            edges.push({ id: `${id}>${fold.id}`, a: node, b: fchild, label: tasks.every((t) => t && t === tasks[0]) ? tasks[0] : `${ms.length} pieces`, active: ms.some((m) => !m.stop), kind: "spawn" });
+            foldMap.set(c.id, { node: fold.id, edge: `${id}>${fold.id}` });
+            keep(fchild);
+            continue;
+          }
         }
         const child = place(c.id, depth + 1, {
           kind: "sub", sid: s.id, aid: c.id, label: c.type, source: c.source, running: !c.stop, done: !!c.stop,
@@ -472,7 +523,7 @@ function graphLayout(list, cw, ch) {
     }
     x0 += col.w + GAP;
   }
-  return { nodes, edges, frames, W: Math.max(best.W, 400), H: best.H };
+  return { nodes, edges, frames, folds: foldMap, W: Math.max(best.W, 400), H: best.H };
 }
 
 const edgePath = (a, b) => {
@@ -514,7 +565,7 @@ function graphNode(n) {
     g.append(svg("text", { class: "name", x: 12, y: 32 }));
     g.append(svg("text", { class: "lbl sub", x: 12, y: 46 }));
     g.append(svg("rect", { class: "bar", x: 10, y: NH - 4, width: NW - 20, height: 2, rx: 1 }));
-    g.addEventListener("click", () => g.dataset.sid && showDetails({ sid: g.dataset.sid, aid: g.dataset.aid || undefined }));
+    g.addEventListener("click", () => g.dataset.fold ? unfoldToggle(g.dataset.fold) : g.dataset.sid && showDetails({ sid: g.dataset.sid, aid: g.dataset.aid || undefined }));
     G.layers.nodes.append(g);
     G.nodes.set(n.id, g);
     setTimeout(() => g.classList.remove("enter"), 600);
@@ -528,7 +579,7 @@ function graphNode(n) {
   g.classList.toggle("done", !!n.done);
   g.classList.toggle("failed", !!n.failed);
   g.classList.remove("leave");
-  g.dataset.sid = n.sid || ""; g.dataset.aid = n.aid || "";
+  g.dataset.sid = n.sid || ""; g.dataset.aid = n.aid || ""; g.dataset.fold = n.foldId || "";
   const [badge, name, sub, bar] = [g.querySelector(".badge"), g.querySelector(".name"), g.querySelector(".sub"), g.querySelector(".bar")];
   badge.textContent = n.kind === "session" ? "session" : n.kind === "ext" ? "message" : n.kind === "step" ? "session step" : n.source;
   badge.setAttribute("class", `badge src-${n.kind === "sub" ? n.source : "session"}`);
@@ -540,7 +591,7 @@ function graphNode(n) {
   const mshort = n.model ? shortModel(n.model) : "";
   mdl.textContent = trunc(mshort, 18);
   mdl.classList.toggle("guess", !!n.model && n.modelSrc !== "actual");
-  g.setAttribute("data-tip", `${n.label}\n${n.sub}`);
+  g.setAttribute("data-tip", n.tip || `${n.label}\n${n.sub}`);
   n.el = g;
 }
 
@@ -551,7 +602,9 @@ function graphFrame(f) {
     g = svg("g", { class: "gframe" });
     g.setAttribute("transform", `translate(${f.x},${f.y})`); g._pos = { x: f.x, y: f.y };
     g.append(svg("rect", { class: "fbox", rx: 12 }));
-    g.append(svg("text", { class: "ftitle", x: 10, y: 14 }));
+    const t = svg("text", { class: "ftitle", x: 10, y: 14 });
+    t.addEventListener("click", () => { if (g._unfold?.length) { g._unfold.forEach((id) => UNFOLD.delete(id)); unfoldSave(); renderGraph(); } });
+    g.append(t);
     G.layers.frames.append(g);
     G.frames.set(f.id, g);
   }
@@ -559,6 +612,8 @@ function graphFrame(f) {
   const r = g.querySelector(".fbox");
   r.setAttribute("width", f.w); r.setAttribute("height", f.h);
   g.querySelector(".ftitle").textContent = f.title;
+  g._unfold = f.unfold || [];
+  g.querySelector(".ftitle").classList.toggle("foldable", g._unfold.length > 0);
   g.classList.toggle("running", !!f.running);
   g.classList.toggle("done", !!f.done);
   g.classList.remove("leave");
@@ -683,7 +738,7 @@ function renderGraph() {
   }
   graphInit();
   const gbox = $("graph");
-  const { nodes, edges, frames, W, H } = graphLayout(list, (gbox.clientWidth || 0) - 12, (gbox.clientHeight || 0) - 12);
+  const { nodes, edges, frames, folds, W, H } = graphLayout(list, (gbox.clientWidth || 0) - 12, (gbox.clientHeight || 0) - 12);
   const box = $("graph"), cw = (box.clientWidth || W) - 12, ch = (box.clientHeight || H) - 12;
   G.fit = Math.max(0.55, Math.min(1.15, cw / W, ch / H)); G.W = W; G.H = H;
   graphZoomApply();
@@ -716,13 +771,13 @@ function renderGraph() {
     }
     G.seen.set(key, { tools: toolsNow, msgs: msgsNow });
     for (const a of s.subagents) {
-      const k = `a:${a.id}`, p = G.seen.get(k), rec = recs.get(`${a.parent}>${a.id}`), now = a.tools.length;
+      const k = `a:${a.id}`, p = G.seen.get(k), fm = folds.get(a.id), rec = recs.get(fm ? fm.edge : `${a.parent}>${a.id}`), now = a.tools.length;
       if (!G.first && rec) {
         if (!p) packet(rec.pid, "spawn", { dur: 1.1 });
         else {
           a.tools.slice(p.tools, now).slice(-3).forEach(([, tool], i) => {
             packet(rec.pid, TOOL_CLASS(tool), { delay: i * 180 });
-            setTimeout(() => burst(byId.get(a.id), TOOL_CLASS(tool), tool), i * 180 + 900);
+            setTimeout(() => burst(byId.get(fm ? fm.node : a.id), TOOL_CLASS(tool), tool), i * 180 + 900);
           });
           if (!p.stopped && a.stop) packet(rec.pid, "result", { reverse: true, dur: 1.1 });
         }

@@ -291,6 +291,7 @@ button.linkish { border: 0; padding: 0; color: var(--accent); background: none; 
 .gframe .fbox { fill: color-mix(in srgb, var(--handoff) 6%, transparent); stroke: var(--handoff); stroke-dasharray: 3 3; opacity: .8; }
 .gframe.running .fbox { stroke-dasharray: none; }
 .gframe .ftitle { fill: var(--handoff); font-size: 11px; font-weight: 600; }
+.gframe .ftitle.foldable { pointer-events: auto; cursor: pointer; text-decoration: underline dotted; }
 .elabel.hlabel { fill: var(--handoff); font-weight: 600; }
 .pk-handoff { fill: var(--handoff); color: var(--handoff); }
 .lg-handoff { background: var(--handoff); }

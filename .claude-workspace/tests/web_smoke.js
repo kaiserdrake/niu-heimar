@@ -1849,6 +1849,7 @@ function phaseChecks() {
       $("ended").checked = true;
     })()`);
     const lay = () => run("graphLayout([STATE.sessions[0]], 0, 0)");
+    run('UNFOLD.add("fold:ph-1:i1")');
     const g = lay();
     if (g.frames.length !== 2) fail("frame count " + g.frames.length);
     const titles = g.frames.map((f) => f.title).join("|");
@@ -1876,7 +1877,66 @@ function phaseChecks() {
     run("STATE.now += 5; renderGraph()");
     const f2 = run("[...G.frames.values()]");
     if (f1.length !== 2 || f2.length !== 2 || f1.some((x, i) => x !== f2[i])) fail("frames not kept in place: " + f1.length + "/" + f2.length);
-    run(`STATE.sessions = ${saved}; $("ended").checked = ${ended0}; renderGraph()`);
+    // ---- folding of same-type members ----
+    const mk = (types, tasks, stops) => run(`(() => {
+      const t = STATE.now, types = ${JSON.stringify(types)}, tasks = ${JSON.stringify(tasks)}, stops = ${JSON.stringify(stops)};
+      const subs = types.map((ty, i) => ({ id: "f" + i, type: ty, source: "shared", start: t - 600, stop: stops[i] ? t - 600 + stops[i] : null, tools: [], parent: "ph-1", model: "claude-sonnet-4-5", model_src: "actual", task: tasks[i], current: null }));
+      const p = { ...JSON.parse(JSON.stringify(STATE.sessions[0])), id: "ph-1", local: null, subagents: subs, messages: [], state: "idle", ended: false, child_busy: false, last: t,
+        chain: { steps: subs.map((x) => ({ id: x.id, kind: x.type, name: x.id, start: 0, end: 1 })), groups: [subs.map((x) => x.id)],
+          handoffs: [] } };
+      STATE.sessions = [p];
+    })()`);
+    const five = ["P3 backend wiring", "P5 API client", "P6 map components", "P7 settings", "P8 MapSearch"];
+    run("UNFOLD.clear()");
+    mk(Array(5).fill("implementer"), five, [100, 200, 300, 250, 120]);
+    let fg = lay();
+    const subNodes = (gg) => gg.nodes.filter((n) => n.kind === "sub");
+    if (subNodes(fg).length !== 1) fail("5 implementers not folded: " + subNodes(fg).length);
+    const fn = subNodes(fg)[0];
+    if (fn.label !== "implementer ×5") fail("fold label " + fn.label);
+    if (fn.sub !== "P3, P5–P8 · done in " + run("dur(300)")) fail("fold sub: " + fn.sub);
+    if (!fn.done || fn.running) fail("fold done flag");
+    if (!fn.model) fail("fold model");
+    if (fg.frames.length !== 1 || fg.frames[0].title !== "Phase 1 · 5 in parallel") fail("fold frame title: " + fg.frames.map((f) => f.title));
+    if (!(fn.x >= fg.frames[0].x && fn.y >= fg.frames[0].y && fn.y + 52 <= fg.frames[0].y + fg.frames[0].h)) fail("fold node outside frame");
+    const se = fg.edges.filter((e) => e.kind === "spawn");
+    if (se.length !== 1 || se[0].label !== "5 pieces") fail("fold spawn edge: " + se.length + " " + se[0]?.label);
+    if (!fn.tip || fn.tip.split("\n").length !== 6) fail("fold tip lines");
+    // mixed group
+    mk(["implementer", "implementer", "doc-writer"], ["P1 a", "P2 b", "docs"], [10, 20, 30]);
+    fg = lay();
+    if (subNodes(fg).map((n) => n.label).sort().join("|") !== "doc-writer|implementer ×2") fail("mixed: " + subNodes(fg).map((n) => n.label));
+    if (fg.frames[0].title !== "Phase 1 · 3 in parallel") fail("mixed title");
+    // single implementer (+ reviewer) is not folded
+    mk(["implementer", "test-reviewer"], ["P1 a", "r"], [10, 20]);
+    fg = lay();
+    if (subNodes(fg).map((n) => n.label).sort().join("|") !== "implementer|test-reviewer") fail("single folded: " + subNodes(fg).map((n) => n.label));
+    // running member
+    mk(Array(5).fill("implementer"), five, [100, 200, 0, 250, 120]);
+    fg = lay();
+    const rn = subNodes(fg)[0];
+    if (!rn.running || rn.done || !rn.sub.endsWith("· 1 running")) fail("running fold: " + rn.sub);
+    // render, then unfold / fold through the stored set
+    run("renderGraph()");
+    if (run("G.nodes.size") !== 2) fail("folded node count " + run("G.nodes.size"));
+    run('UNFOLD.add("fold:ph-1:f0"); renderGraph()');
+    if (run("G.nodes.size") !== 6) fail("unfolded node count " + run("G.nodes.size"));
+    if (run("[...G.frames.values()].filter((g) => g._unfold.length).length") !== 1) fail("frame unfold flag");
+    run('UNFOLD.delete("fold:ph-1:f0"); renderGraph()');
+    if (run("G.nodes.size") !== 2) fail("refolded node count " + run("G.nodes.size"));
+    // a hand-off to a folded member anchors on the frame
+    run(`STATE.sessions[0].chain.groups = [["f9"], ["f0", "f1", "f2", "f3", "f4"]]; STATE.sessions[0].subagents.push({ id: "f9", type: "designer", source: "shared", start: STATE.now - 900, stop: STATE.now - 700, tools: [], parent: "ph-1", model: null, model_src: null, task: "", current: null });
+      STATE.sessions[0].chain.handoffs = [{ from: "f9", to: "f2", label: "design", at: STATE.now }];`);
+    fg = lay();
+    const hh = ho(fg);
+    if (hh.length !== 1 || hh[0].b !== fg.frames[0]) fail("fold handoff anchor");
+    // a new tool event of a folded member animates on the folded edge
+    run("renderGraph()");
+    run(`STATE.sessions[0].subagents.find((a) => a.id === "f1").tools.push([STATE.now, "Edit"]); renderGraph()`);
+    const pid = run('G.edges.get("ph-1>fold:ph-1:f0").pid');
+    if (!run(`G.layers.packets.children.some((c) => c.children.some((m) => m.children.some((p) => p.getAttribute("href") === "#${pid}")))`) && !run("reducedMotion()")) fail("no packet on folded edge");
+    if (run('G.edges.has("ph-1>f1")')) fail("member edge exists while folded");
+    run(`UNFOLD.clear(); STATE.sessions = ${saved}; $("ended").checked = ${ended0}; renderGraph()`);
     if (run('[...G.frames.keys()].some((k) => k.startsWith("ph:ph-1:"))')) fail("frames not removed after fixture dropped");
   } finally {
     run(`STATE.sessions = ${saved}; $("ended").checked = ${ended0}`);
