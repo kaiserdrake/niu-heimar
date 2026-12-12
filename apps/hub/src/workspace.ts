@@ -233,7 +233,7 @@ export class WorkspaceService {
       'if git rev-parse --verify HEAD >/dev/null 2>&1; then ' +
       'git diff HEAD --no-color; else git diff --cached --no-color; git diff --no-color; fi';
     const res = await this.runCommand(project, cmd, cwdOverride);
-    return res.stdout.trim() ? res.stdout : '(working tree clean)';
+    return res.stdout.trim();
   }
 
   async getGitStatusSummary(

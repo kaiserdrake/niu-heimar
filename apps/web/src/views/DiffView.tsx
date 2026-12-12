@@ -1,7 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
   AlertCircle,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   FileDiff,
@@ -18,11 +17,20 @@ export interface DiffViewProps {
   onRefresh: () => void | Promise<void>;
   loading?: boolean;
   error?: string | null;
+  hasWorktree?: boolean;
   t: ThemeTokens;
 }
 
-export function DiffView({ diffText, onRefresh, loading = false, error = null, t }: DiffViewProps) {
+export function DiffView({
+  diffText,
+  onRefresh,
+  loading = false,
+  error = null,
+  hasWorktree = false,
+  t,
+}: DiffViewProps) {
   const files = useMemo(() => parseUnifiedDiffFiles(diffText), [diffText]);
+  const isClean = !diffText.trim() || diffText.trim() === '(working tree clean)';
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
 
   const totals = useMemo(
@@ -106,7 +114,7 @@ export function DiffView({ diffText, onRefresh, loading = false, error = null, t
         )}
 
         {files.length === 0 ? (
-          diffText.trim() ? (
+          !isClean ? (
             <div
               className="rounded-xl overflow-hidden"
               style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
@@ -128,13 +136,25 @@ export function DiffView({ diffText, onRefresh, loading = false, error = null, t
               ))}
             </div>
           ) : (
-            <div className="flex flex-col items-center justify-center py-16 text-center gap-2">
-              <CheckCircle2 className="w-8 h-8" style={{ color: t.green }} />
-              <div className="text-sm font-semibold" style={{ color: t.textPrimary }}>
-                Working tree clean
+            <div
+              className="rounded-xl p-3 space-y-1.5"
+              style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
+            >
+              <div className="flex items-start gap-2.5">
+                <span
+                  className="shrink-0 px-1.5 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wide"
+                  style={{ backgroundColor: `${t.cyan}22`, color: t.cyan }}
+                >
+                  INFO
+                </span>
+                <span className="font-semibold text-[12px] leading-5" style={{ color: t.textPrimary }}>
+                  {hasWorktree
+                    ? 'Working tree is clean. No outstanding changes from working tree.'
+                    : 'No outstanding changes on the current branch.'}
+                </span>
               </div>
-              <div className="text-[11px]" style={{ color: t.textSecondary }}>
-                No uncommitted changes detected in this session&apos;s workspace.
+              <div className="text-[11px] pl-[3.25rem]" style={{ color: t.textSecondary }}>
+                Both staged and unstaged files are checked.
               </div>
             </div>
           )

@@ -3649,6 +3649,9 @@ export default function App() {
                 onRefresh={() => switchView('diff')}
                 loading={fullDiffLoading}
                 error={fullDiffError}
+                hasWorktree={Boolean(
+                  activeSession?.worktree_path && activeSession.worktree_path !== activeProject?.path
+                )}
                 t={t}
               />
             )}
