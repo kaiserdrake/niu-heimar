@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -57,7 +57,7 @@ import {
   syncThemeCssVars,
   syncViewScale,
 } from './theme';
-import type { NiuTranscriptBlock } from './HerdrChat';
+import { classifyBlockedOptionResolution, type BlockedResolutionRecord, type NiuTranscriptBlock } from './HerdrChat';
 import type { AgentEdge, AgentNode, ChatAttachment, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchSessionRecord, RouteTarget, RoutingConfig, RunActivityItem, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, UiPluginConfig, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
 import { ArcSpinner } from './components/ArcSpinner';
 import { CommandPalette, filterPaletteCommands, type PaletteCommand } from './components/CommandPalette';
@@ -92,8 +92,8 @@ const VIEW_TABS: Array<{ id: ViewId; label: string; title?: string; icon: typeof
   { id: 'chat', label: 'ADE', title: 'ADE — Agentic Development Environment', icon: Code2 },
   { id: 'tui', label: 'TUI', title: 'TUI — Multi-pane live agent terminals', icon: SquareTerminal },
   { id: 'diff', label: 'Diff', icon: FileDiff },
-  { id: 'preview', label: 'Preview', icon: Globe },
   { id: 'git', label: 'Git', icon: GitBranch },
+  { id: 'preview', label: 'Preview', icon: Globe },
   { id: 'tmux', label: 'tmux', icon: LayoutGrid },
 ];
 
@@ -324,6 +324,20 @@ export default function App() {
   const [checkingMachines, setCheckingMachines] = useState(false);
   const [projects, setProjects] = useState<ProjectConfig[]>([]);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [vcsBadgesBySession, setVcsBadgesBySession] = useState<
+    Record<
+      string,
+      {
+        actionNeeded: boolean;
+        priority: 'high' | 'normal';
+        reason: string;
+        stagedCount: number;
+        unstagedCount: number;
+        unpushedCount: number;
+        pushProposalsCount: number;
+      }
+    >
+  >({});
   const [activeSessionId, setActiveSessionId] = useState<string>(() => localStorage.getItem('niu:activeSessionId') || '');
 
   useEffect(() => {
@@ -349,6 +363,42 @@ export default function App() {
   const [agents, setAgents] = useState<AgentNode[]>([]);
   const [blockedAgentsByKey, setBlockedAgentsByKey] = useState<Record<string, AgentNode>>({});
   const [blockedPromptsByKey, setBlockedPromptsByKey] = useState<Record<string, ActiveBlockedPrompt>>({});
+  const [blockedResolutionsByKey, setBlockedResolutionsByKey] = useState<Record<string, BlockedResolutionRecord[]>>(() => {
+    try {
+      const raw = sessionStorage.getItem('niu:blockedResolutions');
+      return raw ? (JSON.parse(raw) as Record<string, BlockedResolutionRecord[]>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const recordBlockedResolution = useCallback(
+    (
+      sessionId: string,
+      herdrId: string,
+      kind: BlockedResolutionRecord['kind'],
+      optionLabel?: string,
+      dedupeWindowMs = 0
+    ) => {
+      if (!sessionId || !herdrId) return;
+      const key = `${sessionId}:${herdrId}`;
+      const now = Date.now();
+      setBlockedResolutionsByKey((prev) => {
+        const list = prev[key] || [];
+        if (dedupeWindowMs > 0 && list.length > 0 && now - list[list.length - 1].resolvedAt < dedupeWindowMs) {
+          return prev;
+        }
+        const nextList = [...list.slice(-19), { herdrId, kind, optionLabel, resolvedAt: now }];
+        const next = { ...prev, [key]: nextList };
+        try {
+          sessionStorage.setItem('niu:blockedResolutions', JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+        return next;
+      });
+    },
+    []
+  );
   const [edges, setEdges] = useState<AgentEdge[]>([]);
   const [activeHerdrId, setActiveHerdrId] = useState('t1');
   const [selectedNodeId, setSelectedNodeId] = useState('t1');
@@ -886,7 +936,7 @@ export default function App() {
               triggerHcFlight(
                 'to-lead',
                 target.workerHerdrId,
-                `<hc from="${target.workerHerdrId} ${target.workerName || ''}">`.replace(/\s+">/g, '">')
+                target.workerName ? `from ${target.workerHerdrId} · ${target.workerName}` : `from ${target.workerHerdrId}`
               );
             }
             const rawActs = activities && activities.length > 0 ? activities : target.activities;
@@ -927,6 +977,15 @@ export default function App() {
         const sid = String(p.sessionId || '');
         const hid = String(p.herdrId || '');
         if (sid && hid) {
+          const hubKind =
+            p.resolutionKind === 'approved' ||
+            p.resolutionKind === 'approved_once' ||
+            p.resolutionKind === 'rejected' ||
+            p.resolutionKind === 'resolved'
+              ? p.resolutionKind
+              : 'resolved';
+          const hubLabel = typeof p.optionLabel === 'string' ? p.optionLabel : undefined;
+          recordBlockedResolution(sid, hid, hubKind, hubLabel, 5000);
           setBlockedPromptsByKey((prev) => {
             const k = `${sid}:${hid}`;
             if (!(k in prev)) return prev;
@@ -949,7 +1008,7 @@ export default function App() {
         if (sid && sid === activeSessionIdRef.current && hid) {
           const targetAgent = agents.find((a) => a.herdr_id === hid);
           if (targetAgent && targetAgent.role !== 'orchestrator') {
-            triggerHcFlight('to-agent', hid, `<hc send="${hid} ${targetAgent.name}">`);
+            triggerHcFlight('to-agent', hid, `send → ${hid} · ${targetAgent.name}`);
           }
         }
       } else if (event === 'agent:updated') {
@@ -975,7 +1034,7 @@ export default function App() {
           if (node && node.role !== 'orchestrator-parked') {
             setAgents((prev) => (prev.some((a) => a.id === node.id) ? prev : [...prev, node]));
             if (node.role !== 'orchestrator') {
-              triggerHcFlight('to-agent', node.herdr_id, `<hc to="${node.herdr_id} ${node.name}">`, 100);
+              triggerHcFlight('to-agent', node.herdr_id, `to ${node.herdr_id} · ${node.name}`, 100);
             }
           }
           if (edge) {
@@ -1130,6 +1189,39 @@ export default function App() {
       removals: files.reduce((sum, f) => sum + f.removals, 0),
     };
   }, [diffText]);
+
+  const refreshVcsBadges = useCallback(async () => {
+    try {
+      const res = await hubFetch<{
+        summary: Record<
+          string,
+          {
+            actionNeeded: boolean;
+            priority: 'high' | 'normal';
+            reason: string;
+            stagedCount: number;
+            unstagedCount: number;
+            unpushedCount: number;
+            pushProposalsCount: number;
+          }
+        >;
+      }>('/api/sessions/vcs/summary');
+      setVcsBadgesBySession(res.summary || {});
+    } catch {
+      // ignore transient VCS badge polling errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (sessions.length === 0) return;
+    void refreshVcsBadges();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshVcsBadges();
+      }
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [sessions.length, refreshVcsBadges]);
 
   const refreshChatDiff = async (sid = activeSessionId) => {
     if (!sid) return;
@@ -1729,13 +1821,20 @@ export default function App() {
     }));
   };
 
-  const handleSelectBlockedOption = async (herdrId: string, keys: string[], optionLabel: string) => {
+  const handleSelectBlockedOption = async (
+    herdrId: string,
+    keys: string[],
+    optionLabel: string,
+    optionKind?: 'approve' | 'deny' | 'neutral'
+  ) => {
     if (!activeSessionId) return;
     try {
       await hubFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(herdrId)}/keys`, {
         method: 'POST',
-        body: JSON.stringify({ keys }),
+        body: JSON.stringify({ keys, optionLabel, optionKind }),
       });
+      const resolvedKind = classifyBlockedOptionResolution(optionLabel, optionKind);
+      recordBlockedResolution(activeSessionId, herdrId, resolvedKind, optionLabel);
       setBlockedPromptsByKey((prev) => {
         const k = `${activeSessionId}:${herdrId}`;
         if (!(k in prev)) return prev;
@@ -1817,6 +1916,12 @@ export default function App() {
   const handleApproveBlock = (herdrId: string, block: NiuTranscriptBlock, decision: 'approved' | 'denied') => {
     const key = `${activeSessionId}:${herdrId}`;
     resolveApprovalBlock(key, block.id, decision);
+    recordBlockedResolution(
+      activeSessionId,
+      herdrId,
+      decision === 'approved' ? 'approved_once' : 'rejected',
+      decision === 'approved' ? 'Approved once' : 'Rejected'
+    );
     const pending = (transcriptsByKey[key] || []).find((b) => b.id === block.id);
     if (decision === 'approved' && pending?.pendingMessage) {
       void handleSteerAgent(herdrId, pending.pendingMessage, true, pending.pendingAttachments || []);
@@ -2022,7 +2127,7 @@ export default function App() {
         }
         return { ...prev, [key]: next };
       });
-      flashPill(isRetryApproval ? `Approved once (${herdrId})` : `hc send ${herdrId}`);
+      flashPill(isRetryApproval ? `Approved once (${herdrId})` : `Sent to ${herdrId}`);
       return true;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2254,7 +2359,7 @@ export default function App() {
     { id: 'v-git', label: '/view git', desc: 'GitHub / GitLab Commit, Push & Merge', run: () => switchView('git') },
     { id: 'v-tmux', label: '/view tmux', desc: 'Global persistent tmux terminal', run: () => switchView('tmux') },
     { id: 'v-notes', label: '/view proposals', desc: 'Obsidian-style Notes & Proposals Vault', run: () => setActiveNav('notes') },
-    { id: 'v-skills', label: '/skills', desc: 'Installable Skills, Wizard & Stats', run: () => setActiveNav('skills') },
+    { id: 'v-skills', label: '/skills', desc: 'Skills, Wizard & Stats', run: () => setActiveNav('skills') },
     { id: 'v-research', label: '/research', desc: 'Projectless Research (Gemini Flash)', run: () => setActiveNav('research') },
     {
       id: 's-btw',
@@ -2263,7 +2368,7 @@ export default function App() {
       run: () => setPromptValue('/btw '),
     },
     { id: 's-new', label: '/session new', desc: 'Create new isolated worktree session', run: () => openNewSessionModal(activeProject?.id) },
-    { id: 's-spawn', label: '/spawn', desc: 'Spawn routed sub-agent via herdr-core', run: () => setSpawnModalOpen(true) },
+    { id: 's-spawn', label: '/spawn', desc: 'Spawn a routed sub-agent', run: () => setSpawnModalOpen(true) },
     {
       id: 'sys-providers',
       label: '/providers',
@@ -2301,7 +2406,7 @@ export default function App() {
           {[
             { id: 'workspace' as const, icon: Code2, label: 'Workspace' },
             { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
-            { id: 'skills' as const, icon: Sparkles, label: 'Installable Skills & Wizard' },
+            { id: 'skills' as const, icon: Sparkles, label: 'Skills' },
             { id: 'research' as const, icon: FlaskConical, label: 'Research (Projectless · Gemini Flash)' },
             { id: 'routing' as const, icon: Route, label: 'Agent Routing' },
           ].map((item) => {
@@ -2993,63 +3098,82 @@ export default function App() {
                                 : sessRecentDone
                                   ? 'Recently completed'
                                   : 'Idle';
+                          const vcsBadge = vcsBadgesBySession[s.id];
+                          const relTime = formatRelativeShort(s.last_active_at || s.updated_at, nowTick);
                           return (
                             <div
                               key={s.id}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => selectSession(s.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  selectSession(s.id);
+                                }
+                              }}
                               onContextMenu={(e) => openSessionContextMenu(e, s.id)}
-                              className="group rounded-lg flex items-center gap-1 px-2 py-1.5 transition-colors niu-hover-surface"
+                              title={
+                                getSessionBrief(s) ||
+                                `${s.title}${proj ? ` (${proj.domain} · ${proj.name})` : ''} · ${statusLabel}`
+                              }
+                              className="group rounded-lg flex items-center gap-2 px-2 py-1.5 transition-colors niu-hover-surface cursor-pointer text-left"
                               style={{
                                 backgroundColor: isAct ? t.bgElevated : 'transparent',
                                 color: isAct ? t.textPrimary : t.textSecondary,
                               }}
                             >
-                              <button
-                                type="button"
-                                onClick={() => selectSession(s.id)}
-                                className="flex-1 min-w-0 flex items-center gap-2 text-left"
-                                title={
-                                  getSessionBrief(s) ||
-                                  `${s.title}${proj ? ` (${proj.domain} · ${proj.name})` : ''} · ${statusLabel}`
-                                }
-                              >
-                                <ProviderIcon
-                                  provider={iconProvider}
-                                  model={iconModel}
-                                  role="orchestrator"
-                                  size={13}
-                                  t={t}
-                                />
-                                <div className="min-w-0 flex-1 leading-tight">
-                                  <div className="flex items-center justify-between gap-1.5">
-                                    <span className="text-[11.5px] font-mono font-medium truncate">
-                                      {s.id}
-                                    </span>
-                                    {(() => {
-                                      const rel = formatRelativeShort(s.last_active_at || s.updated_at, nowTick);
-                                      return rel ? (
-                                        <span
-                                          className="text-[9.5px] font-mono shrink-0 tabular-nums"
-                                          style={{ color: t.textMuted }}
-                                        >
-                                          {rel}
-                                        </span>
-                                      ) : null;
-                                    })()}
-                                  </div>
-                                  <div className="text-[10px] truncate" style={{ color: t.textMuted }}>
-                                    {proj?.name || s.title.replace(/^Session\s*·?\s*/i, '')}
-                                  </div>
+                              <ProviderIcon
+                                provider={iconProvider}
+                                model={iconModel}
+                                role="orchestrator"
+                                size={13}
+                                t={t}
+                              />
+                              <div className="min-w-0 flex-1 leading-tight">
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <span className="text-[11.5px] font-mono font-medium truncate">
+                                    {s.id}
+                                  </span>
+                                  {vcsBadge?.actionNeeded && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        selectSession(s.id);
+                                        setActiveNav('workspace');
+                                        setActiveView('git');
+                                      }}
+                                      title={`Git action needed: ${vcsBadge.reason} (Click to open Git view)`}
+                                      aria-label={`Git action needed: ${vcsBadge.reason}`}
+                                      className="p-0.5 rounded shrink-0 transition-colors hover:bg-black/15"
+                                      style={{ color: vcsBadge.priority === 'high' ? t.yellow : t.cyan }}
+                                    >
+                                      <GitBranch className="w-3 h-3" />
+                                    </button>
+                                  )}
                                 </div>
-                                {dotColor && (
+                                <div className="text-[10px] truncate" style={{ color: t.textMuted }}>
+                                  {proj?.name || s.title.replace(/^Session\s*·?\s*/i, '')}
+                                </div>
+                              </div>
+                              <div className="shrink-0 flex items-center gap-1.5">
+                                {relTime && (
                                   <span
-                                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                      sessRunning || sessBlocked ? 'animate-pulse' : ''
-                                    }`}
-                                    style={{ backgroundColor: dotColor }}
-                                    title={statusLabel}
-                                  />
+                                    className="text-[9.5px] font-mono tabular-nums text-right"
+                                    style={{ color: t.textMuted }}
+                                  >
+                                    {relTime}
+                                  </span>
                                 )}
-                              </button>
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                    dotColor && (sessRunning || sessBlocked) ? 'animate-pulse' : ''
+                                  }`}
+                                  style={{ backgroundColor: dotColor || 'transparent' }}
+                                  title={dotColor ? statusLabel : undefined}
+                                />
+                              </div>
                             </div>
                           );
                         })}
@@ -3284,6 +3408,13 @@ export default function App() {
                   blockedPrompts={Object.values(blockedPromptsByKey).filter(
                     (p) => p.sessionId === activeSessionId
                   )}
+                  blockedResolutionsByHerdrId={Object.entries(blockedResolutionsByKey).reduce<
+                    Record<string, BlockedResolutionRecord[]>
+                  >((acc, [k, v]) => {
+                    const prefix = `${activeSessionId}:`;
+                    if (k.startsWith(prefix)) acc[k.slice(prefix.length)] = v;
+                    return acc;
+                  }, {})}
                   onSelectBlockedOption={handleSelectBlockedOption}
                   leadFooter={
                     <div
@@ -3544,6 +3675,7 @@ export default function App() {
                 project={activeProject}
                 branch={activeSession?.worktree_branch || 'main'}
                 onNotify={flashPill}
+                onVcsChanged={() => void refreshVcsBadges()}
                 t={t}
               />
             )}
@@ -3608,6 +3740,7 @@ export default function App() {
       <HcPillOverlay
         flights={hcFlights}
         onComplete={(id) => setHcFlights((prev) => prev.filter((f) => f.id !== id))}
+        t={t}
       />
       {activeNav !== 'workspace' && (
         <ToastStack toasts={toasts} onDismiss={dismissToast} t={t} />

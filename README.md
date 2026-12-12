@@ -6,7 +6,7 @@ Self-hosted Multi-LLM Agentic IDE built on **`herdr-core` (`hc`)**, Fastify, SQL
 
 - **Herdr TUI Multi-Agent Spawning (`hc`)**: Real interactive PTYs for Claude Code Pro, Gemini CLI, OpenCode, and Ollama with OSC 7501 status detection (`working` / `blocked` / `done`), `hc run --bg`, `hc send`, and `hc ls`.
 - **Worktree by Default**: Sessions start in isolated git worktree branches (`wt/<session>-<slug>`), toggleable in Settings.
-- **3 Workspace Domains**: `WORK` (corporate GitLab, strict privacy, personal MCPs locked), `PERSONAL` (GitHub), and `EXTRAS` across `Midgard` (local) and `Vanaheim` (Hub-Auth SSH ControlMaster).
+- **3 Workspace Domains**: `WORK` (corporate GitLab, strict privacy, personal MCPs locked), `PERSONAL` (GitHub), and `EXTRAS` across the local Hub host and `Vanaheim` (Hub-Auth SSH ControlMaster).
 - **Default Agent Routing (`config/routing.json`)**:
   - `ui-design` -> Gemini (`gemini-2.5-pro`)
   - `system-design` -> Claude (`opus`)
@@ -19,7 +19,7 @@ Self-hosted Multi-LLM Agentic IDE built on **`herdr-core` (`hc`)**, Fastify, SQL
 - **Custom Right-Sidebar UI Plugins**: Register any local/remote web app in `config/plugins.json` with `postMessage` tab-title alert forwarding (see `docs/PLUGIN_SPEC.md`).
 - **Command Palette (`Ctrl+Space`)**: Switch views (`/view chat`, `/view terminal`, `/view diff`, `/view preview`, `/view git`, `/view tmux`, `/view proposals`, `/skills`, `/research`) while leaving `/` free for skills and terminal paths.
 
-## Quick Start & Onboarding on Midgard
+## Quick Start & Onboarding on the Hub Host
 
 Run the backend system doctor & onboarding script (automatically scaffolds missing `.env` / `config/*.json` files, tightens `.env` permissions, creates state/vault directories, installs missing required dependencies, and guides you through any remaining settings):
 

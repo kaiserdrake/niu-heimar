@@ -93,6 +93,8 @@ export function TuiPane({
         ? 'rgba(156, 163, 175, 0.34)'
         : t.border;
 
+  const ptyBg = isFocused ? t.bgPty : t.bgElevated;
+
   return (
     <div
       data-herdr-tile={agent.herdr_id}
@@ -101,7 +103,7 @@ export function TuiPane({
         visible ? '' : 'hidden'
       } ${className}`}
       style={{
-        backgroundColor: t.bgPty,
+        backgroundColor: ptyBg,
         border: `${isBlocked ? '1.5px' : '1px'} solid ${borderColor}`,
         boxShadow: isFocused ? `0 0 0 1px ${meta.accent || t.blue}33` : undefined,
       }}
@@ -290,14 +292,14 @@ export function TuiPane({
       </div>
 
       {/* Live XtermPane Body */}
-      <div className="flex-1 min-h-0 px-2.5 pt-1.5 pb-1 overflow-hidden" style={{ backgroundColor: t.bgPty }}>
+      <div className="flex-1 min-h-0 px-2.5 pt-1.5 pb-1 overflow-hidden transition-colors" style={{ backgroundColor: ptyBg }}>
         <XtermPane
           herdrId={agent.herdr_id}
           wsPath={`/ws/hc/${encodeURIComponent(agent.herdr_id)}`}
           visible={visible}
           fontSize={fontSize}
           fontFamily={fontFamily}
-          theme={getXtermTheme(t, { cursor: meta.accent || t.blue })}
+          theme={getXtermTheme(t, { background: ptyBg, cursor: meta.accent || t.blue })}
           focusSeq={focusSeq}
           onFocus={onFocus}
           passthroughAltShortcuts

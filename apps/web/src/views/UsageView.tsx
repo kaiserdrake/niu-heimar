@@ -309,7 +309,7 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
                               ? `Showing ${snap.displayName} in bottom status bar — click to hide`
                               : `Hidden from bottom status bar — click to show`
                           }
-                          className="px-2 py-0.5 rounded-md text-[10px] font-mono inline-flex items-center gap-1 transition-colors cursor-pointer"
+                          className="p-1 rounded-md inline-flex items-center justify-center transition-colors cursor-pointer"
                           style={{
                             backgroundColor: shown ? `${t.green}1c` : t.bgElevated,
                             color: shown ? t.green : t.textMuted,
@@ -317,11 +317,13 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
                           }}
                         >
                           {shown ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
-                          <span>Status bar</span>
                         </button>
                       );
                     })()}
-                    <span className="text-[10px] font-mono" style={{ color: t.textMuted }}>
+                    <span
+                      className="text-[10px] font-mono font-medium"
+                      style={{ color: snap.available ? t.green : t.textMuted }}
+                    >
                       {snap.available ? 'Live' : 'Unavailable'}
                     </span>
                   </div>

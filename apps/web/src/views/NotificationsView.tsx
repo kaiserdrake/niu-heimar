@@ -5,7 +5,7 @@ const WEBHOOK_CHANNELS = [
   {
     envVar: 'DISCORD_WEBHOOK_NEEDS_YOU',
     title: 'Interactive / Needs Input Alerts',
-    desc: 'Fires when a herdr-core agent enters a blocked state waiting for permission or user input.',
+    desc: 'Fires when an agent enters a blocked state waiting for permission or user input.',
     icon: MessageCircleWarning,
   },
   {

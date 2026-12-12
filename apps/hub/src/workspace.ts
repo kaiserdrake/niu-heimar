@@ -227,8 +227,13 @@ export class WorkspaceService {
   }
 
   async getDiff(project: ProjectConfig, cwdOverride?: string): Promise<string> {
-    const res = await this.runCommand(project, 'git diff --no-color', cwdOverride);
-    return res.stdout || '(working tree clean)';
+    // `git diff HEAD` includes both staged and unstaged changes so staged work shows
+    // up in the Diff view; fall back to cached+working for a repo without commits.
+    const cmd =
+      'if git rev-parse --verify HEAD >/dev/null 2>&1; then ' +
+      'git diff HEAD --no-color; else git diff --cached --no-color; git diff --no-color; fi';
+    const res = await this.runCommand(project, cmd, cwdOverride);
+    return res.stdout.trim() ? res.stdout : '(working tree clean)';
   }
 
   async getGitStatusSummary(
@@ -313,6 +318,151 @@ export class WorkspaceService {
     };
   }
 
+  async getVcsOverview(
+    project: ProjectConfig,
+    cwdOverride?: string
+  ): Promise<{
+    remoteUrl: string | null;
+    currentBranch: string;
+    defaultBranch: string;
+    defaultBranchHasCommits: boolean;
+    defaultBranchPublished: boolean;
+    currentBranchPublished: boolean;
+    stagedFiles: Array<{ status: string; path: string }>;
+    unstagedCount: number;
+    unpushedCommits: Array<{ hash: string; subject: string }>;
+    pushProposals: Array<{
+      id: string;
+      title: string;
+      detail: string;
+      targetBranch: string;
+      priority: 'high' | 'normal';
+    }>;
+  }> {
+    const [remoteRes, branchRes, defBranchRes, stagedRes, statusRes] = await Promise.all([
+      this.runCommand(project, 'git remote get-url origin 2>/dev/null || true', cwdOverride),
+      this.runCommand(project, 'git branch --show-current 2>/dev/null || true', cwdOverride),
+      this.runCommand(
+        project,
+        'if git show-ref --verify --quiet refs/heads/main; then echo main; elif git show-ref --verify --quiet refs/heads/master; then echo master; else echo main; fi',
+        cwdOverride
+      ),
+      this.runCommand(project, 'git diff --cached --name-status 2>/dev/null || true', cwdOverride),
+      this.runCommand(project, 'git status --porcelain 2>/dev/null || true', cwdOverride),
+    ]);
+
+    const rawRemoteUrl = remoteRes.stdout.trim() || null;
+    const remoteUrl = rawRemoteUrl ? rawRemoteUrl.replace(/(https?:\/\/)[^@\s/]+@/i, '$1***@') : null;
+    const currentBranch = branchRes.stdout.trim() || 'main';
+    const defaultBranch = defBranchRes.stdout.trim() || 'main';
+
+    const [defCommitRes, defRemoteRes, curRemoteRes] = await Promise.all([
+      this.runCommand(
+        project,
+        `git rev-parse --verify ${shellQuote(defaultBranch)} >/dev/null 2>&1 && echo yes || echo no`,
+        cwdOverride
+      ),
+      this.runCommand(
+        project,
+        `git show-ref --verify --quiet ${shellQuote(`refs/remotes/origin/${defaultBranch}`)} && echo yes || echo no`,
+        cwdOverride
+      ),
+      this.runCommand(
+        project,
+        `git show-ref --verify --quiet ${shellQuote(`refs/remotes/origin/${currentBranch}`)} && echo yes || echo no`,
+        cwdOverride
+      ),
+    ]);
+
+    const defaultBranchHasCommits = defCommitRes.stdout.trim() === 'yes';
+    const defaultBranchPublished = defRemoteRes.stdout.trim() === 'yes';
+    const currentBranchPublished = curRemoteRes.stdout.trim() === 'yes';
+
+    const stagedFiles: Array<{ status: string; path: string }> = [];
+    for (const line of stagedRes.stdout.split('\n')) {
+      const m = /^([A-Z?]+)\s+(.+)$/.exec(line.trim());
+      if (m) stagedFiles.push({ status: m[1], path: m[2].trim() });
+    }
+
+    let unstagedCount = 0;
+    for (const line of statusRes.stdout.split('\n')) {
+      if (!line.trim()) continue;
+      const xy = line.slice(0, 2);
+      if (xy === '??' || (xy[1] && xy[1] !== ' ')) unstagedCount += 1;
+    }
+
+    // Determine unpushed commits on currentBranch
+    let logRange = '';
+    if (currentBranchPublished) {
+      logRange = `${shellQuote(`origin/${currentBranch}`)}..HEAD`;
+    } else if (defaultBranchPublished) {
+      logRange = `${shellQuote(`origin/${defaultBranch}`)}..HEAD`;
+    } else {
+      logRange = 'HEAD';
+    }
+    const logRes = await this.runCommand(
+      project,
+      `git log ${logRange} --oneline -n 20 2>/dev/null || true`,
+      cwdOverride
+    );
+    const unpushedCommits: Array<{ hash: string; subject: string }> = [];
+    for (const line of logRes.stdout.split('\n')) {
+      const m = /^([0-9a-f]{7,})\s+(.+)$/.exec(line.trim());
+      if (m) unpushedCommits.push({ hash: m[1], subject: m[2].trim() });
+    }
+
+    const pushProposals: Array<{
+      id: string;
+      title: string;
+      detail: string;
+      targetBranch: string;
+      priority: 'high' | 'normal';
+    }> = [];
+
+    if (remoteUrl && defaultBranchHasCommits && !defaultBranchPublished) {
+      pushProposals.push({
+        id: `publish-${defaultBranch}`,
+        title: `Publish base branch '${defaultBranch}' to origin`,
+        detail: `Remote origin has no '${defaultBranch}' branch yet. Push '${defaultBranch}' first so worktree branches and PRs have a remote base.`,
+        targetBranch: defaultBranch,
+        priority: 'high',
+      });
+    }
+
+    if (remoteUrl && currentBranch !== defaultBranch && unpushedCommits.length > 0) {
+      pushProposals.push({
+        id: `push-${currentBranch}`,
+        title: `Push ${unpushedCommits.length} commit${unpushedCommits.length === 1 ? '' : 's'} on '${currentBranch}'`,
+        detail: currentBranchPublished
+          ? `Branch '${currentBranch}' is ahead of origin/${currentBranch}.`
+          : `Branch '${currentBranch}' has not been pushed to origin yet.`,
+        targetBranch: currentBranch,
+        priority: 'normal',
+      });
+    } else if (remoteUrl && currentBranch === defaultBranch && defaultBranchPublished && unpushedCommits.length > 0) {
+      pushProposals.push({
+        id: `push-${defaultBranch}`,
+        title: `Push ${unpushedCommits.length} commit${unpushedCommits.length === 1 ? '' : 's'} on '${defaultBranch}'`,
+        detail: `Branch '${defaultBranch}' is ahead of origin/${defaultBranch}.`,
+        targetBranch: defaultBranch,
+        priority: 'normal',
+      });
+    }
+
+    return {
+      remoteUrl,
+      currentBranch,
+      defaultBranch,
+      defaultBranchHasCommits,
+      defaultBranchPublished,
+      currentBranchPublished,
+      stagedFiles,
+      unstagedCount,
+      unpushedCommits,
+      pushProposals,
+    };
+  }
+
   async runVcsAction(
     project: ProjectConfig,
     action: 'commit' | 'push' | 'merge',
@@ -321,14 +471,15 @@ export class WorkspaceService {
     cwdOverride?: string
   ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
     if (action === 'commit') {
+      // Respect curated staged files (e.g. from /git-stage); only stage all if index is empty
       return this.runCommand(
         project,
-        `git add -A && git commit -m ${shellQuote(message || 'chore: update')}`,
+        `if git diff --cached --quiet; then git add -A; fi && git commit -m ${shellQuote(message || 'chore: update')}`,
         cwdOverride
       );
     }
     if (action === 'push') {
-      return this.runCommand(project, `git push -u origin ${shellQuote(branch)}`, cwdOverride);
+      return this.runCommand(project, `git push -u origin -- ${shellQuote(branch)}`, cwdOverride);
     }
     const mergeCmd =
       project.vcs === 'gitlab'

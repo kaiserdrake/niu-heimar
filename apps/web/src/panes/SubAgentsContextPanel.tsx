@@ -181,7 +181,7 @@ export function SubAgentsContextPanel({
             onClick={onOpenSpawn}
             className="px-2 py-1 rounded-md text-[11px] font-medium flex items-center gap-1"
             style={{ backgroundColor: `${t.blue}22`, color: t.blue }}
-            title="Spawn routed sub-agent via herdr-core (hc run)"
+            title="Spawn a routed sub-agent"
           >
             <Play className="w-3 h-3" /> Spawn
           </button>
@@ -255,7 +255,7 @@ export function SubAgentsContextPanel({
             <div className="text-center py-8 space-y-2 text-xs font-mono" style={{ color: t.textMuted }}>
               <div>No agents active in this session yet.</div>
               <div className="text-[11px]" style={{ color: t.textSecondary }}>
-                Type <span style={{ color: t.cyan }}>hc run --bg ui-design &quot;...&quot;</span> or click{' '}
+                Ask the lead agent to delegate, or click{' '}
                 <span style={{ color: t.blue }}>Spawn</span>.
               </div>
             </div>
@@ -333,7 +333,7 @@ export function SubAgentsContextPanel({
                       type="text"
                       value={steerMap[ag.herdr_id] || ''}
                       onChange={(e) => setSteerMap((prev) => ({ ...prev, [ag.herdr_id]: e.target.value }))}
-                      placeholder={`hc send ${ag.herdr_id} "steer..."`}
+                      placeholder={`Message ${ag.name || ag.herdr_id}…`}
                       className="flex-1 bg-transparent outline-none"
                       style={{ color: t.textPrimary }}
                     />

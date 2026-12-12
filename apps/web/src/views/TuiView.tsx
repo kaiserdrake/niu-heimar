@@ -259,7 +259,7 @@ export function TuiView({
         {loadingLead ? (
           <div className="flex items-center gap-2">
             <Loader2 className="w-4 h-4 animate-spin" style={{ color: t.blue }} />
-            <span>Starting herdr-core session…</span>
+            <span>Starting agent session…</span>
           </div>
         ) : (
           <>
@@ -439,7 +439,7 @@ export function TuiView({
           onClick={onSpawnClick}
           className="h-6 px-2 rounded-md text-[11px] font-medium font-mono inline-flex items-center gap-1 shrink-0 transition-colors hover:opacity-90"
           style={{ backgroundColor: `${t.blue}22`, color: t.blue }}
-          title="Spawn routed sub-agent via herdr-core (hc run)"
+          title="Spawn a routed sub-agent"
         >
           <Play className="w-3 h-3" />
           <span>Spawn</span>

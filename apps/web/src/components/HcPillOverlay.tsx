@@ -1,4 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
+import { isLightTheme, type ThemeTokens } from '../theme';
+
+function formatAgentPair(val: string): string {
+  const parts = val.trim().split(/\s+/);
+  if (parts.length <= 1) return val.trim();
+  return `${parts[0]} · ${parts.slice(1).join(' ')}`;
+}
+
+function formatFlightLabel(raw: string): string {
+  const trimmed = raw.trim();
+  const fromMatch = /^<hc\s+from="([^"]+)">$/i.exec(trimmed);
+  if (fromMatch) return `from ${formatAgentPair(fromMatch[1])}`;
+  const toMatch = /^<hc\s+to="([^"]+)">$/i.exec(trimmed);
+  if (toMatch) return `to ${formatAgentPair(toMatch[1])}`;
+  const sendMatch = /^<hc\s+send="([^"]+)">$/i.exec(trimmed);
+  if (sendMatch) return `send → ${formatAgentPair(sendMatch[1])}`;
+  return trimmed.replace(/^<hc\b[^>]*>|<\/hc>$/gi, '').trim() || raw;
+}
 
 export interface HcFlightEvent {
   id: string;
@@ -97,9 +115,11 @@ function easeInOutCubic(t: number): number {
 export function HcPillOverlay({
   flights,
   onComplete,
+  t: themeTokens,
 }: {
   flights: HcFlightEvent[];
   onComplete: (id: string) => void;
+  t?: ThemeTokens;
 }) {
   const [active, setActive] = useState<ActiveFlight[]>([]);
   const [, setTick] = useState(0);
@@ -199,20 +219,36 @@ export function HcPillOverlay({
               : 1;
 
         const isInbound = fl.direction === 'to-lead';
-        // Inbound (<hc from="...">) matches the herdr-core amber glow pill; outbound (<hc to="...">) uses a crisp cyan glow
+        const light = themeTokens ? isLightTheme(themeTokens) : false;
+        const inboundColor = themeTokens?.yellow || '#f3a952';
+        const outboundColor = themeTokens?.cyan || '#7dd3fc';
         const style = isInbound
-          ? {
-              backgroundColor: 'rgba(42, 29, 14, 0.94)',
-              border: '1px solid rgba(229, 152, 58, 0.88)',
-              color: '#f3a952',
-              boxShadow: '0 0 22px rgba(229, 152, 58, 0.5), 0 0 8px rgba(229, 152, 58, 0.3)',
-            }
-          : {
-              backgroundColor: 'rgba(13, 35, 48, 0.94)',
-              border: '1px solid rgba(56, 189, 248, 0.85)',
-              color: '#7dd3fc',
-              boxShadow: '0 0 22px rgba(56, 189, 248, 0.45), 0 0 8px rgba(56, 189, 248, 0.28)',
-            };
+          ? light
+            ? {
+                backgroundColor: '#fffbeb',
+                border: `1px solid ${inboundColor}`,
+                color: inboundColor,
+                boxShadow: '0 4px 14px rgba(183, 121, 0, 0.22)',
+              }
+            : {
+                backgroundColor: 'rgba(42, 29, 14, 0.94)',
+                border: `1px solid ${inboundColor}cc`,
+                color: inboundColor,
+                boxShadow: '0 0 22px rgba(229, 152, 58, 0.45), 0 0 8px rgba(229, 152, 58, 0.28)',
+              }
+          : light
+            ? {
+                backgroundColor: '#f0f9ff',
+                border: `1px solid ${outboundColor}`,
+                color: outboundColor,
+                boxShadow: '0 4px 14px rgba(1, 132, 188, 0.2)',
+              }
+            : {
+                backgroundColor: 'rgba(13, 35, 48, 0.94)',
+                border: `1px solid ${outboundColor}cc`,
+                color: outboundColor,
+                boxShadow: '0 0 22px rgba(56, 189, 248, 0.4), 0 0 8px rgba(56, 189, 248, 0.24)',
+              };
 
         return (
           <div
@@ -225,7 +261,7 @@ export function HcPillOverlay({
               willChange: 'transform, opacity',
             }}
           >
-            {fl.label}
+            {formatFlightLabel(fl.label)}
           </div>
         );
       })}

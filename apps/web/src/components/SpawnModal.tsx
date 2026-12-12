@@ -43,7 +43,7 @@ export function SpawnModal({
       >
         <div className="flex items-center justify-between gap-2">
           <h2 id="niu-spawn-modal-title" className="font-semibold text-sm" style={{ color: t.textPrimary }}>
-            Spawn Routed Sub-Agent (hc run)
+            Spawn Routed Sub-Agent
           </h2>
           <button
             type="button"
