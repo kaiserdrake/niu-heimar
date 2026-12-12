@@ -1,0 +1,74 @@
+{
+  "servers": [
+    {
+      "id": "herdr-core",
+      "name": "herdr-core",
+      "transport": "stdio",
+      "scope": "hub",
+      "command": "hc mcp-bridge",
+      "workAllowed": true,
+      "enabled": true,
+      "description": "Spawns, lists, and steers sub-agents via hc run / hc send."
+    },
+    {
+      "id": "remote-ssh",
+      "name": "remote-ssh",
+      "transport": "stdio",
+      "scope": "hub",
+      "command": "niu-ssh-mcp --control-master",
+      "workAllowed": true,
+      "enabled": true,
+      "description": "Hub-Auth SSH file & command proxy with .env / .protected-paths guards."
+    },
+    {
+      "id": "ollama-local",
+      "name": "ollama-local",
+      "transport": "http",
+      "scope": "workspace",
+      "url": "http://127.0.0.1:11434/mcp",
+      "workAllowed": true,
+      "enabled": true,
+      "description": "LAN GPU & local CPU codebase search and local Notebook RAG."
+    },
+    {
+      "id": "obsidian-vault-mcp",
+      "name": "obsidian-vault-mcp",
+      "transport": "stdio",
+      "scope": "workspace",
+      "command": "npx -y @niu/obsidian-vault-mcp --vault ~/WORKSPACE/.vault",
+      "workAllowed": true,
+      "enabled": true,
+      "description": "Local Obsidian-style Markdown vault, [[wikilinks]], proposals, and backlinks."
+    },
+    {
+      "id": "notebooklm-mcp",
+      "name": "notebooklm-mcp",
+      "transport": "stdio",
+      "scope": "user",
+      "command": "npx -y notebooklm-mcp-server",
+      "workAllowed": false,
+      "enabled": true,
+      "description": "Google NotebookLM source sync & grounded Q&A (blocked in WORK)."
+    },
+    {
+      "id": "github",
+      "name": "github",
+      "transport": "http",
+      "scope": "user",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "workAllowed": false,
+      "enabled": true,
+      "description": "GitHub PRs, issues, and actions (blocked in WORK)."
+    },
+    {
+      "id": "gitlab-work",
+      "name": "gitlab-work",
+      "transport": "http",
+      "scope": "project",
+      "url": "https://gitlab.internal.corp/api/v4/mcp",
+      "workAllowed": true,
+      "enabled": true,
+      "description": "Corporate GitLab MRs and pipelines for WORK projects."
+    }
+  ]
+}

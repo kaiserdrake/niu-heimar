@@ -1,0 +1,86 @@
+import {
+  FileText,
+  X,
+} from 'lucide-react';
+import type { ThemeTokens } from '../theme';
+import type { ChatAttachment } from '../types';
+import { formatAttachmentSize } from '../lib/format';
+
+export function AttachmentList({
+  attachments,
+  t,
+  onRemove,
+  compact = false,
+}: {
+  attachments?: ChatAttachment[];
+  t: ThemeTokens;
+  onRemove?: (id: string) => void;
+  compact?: boolean;
+}) {
+  if (!attachments || attachments.length === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {attachments.map((att) => (
+        <div
+          key={att.id}
+          className="group relative flex items-center gap-2 rounded-lg overflow-hidden"
+          style={{
+            backgroundColor: t.bgElevated,
+            border: `1px solid ${t.border}`,
+            padding: att.isImage ? '4px' : '5px 8px',
+          }}
+        >
+          {att.isImage ? (
+            <a
+              href={att.url}
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center gap-2 hover:opacity-90"
+              title={`${att.name} (${formatAttachmentSize(att.size)})`}
+            >
+              <img
+                src={att.url}
+                alt={att.name}
+                className={compact ? 'h-12 w-12 object-cover rounded' : 'max-h-36 max-w-56 object-contain rounded'}
+                style={{ backgroundColor: t.bgMain }}
+              />
+              {compact && (
+                <div className="pr-1 max-w-[140px]">
+                  <div className="truncate text-[11px]" style={{ color: t.textPrimary }}>{att.name}</div>
+                  <div className="text-[10px]" style={{ color: t.textMuted }}>{formatAttachmentSize(att.size)}</div>
+                </div>
+              )}
+            </a>
+          ) : (
+            <a
+              href={att.url}
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center gap-1.5 hover:opacity-90"
+              title={`${att.name} (${formatAttachmentSize(att.size)})`}
+            >
+              <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: t.cyan }} />
+              <span className="truncate max-w-[180px] text-[11px]" style={{ color: t.textPrimary }}>
+                {att.name}
+              </span>
+              <span className="text-[10px] shrink-0" style={{ color: t.textMuted }}>
+                {formatAttachmentSize(att.size)}
+              </span>
+            </a>
+          )}
+          {onRemove && (
+            <button
+              type="button"
+              onClick={() => onRemove(att.id)}
+              className="p-0.5 rounded hover:opacity-80"
+              style={{ color: t.textMuted }}
+              title="Remove attachment"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}

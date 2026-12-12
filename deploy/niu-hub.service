@@ -1,0 +1,14 @@
+[Unit]
+Description=niu-heimar Multi-LLM Agentic IDE Hub (herdr-core)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/WORKSPACE/PERSONAL/niu-heimar
+EnvironmentFile=-%h/WORKSPACE/PERSONAL/niu-heimar/.env
+ExecStart=/usr/bin/env npm run start:hub
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

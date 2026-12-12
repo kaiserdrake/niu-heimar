@@ -1,0 +1,312 @@
+import type { RunActivityDiff } from './HerdrChat';
+
+// Types matching apps/hub/src/types.ts
+
+export type ProviderId = 'claude' | 'gemini' | 'gemini-neon' | 'codex' | 'opencode' | 'ollama';
+export type DomainName = 'WORK' | 'PERSONAL' | 'EXTRAS';
+export type VcsType = 'github' | 'gitlab' | 'other';
+export type ProposalStatus = 'draft' | 'review' | 'approved' | 'changes_requested' | 'rejected' | 'evergreen';
+export type NavId = 'workspace' | 'notes' | 'skills' | 'research' | 'routing' | 'usage' | 'notifications' | 'settings';
+export type ViewId = 'chat' | 'tui' | 'diff' | 'preview' | 'git' | 'tmux';
+export type TuiLayoutId = 'single' | 'split-h' | 'split-v' | 'lead-stack' | 'grid-2x2';
+
+export interface TuiSessionPaneState {
+  openHerdrIds: string[];
+  pinnedHerdrIds: string[];
+  maximizedHerdrId: string | null;
+}
+
+export interface WorkspaceMachine {
+  id: string;
+  name: string;
+  host: string;
+  type: 'local' | 'ssh';
+  sshAlias?: string;
+  domains: Array<{
+    name: DomainName;
+    vcs: VcsType;
+    allowPersonalMcps: boolean;
+    projects: Array<{ id: string; name: string; path: string }>;
+  }>;
+}
+
+export interface ProjectConfig {
+  id: string;
+  name: string;
+  path: string;
+  machineId: string;
+  host: string;
+  type: 'local' | 'ssh';
+  domain: DomainName;
+  vcs: VcsType;
+  allowPersonalMcps: boolean;
+}
+
+export interface SessionRecord {
+  id: string;
+  title: string;
+  description?: string;
+  description_locked?: number;
+  lead_summary?: string | null;
+  lead_provider?: ProviderId | null;
+  lead_model?: string | null;
+  project_id: string;
+  worktree_enabled: number;
+  worktree_branch: string | null;
+  worktree_path: string | null;
+  status: string;
+  updated_at: string;
+  last_active_at?: string | null;
+}
+
+export interface AgentNode {
+  id: string;
+  session_id: string;
+  herdr_id: string;
+  parent_agent_id: string | null;
+  name: string;
+  role: string;
+  provider: ProviderId;
+  model: string;
+  status: 'idle' | 'working' | 'blocked' | 'done' | 'error';
+  hc_state?: string;
+  tokens_in: number;
+  tokens_out: number;
+  summary: string;
+}
+
+export interface AgentEdge {
+  id: string;
+  from_agent_id: string;
+  to_agent_id: string;
+  edge_type: 'spawn' | 'message';
+  label: string;
+}
+
+export interface RouteTarget {
+  provider: ProviderId;
+  model: string;
+}
+
+export interface RoleRoutingRule {
+  label: string;
+  description: string;
+  default: RouteTarget;
+  fallback?: RouteTarget;
+  rationale?: string;
+  keywords?: string[];
+  byComplexity?: Partial<Record<'low' | 'medium' | 'high', RouteTarget>>;
+}
+
+export interface RoutingConfig {
+  version: number;
+  allowAgentOverride: boolean;
+  autoFallbackOnQuota?: boolean;
+  defaultOrchestrator: RouteTarget;
+  defaultOrchestratorFallback?: RouteTarget;
+  researchDefault: {
+    provider: ProviderId;
+    model: string;
+    autoDeleteDays: number;
+  };
+  roles: Record<string, RoleRoutingRule>;
+  taskRoutes?: Record<string, RoleRoutingRule>;
+}
+
+export interface DepStatusItem {
+  id: string;
+  name: string;
+  category: string;
+  required: boolean;
+  installed: boolean;
+  version: string;
+  authOk: boolean | null;
+  authHint?: string;
+  canInstall: boolean;
+  canUpdate: boolean;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'http';
+  scope: 'hub' | 'workspace' | 'project' | 'user';
+  command?: string;
+  url?: string;
+  workAllowed: boolean;
+  enabled: boolean;
+  description: string;
+}
+
+export interface UiPluginConfig {
+  id: string;
+  title: string;
+  kind: 'iframe' | 'react';
+  url: string;
+  allowInWorkDomain?: boolean;
+  observeTitleAlerts?: boolean;
+  sandbox?: string;
+  description?: string;
+}
+
+export type ProviderTransport = 'cli' | 'ollama-http' | 'openai-http';
+
+export interface ProviderModelOption {
+  value: string;
+  label: string;
+  kind?: 'model' | 'agent';
+}
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  builtIn: boolean;
+  enabled: boolean;
+  transport: ProviderTransport;
+  depId?: string;
+  command?: string;
+  args?: string[];
+  baseUrl?: string;
+  modelsCmd?: string;
+  allowInWorkDomain: boolean;
+  defaultModel: string;
+  cachedModels: ProviderModelOption[];
+  modelsFetchedAt: string | null;
+  modelsSource: 'live' | 'preset';
+}
+
+export interface ProviderRuntimeStatus {
+  installed: boolean;
+  version: string | null;
+  endpointReachable?: boolean;
+  authOk: boolean | null;
+  authHint?: string;
+  canInstall: boolean;
+  canUpdate: boolean;
+  ready: boolean;
+  checkedAt: string;
+  error?: string;
+}
+
+export interface ProviderEntry extends ProviderConfig {
+  status?: ProviderRuntimeStatus;
+}
+
+export interface ProvidersStatePayload {
+  onboardingCompleted: boolean;
+  onboardingCompletedAt: string | null;
+  providers: ProviderEntry[];
+  checkedAt: string | null;
+}
+
+export interface NewProviderInput {
+  id: string;
+  name: string;
+  transport: ProviderTransport;
+  command?: string;
+  baseUrl?: string;
+  modelsCmd?: string;
+  defaultModel?: string;
+  allowInWorkDomain?: boolean;
+}
+
+export interface VaultNoteRecord {
+  id: string;
+  folder: string;
+  title: string;
+  is_proposal: number;
+  domain: DomainName;
+  project_id: string | null;
+  author: string;
+  status: ProposalStatus;
+  version: number;
+  tags_json: string;
+  markdown: string;
+  updated_at: string;
+}
+
+export interface SkillRecord {
+  id: string;
+  slug: string;
+  name: string;
+  version: string;
+  source: string;
+  role: string;
+  domains_json: string;
+  required_mcps_json: string;
+  prompt_template: string;
+  enabled: number;
+  verified: number;
+  review_score: string;
+  review_notes: string;
+  runs_count: number;
+  success_count: number;
+  last_used_at: string | null;
+}
+
+export interface ResearchSessionRecord {
+  id: string;
+  title: string;
+  provider: ProviderId;
+  model: string;
+  archived: number;
+  messages_json: string;
+  expires_at: string;
+  updated_at: string;
+}
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  path: string;
+  url: string;
+  isImage: boolean;
+}
+
+export interface RunActivityItem {
+  id: string;
+  kind: 'tool' | 'worker' | 'thinking' | 'status';
+  label: string;
+  toolVerb?: string;
+  command?: string;
+  target?: string;
+  detail?: string;
+  outputPreview?: string;
+  outputFull?: string;
+  outputLineCount?: number;
+  diff?: RunActivityDiff;
+  status: 'running' | 'done' | 'error';
+  startedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+  provider?: ProviderId;
+  herdrId?: string;
+}
+
+export interface TranscriptBlock {
+  id: string;
+  kind: 'prompt' | 'tool' | 'hc-report' | 'text' | 'approval' | 'run';
+  runId?: string;
+  startedAt?: number;
+  finishedAt?: number;
+  durationMs?: number;
+  status?: 'running' | 'done' | 'error';
+  activities?: RunActivityItem[];
+  workerName?: string;
+  workerProvider?: ProviderId;
+  workerModel?: string;
+  workerHerdrId?: string;
+  createdAt?: number;
+  herdrId?: string;
+  pendingMessage?: string;
+  pendingAttachments?: ChatAttachment[];
+  resolved?: 'approved' | 'denied';
+  title?: string;
+  detail?: string;
+  from?: string;
+  text?: string;
+  noteId?: string;
+  attachments?: ChatAttachment[];
+}

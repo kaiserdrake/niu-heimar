@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "onboardingCompleted": false,
+  "onboardingCompletedAt": null,
+  "providers": [
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "builtIn": true,
+      "enabled": true,
+      "transport": "cli",
+      "depId": "claude",
+      "command": "claude",
+      "args": [],
+      "allowInWorkDomain": true,
+      "defaultModel": "sonnet",
+      "cachedModels": [
+        { "value": "sonnet", "label": "Claude Sonnet", "kind": "model" },
+        { "value": "opus", "label": "Claude Opus", "kind": "model" },
+        { "value": "haiku", "label": "Claude Haiku", "kind": "model" }
+      ],
+      "modelsFetchedAt": null,
+      "modelsSource": "preset"
+    },
+    {
+      "id": "gemini-neon",
+      "name": "Antigravity",
+      "builtIn": true,
+      "enabled": true,
+      "transport": "cli",
+      "depId": "agy",
+      "command": "agy",
+      "modelsCmd": "agy models",
+      "allowInWorkDomain": true,
+      "defaultModel": "gemini-4-neon-medium",
+      "cachedModels": [
+        { "value": "gemini-4-neon-medium", "label": "Gemini 4 Neon (Medium)", "kind": "model" },
+        { "value": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)", "kind": "model" },
+        { "value": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (XHigh)", "kind": "model" },
+        { "value": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)", "kind": "model" },
+        { "value": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)", "kind": "model" },
+        { "value": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)", "kind": "agent" }
+      ],
+      "modelsFetchedAt": null,
+      "modelsSource": "preset"
+    },
+    {
+      "id": "gemini",
+      "name": "Gemini",
+      "builtIn": true,
+      "enabled": true,
+      "transport": "cli",
+      "depId": "agy",
+      "command": "agy",
+      "modelsCmd": "agy models",
+      "allowInWorkDomain": true,
+      "defaultModel": "gemini-4-neon-medium",
+      "cachedModels": [
+        { "value": "gemini-4-neon-medium", "label": "Gemini 4 Neon (Medium)", "kind": "model" },
+        { "value": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)", "kind": "model" },
+        { "value": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)", "kind": "model" },
+        { "value": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)", "kind": "model" }
+      ],
+      "modelsFetchedAt": null,
+      "modelsSource": "preset"
+    },
+    {
+      "id": "codex",
+      "name": "Codex CLI",
+      "builtIn": true,
+      "enabled": false,
+      "transport": "cli",
+      "depId": "codex",
+      "command": "codex",
+      "allowInWorkDomain": true,
+      "defaultModel": "default",
+      "cachedModels": [
+        { "value": "default", "label": "Default", "kind": "model" }
+      ],
+      "modelsFetchedAt": null,
+      "modelsSource": "preset"
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "builtIn": true,
+      "enabled": false,
+      "transport": "cli",
+      "depId": "opencode",
+      "command": "opencode",
+      "modelsCmd": "opencode models",
+      "allowInWorkDomain": true,
+      "defaultModel": "default",
+      "cachedModels": [
+        { "value": "default", "label": "Default", "kind": "model" },
+        { "value": "opencode/deepseek-v4.1-flash-free", "label": "DeepSeek v4.1 Flash (Free)", "kind": "model" },
+        { "value": "opencode/glm-5.3-flash-free", "label": "GLM 5.3 Flash (Free)", "kind": "model" },
+        { "value": "opencode/big-pickle", "label": "Big Pickle", "kind": "model" }
+      ],
+      "modelsFetchedAt": null,
+      "modelsSource": "preset"
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama",
+      "builtIn": true,
+      "enabled": false,
+      "transport": "ollama-http",
+      "depId": "ollama",
+      "command": "ollama",
+      "baseUrl": "http://127.0.0.1:11434",
+      "allowInWorkDomain": true,
+      "defaultModel": "qwen2.5-coder:32b",
+      "cachedModels": [
+        { "value": "qwen2.5-coder:32b", "label": "qwen2.5-coder:32b", "kind": "model" },
+        { "value": "deepseek-r1:32b", "label": "deepseek-r1:32b", "kind": "model" }
+      ],
+      "modelsFetchedAt": null,
+      "modelsSource": "preset"
+    }
+  ]
+}

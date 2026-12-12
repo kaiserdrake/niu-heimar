@@ -1,0 +1,3075 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import cors from '@fastify/cors';
+import websocket from '@fastify/websocket';
+import dotenv from 'dotenv';
+import Fastify from 'fastify';
+import type { WebSocket } from 'ws';
+import { AttachmentStore, formatPromptWithAttachments } from './attachments.js';
+import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
+import { readRichAgentTranscript } from './transcriptTailer.js';
+import { CouchVaultSync } from './couchdb.js';
+import { HubDatabase, expandHome } from './db.js';
+import { DependencyManager } from './deps.js';
+import {
+  HerdrCoreBridge,
+  extractPtyTurnOutput,
+  formatBlockedStreamNotice,
+  inferProviderFromArgv,
+  mapHcTerminalStatus,
+  type HcTerminalInfo,
+} from './herdr.js';
+import { ProviderRegistry, type RegisterProviderInput } from './providers.js';
+import { AgentRouter } from './routing.js';
+import { TerminalManager } from './terminal.js';
+import type {
+  AgentRunRecord,
+  ChatAttachment,
+  DomainName,
+  McpServerConfig,
+  PermissionMode,
+  ProjectConfig,
+  ProposalStatus,
+  ProviderConfig,
+  ProviderId,
+  RouteTarget,
+  RoutingConfigFile,
+  SessionRecord,
+  TaskComplexity,
+  UiPluginConfig,
+  WorkspaceConfigFile,
+} from './types.js';
+import { WorkspaceService, isValidSshTarget } from './workspace.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, '../../..');
+dotenv.config({ path: path.join(ROOT_DIR, '.env') });
+
+const HUB_HOST = process.env.HUB_HOST || '127.0.0.1';
+const HUB_PORT = Number(process.env.HUB_PORT || 8765);
+
+function loadJson<T>(relPrimary: string, relFallback: string): T {
+  const p1 = path.join(ROOT_DIR, relPrimary);
+  const p2 = path.join(ROOT_DIR, relFallback);
+  return JSON.parse(fs.readFileSync(fs.existsSync(p1) ? p1 : p2, 'utf8')) as T;
+}
+
+let mcpServers = loadJson<{ servers: McpServerConfig[] }>('config/mcps.json', 'config/mcps.example.json').servers;
+let uiPlugins = loadJson<{ plugins: UiPluginConfig[] }>('config/plugins.json', 'config/plugins.example.json').plugins;
+let worktreeByDefault = process.env.NIU_WORKTREE_DEFAULT !== 'false';
+
+const projectsById = new Map<string, ProjectConfig>();
+
+function resolveWorkspaces(): WorkspaceConfigFile {
+  const raw = loadJson<WorkspaceConfigFile>('config/workspaces.json', 'config/workspaces.example.json');
+  const workspaceRoot = expandHome(process.env.NIU_WORKSPACE_ROOT || '~/WORKSPACE');
+
+  const resolvedMachines = raw.machines.map((m) => {
+    const resolvedDomains = m.domains.map((d) => {
+      if (m.type !== 'local') {
+        return d;
+      }
+
+      // 1. Keep only configured local projects that actually exist on disk.
+      const hiddenSet = new Set(
+        (m.hiddenProjects || []).map((hp) => path.resolve(expandHome(hp)))
+      );
+      const projects: Array<{ id: string; name: string; path: string }> = [];
+      const seenPaths = new Set<string>();
+      for (const p of d.projects) {
+        const abs = path.resolve(expandHome(p.path));
+        if (hiddenSet.has(abs)) continue;
+        if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) {
+          projects.push(p);
+          seenPaths.add(abs);
+        }
+      }
+
+      // 2. Auto-discover real project directories under ~/WORKSPACE/<DOMAIN>/ (excluding hidden ones).
+      const domainDir = path.join(workspaceRoot, d.name);
+      if (fs.existsSync(domainDir) && fs.statSync(domainDir).isDirectory()) {
+        const entries = fs
+          .readdirSync(domainDir, { withFileTypes: true })
+          .filter((ent) => ent.isDirectory() && !ent.name.startsWith('.'))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        for (const ent of entries) {
+          const abs = path.resolve(domainDir, ent.name);
+          if (seenPaths.has(abs) || hiddenSet.has(abs)) continue;
+          seenPaths.add(abs);
+          const slug = ent.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
+          projects.push({
+            id: `${m.id}-${d.name.toLowerCase()}-${slug}`,
+            name: ent.name,
+            path: `~/WORKSPACE/${d.name}/${ent.name}`,
+          });
+        }
+      }
+
+      return { ...d, projects };
+    });
+
+    return { ...m, domains: resolvedDomains };
+  });
+
+  projectsById.clear();
+  for (const m of resolvedMachines) {
+    for (const d of m.domains) {
+      for (const p of d.projects) {
+        projectsById.set(p.id, {
+          id: p.id,
+          name: p.name,
+          path: p.path,
+          machineId: m.id,
+          host: m.host,
+          type: m.type,
+          sshAlias: m.sshAlias,
+          domain: d.name,
+          vcs: d.vcs,
+          allowPersonalMcps: d.allowPersonalMcps,
+        });
+      }
+    }
+  }
+
+  return { machines: resolvedMachines };
+}
+
+resolveWorkspaces();
+
+const db = new HubDatabase();
+const attachments = new AttachmentStore();
+const router = new AgentRouter(ROOT_DIR);
+const usageLimits = new UsageLimitsMonitor();
+usageLimits.startBackgroundPolling();
+const depsManager = new DependencyManager(ROOT_DIR);
+const herdr = new HerdrCoreBridge();
+const workspace = new WorkspaceService();
+const terminals = new TerminalManager();
+const eventClients = new Set<WebSocket>();
+const activeComposerRuns = new Set<string>();
+const activePtyStreamRuns = new Map<
+  string,
+  { runId: string; startedAt: number; lastSummary: string; actSeq: number }
+>();
+
+function extractTerminalStatusSummary(term: { status?: unknown } | null | undefined): string {
+  if (!term || !term.status || typeof term.status !== 'object') return '';
+  const st = term.status as { msg?: string; summary?: string };
+  return String(st.msg || st.summary || '').trim();
+}
+
+function cleanTerminalTail(raw: string, maxLines = 22): string {
+  return raw
+    .split('\n')
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0 && !/^[─━═╭╰│\s]+$/.test(l))
+    .slice(-maxLines)
+    .join('\n');
+}
+
+interface ParsedPromptOption {
+  id: string;
+  keyHint: string;
+  label: string;
+  keys: string[];
+  kind: 'approve' | 'deny' | 'neutral';
+}
+
+function classifyOptionKind(label: string): 'approve' | 'deny' | 'neutral' {
+  const lower = label.toLowerCase();
+  if (/^(no\b|deny|reject|cancel|decline|abort|skip|esc\b)/.test(lower) || /\b(deny|decline|cancel|reject)\b/.test(lower)) {
+    return 'deny';
+  }
+  if (/^(yes\b|allow|approve|accept|confirm|continue|ok\b|run\b)/.test(lower) || /\b(allow|approve)\b/.test(lower)) {
+    return 'approve';
+  }
+  return 'neutral';
+}
+
+function parseBlockedTerminalPrompt(
+  rawText: string,
+  statusSummary: string
+): { title: string; preview: string; options: ParsedPromptOption[] } {
+  const lines = rawText
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0 && !/^[─━═╭╰╯╮┌┐└┘│\s]+$/.test(l));
+
+  const tailLines = lines.slice(-30);
+  const options: ParsedPromptOption[] = [];
+  const optionLineIndices = new Set<number>();
+
+  // Detect numbered menu options used by Claude Code & agy (e.g. "❯ 1. Yes", "  2. Allow always", "[1] ...")
+  const numRe = /^\s*(?:[❯>›●•*]\s*)?(?:\[?([1-9])\]?[\.\)\]]\s+)(.+?)\s*$/;
+  tailLines.forEach((line, idx) => {
+    const m = numRe.exec(line);
+    if (!m) return;
+    const digit = m[1];
+    const label = m[2].replace(/\s{2,}/g, ' ').trim();
+    if (!label || label.length > 140) return;
+    // Avoid duplicates if wrapped output repeats earlier menus — keep the latest menu at the bottom
+    if (digit === '1' && options.length > 0) {
+      options.length = 0;
+      optionLineIndices.clear();
+    }
+    if (!options.some((o) => o.keyHint === digit)) {
+      optionLineIndices.add(idx);
+      options.push({
+        id: `opt-${digit}`,
+        keyHint: digit,
+        label,
+        keys: [digit],
+        kind: classifyOptionKind(label),
+      });
+    }
+  });
+
+  // Fallback for [y/N] / (y/n) or generic approval prompts
+  if (options.length === 0) {
+    const joined = tailLines.slice(-8).join('\n');
+    if (/\[y\/n\]|\(y\/n\)|\[Y\/n\]|\[y\/N\]/i.test(joined)) {
+      options.push(
+        { id: 'opt-yes', keyHint: 'y', label: 'Yes', keys: ['y', 'Enter'], kind: 'approve' },
+        { id: 'opt-no', keyHint: 'n', label: 'No', keys: ['n', 'Enter'], kind: 'deny' }
+      );
+    } else {
+      options.push(
+        { id: 'opt-approve', keyHint: '↵', label: 'Approve / Continue', keys: ['Enter'], kind: 'approve' },
+        { id: 'opt-deny', keyHint: 'Esc', label: 'Deny / Cancel', keys: ['Escape'], kind: 'deny' }
+      );
+    }
+  }
+
+  const contextLines = tailLines
+    .filter((_, idx) => !optionLineIndices.has(idx))
+    .filter((l) => !/^\s*(?:Esc to cancel|↑↓ to navigate|Enter to confirm|Use arrow keys)/i.test(l))
+    .slice(-8);
+
+  const title =
+    statusSummary ||
+    contextLines.find((l) => /\?$|approve|allow|confirm|select|choose|permission/i.test(l))?.trim() ||
+    'Action required';
+
+  return {
+    title: title.slice(0, 160),
+    preview: contextLines.join('\n').slice(0, 1200),
+    options,
+  };
+}
+
+const activeBlockedPrompts = new Map<string, string>();
+const lastTranscriptMtime = new Map<string, number>();
+
+// Keep Lead Stream transcripts continuously synced even when the user works directly in PTY mode.
+const leadPtyStreamPoller = setInterval(() => {
+  if (eventClients.size === 0) return;
+  void (async () => {
+    try {
+      const liveTerms = await herdr.listTerminals(false);
+      const byAddr = new Map(liveTerms.map((t) => [t.address, t]));
+      const allActiveAgents = db.listAllActiveAgents();
+      const activeLeads = allActiveAgents.filter((a) => a.role === 'orchestrator' || !a.parent_agent_id);
+
+      // Watch all active agents for blocked approval/selection prompts so Stream view can answer inline
+      for (const ag of allActiveAgents) {
+        const bKey = `${ag.session_id}:${ag.herdr_id}`;
+        const term = byAddr.get(ag.herdr_id);
+        const st = term ? mapHcTerminalStatus(term) : 'idle';
+        if (st === 'blocked') {
+          const summary = extractTerminalStatusSummary(term);
+          let raw = '';
+          try {
+            raw = await herdr.readTerminalText(ag.herdr_id, 40);
+          } catch {
+            // ignore
+          }
+          const parsed = parseBlockedTerminalPrompt(raw, summary);
+          const sig = `${parsed.title}|${parsed.options.map((o) => o.label).join('|')}|${parsed.preview.slice(-120)}`;
+          if (activeBlockedPrompts.get(bKey) !== sig) {
+            activeBlockedPrompts.set(bKey, sig);
+            emitEvent('agent:prompt:blocked', {
+              sessionId: ag.session_id,
+              herdrId: ag.herdr_id,
+              agentName: ag.name || ag.role || ag.herdr_id,
+              provider: ag.provider,
+              model: ag.model,
+              title: parsed.title,
+              preview: parsed.preview,
+              options: parsed.options,
+            });
+          }
+        } else if (activeBlockedPrompts.has(bKey)) {
+          activeBlockedPrompts.delete(bKey);
+          emitEvent('agent:prompt:cleared', {
+            sessionId: ag.session_id,
+            herdrId: ag.herdr_id,
+          });
+        }
+      }
+
+      for (const lead of activeLeads) {
+        const key = `${lead.session_id}:${lead.herdr_id}`;
+
+        // 1. Rich structured JSONL transcript sync for Claude Code & Antigravity (thinking, tool calls, full prose)
+        if (lead.provider === 'gemini-neon' || lead.provider === 'gemini' || lead.provider === 'claude') {
+          const sess = db.getSession(lead.session_id);
+          const proj = sess ? projectsById.get(sess.project_id) : undefined;
+          const cwd = sess?.worktree_path || proj?.path;
+          const rich = readRichAgentTranscript(lead.provider, cwd, 24);
+          if (rich.filePath && rich.blocks.length > 0) {
+            if (lastTranscriptMtime.get(key) !== rich.mtimeMs) {
+              lastTranscriptMtime.set(key, rich.mtimeMs);
+              emitEvent('agent:transcript:sync', {
+                sessionId: lead.session_id,
+                herdrId: lead.herdr_id,
+                blocks: rich.blocks,
+              });
+            }
+            continue;
+          }
+        }
+
+        if (activeComposerRuns.has(key)) continue;
+
+        const term = byAddr.get(lead.herdr_id);
+        const st = term ? mapHcTerminalStatus(term) : 'idle';
+        const summary = extractTerminalStatusSummary(term);
+        const current = activePtyStreamRuns.get(key);
+
+        if (st === 'working' || st === 'blocked') {
+          if (!current) {
+            const startedAt = Date.now();
+            const runId = `pty:${lead.herdr_id}:${startedAt}`;
+            const initActs = summary
+              ? [
+                  {
+                    id: `${runId}:st-1`,
+                    kind: 'status' as const,
+                    label: summary,
+                    status: 'running' as const,
+                    startedAt,
+                    provider: lead.provider,
+                    herdrId: lead.herdr_id,
+                  },
+                ]
+              : [];
+            activePtyStreamRuns.set(key, {
+              runId,
+              startedAt,
+              lastSummary: summary,
+              actSeq: initActs.length,
+            });
+            emitEvent('agent:run:start', {
+              sessionId: lead.session_id,
+              herdrId: lead.herdr_id,
+              runId,
+              startedAt,
+              provider: lead.provider,
+              model: lead.model,
+              activities: initActs,
+            });
+          } else if (summary && summary !== current.lastSummary) {
+            current.lastSummary = summary;
+            current.actSeq += 1;
+            emitEvent('agent:run:activity', {
+              sessionId: lead.session_id,
+              herdrId: lead.herdr_id,
+              runId: current.runId,
+              activity: {
+                id: `${current.runId}:st-${current.actSeq}`,
+                kind: 'status',
+                label: summary,
+                status: 'running',
+                startedAt: Date.now(),
+                provider: lead.provider,
+                herdrId: lead.herdr_id,
+              },
+            });
+          }
+        } else if (current) {
+          activePtyStreamRuns.delete(key);
+          let tail = '';
+          try {
+            const raw = await herdr.readTerminalText(lead.herdr_id, 60);
+            tail = cleanTerminalTail(raw, 24);
+          } catch {
+            // ignore
+          }
+          emitEvent('agent:run:done', {
+            sessionId: lead.session_id,
+            herdrId: lead.herdr_id,
+            runId: current.runId,
+            status: st === 'error' ? 'error' : 'done',
+            durationMs: Date.now() - current.startedAt,
+            output: tail || current.lastSummary || 'Finished',
+          });
+        }
+      }
+    } catch {
+      // best-effort background sync
+    }
+  })();
+}, 2000);
+leadPtyStreamPoller.unref?.();
+
+function emitEvent(event: string, payload: unknown): void {
+  const msg = JSON.stringify({ event, payload, ts: Date.now() });
+  for (const c of eventClients) {
+    if (c.readyState === 1) c.send(msg);
+  }
+}
+
+const couchVault = new CouchVaultSync(db, {
+  onRemoteUpdate: (note) => emitEvent('vault:updated', note),
+});
+
+const ensureLeadInFlight = new Map<string, Promise<string | null>>();
+
+function getSessionLead(sessionId: string) {
+  const { nodes } = db.listSessionAgents(sessionId);
+  return nodes.find((n) => n.role === 'orchestrator' || !n.parent_agent_id) || nodes[0];
+}
+
+function stripAnsiForHandoff(raw: string): string {
+  return raw
+    // OSC sequences (BEL or ST terminated)
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    // CSI sequences
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    // Other 2-byte ESC sequences
+    .replace(/\u001b[@-Z\\-_]/g, '')
+    .replace(/\r/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+async function buildLeadHandoffPrompt(params: {
+  sessionTitle: string;
+  oldLead?: AgentRunRecord;
+  project: ProjectConfig;
+  cwd: string;
+  workers: AgentRunRecord[];
+}): Promise<string | undefined> {
+  const sections: string[] = [];
+
+  try {
+    const gitRes = await workspace.runCommand(
+      params.project,
+      'git status --short && echo "---DIFFSTAT---" && (git diff --stat HEAD 2>/dev/null || git diff --stat)',
+      params.cwd
+    );
+    const gitText = (gitRes.stdout || '').trim();
+    const cleanedGit = gitText
+      .split('\n')
+      .filter((line) => line.trim() !== '---DIFFSTAT---')
+      .join('\n')
+      .trim();
+    if (cleanedGit) {
+      sections.push(`Workspace git status & diffstat:\n${cleanedGit.slice(0, 900)}`);
+    }
+  } catch {
+    // best-effort
+  }
+
+  if (params.workers.length > 0) {
+    const workerLines = params.workers
+      .slice(0, 8)
+      .map(
+        (w) =>
+          `- ${w.herdr_id} (${w.role}, ${w.provider}/${w.model}, ${w.status}): ${(w.summary || '').slice(0, 120)}`
+      )
+      .join('\n');
+    sections.push(`Active worker agents in this session:\n${workerLines}`);
+  }
+
+  if (params.oldLead?.herdr_id) {
+    const rawOut = await herdr.readTerminalText(params.oldLead.herdr_id, 100);
+    const cleaned = stripAnsiForHandoff(rawOut);
+    if (cleaned.length >= 20) {
+      const tail = cleaned.length > 2200 ? `...\n${cleaned.slice(-2200)}` : cleaned;
+      sections.push(
+        `Recent terminal output from previous lead ${params.oldLead.provider}/${params.oldLead.model} (${params.oldLead.herdr_id}):\n${tail}`
+      );
+    }
+  }
+
+  if (sections.length === 0) return undefined;
+
+  const fromLabel = params.oldLead
+    ? `${params.oldLead.provider}/${params.oldLead.model} (${params.oldLead.herdr_id})`
+    : 'previous lead';
+
+  return [
+    `[Lead Handoff from ${fromLabel} in session "${params.sessionTitle}"]`,
+    'You are taking over as the Main Lead orchestrator for this session. Review the context below and briefly confirm you are ready to continue (do not repeat the context verbatim).',
+    '',
+    ...sections.flatMap((s) => [s, '']),
+  ]
+    .join('\n')
+    .trim();
+}
+
+async function cleanupSessionProcesses(sessionId: string): Promise<void> {
+  terminals.closeSession(sessionId);
+  const { nodes } = db.listSessionAgents(sessionId, { includeParked: true });
+  const addrs = new Set<string>(nodes.map((n) => n.herdr_id).filter(Boolean));
+  try {
+    const hcTerms = await herdr.listTerminals(true);
+    for (const term of hcTerms) {
+      if (term.labels?.session === sessionId) addrs.add(term.address);
+    }
+  } catch {
+    // best-effort
+  }
+  await Promise.allSettled(
+    Array.from(addrs).map(async (addr) => {
+      await herdr.killTerminal(addr);
+      await herdr.removeTerminal(addr);
+    })
+  );
+}
+
+async function syncHcTerminalToSession(term: HcTerminalInfo): Promise<void> {
+  const sessionId =
+    term.labels?.session ||
+    (term.parent ? db.findAgentByHerdrId(term.parent)?.session_id : undefined);
+  if (!sessionId) return;
+  const sess = db.getSession(sessionId);
+  if (!sess) return;
+
+  const { nodes, edges } = db.listSessionAgents(sessionId, { includeParked: true });
+  const existing = nodes.find((n) => n.herdr_id === term.address);
+  const inferred = inferProviderFromArgv(term.argv, term.labels);
+  const status = mapHcTerminalStatus(term);
+  const parentNode = term.parent ? nodes.find((n) => n.herdr_id === term.parent) : undefined;
+  const summary =
+    term.status?.msg ||
+    term.title ||
+    (term.state === 'finished'
+      ? `Finished (exit ${term.exit_code ?? 0})`
+      : `Live hc PTY (${inferred.provider}/${inferred.model})`);
+
+  const runId = existing?.id || `${sessionId}:${term.address}`;
+  const node = db.upsertAgentRun({
+    id: runId,
+    sessionId,
+    herdrId: term.address,
+    parentAgentId: existing ? existing.parent_agent_id : parentNode?.id || null,
+    name: existing?.name || inferred.name,
+    role: existing?.role || inferred.role,
+    provider: existing?.provider || inferred.provider,
+    model: existing?.model || inferred.model,
+    status,
+    summary,
+  });
+
+  // Keep parked leads updated in DB silently without adding them to the active UI pane list.
+  if (node.role === 'orchestrator-parked') {
+    return;
+  }
+
+  if (!existing) {
+    let edge = undefined;
+    if (parentNode && !edges.some((e) => e.to_agent_id === runId)) {
+      edge = db.addAgentEdge({
+        id: `edge-${crypto.randomUUID().slice(0, 8)}`,
+        sessionId,
+        fromAgentId: parentNode.id,
+        toAgentId: runId,
+        edgeType: 'spawn',
+        label: `hc run ${inferred.role}`,
+      });
+    }
+    emitEvent('agent:spawned', { sessionId, node, edge });
+  } else if (existing.status !== node.status || existing.summary !== node.summary) {
+    emitEvent('agent:updated', { sessionId, node });
+  }
+}
+
+async function ensureSessionLeadTerminal(sessionId: string): Promise<string | null> {
+  const inflight = ensureLeadInFlight.get(sessionId);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    const sess = db.getSession(sessionId);
+    if (!sess) return null;
+    const project = projectsById.get(sess.project_id);
+    if (!project) return null;
+
+    const liveTerms = await herdr.listTerminals(false);
+    const { nodes: allNodes } = db.listSessionAgents(sessionId, { includeParked: true });
+    const parkedHerdrIds = new Set(
+      allNodes.filter((n) => n.role === 'orchestrator-parked').map((n) => n.herdr_id)
+    );
+    const nodes = allNodes.filter((n) => n.role !== 'orchestrator-parked');
+    const lead = nodes.find((n) => n.role === 'orchestrator' || !n.parent_agent_id) || nodes[0];
+
+    // 1. Check if current lead herdr_id is already live in hc
+    if (lead && liveTerms.some((t) => t.address === lead.herdr_id && t.state === 'live')) {
+      return lead.herdr_id;
+    }
+
+    // 2. Check if any live non-parked hc terminal is already labeled as this session's orchestrator
+    const labeledLead = liveTerms.find(
+      (t) =>
+        t.state === 'live' &&
+        !parkedHerdrIds.has(t.address) &&
+        t.labels?.session === sessionId &&
+        t.labels?.role === 'orchestrator'
+    );
+    if (labeledLead) {
+      if (lead && lead.herdr_id !== labeledLead.address) {
+        db.deleteAgentRun(lead.id);
+      }
+      const inferred = inferProviderFromArgv(labeledLead.argv, labeledLead.labels);
+      const node = db.upsertAgentRun({
+        id: `${sessionId}:${labeledLead.address}`,
+        sessionId,
+        herdrId: labeledLead.address,
+        parentAgentId: null,
+        name: lead?.name || 'Main Lead',
+        role: 'orchestrator',
+        provider: lead?.provider || inferred.provider,
+        model: lead?.model || inferred.model,
+        status: mapHcTerminalStatus(labeledLead),
+        summary: `Attached to live hc PTY ${labeledLead.address}`,
+      });
+      emitEvent('session:agents:refresh', { sessionId, lead: node });
+      return labeledLead.address;
+    }
+
+    // 3. Spawn a real hc PTY for this session's lead
+    const defOrch = router.getConfig().defaultOrchestrator;
+    const provider = lead?.provider || defOrch.provider;
+    const model = lead?.model || defOrch.model;
+    const spawned = await herdr.spawnInteractiveAgent({
+      provider,
+      model,
+      cwd: sess.worktree_path || project.path,
+      sessionId,
+      role: 'orchestrator',
+      name: lead?.name || 'Main Lead',
+      bypassPermissions: false,
+    });
+
+    if (lead && lead.herdr_id !== spawned.herdrId) {
+      db.deleteAgentRun(lead.id);
+    }
+
+    const node = db.upsertAgentRun({
+      id: `${sessionId}:${spawned.herdrId}`,
+      sessionId,
+      herdrId: spawned.herdrId,
+      parentAgentId: null,
+      name: lead?.name || 'Main Lead',
+      role: 'orchestrator',
+      provider,
+      model,
+      status: spawned.simulated ? 'error' : 'idle',
+      summary: spawned.output,
+    });
+    emitEvent('session:agents:refresh', { sessionId, lead: node });
+    return spawned.herdrId;
+  })().finally(() => {
+    ensureLeadInFlight.delete(sessionId);
+  });
+
+  ensureLeadInFlight.set(sessionId, task);
+  return task;
+}
+
+const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSessions().length > 0);
+
+if (db.listSessions().length === 0) {
+  const firstProj = Array.from(projectsById.values())[0];
+  if (firstProj) {
+    const sess = db.createSession({
+      id: 'sess-default',
+      title: `Session · ${firstProj.name}`,
+      projectId: firstProj.id,
+      worktreeEnabled: worktreeByDefault,
+      worktreeBranch: worktreeByDefault ? `wt/sess-default-${firstProj.name}` : 'main',
+      worktreePath: firstProj.path,
+    });
+    const defOrch = router.getConfig().defaultOrchestrator;
+    db.upsertAgentRun({
+      id: `${sess.id}:t1`,
+      sessionId: sess.id,
+      herdrId: 't1',
+      parentAgentId: null,
+      name: 'Main Lead',
+      role: 'orchestrator',
+      provider: defOrch.provider,
+      model: defOrch.model,
+      status: 'idle',
+      summary: 'Ready via herdr-core.',
+    });
+  }
+}
+
+const app = Fastify({ logger: true, bodyLimit: 64 * 1024 * 1024 });
+await app.register(cors, {
+  origin: (origin, cb) => {
+    if (
+      !origin ||
+      /^https?:\/\/(127\.0\.0\.1|localhost|100\.99\.64\.19)(:\d+)?$/.test(origin) ||
+      /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net(:\d+)?$/i.test(origin)
+    ) {
+      cb(null, true);
+      return;
+    }
+    cb(new Error("Origin not allowed by niu-heimar CORS"), false);
+  },
+});
+await app.register(websocket);
+
+app.get('/api/deps/status', async () => depsManager.checkAll());
+app.post<{ Body: { id?: string; upgrade?: boolean; includeOptional?: boolean } }>(
+  '/api/deps/install',
+  async (req, reply) => {
+    try {
+      return await depsManager.runSetup({
+        id: req.body?.id,
+        upgrade: Boolean(req.body?.upgrade),
+        includeOptional: Boolean(req.body?.includeOptional),
+      });
+    } catch (err) {
+      return reply.code(400).send({ ok: false, output: (err as Error).message });
+    }
+  }
+);
+app.post('/api/deps/self-update', async () => depsManager.runSetup({ selfUpdate: true }));
+
+app.get('/api/healthcheck', async () => depsManager.runHealthcheck({ fix: false, onboard: true }));
+app.post<{ Body: { installDeps?: boolean; includeOptional?: boolean; onboard?: boolean } }>(
+  '/api/healthcheck/fix',
+  async (req) =>
+    depsManager.runHealthcheck({
+      fix: true,
+      installDeps: req.body?.installDeps !== false,
+      includeOptional: Boolean(req.body?.includeOptional),
+      onboard: Boolean(req.body?.onboard),
+    })
+);
+
+app.get('/api/health', async () => ({
+  ok: true,
+  host: HUB_HOST,
+  port: HUB_PORT,
+  worktreeByDefault,
+  couchVault: couchVault.getStatus(),
+}));
+app.get('/api/workspaces', async () => {
+  const ws = resolveWorkspaces();
+  return { machines: ws.machines, projects: Array.from(projectsById.values()) };
+});
+
+let cachedMachineStatus: {
+  fetchedAt: number;
+  statuses: Record<string, { online: boolean; latencyMs?: number; error?: string }>;
+} | null = null;
+
+app.get<{ Querystring: { refresh?: string } }>('/api/workspaces/machines/status', async (req) => {
+  const forceRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+  const now = Date.now();
+  if (!forceRefresh && cachedMachineStatus && now - cachedMachineStatus.fetchedAt < 30_000) {
+    return { statuses: cachedMachineStatus.statuses };
+  }
+  const ws = resolveWorkspaces();
+  const entries = await Promise.all(
+    ws.machines.map(async (m) => {
+      if (m.type === 'local') {
+        return [m.id, { online: true, latencyMs: 0 }] as const;
+      }
+      const res = await workspace.pingSshMachine(m.sshAlias || m.host);
+      return [m.id, res] as const;
+    })
+  );
+  const statuses = Object.fromEntries(entries);
+  cachedMachineStatus = { fetchedAt: now, statuses };
+  return { statuses };
+});
+
+app.post<{ Body: { sshAlias: string; workspaceRoot?: string } }>(
+  '/api/workspaces/machines/test',
+  async (req, reply) => {
+    const sshAlias = (req.body?.sshAlias || '').trim();
+    if (!sshAlias) return reply.code(400).send({ error: 'SSH host/alias is required' });
+    return workspace.testSshConnection(sshAlias, req.body?.workspaceRoot);
+  }
+);
+
+app.post<{
+  Body: {
+    name: string;
+    sshAlias: string;
+    host?: string;
+    workspaceRoot?: string;
+    discoverProjects?: boolean;
+    initialProject?: { domain: DomainName; name: string; path: string };
+  };
+}>('/api/workspaces/machines', async (req, reply) => {
+  const name = (req.body?.name || '').trim();
+  const sshAlias = (req.body?.sshAlias || '').trim();
+  const host = (req.body?.host || sshAlias).trim();
+  if (!name) return reply.code(400).send({ error: 'Machine name is required' });
+  if (!isValidSshTarget(sshAlias)) {
+    return reply.code(400).send({ error: 'Invalid SSH host/alias. Use an ~/.ssh/config alias or user@host.' });
+  }
+
+  const raw = loadJson<WorkspaceConfigFile>('config/workspaces.json', 'config/workspaces.example.json');
+  const baseSlug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'remote';
+  let id = baseSlug;
+  let suffix = 2;
+  while (raw.machines.some((m) => m.id === id)) {
+    id = `${baseSlug}-${suffix++}`;
+  }
+
+  const domainMap: Record<DomainName, Array<{ id: string; name: string; path: string }>> = {
+    WORK: [],
+    PERSONAL: [],
+    EXTRAS: [],
+  };
+
+  const addProject = (domain: DomainName, projName: string, projPath: string) => {
+    const cleanName = projName.trim();
+    const cleanPath = projPath.trim();
+    if (!cleanName || !cleanPath) return;
+    if (domainMap[domain].some((p) => p.path === cleanPath)) return;
+    const pSlug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
+    let projId = `${id}-${domain.toLowerCase()}-${pSlug}`;
+    let n = 2;
+    while (domainMap[domain].some((p) => p.id === projId)) {
+      projId = `${id}-${domain.toLowerCase()}-${pSlug}-${n++}`;
+    }
+    domainMap[domain].push({ id: projId, name: cleanName, path: cleanPath });
+  };
+
+  if (req.body?.initialProject?.path) {
+    const dom = req.body.initialProject.domain || 'PERSONAL';
+    const inferredName =
+      req.body.initialProject.name?.trim() ||
+      req.body.initialProject.path.trim().replace(/\/+$/, '').split('/').pop() ||
+      'project';
+    addProject(dom, inferredName, req.body.initialProject.path);
+  }
+
+  let discoveredCount = 0;
+  if (req.body?.discoverProjects !== false) {
+    const probe = await workspace.testSshConnection(sshAlias, req.body?.workspaceRoot || '~/WORKSPACE');
+    if (!probe.ok) {
+      return reply.code(422).send({
+        error: probe.error || `SSH connection to ${sshAlias} failed`,
+      });
+    }
+    for (const p of probe.discoveredProjects) {
+      addProject(p.domain, p.name, p.path);
+      discoveredCount += 1;
+    }
+  }
+
+  const newMachine: WorkspaceConfigFile['machines'][number] = {
+    id,
+    name,
+    host,
+    type: 'ssh',
+    sshAlias,
+    domains: [
+      { name: 'WORK', vcs: 'gitlab', allowPersonalMcps: false, projects: domainMap.WORK },
+      { name: 'PERSONAL', vcs: 'github', allowPersonalMcps: true, projects: domainMap.PERSONAL },
+      { name: 'EXTRAS', vcs: 'other', allowPersonalMcps: true, projects: domainMap.EXTRAS },
+    ],
+  };
+
+  const nextConfig: WorkspaceConfigFile = {
+    machines: [...raw.machines, newMachine],
+  };
+  const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
+  fs.writeFileSync(targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8');
+
+  const resolved = resolveWorkspaces();
+  return {
+    machine: newMachine,
+    discoveredCount,
+    machines: resolved.machines,
+    projects: Array.from(projectsById.values()),
+  };
+});
+
+app.get<{ Params: { id: string } }>(
+  '/api/workspaces/machines/:id/available-projects',
+  async (req, reply) => {
+    const raw = loadJson<WorkspaceConfigFile>('config/workspaces.json', 'config/workspaces.example.json');
+    const machine = raw.machines.find((m) => m.id === req.params.id);
+    if (!machine) return reply.code(404).send({ error: 'Machine not found' });
+
+    const resolved = resolveWorkspaces();
+    const resolvedMachine = resolved.machines.find((m) => m.id === machine.id);
+    const enabledPaths = new Set<string>();
+    for (const d of resolvedMachine?.domains || []) {
+      for (const p of d.projects) {
+        enabledPaths.add(machine.type === 'local' ? path.resolve(expandHome(p.path)) : p.path.trim());
+      }
+    }
+
+    const items: Array<{ domain: DomainName; name: string; path: string; enabled: boolean; isCustom?: boolean }> = [];
+    const seen = new Set<string>();
+    const normKey = (p: string) => (machine.type === 'local' ? path.resolve(expandHome(p)) : p.trim());
+
+    let probeError: string | undefined;
+
+    if (machine.type === 'local') {
+      const workspaceRoot = expandHome(process.env.NIU_WORKSPACE_ROOT || '~/WORKSPACE');
+      for (const dom of ['WORK', 'PERSONAL', 'EXTRAS'] as DomainName[]) {
+        const domainDir = path.join(workspaceRoot, dom);
+        if (!fs.existsSync(domainDir) || !fs.statSync(domainDir).isDirectory()) continue;
+        const entries = fs
+          .readdirSync(domainDir, { withFileTypes: true })
+          .filter((ent) => ent.isDirectory() && !ent.name.startsWith('.'))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        for (const ent of entries) {
+          const p = `~/WORKSPACE/${dom}/${ent.name}`;
+          const k = normKey(p);
+          if (seen.has(k)) continue;
+          seen.add(k);
+          items.push({ domain: dom, name: ent.name, path: p, enabled: enabledPaths.has(k) });
+        }
+      }
+    } else {
+      const sshTarget = machine.sshAlias || machine.host;
+      const probe = await workspace.testSshConnection(sshTarget, '~/WORKSPACE');
+      if (probe.ok) {
+        for (const p of probe.discoveredProjects) {
+          const k = normKey(p.path);
+          if (seen.has(k)) continue;
+          seen.add(k);
+          items.push({ domain: p.domain, name: p.name, path: p.path, enabled: enabledPaths.has(k) });
+        }
+      } else {
+        probeError = probe.error;
+      }
+    }
+
+    // Include any configured/custom projects that weren't in the workspace root scan.
+    for (const d of machine.domains) {
+      for (const p of d.projects) {
+        const k = normKey(p.path);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        items.push({ domain: d.name, name: p.name, path: p.path, enabled: enabledPaths.has(k), isCustom: true });
+      }
+    }
+
+    return { machineId: machine.id, machineName: machine.name, items, probeError };
+  }
+);
+
+app.put<{
+  Params: { id: string };
+  Body: {
+    enabledProjects: Array<{ domain: DomainName; name: string; path: string }>;
+    hiddenPaths?: string[];
+  };
+}>('/api/workspaces/machines/:id/projects', async (req, reply) => {
+  const raw = loadJson<WorkspaceConfigFile>('config/workspaces.json', 'config/workspaces.example.json');
+  const machine = raw.machines.find((m) => m.id === req.params.id);
+  if (!machine) return reply.code(404).send({ error: 'Machine not found' });
+
+  // Preserve existing project IDs when paths match so existing sessions keep their project_id.
+  const existingByPath = new Map<string, { id: string; name: string; path: string }>();
+  const normKey = (p: string) => (machine.type === 'local' ? path.resolve(expandHome(p)) : p.trim());
+  for (const d of machine.domains) {
+    for (const p of d.projects) {
+      existingByPath.set(normKey(p.path), p);
+    }
+  }
+
+  const domainMap: Record<DomainName, Array<{ id: string; name: string; path: string }>> = {
+    WORK: [],
+    PERSONAL: [],
+    EXTRAS: [],
+  };
+  const usedIds = new Set<string>();
+
+  for (const item of req.body?.enabledProjects || []) {
+    const dom: DomainName =
+      item.domain === 'WORK' || item.domain === 'PERSONAL' || item.domain === 'EXTRAS' ? item.domain : 'PERSONAL';
+    const cleanPath = (item.path || '').trim();
+    if (!cleanPath) continue;
+    const prev = existingByPath.get(normKey(cleanPath));
+    const cleanName =
+      (item.name || '').trim() || prev?.name || cleanPath.replace(/\/+$/, '').split('/').pop() || 'project';
+    let projId = prev?.id || `${machine.id}-${dom.toLowerCase()}-${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project'}`;
+    let n = 2;
+    while (usedIds.has(projId)) {
+      projId = `${projId}-${n++}`;
+    }
+    usedIds.add(projId);
+    domainMap[dom].push({ id: projId, name: cleanName, path: cleanPath });
+  }
+
+  const hiddenProjects = Array.from(
+    new Set((req.body?.hiddenPaths || []).map((p) => p.trim()).filter(Boolean))
+  );
+
+  const updatedMachine: WorkspaceConfigFile['machines'][number] = {
+    ...machine,
+    hiddenProjects,
+    domains: [
+      { name: 'WORK', vcs: 'gitlab', allowPersonalMcps: false, projects: domainMap.WORK },
+      { name: 'PERSONAL', vcs: 'github', allowPersonalMcps: true, projects: domainMap.PERSONAL },
+      { name: 'EXTRAS', vcs: 'other', allowPersonalMcps: true, projects: domainMap.EXTRAS },
+    ],
+  };
+
+  const nextConfig: WorkspaceConfigFile = {
+    machines: raw.machines.map((m) => (m.id === machine.id ? updatedMachine : m)),
+  };
+  const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
+  fs.writeFileSync(targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8');
+
+  const resolved = resolveWorkspaces();
+  return {
+    ok: true,
+    machines: resolved.machines,
+    projects: Array.from(projectsById.values()),
+  };
+});
+
+app.post<{ Params: { id: string }; Body?: { workspaceRoot?: string } }>(
+  '/api/workspaces/machines/:id/refresh',
+  async (req, reply) => {
+    const raw = loadJson<WorkspaceConfigFile>('config/workspaces.json', 'config/workspaces.example.json');
+    const machine = raw.machines.find((m) => m.id === req.params.id);
+    if (!machine) return reply.code(404).send({ error: 'Machine not found' });
+
+    if (machine.type === 'local') {
+      const resolved = resolveWorkspaces();
+      return {
+        ok: true,
+        discoveredCount:
+          resolved.machines
+            .find((m) => m.id === machine.id)
+            ?.domains.reduce((sum, d) => sum + d.projects.length, 0) ?? 0,
+        machines: resolved.machines,
+        projects: Array.from(projectsById.values()),
+      };
+    }
+
+    const sshTarget = machine.sshAlias || machine.host;
+    const probe = await workspace.testSshConnection(sshTarget, req.body?.workspaceRoot || '~/WORKSPACE');
+    if (!probe.ok) {
+      return reply.code(502).send({ error: probe.error || `Could not connect to ${sshTarget}` });
+    }
+
+    const byDomain = new Map<DomainName, Array<{ id: string; name: string; path: string }>>();
+    for (const d of machine.domains) {
+      byDomain.set(d.name, [...d.projects]);
+    }
+    for (const dom of ['WORK', 'PERSONAL', 'EXTRAS'] as DomainName[]) {
+      if (!byDomain.has(dom)) byDomain.set(dom, []);
+    }
+
+    let added = 0;
+    for (const p of probe.discoveredProjects) {
+      const list = byDomain.get(p.domain)!;
+      if (list.some((existing) => existing.path === p.path)) continue;
+      const pSlug = p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
+      let projId = `${machine.id}-${p.domain.toLowerCase()}-${pSlug}`;
+      let n = 2;
+      while (list.some((existing) => existing.id === projId)) {
+        projId = `${machine.id}-${p.domain.toLowerCase()}-${pSlug}-${n++}`;
+      }
+      list.push({ id: projId, name: p.name, path: p.path });
+      added += 1;
+    }
+
+    const updatedMachine: WorkspaceConfigFile['machines'][number] = {
+      ...machine,
+      domains: [
+        { name: 'WORK', vcs: 'gitlab', allowPersonalMcps: false, projects: byDomain.get('WORK') || [] },
+        { name: 'PERSONAL', vcs: 'github', allowPersonalMcps: true, projects: byDomain.get('PERSONAL') || [] },
+        { name: 'EXTRAS', vcs: 'other', allowPersonalMcps: true, projects: byDomain.get('EXTRAS') || [] },
+      ],
+    };
+
+    const nextConfig: WorkspaceConfigFile = {
+      machines: raw.machines.map((m) => (m.id === machine.id ? updatedMachine : m)),
+    };
+    const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
+    fs.writeFileSync(targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8');
+
+    const resolved = resolveWorkspaces();
+    return {
+      ok: true,
+      hostname: probe.hostname,
+      discoveredCount: probe.discoveredProjects.length,
+      addedCount: added,
+      machines: resolved.machines,
+      projects: Array.from(projectsById.values()),
+    };
+  }
+);
+
+app.delete<{ Params: { id: string } }>('/api/workspaces/machines/:id', async (req, reply) => {
+  const raw = loadJson<WorkspaceConfigFile>('config/workspaces.json', 'config/workspaces.example.json');
+  const existing = raw.machines.find((m) => m.id === req.params.id);
+  if (!existing) return reply.code(404).send({ error: 'Machine not found' });
+  if (existing.type === 'local') {
+    return reply.code(400).send({ error: 'Cannot remove the local hub machine' });
+  }
+
+  const nextConfig: WorkspaceConfigFile = {
+    machines: raw.machines.filter((m) => m.id !== req.params.id),
+  };
+  const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
+  fs.writeFileSync(targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8');
+
+  const resolved = resolveWorkspaces();
+  return {
+    ok: true,
+    machines: resolved.machines,
+    projects: Array.from(projectsById.values()),
+  };
+});
+
+app.get('/api/settings/worktree', async () => ({ worktreeByDefault }));
+app.put<{ Body: { worktreeByDefault: boolean } }>('/api/settings/worktree', async (req) => {
+  worktreeByDefault = Boolean(req.body.worktreeByDefault);
+  return { worktreeByDefault };
+});
+
+app.get('/api/routing', async () => ({ routing: router.getConfig() }));
+
+async function getExhaustedProviders(): Promise<Set<ProviderId>> {
+  const exhausted = new Set<ProviderId>();
+  try {
+    const snapshots = await usageLimits.getLimits(false);
+    for (const snap of snapshots) {
+      if (!snap.available) continue;
+      if (snap.limits.some((l) => l.window !== 'monthly' && l.usedPct >= 95)) {
+        exhausted.add(snap.provider);
+        if (snap.provider === 'gemini-neon') exhausted.add('gemini');
+      }
+    }
+  } catch {
+    // best-effort
+  }
+  return exhausted;
+}
+
+app.post<{
+  Body: {
+    role?: string;
+    taskType?: string;
+    task?: string;
+    complexity?: TaskComplexity;
+    provider?: ProviderId;
+    model?: string;
+  };
+}>('/api/routing/resolve', async (req) => {
+  const exhaustedProviders = await getExhaustedProviders();
+  const resolved = router.resolveRoute({
+    role: req.body?.role,
+    taskType: req.body?.taskType,
+    task: req.body?.task,
+    complexity: req.body?.complexity,
+    provider: req.body?.provider,
+    model: req.body?.model,
+    exhaustedProviders,
+  });
+  return { resolved, exhaustedProviders: Array.from(exhaustedProviders) };
+});
+
+app.get<{ Querystring: { sessionId?: string } }>('/api/routing/policy', async (req) => {
+  const sid = req.query?.sessionId || '<session-id>';
+  const hubUrl = `http://${HUB_HOST === '0.0.0.0' ? '127.0.0.1' : HUB_HOST}:${HUB_PORT}`;
+  return { policy: router.renderDelegationPolicy(sid, hubUrl) };
+});
+
+app.get<{ Querystring: { check?: string } }>('/api/providers', async (req) => {
+  if (req.query?.check === '1' || req.query?.check === 'true') {
+    await providerRegistry.checkAll();
+  }
+  return providerRegistry.getState();
+});
+
+app.post<{ Body: { ids?: string[] } }>('/api/providers/check', async (req) => {
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : undefined;
+  return providerRegistry.checkAll(ids);
+});
+
+app.post<{ Body: RegisterProviderInput }>('/api/providers', async (req, reply) => {
+  const res = providerRegistry.registerProvider(req.body || ({} as RegisterProviderInput));
+  if (!res.ok) return reply.code(res.code).send({ error: res.error });
+  await providerRegistry.checkAll([res.provider.id]);
+  const state = providerRegistry.getState();
+  const provider = state.providers.find((p) => p.id === res.provider.id) || res.provider;
+  return reply.code(201).send({ provider, providers: state.providers });
+});
+
+app.patch<{ Params: { id: string }; Body: Partial<ProviderConfig> }>(
+  '/api/providers/:id',
+  async (req, reply) => {
+    const updated = providerRegistry.updateProvider(req.params.id, req.body || {});
+    if (!updated) return reply.code(404).send({ error: 'Provider not found' });
+    if (typeof req.body?.baseUrl === 'string' || typeof req.body?.command === 'string') {
+      await providerRegistry.checkAll([updated.id]);
+    }
+    const state = providerRegistry.getState();
+    const provider = state.providers.find((p) => p.id === updated.id) || updated;
+    return { provider, providers: state.providers };
+  }
+);
+
+app.delete<{ Params: { id: string } }>('/api/providers/:id', async (req, reply) => {
+  const res = providerRegistry.deleteProvider(req.params.id);
+  if (!res.ok) return reply.code(res.code).send({ error: res.error });
+  return { ok: true, providers: providerRegistry.getState().providers };
+});
+
+app.post<{ Params: { id: string } }>('/api/providers/:id/models/fetch', async (req, reply) => {
+  const res = await providerRegistry.fetchModels(req.params.id);
+  if (!res) return reply.code(404).send({ error: 'Provider not found' });
+  return { ...res, providers: providerRegistry.getState().providers };
+});
+
+app.post<{ Body: { ids?: string[] } }>('/api/providers/models/fetch', async (req) => {
+  const state = providerRegistry.getState();
+  const targetIds =
+    Array.isArray(req.body?.ids) && req.body.ids.length > 0
+      ? req.body.ids.map(String)
+      : state.providers.filter((p) => p.enabled).map((p) => p.id);
+
+  const results: Record<string, { ok: boolean; count: number; source: 'live' | 'preset'; error?: string }> = {};
+  await Promise.all(
+    targetIds.map(async (id) => {
+      const r = await providerRegistry.fetchModels(id);
+      if (r) {
+        results[id] = {
+          ok: !r.error,
+          count: r.models.length,
+          source: r.source,
+          error: r.error,
+        };
+      }
+    })
+  );
+  return { results, providers: providerRegistry.getState().providers };
+});
+
+app.post<{
+  Body: {
+    skipped?: boolean;
+    defaultOrchestrator?: RouteTarget;
+    defaultOrchestratorFallback?: RouteTarget;
+    worktreeByDefault?: boolean;
+  };
+}>('/api/providers/onboarding/complete', async (req) => {
+  const done = providerRegistry.completeOnboarding();
+  if (typeof req.body?.worktreeByDefault === 'boolean') {
+    worktreeByDefault = req.body.worktreeByDefault;
+  }
+  let routingCfg = router.getConfig();
+  if (!req.body?.skipped && (req.body?.defaultOrchestrator || req.body?.defaultOrchestratorFallback)) {
+    routingCfg = router.updateConfig({
+      ...routingCfg,
+      defaultOrchestrator: req.body.defaultOrchestrator || routingCfg.defaultOrchestrator,
+      defaultOrchestratorFallback:
+        req.body.defaultOrchestratorFallback !== undefined
+          ? req.body.defaultOrchestratorFallback
+          : routingCfg.defaultOrchestratorFallback,
+    });
+  }
+  return {
+    ok: true,
+    onboardingCompleted: done.onboardingCompleted,
+    onboardingCompletedAt: done.onboardingCompletedAt,
+    routing: routingCfg,
+    worktreeByDefault,
+  };
+});
+
+app.get('/api/routing/models', async () => {
+  return { models: providerRegistry.getAllRoutingModels() };
+});
+
+function filterLimitsByEnabledProviders<T extends { provider: string }>(limits: T[]): T[] {
+  const enabled = new Set(
+    providerRegistry
+      .getState()
+      .providers.filter((p) => p.enabled)
+      .map((p) => p.id)
+  );
+  if (enabled.size === 0) return limits;
+  return limits.filter((snap) => {
+    if (enabled.has(snap.provider)) return true;
+    // Antigravity (gemini-neon) and Gemini share the same `agy` quota pool
+    if (snap.provider === 'gemini-neon' && enabled.has('gemini')) return true;
+    return false;
+  });
+}
+
+app.get<{ Querystring: { days?: string; refresh?: string } }>('/api/usage', async (req) => {
+  const rawDays = req.query?.days;
+  const days = rawDays === 'all' ? 0 : Math.max(1, Math.min(365, Number(rawDays) || 30));
+  const forceRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+  const [report, rawLimits] = await Promise.all([
+    Promise.resolve(db.getUsageReport(days)),
+    usageLimits.getLimits(forceRefresh),
+  ]);
+  const limits = filterLimitsByEnabledProviders(rawLimits);
+  const configuredProviders = providerRegistry.getState().providers;
+  const byProvMap = new Map(report.byProvider.map((p) => [p.provider, p]));
+  const providerIds: string[] = [];
+  for (const p of configuredProviders) {
+    const row = byProvMap.get(p.id as ProviderId);
+    if (p.enabled || (row && row.requests > 0)) {
+      providerIds.push(p.id);
+    }
+  }
+  for (const row of report.byProvider) {
+    if (row.requests > 0 && !providerIds.includes(row.provider)) {
+      providerIds.push(row.provider);
+    }
+  }
+
+  return {
+    days,
+    limits,
+    summary: {
+      totalRequests: report.totals.requests,
+      totalInputTokens: report.totals.inputTokens,
+      totalOutputTokens: report.totals.outputTokens,
+      totalTokens: report.totals.inputTokens + report.totals.outputTokens,
+      totalDurationMs: report.totals.durationMs,
+    },
+    byProvider: providerIds.map((pid) => {
+      const row = byProvMap.get(pid as ProviderId);
+      return {
+        provider: pid,
+        requests: row?.requests || 0,
+        inputTokens: row?.inputTokens || 0,
+        outputTokens: row?.outputTokens || 0,
+        durationMs: row?.durationMs || 0,
+      };
+    }),
+    byDomain: report.byDomain,
+    daily: report.daily,
+    recent: report.recent,
+  };
+});
+
+app.get<{ Querystring: { refresh?: string } }>('/api/usage/limits', async (req) => {
+  const forceRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+  const rawLimits = await usageLimits.getLimits(forceRefresh);
+  return { limits: filterLimitsByEnabledProviders(rawLimits) };
+});
+
+app.post('/api/usage/reset', async () => {
+  db.clearUsageEvents();
+  return { ok: true };
+});
+app.put<{ Body: RoutingConfigFile }>('/api/routing', async (req) => ({ routing: router.updateConfig(req.body) }));
+
+app.get('/api/mcps', async () => ({ servers: mcpServers }));
+app.post<{ Body: McpServerConfig }>('/api/mcps', async (req) => {
+  mcpServers = [...mcpServers, req.body];
+  fs.writeFileSync(path.join(ROOT_DIR, 'config/mcps.json'), JSON.stringify({ servers: mcpServers }, null, 2));
+  return { servers: mcpServers };
+});
+
+app.patch<{ Params: { id: string }; Body: { enabled?: boolean; workAllowed?: boolean } }>(
+  '/api/mcps/:id',
+  async (req, reply) => {
+    const idx = mcpServers.findIndex((m) => m.id === req.params.id);
+    if (idx < 0) return reply.code(404).send({ error: 'MCP server not found' });
+    const updated: McpServerConfig = {
+      ...mcpServers[idx],
+      ...(typeof req.body?.enabled === 'boolean' ? { enabled: req.body.enabled } : {}),
+      ...(typeof req.body?.workAllowed === 'boolean' ? { workAllowed: req.body.workAllowed } : {}),
+    };
+    mcpServers = mcpServers.map((m, i) => (i === idx ? updated : m));
+    fs.writeFileSync(path.join(ROOT_DIR, 'config/mcps.json'), JSON.stringify({ servers: mcpServers }, null, 2));
+    return { servers: mcpServers };
+  }
+);
+
+app.get('/api/plugins', async () => ({ plugins: uiPlugins }));
+app.post<{ Body: UiPluginConfig }>('/api/plugins', async (req) => {
+  uiPlugins = [...uiPlugins, req.body];
+  fs.writeFileSync(path.join(ROOT_DIR, 'config/plugins.json'), JSON.stringify({ plugins: uiPlugins }, null, 2));
+  return { plugins: uiPlugins };
+});
+
+app.get('/api/sessions', async () => ({ sessions: db.listSessions() }));
+
+app.post<{ Body: { title?: string; description?: string; projectId: string; worktree?: boolean } }>('/api/sessions', async (req, reply) => {
+  const project = projectsById.get(req.body.projectId);
+  if (!project) return reply.code(404).send({ error: 'Unknown projectId' });
+
+  const id = `sess-${crypto.randomUUID().slice(0, 6)}`;
+  let branch: string | null = null;
+  let wtPath: string | null = project.path;
+  let worktreeEnabled = false;
+  const useWorktree = typeof req.body.worktree === 'boolean' ? req.body.worktree : worktreeByDefault;
+  if (useWorktree) {
+    const wt = await workspace.ensureWorktree(project, id);
+    if (wt) {
+      branch = wt.branch;
+      wtPath = wt.worktreePath;
+      worktreeEnabled = true;
+    }
+  }
+
+  const description = typeof req.body.description === 'string' ? req.body.description.trim() : '';
+  const sess = db.createSession({
+    id,
+    title: req.body.title || `Session · ${project.name}`,
+    description,
+    projectId: project.id,
+    worktreeEnabled,
+    worktreeBranch: branch,
+    worktreePath: wtPath,
+  });
+
+  const defOrch = router.getConfig().defaultOrchestrator;
+  db.upsertAgentRun({
+    id: `${sess.id}:t1`,
+    sessionId: sess.id,
+    herdrId: 't1',
+    parentAgentId: null,
+    name: 'Main Lead',
+    role: 'orchestrator',
+    provider: defOrch.provider,
+    model: defOrch.model,
+    status: 'idle',
+    summary: description
+      ? `${description} · Initialized in ${branch || 'default branch'}.`
+      : `Initialized in ${branch || 'default branch'}.`,
+  });
+
+  emitEvent('session:created', sess);
+  return reply.code(201).send(sess);
+});
+
+app.patch<{ Params: { id: string }; Body: { archived?: boolean } }>(
+  '/api/sessions/:id/archive',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const archived = Boolean(req.body?.archived);
+    if (archived) {
+      await cleanupSessionProcesses(sess.id);
+    }
+    const updated = db.updateSessionStatus(sess.id, archived ? 'archived' : 'active');
+    if (!updated) return reply.code(404).send({ error: 'Session not found' });
+    emitEvent('session:updated', updated);
+    return { session: updated };
+  }
+);
+
+app.patch<{ Params: { id: string }; Body: { description?: string } }>(
+  '/api/sessions/:id/summary',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const desc = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    const updated = db.updateSessionDescription(sess.id, desc, desc.length > 0);
+    if (!updated) return reply.code(404).send({ error: 'Session not found' });
+    emitEvent('session:updated', updated);
+    return { session: updated };
+  }
+);
+
+app.post<{ Params: { id: string } }>(
+  '/api/sessions/:id/summary/refresh',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const result = await summarizeSessionFromLead(sess.id, true);
+    if (!result.ok) {
+      return reply.code(400).send({ error: result.error || 'Could not summarize session.' });
+    }
+    return { session: result.session, summary: result.summary };
+  }
+);
+
+app.delete<{
+  Params: { id: string };
+  Querystring: { removeWorktree?: string };
+  Body?: { removeWorktree?: boolean };
+}>('/api/sessions/:id', async (req, reply) => {
+  const sess = db.getSession(req.params.id);
+  if (!sess) return reply.code(404).send({ error: 'Session not found' });
+  await cleanupSessionProcesses(sess.id);
+
+  const removeWorktree =
+    req.body?.removeWorktree === true || req.query?.removeWorktree === 'true';
+  let worktreeRemoved = false;
+  let worktreeError: string | undefined;
+  if (removeWorktree && sess.worktree_enabled && sess.worktree_path) {
+    const project = projectsById.get(sess.project_id);
+    if (project) {
+      const res = await workspace.removeWorktree(project, sess.worktree_path, sess.worktree_branch);
+      worktreeRemoved = res.ok;
+      if (!res.ok) worktreeError = res.error;
+    }
+  }
+
+  db.deleteSession(sess.id);
+  emitEvent('session:deleted', { id: sess.id });
+  return { ok: true, id: sess.id, worktreeRemoved, worktreeError };
+});
+
+app.get('/api/hc/terminals', async () => ({
+  terminals: await herdr.listTerminals(true),
+}));
+
+app.get('/api/agents/attention', async () => {
+  const allNodes = db.listAllActiveAgents();
+  const hcTerminals = await herdr.listTerminals(true);
+  const byAddr = new Map(hcTerminals.map((t) => [t.address, t]));
+  const nodes = allNodes
+    .map((n) => {
+      const t = byAddr.get(n.herdr_id);
+      return {
+        ...n,
+        hc_state: t?.state ?? 'missing',
+        status: t ? mapHcTerminalStatus(t) : n.status,
+      };
+    })
+    .filter((n) => n.status === 'blocked');
+  return { nodes };
+});
+
+app.get<{ Params: { id: string } }>('/api/sessions/:id/agents', async (req) => {
+  const data = db.listSessionAgents(req.params.id);
+  const hcTerminals = await herdr.listTerminals(true);
+  const byAddr = new Map(hcTerminals.map((t) => [t.address, t]));
+  const nodes = data.nodes.map((n) => {
+    const t = byAddr.get(n.herdr_id);
+    return {
+      ...n,
+      hc_state: t?.state ?? 'missing',
+      status: t ? mapHcTerminalStatus(t) : n.status,
+    };
+  });
+  return { nodes, edges: data.edges };
+});
+
+app.post<{ Params: { id: string } }>('/api/sessions/:id/ensure-lead', async (req, reply) => {
+  const sess = db.getSession(req.params.id);
+  if (!sess) return reply.code(404).send({ error: 'Session not found' });
+  const leadHerdrId = await ensureSessionLeadTerminal(sess.id);
+  const data = db.listSessionAgents(sess.id);
+  const hcTerminals = await herdr.listTerminals(true);
+  const byAddr = new Map(hcTerminals.map((t) => [t.address, t]));
+  const nodes = data.nodes.map((n) => {
+    const t = byAddr.get(n.herdr_id);
+    return {
+      ...n,
+      hc_state: t?.state ?? 'missing',
+      status: t ? mapHcTerminalStatus(t) : n.status,
+    };
+  });
+  return { leadHerdrId, nodes, edges: data.edges };
+});
+
+app.post<{
+  Params: { id: string };
+  Body: {
+    role?: string;
+    taskType?: string;
+    complexity?: TaskComplexity;
+    task: string;
+    provider?: ProviderId;
+    model?: string;
+    fromHerdrId?: string;
+    bypassPermissions?: boolean;
+  };
+}>('/api/sessions/:id/spawn', async (req, reply) => {
+  const sess = db.getSession(req.params.id);
+  if (!sess) return reply.code(404).send({ error: 'Session not found' });
+  const project = projectsById.get(sess.project_id)!;
+
+  const exhaustedProviders = await getExhaustedProviders();
+  let resolved = router.resolveRoute({
+    role: req.body.role,
+    taskType: req.body.taskType,
+    task: req.body.task,
+    complexity: req.body.complexity,
+    provider: req.body.provider,
+    model: req.body.model,
+    exhaustedProviders,
+  });
+
+  const lead = getSessionLead(sess.id);
+  const parentHerdrId =
+    req.body.fromHerdrId || lead?.herdr_id || (await ensureSessionLeadTerminal(sess.id)) || undefined;
+  const parentAgentId =
+    (req.body.fromHerdrId ? `${sess.id}:${req.body.fromHerdrId}` : lead?.id) ||
+    (parentHerdrId ? `${sess.id}:${parentHerdrId}` : null);
+
+  let spawned = await herdr.spawnInteractiveAgent({
+    provider: resolved.provider,
+    model: resolved.model,
+    cwd: sess.worktree_path || project.path,
+    sessionId: sess.id,
+    role: resolved.normalizedRole,
+    name: resolved.normalizedRole,
+    parentHerdrId,
+    task: req.body.task,
+    bypassPermissions: Boolean(req.body.bypassPermissions),
+  });
+
+  // Automatic runtime fallback if primary CLI failed to spawn.
+  if (spawned.simulated && resolved.fallback && resolved.fallback.provider !== resolved.provider) {
+    const retry = await herdr.spawnInteractiveAgent({
+      provider: resolved.fallback.provider,
+      model: resolved.fallback.model,
+      cwd: sess.worktree_path || project.path,
+      sessionId: sess.id,
+      role: resolved.normalizedRole,
+      name: resolved.normalizedRole,
+      parentHerdrId,
+      task: req.body.task,
+      bypassPermissions: Boolean(req.body.bypassPermissions),
+    });
+    if (!retry.simulated) {
+      spawned = retry;
+      resolved = {
+        ...resolved,
+        provider: resolved.fallback.provider,
+        model: resolved.fallback.model,
+        usedFallback: true,
+        fallbackReason: `${resolved.provider} CLI unavailable`,
+      };
+    }
+  }
+
+  const runId = `${sess.id}:${spawned.herdrId}`;
+  const node = db.upsertAgentRun({
+    id: runId,
+    sessionId: sess.id,
+    herdrId: spawned.herdrId,
+    parentAgentId,
+    name: resolved.normalizedRole,
+    role: resolved.normalizedRole,
+    provider: resolved.provider,
+    model: resolved.model,
+    status: spawned.simulated ? 'error' : 'working',
+    summary: resolved.usedFallback
+      ? `[Fallback: ${resolved.fallbackReason}] ${req.body.task || spawned.output}`
+      : req.body.task || spawned.output,
+  });
+  const edge = parentAgentId
+    ? db.addAgentEdge({
+        id: `edge-${crypto.randomUUID().slice(0, 8)}`,
+        sessionId: sess.id,
+        fromAgentId: parentAgentId,
+        toAgentId: runId,
+        edgeType: 'spawn',
+        label: resolved.usedFallback
+          ? `route:${resolved.normalizedRole} (fallback)`
+          : `route:${resolved.normalizedRole}`,
+      })
+    : undefined;
+
+function watchSpawnedSubagentForStream(params: {
+  sessionId: string;
+  leadHerdrId: string;
+  workerHerdrId: string;
+  workerName: string;
+  workerProvider: ProviderId;
+  workerModel: string;
+  task: string;
+}) {
+  const { sessionId, leadHerdrId, workerHerdrId, workerName, workerProvider, workerModel, task } = params;
+  const streamRunId = `sub:${workerHerdrId}`;
+  const startedAt = Date.now();
+  const initialActivity = {
+    id: `${streamRunId}:task`,
+    kind: 'worker' as const,
+    label: task.trim() ? task.trim().slice(0, 180) : `Spawned ${workerName}`,
+    status: 'running' as const,
+    startedAt,
+    provider: workerProvider,
+    herdrId: workerHerdrId,
+  };
+
+  emitEvent('agent:run:start', {
+    sessionId,
+    herdrId: leadHerdrId,
+    runId: streamRunId,
+    startedAt,
+    workerName,
+    workerHerdrId,
+    workerProvider,
+    workerModel,
+    activities: [initialActivity],
+  });
+
+  let lastSummary = '';
+  let sawWorking = false;
+  let actSeq = 0;
+  let polls = 0;
+  const maxPolls = 400; // ~10 min at 1.5s interval
+
+  const timer = setInterval(() => {
+    polls += 1;
+    void (async () => {
+      try {
+        const term = await herdr.getTerminal(workerHerdrId);
+        if (!term) {
+          clearInterval(timer);
+          emitEvent('agent:run:done', {
+            sessionId,
+            herdrId: leadHerdrId,
+            runId: streamRunId,
+            status: 'done',
+            durationMs: Date.now() - startedAt,
+          });
+          return;
+        }
+        const st = mapHcTerminalStatus(term);
+        const rawSummary = extractTerminalStatusSummary(term);
+        if (st === 'working') sawWorking = true;
+        if (rawSummary && rawSummary !== lastSummary) {
+          lastSummary = rawSummary;
+          actSeq += 1;
+          emitEvent('agent:run:activity', {
+            sessionId,
+            herdrId: leadHerdrId,
+            runId: streamRunId,
+            activity: {
+              id: `${streamRunId}:st-${actSeq}`,
+              kind: 'status',
+              label: rawSummary,
+              status: st === 'done' ? 'done' : st === 'error' ? 'error' : 'running',
+              startedAt: Date.now(),
+              provider: workerProvider,
+              herdrId: workerHerdrId,
+            },
+          });
+        }
+
+        const finished =
+          term.state === 'finished' ||
+          st === 'done' ||
+          st === 'error' ||
+          (sawWorking && st === 'idle' && Date.now() - startedAt > 4000) ||
+          polls >= maxPolls;
+
+        if (finished) {
+          clearInterval(timer);
+          let tail = '';
+          try {
+            const raw = await herdr.readTerminalText(workerHerdrId, 50);
+            const cleaned = raw
+              .split('\n')
+              .map((l) => l.trimEnd())
+              .filter((l) => l.trim().length > 0 && !/^[─━═╭╰│\s]+$/.test(l))
+              .slice(-18)
+              .join('\n');
+            tail = cleaned;
+          } catch {
+            // ignore
+          }
+          emitEvent('hc:message', {
+            sessionId,
+            fromHerdrId: workerHerdrId,
+            toHerdrId: leadHerdrId,
+            agentHerdrId: workerHerdrId,
+            label: `<hc from="${workerHerdrId} ${workerName}">`,
+            direction: 'to-lead',
+          });
+          emitEvent('agent:run:done', {
+            sessionId,
+            herdrId: leadHerdrId,
+            runId: streamRunId,
+            status: st === 'error' ? 'error' : 'done',
+            durationMs: Date.now() - startedAt,
+            output: lastSummary || tail || `Finished (${workerName})`,
+          });
+        }
+      } catch {
+        // best-effort polling
+      }
+    })();
+  }, 1500);
+  timer.unref?.();
+}
+
+  emitEvent('agent:spawned', { sessionId: sess.id, node, edge });
+  if (!spawned.simulated && parentHerdrId) {
+    emitEvent('hc:message', {
+      sessionId: sess.id,
+      fromHerdrId: parentHerdrId,
+      toHerdrId: spawned.herdrId,
+      agentHerdrId: spawned.herdrId,
+      label: `<hc to="${spawned.herdrId} ${node.name}">`,
+      direction: 'to-agent',
+    });
+    watchSpawnedSubagentForStream({
+      sessionId: sess.id,
+      leadHerdrId: parentHerdrId,
+      workerHerdrId: spawned.herdrId,
+      workerName: node.name,
+      workerProvider: resolved.provider,
+      workerModel: resolved.model,
+      task: req.body.task || '',
+    });
+  }
+  return { node, edge, resolved, simulated: spawned.simulated };
+});
+
+// Inter-agent delegation alias with identical route enforcement & fallback semantics.
+app.post<{
+  Params: { id: string };
+  Body: {
+    role?: string;
+    taskType?: string;
+    complexity?: TaskComplexity;
+    task: string;
+    fromHerdrId?: string;
+    bypassPermissions?: boolean;
+  };
+}>('/api/sessions/:id/delegate', async (req, reply) => {
+  const res = await app.inject({
+    method: 'POST',
+    url: `/api/sessions/${encodeURIComponent(req.params.id)}/spawn`,
+    payload: req.body,
+  });
+  return reply.code(res.statusCode).send(res.json());
+});
+
+app.patch<{
+  Params: { id: string };
+  Body: {
+    provider: ProviderId;
+    model: string;
+    bypassPermissions?: boolean;
+    permissionMode?: PermissionMode;
+    forceRestart?: boolean;
+  };
+}>(
+  '/api/sessions/:id/orchestrator',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const project = projectsById.get(sess.project_id)!;
+    const cwd = sess.worktree_path || project.path;
+
+    const targetProvider = req.body.provider;
+    const targetModel = (req.body.model || 'default').trim() || 'default';
+    const forceRestart = Boolean(req.body.forceRestart);
+
+    const liveTerms = await herdr.listTerminals(false);
+    const liveByAddr = new Map(
+      liveTerms.filter((t) => t.state === 'live').map((t) => [t.address, t])
+    );
+
+    const { nodes: allNodes } = db.listSessionAgents(sess.id, { includeParked: true });
+    const oldLead =
+      allNodes.find((n) => n.role === 'orchestrator') ||
+      allNodes.find((n) => n.role !== 'orchestrator-parked' && !n.parent_agent_id);
+
+    // Already on this live lead — nothing to switch (unless forceRestart requested, e.g. Auto-Approve toggle).
+    if (
+      !forceRestart &&
+      oldLead &&
+      oldLead.provider === targetProvider &&
+      oldLead.model === targetModel &&
+      liveByAddr.has(oldLead.herdr_id)
+    ) {
+      return { node: oldLead, reused: true, handoffSent: false };
+    }
+
+    // Build handoff snapshot BEFORE killing oldLead when force-restarting.
+    const workers = allNodes.filter(
+      (n) => n.role !== 'orchestrator' && n.role !== 'orchestrator-parked'
+    );
+    const preCapturedHandoff = forceRestart
+      ? await buildLeadHandoffPrompt({
+          sessionTitle: sess.title,
+          oldLead,
+          project,
+          cwd,
+          workers,
+        })
+      : undefined;
+
+    // Find a live parked lead for the requested provider/model (and prune any dead parked rows for it).
+    let parkedMatch: AgentRunRecord | undefined;
+    if (!forceRestart) {
+      for (const candidate of allNodes) {
+        if (
+          candidate.role === 'orchestrator-parked' &&
+          candidate.provider === targetProvider &&
+          candidate.model === targetModel
+        ) {
+          if (!parkedMatch && liveByAddr.has(candidate.herdr_id)) {
+            parkedMatch = candidate;
+          } else if (!liveByAddr.has(candidate.herdr_id)) {
+            await herdr.removeTerminal(candidate.herdr_id);
+            db.deleteAgentRun(candidate.id);
+          }
+        }
+      }
+    }
+
+    // Park the previous lead if it is still live (or kill it when force-restarting for new CLI flags).
+    if (oldLead) {
+      if (!forceRestart && liveByAddr.has(oldLead.herdr_id)) {
+        db.updateAgentRole(
+          oldLead.id,
+          'orchestrator-parked',
+          `Parked ${oldLead.provider}/${oldLead.model} (${oldLead.herdr_id})`
+        );
+      } else {
+        await herdr.killTerminal(oldLead.herdr_id);
+        await herdr.removeTerminal(oldLead.herdr_id);
+        db.deleteAgentRun(oldLead.id);
+      }
+    }
+
+    // Option 1: Re-attach to an existing live parked lead for this provider/model.
+    if (parkedMatch) {
+      const liveTerm = liveByAddr.get(parkedMatch.herdr_id);
+      const node = db.upsertAgentRun({
+        id: parkedMatch.id,
+        sessionId: sess.id,
+        herdrId: parkedMatch.herdr_id,
+        parentAgentId: null,
+        name: 'Main Lead',
+        role: 'orchestrator',
+        provider: parkedMatch.provider,
+        model: parkedMatch.model,
+        status: liveTerm ? mapHcTerminalStatus(liveTerm) : 'idle',
+        summary: `Re-attached to live ${parkedMatch.provider}/${parkedMatch.model} (${parkedMatch.herdr_id}).`,
+      });
+      emitEvent('session:agents:refresh', { sessionId: sess.id, lead: node });
+      const updatedSess = db.getSession(sess.id);
+      if (updatedSess) emitEvent('session:updated', updatedSess);
+      return { node, reused: true, handoffSent: false };
+    }
+
+    // Option 2: Spawn a new lead and seed it with a compact handoff from the previous lead & workspace.
+    const handoffTask =
+      preCapturedHandoff !== undefined
+        ? preCapturedHandoff
+        : await buildLeadHandoffPrompt({
+            sessionTitle: sess.title,
+            oldLead,
+            project,
+            cwd,
+            workers,
+          });
+
+    const spawned = await herdr.spawnInteractiveAgent({
+      provider: targetProvider,
+      model: targetModel,
+      cwd,
+      sessionId: sess.id,
+      role: 'orchestrator',
+      name: 'Main Lead',
+      task: handoffTask,
+      bypassPermissions: Boolean(req.body.bypassPermissions),
+      permissionMode: req.body.permissionMode,
+    });
+
+    const node = db.upsertAgentRun({
+      id: `${sess.id}:${spawned.herdrId}`,
+      sessionId: sess.id,
+      herdrId: spawned.herdrId,
+      parentAgentId: null,
+      name: 'Main Lead',
+      role: 'orchestrator',
+      provider: targetProvider,
+      model: targetModel,
+      status: spawned.simulated ? 'error' : 'idle',
+      summary: handoffTask
+        ? `Switched Main Lead to ${targetProvider}/${targetModel} (${spawned.herdrId}) with context handoff.`
+        : `Switched Main Lead to ${targetProvider}/${targetModel} (${spawned.herdrId}).`,
+    });
+    emitEvent('session:agents:refresh', { sessionId: sess.id, lead: node });
+    const updatedSess = db.getSession(sess.id);
+    if (updatedSess) emitEvent('session:updated', updatedSess);
+    return { node, reused: false, handoffSent: Boolean(handoffTask) };
+  }
+);
+
+app.post<{
+  Params: { id: string; herdrId: string };
+  Body: { bypassPermissions?: boolean; permissionMode?: PermissionMode };
+}>(
+  '/api/sessions/:id/agents/:herdrId/restart',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const project = projectsById.get(sess.project_id)!;
+    const { nodes } = db.listSessionAgents(sess.id);
+    const agent = nodes.find((n) => n.herdr_id === req.params.herdrId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+
+    await herdr.killTerminal(agent.herdr_id);
+    await herdr.removeTerminal(agent.herdr_id);
+    db.deleteAgentRun(agent.id);
+
+    const parentNode = agent.parent_agent_id ? nodes.find((n) => n.id === agent.parent_agent_id) : undefined;
+    const spawned = await herdr.spawnInteractiveAgent({
+      provider: agent.provider,
+      model: agent.model,
+      cwd: sess.worktree_path || project.path,
+      sessionId: sess.id,
+      role: agent.role,
+      name: agent.name,
+      parentHerdrId: parentNode?.herdr_id,
+      bypassPermissions: Boolean(req.body?.bypassPermissions),
+      permissionMode: req.body?.permissionMode,
+    });
+
+    const node = db.upsertAgentRun({
+      id: `${sess.id}:${spawned.herdrId}`,
+      sessionId: sess.id,
+      herdrId: spawned.herdrId,
+      parentAgentId: agent.parent_agent_id,
+      name: agent.name,
+      role: agent.role,
+      provider: agent.provider,
+      model: agent.model,
+      status: spawned.simulated ? 'error' : 'idle',
+      summary: spawned.output,
+    });
+    emitEvent('session:agents:refresh', { sessionId: sess.id, node });
+    return { node };
+  }
+);
+
+app.delete<{ Params: { id: string; herdrId: string } }>(
+  '/api/sessions/:id/agents/:herdrId',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const { nodes } = db.listSessionAgents(sess.id);
+    const agent = nodes.find((n) => n.herdr_id === req.params.herdrId);
+    await herdr.killTerminal(req.params.herdrId);
+    await herdr.removeTerminal(req.params.herdrId);
+    if (agent) db.deleteAgentRun(agent.id);
+    emitEvent('session:agents:refresh', { sessionId: sess.id });
+    return { ok: true };
+  }
+);
+
+app.post<{
+  Body: {
+    files?: Array<{ name: string; mimeType?: string; dataBase64: string }>;
+    name?: string;
+    mimeType?: string;
+    dataBase64?: string;
+  };
+}>('/api/attachments', async (req, reply) => {
+  try {
+    const list = Array.isArray(req.body?.files)
+      ? req.body.files
+      : req.body?.name && req.body?.dataBase64
+        ? [{ name: req.body.name, mimeType: req.body.mimeType, dataBase64: req.body.dataBase64 }]
+        : [];
+    if (list.length === 0) {
+      return reply.code(400).send({ error: 'No files provided' });
+    }
+    const saved = list.map((f) => attachments.saveBase64File(f));
+    return reply.code(201).send({ attachments: saved });
+  } catch (err) {
+    return reply.code(400).send({ error: (err as Error).message });
+  }
+});
+
+// Stage already-uploaded attachments beside a PTY (hc put) so a terminal CLI such as Claude Code can read them.
+app.post<{ Params: { herdrId: string }; Body: { attachments?: Array<{ id: string; name: string }> } }>(
+  '/api/hc/:herdrId/stage',
+  async (req, reply) => {
+    if (!/^[\w.-]{1,64}$/.test(req.params.herdrId)) {
+      return reply.code(400).send({ error: 'Invalid terminal id' });
+    }
+    const list = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    if (list.length === 0) return reply.code(400).send({ error: 'No attachments provided' });
+
+    const paths: string[] = [];
+    for (const att of list) {
+      if (!att || typeof att.id !== 'string' || typeof att.name !== 'string') {
+        return reply.code(400).send({ error: 'Malformed attachment' });
+      }
+      const resolved = attachments.resolveFile(att.id, att.name);
+      if (!resolved) return reply.code(404).send({ error: `Attachment not found: ${att.name}` });
+      const staged = await herdr.putFile(req.params.herdrId, resolved.filePath);
+      if (!staged.ok || !staged.path) {
+        return reply.code(502).send({ error: staged.error || `hc put failed for ${att.name}` });
+      }
+      paths.push(staged.path);
+    }
+    return { paths };
+  }
+);
+
+app.get<{ Params: { id: string; name: string } }>('/api/attachments/:id/:name', async (req, reply) => {
+  const resolved = attachments.resolveFile(req.params.id, req.params.name);
+  if (!resolved) return reply.code(404).send({ error: 'Attachment not found' });
+  return reply
+    .code(200)
+    .header('Cache-Control', 'private, max-age=3600')
+    .header('X-Content-Type-Options', 'nosniff')
+    .header('Content-Security-Policy', 'sandbox')
+    .type(resolved.mimeType)
+    .send(fs.readFileSync(resolved.filePath));
+});
+
+app.post<{
+  Params: { id: string; herdrId: string };
+  Body: { message?: string; approveOnce?: boolean; attachments?: ChatAttachment[]; runId?: string; btw?: boolean };
+}>(
+  '/api/sessions/:id/agents/:herdrId/send',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const project = projectsById.get(sess.project_id)!;
+    const { nodes } = db.listSessionAgents(sess.id);
+    const agent = nodes.find((n) => n.herdr_id === req.params.herdrId) || nodes[0];
+
+    // Seed an initial auto-summary from the first user prompt if empty (unlocked so background summarizer refines it)
+    if (agent?.role === 'orchestrator' && !(sess.description || '').trim() && !sess.description_locked) {
+      const rawPrompt = (req.body.message || '').trim();
+      if (rawPrompt && !rawPrompt.startsWith('[Lead Handoff')) {
+        const compact = rawPrompt.replace(/\s+/g, ' ').slice(0, 160);
+        const updatedSess = db.updateSessionDescription(sess.id, compact, false);
+        if (updatedSess) emitEvent('session:updated', updatedSess);
+      }
+    }
+
+    const rawAttached = Array.isArray(req.body.attachments) ? req.body.attachments : [];
+    const attached: ChatAttachment[] = [];
+    for (const att of rawAttached) {
+      if (!att || typeof att.id !== 'string' || typeof att.name !== 'string') continue;
+      const resolved = attachments.resolveFile(att.id, att.name);
+      if (!resolved) continue;
+      // Stage file beside the target PTY via `hc put` (supports remote SSH machines & sandboxed CLIs)
+      const staged = await herdr.putFile(req.params.herdrId, resolved.filePath);
+      const effectivePath = staged.ok && staged.path ? staged.path : resolved.filePath;
+      attached.push({
+        ...att,
+        path: effectivePath,
+        mimeType: att.mimeType || resolved.mimeType,
+        isImage: (att.mimeType || resolved.mimeType).startsWith('image/'),
+      });
+    }
+    const promptText = formatPromptWithAttachments(req.body.message || '', attached);
+    const runId = req.body.runId || `run-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+    const startedAt = Date.now();
+    const resolvedProvider = agent?.provider || router.getConfig().defaultOrchestrator.provider;
+    const resolvedModel = agent?.model || router.getConfig().defaultOrchestrator.model;
+
+    if (agent) {
+      const workingNode = db.upsertAgentRun({
+        id: agent.id,
+        sessionId: sess.id,
+        herdrId: agent.herdr_id,
+        parentAgentId: agent.parent_agent_id,
+        name: agent.name,
+        role: agent.role,
+        provider: resolvedProvider,
+        model: resolvedModel,
+        status: 'working',
+        summary: agent.summary,
+      });
+      emitEvent('agent:updated', { sessionId: sess.id, node: workingNode });
+    }
+
+    const composerKey = `${sess.id}:${req.params.herdrId}`;
+    const isBtwWhileWorking = Boolean(req.body.btw) && activeComposerRuns.has(composerKey);
+    if (isBtwWhileWorking) {
+      const btwBody = `[Additional context while working — incorporate this into your current task without interrupting or restarting]:\n${promptText}`;
+      const btwRes = await herdr.sendMessage(req.params.herdrId, btwBody, {
+        provider: resolvedProvider,
+        model: resolvedModel,
+        cwd: sess.worktree_path || project.path,
+        allowPermissions: Boolean(req.body.approveOnce),
+      });
+      return {
+        output: btwRes.output || 'Queued additional message.',
+        pending: true,
+        btw: true,
+        deliveredVia: btwRes.deliveredVia,
+      };
+    }
+
+    activeComposerRuns.add(composerKey);
+    if (agent && agent.role !== 'orchestrator' && agent.parent_agent_id) {
+      emitEvent('hc:message', {
+        sessionId: sess.id,
+        fromHerdrId: agent.parent_agent_id.split(':').pop() || 'lead',
+        toHerdrId: req.params.herdrId,
+        agentHerdrId: req.params.herdrId,
+        label: `<hc send="${req.params.herdrId} ${agent.name}">`,
+        direction: 'to-agent',
+      });
+    }
+    emitEvent('agent:run:start', {
+      sessionId: sess.id,
+      herdrId: req.params.herdrId,
+      runId,
+      startedAt,
+      provider: resolvedProvider,
+      model: resolvedModel,
+    });
+
+    const beforePtyText = await herdr.readTerminalText(req.params.herdrId, 160);
+
+    const res = await herdr.sendMessage(req.params.herdrId, promptText, {
+      provider: resolvedProvider,
+      model: resolvedModel,
+      cwd: sess.worktree_path || project.path,
+      allowPermissions: Boolean(req.body.approveOnce),
+      addDirs: attached.length > 0 ? [attachments.rootDir] : [],
+      onActivity: (activity) => {
+        emitEvent('agent:run:activity', {
+          sessionId: sess.id,
+          herdrId: req.params.herdrId,
+          runId,
+          activity,
+        });
+      },
+    });
+
+    if (res.deliveredVia === 'hc-pty') {
+      const targetHerdrId = req.params.herdrId;
+      const initialTurn = res.hcTurn;
+      void (async () => {
+        try {
+          // Give the agent a brief window to transition from idle -> working after hc send.
+          if (res.hcStatus !== 'working') {
+            for (let i = 0; i < 10; i += 1) {
+              await new Promise((r) => setTimeout(r, 250));
+              const info = await herdr.getTerminal(targetHerdrId);
+              if (!info) break;
+              const st = info.status?.state;
+              if (
+                st === 'working' ||
+                st === 'blocked' ||
+                st === 'error' ||
+                st === 'done' ||
+                info.state === 'finished' ||
+                (typeof initialTurn === 'number' && typeof info.turn === 'number' && info.turn > initialTurn)
+              ) {
+                break;
+              }
+            }
+          }
+
+          await herdr.waitForTurn(targetHerdrId, 600);
+          // Small settle pause so the final screen lines flush to hc's buffer.
+          await new Promise((r) => setTimeout(r, 200));
+          const afterPtyText = await herdr.readTerminalText(targetHerdrId, 160);
+          const termInfo = await herdr.getTerminal(targetHerdrId);
+          const extracted = extractPtyTurnOutput(beforePtyText, afterPtyText, promptText);
+          const finalStatus = termInfo ? mapHcTerminalStatus(termInfo) : 'idle';
+          const finalOutput =
+            finalStatus === 'blocked'
+              ? formatBlockedStreamNotice(extracted, termInfo?.status?.msg)
+              : extracted || termInfo?.status?.msg || 'Completed in PTY.';
+          const durationMs = Date.now() - startedAt;
+
+          const estIn = estimateTokens(promptText);
+          const estOut = estimateTokens(extracted || finalOutput);
+          db.recordUsageEvent({
+            sessionId: sess.id,
+            herdrId: targetHerdrId,
+            role: agent?.role || 'orchestrator',
+            provider: resolvedProvider,
+            model: resolvedModel,
+            domain: project.domain,
+            inputTokens: estIn,
+            outputTokens: estOut,
+            costUsd: 0,
+            durationMs,
+            source: 'estimated',
+          });
+
+          if (agent) {
+            const doneNode = db.upsertAgentRun({
+              id: agent.id,
+              sessionId: sess.id,
+              herdrId: agent.herdr_id,
+              parentAgentId: agent.parent_agent_id,
+              name: agent.name,
+              role: agent.role,
+              provider: resolvedProvider,
+              model: resolvedModel,
+              status: finalStatus,
+              summary: (termInfo?.status?.msg || finalOutput).slice(0, 140),
+            });
+            emitEvent('agent:updated', { sessionId: sess.id, node: doneNode });
+          }
+
+          activeComposerRuns.delete(composerKey);
+          emitEvent('agent:run:done', {
+            sessionId: sess.id,
+            herdrId: targetHerdrId,
+            runId,
+            durationMs,
+            activities: [],
+            output: finalOutput,
+            status: finalStatus === 'error' ? 'error' : 'done',
+            deliveredVia: 'hc-pty',
+          });
+          emitEvent('agent:steered', { sessionId: sess.id, herdrId: targetHerdrId, output: finalOutput });
+          if (agent?.role === 'orchestrator') {
+            void summarizeSessionFromLead(sess.id, false).catch(() => {});
+          }
+        } catch (err) {
+          activeComposerRuns.delete(composerKey);
+          emitEvent('agent:run:done', {
+            sessionId: sess.id,
+            herdrId: targetHerdrId,
+            runId,
+            durationMs: Date.now() - startedAt,
+            activities: [],
+            output: (err as Error).message || 'Failed while waiting for PTY output.',
+            status: 'error',
+            deliveredVia: 'hc-pty',
+          });
+        }
+      })();
+
+      return { ...res, pending: true, runId, attachments: attached };
+    }
+
+    const estIn = estimateTokens(promptText);
+    const estOut = estimateTokens(res.output);
+    db.recordUsageEvent({
+      sessionId: sess.id,
+      herdrId: req.params.herdrId,
+      role: agent?.role || 'orchestrator',
+      provider: resolvedProvider,
+      model: resolvedModel,
+      domain: project.domain,
+      inputTokens: estIn,
+      outputTokens: estOut,
+      costUsd: 0,
+      durationMs: res.durationMs,
+      source: 'estimated',
+    });
+
+    if (agent) {
+      const doneNode = db.upsertAgentRun({
+        id: agent.id,
+        sessionId: sess.id,
+        herdrId: agent.herdr_id,
+        parentAgentId: agent.parent_agent_id,
+        name: agent.name,
+        role: agent.role,
+        provider: resolvedProvider,
+        model: resolvedModel,
+        status: 'idle',
+        summary: res.output.slice(0, 140),
+      });
+      emitEvent('agent:updated', { sessionId: sess.id, node: doneNode });
+    }
+
+    activeComposerRuns.delete(composerKey);
+    emitEvent('agent:run:done', {
+      sessionId: sess.id,
+      herdrId: req.params.herdrId,
+      runId,
+      durationMs: res.durationMs,
+      activities: res.activities,
+      needsApproval: res.needsApproval,
+      output: res.output,
+      deliveredVia: res.deliveredVia,
+    });
+    emitEvent('agent:steered', { sessionId: req.params.id, herdrId: req.params.herdrId, output: res.output });
+    return { ...res, pending: false, runId, attachments: attached };
+  }
+);
+
+app.get<{ Params: { id: string; herdrId: string } }>(
+  '/api/sessions/:id/agents/:herdrId/transcript',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const proj = projectsById.get(sess.project_id);
+    const { nodes } = db.listSessionAgents(sess.id);
+    const ag = nodes.find((n) => n.herdr_id === req.params.herdrId);
+    if (!ag) return { blocks: [] };
+    const cwd = sess.worktree_path || proj?.path;
+    const rich = readRichAgentTranscript(ag.provider, cwd, 24);
+    return { blocks: rich.blocks, mtimeMs: rich.mtimeMs };
+  }
+);
+
+app.get<{ Params: { id: string; herdrId: string } }>(
+  '/api/sessions/:id/agents/:herdrId/prompt',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const term = await herdr.getTerminal(req.params.herdrId);
+    const st = term ? mapHcTerminalStatus(term) : 'idle';
+    if (st !== 'blocked') {
+      return { blocked: false, prompt: null };
+    }
+    const { nodes } = db.listSessionAgents(sess.id);
+    const ag = nodes.find((n) => n.herdr_id === req.params.herdrId);
+    const summary = extractTerminalStatusSummary(term);
+    let raw = '';
+    try {
+      raw = await herdr.readTerminalText(req.params.herdrId, 40);
+    } catch {
+      // ignore
+    }
+    const parsed = parseBlockedTerminalPrompt(raw, summary);
+    return {
+      blocked: true,
+      prompt: {
+        sessionId: sess.id,
+        herdrId: req.params.herdrId,
+        agentName: ag?.name || ag?.role || req.params.herdrId,
+        provider: ag?.provider || 'claude',
+        model: ag?.model || '',
+        ...parsed,
+      },
+    };
+  }
+);
+
+app.post<{ Params: { id: string; herdrId: string }; Body: { keys?: string[] } }>(
+  '/api/sessions/:id/agents/:herdrId/keys',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const keys = Array.isArray(req.body?.keys) ? req.body.keys : [];
+    if (keys.length === 0) return reply.code(400).send({ error: 'keys array is required' });
+    const result = await herdr.sendKeys(req.params.herdrId, keys);
+    if (!result.ok) return reply.code(400).send({ error: result.output });
+    return result;
+  }
+);
+
+app.post<{ Params: { id: string; herdrId: string } }>(
+  '/api/sessions/:id/agents/:herdrId/interrupt',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const result = await herdr.interruptTerminal(req.params.herdrId);
+    if (!result.ok) return reply.code(400).send({ error: result.output });
+    return result;
+  }
+);
+
+app.get<{ Params: { id: string } }>('/api/sessions/:id/diff', async (req, reply) => {
+  const sess = db.getSession(req.params.id);
+  if (!sess) return reply.code(404).send({ error: 'Session not found' });
+  const project = projectsById.get(sess.project_id)!;
+  return { diff: await workspace.getDiff(project, sess.worktree_path || undefined) };
+});
+
+app.get<{ Params: { id: string } }>('/api/sessions/:id/git-status', async (req, reply) => {
+  const sess = db.getSession(req.params.id);
+  if (!sess) return reply.code(404).send({ error: 'Session not found' });
+  const project = projectsById.get(sess.project_id)!;
+  const summary = await workspace.getGitStatusSummary(project, sess.worktree_path || undefined);
+  return { status: summary };
+});
+
+function sanitizeCommitMessage(raw: string): string {
+  // Strip ANSI escape codes and wrapping markdown code fences
+  let text = raw
+    .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '')
+    .trim();
+  const fenceMatch = /^```[a-zA-Z0-9_-]*\n([\s\S]*?)\n```$/m.exec(text);
+  if (fenceMatch) {
+    text = fenceMatch[1].trim();
+  } else {
+    text = text.replace(/^```[a-zA-Z0-9_-]*\n?/, '').replace(/\n?```$/, '').trim();
+  }
+
+  const forbiddenLine =
+    /^\s*(co-authored-by|co-author|assisted-by|generated[- ]with|generated[- ]by|ai[- ]co[- ]author)\s*:/i;
+  const aiAttributionLine =
+    /^\s*(?:🤖\s*)?(?:generated\s+(?:with|by)|signed-off-by:.*\b(?:claude|anthropic|openai|gemini|antigravity|opencode|copilot|noreply@anthropic\.com)\b)/i;
+
+  const cleanedLines = text
+    .split('\n')
+    .filter((line) => !forbiddenLine.test(line) && !aiAttributionLine.test(line));
+
+  return cleanedLines
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+const summaryInFlight = new Set<string>();
+const lastAutoSummaryAt = new Map<string, number>();
+
+async function summarizeSessionFromLead(
+  sessionId: string,
+  force = false
+): Promise<{ ok: true; session: SessionRecord; summary: string } | { ok: false; error: string }> {
+  const sess = db.getSession(sessionId);
+  if (!sess) return { ok: false, error: 'Session not found.' };
+  if (!force && sess.description_locked) {
+    return { ok: false, error: 'Summary is manually locked.' };
+  }
+  if (summaryInFlight.has(sessionId)) {
+    return { ok: false, error: 'Summary refresh already in progress.' };
+  }
+  const now = Date.now();
+  const prevTs = lastAutoSummaryAt.get(sessionId) || 0;
+  if (!force && (sess.description || '').trim() && now - prevTs < 90_000) {
+    return { ok: false, error: 'Throttled.' };
+  }
+
+  summaryInFlight.add(sessionId);
+  try {
+    const project = projectsById.get(sess.project_id);
+    const cwd = sess.worktree_path || project?.path || ROOT_DIR;
+    const { nodes } = db.listSessionAgents(sess.id);
+    const lead = nodes.find((n) => n.role === 'orchestrator') || nodes[0];
+    if (!lead) return { ok: false, error: 'No Lead orchestrator found for this session.' };
+
+    const transcriptLines: string[] = [];
+    const userPrompts: string[] = [];
+    const rich = readRichAgentTranscript(lead.provider, cwd, 16);
+    if (rich && rich.blocks.length > 0) {
+      for (const b of rich.blocks) {
+        const text = (b.text || '').trim();
+        if (!text || text.startsWith('[Lead Handoff')) continue;
+        if (b.kind === 'prompt') {
+          userPrompts.push(text.replace(/\s+/g, ' ').slice(0, 220));
+          transcriptLines.push(`User: ${text.replace(/\s+/g, ' ').slice(0, 280)}`);
+        } else if (b.kind === 'run' || b.kind === 'text') {
+          transcriptLines.push(`Lead: ${text.replace(/\s+/g, ' ').slice(0, 280)}`);
+        }
+      }
+    }
+
+    if (transcriptLines.length === 0) {
+      try {
+        const rawOut = await herdr.readTerminalText(lead.herdr_id, 120);
+        const cleaned = (rawOut || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
+        if (cleaned) {
+          transcriptLines.push(cleaned.slice(-2400));
+        }
+      } catch {
+        // ignore if PTY not running
+      }
+    }
+
+    if (transcriptLines.length === 0) {
+      return { ok: false, error: 'No Lead conversation history available yet.' };
+    }
+
+    const excerpt = transcriptLines.slice(-14).join('\n').slice(0, 3200);
+    const prompt = [
+      'Summarize what this software/work session is about in 1 to 2 concise sentences (max 180 characters).',
+      'Focus on the overall goal and main features/issues being worked on — NOT transient status messages.',
+      'Strict rules: Output ONLY plain summary text. No quotes, no markdown, no bullet points, no preamble.',
+      '',
+      '=== Session Conversation Excerpt ===',
+      excerpt,
+    ].join('\n');
+
+    let summaryText = '';
+    try {
+      const exhaustedProviders = await getExhaustedProviders();
+      const resolved = router.resolveRoute({
+        role: 'doc-writer',
+        taskType: 'doc-writer',
+        complexity: 'low',
+        exhaustedProviders,
+      });
+      try {
+        const raw = await runOneShotAgentPrompt(resolved.provider, resolved.model, prompt, cwd);
+        summaryText = raw
+          .replace(/```[\s\S]*?```/g, '')
+          .replace(/^["'`]+|["'`]+$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+      } catch {
+        if (resolved.fallback) {
+          const raw = await runOneShotAgentPrompt(resolved.fallback.provider, resolved.fallback.model, prompt, cwd);
+          summaryText = raw
+            .replace(/```[\s\S]*?```/g, '')
+            .replace(/^["'`]+|["'`]+$/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        }
+      }
+    } catch {
+      // Fall back to prompt-based topic extraction below
+    }
+
+    if (!summaryText && userPrompts.length > 0) {
+      summaryText =
+        userPrompts.length === 1
+          ? userPrompts[0].slice(0, 180)
+          : `${userPrompts[0].slice(0, 85)} · ${userPrompts[userPrompts.length - 1].slice(0, 85)}`;
+    }
+
+    if (!summaryText) {
+      return { ok: false, error: 'Could not generate a summary from the Lead transcript.' };
+    }
+
+    const finalSummary = summaryText.slice(0, 220);
+    const updated = db.updateSessionDescription(sess.id, finalSummary, false);
+    if (!updated) return { ok: false, error: 'Session no longer exists.' };
+    lastAutoSummaryAt.set(sessionId, Date.now());
+    emitEvent('session:updated', updated);
+    return { ok: true, session: updated, summary: finalSummary };
+  } finally {
+    summaryInFlight.delete(sessionId);
+  }
+}
+
+async function runOneShotAgentPrompt(
+  provider: ProviderId,
+  model: string,
+  prompt: string,
+  cwd: string
+): Promise<string> {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const execAsync = promisify(execFile);
+  const { buildHcEnv } = await import('./herdr.js');
+  const env = buildHcEnv();
+
+  const trimmed = (model || '').trim();
+  const hasExplicitModel = Boolean(trimmed && trimmed !== 'default' && trimmed !== 'auto');
+
+  let cmd = 'agy';
+  let args: string[] = [];
+
+  switch (provider) {
+    case 'opencode': {
+      const ocBin = path.join(process.env.HOME || '', '.opencode/bin/opencode');
+      cmd = fs.existsSync(ocBin) ? ocBin : 'opencode';
+      args = ['run'];
+      if (hasExplicitModel) args.push('-m', trimmed);
+      args.push(prompt);
+      break;
+    }
+    case 'claude': {
+      cmd = 'claude';
+      args = ['-p', prompt, '--output-format', 'text'];
+      if (hasExplicitModel) args.push('--model', trimmed);
+      break;
+    }
+    case 'gemini':
+    case 'gemini-neon': {
+      cmd = 'agy';
+      args = [
+        '-p',
+        prompt,
+        '--output-format',
+        'text',
+        '--disable-slash-commands',
+        '--model',
+        hasExplicitModel ? trimmed : 'gemini-4-neon-medium',
+      ];
+      break;
+    }
+    case 'codex': {
+      cmd = 'codex';
+      args = hasExplicitModel ? ['exec', '--model', trimmed, prompt] : ['exec', prompt];
+      break;
+    }
+    case 'ollama': {
+      cmd = 'ollama';
+      args = ['run', hasExplicitModel ? trimmed : 'llama3', prompt];
+      break;
+    }
+  }
+
+  const { stdout } = await execAsync(cmd, args, {
+    cwd: fs.existsSync(cwd) ? cwd : undefined,
+    timeout: 60_000,
+    maxBuffer: 4 * 1024 * 1024,
+    env,
+  });
+  return stdout;
+}
+
+app.post<{ Params: { id: string } }>(
+  '/api/sessions/:id/vcs/generate-commit-message',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const project = projectsById.get(sess.project_id)!;
+    const ctx = await workspace.getGitCommitContext(project, sess.worktree_path || undefined);
+    if (!ctx.hasChanges) {
+      return reply.code(400).send({ error: 'Working tree is clean — nothing to commit.' });
+    }
+
+    const exhaustedProviders = await getExhaustedProviders();
+    const resolved = router.resolveRoute({
+      role: 'git-ops',
+      taskType: 'git-ops',
+      exhaustedProviders,
+    });
+
+    const maxDiffChars = 12_000;
+    const diffSnippet =
+      ctx.diff.length > maxDiffChars
+        ? `${ctx.diff.slice(0, maxDiffChars)}\n... (diff truncated)`
+        : ctx.diff;
+
+    const prompt = [
+      'Generate a single Conventional Commit message (Conventional Commits 1.0.0) for the git changes below.',
+      '',
+      'Format:',
+      '<type>[optional scope]: <short imperative description>',
+      '',
+      '[optional body: concise bullet points or short paragraph explaining what changed and why]',
+      '',
+      '[optional footers: e.g. BREAKING CHANGE: ... or Refs: #...]',
+      '',
+      'Strict rules:',
+      '- Output ONLY the raw commit message text (no markdown code fences, no preamble, no explanation).',
+      '- Use a standard type: feat, fix, refactor, docs, style, test, chore, perf, ci, build.',
+      '- Keep the subject line <= 72 characters, lowercase, imperative mood, with no trailing period.',
+      '- Include an optional body when multiple files or non-trivial changes are present.',
+      '- Include optional footers only when genuinely applicable (e.g. BREAKING CHANGE or issue references).',
+      '- NEVER add any "Co-Authored-By", "Signed-off-by", "Generated with", or any AI attribution line.',
+      '',
+      '=== git status --short ===',
+      ctx.status || '(none)',
+      '',
+      '=== git diff --stat ===',
+      ctx.stat || '(none)',
+      '',
+      '=== git diff ===',
+      diffSnippet || '(new/untracked files only — summarize from git status above)',
+    ].join('\n');
+
+    const cwd = sess.worktree_path || project.path;
+    let activeProvider = resolved.provider;
+    let activeModel = resolved.model;
+    let usedFallback = Boolean(resolved.usedFallback);
+    let fallbackReason = resolved.fallbackReason;
+    let rawOutput = '';
+    let primaryErr = '';
+
+    try {
+      rawOutput = await runOneShotAgentPrompt(activeProvider, activeModel, prompt, cwd);
+    } catch (err) {
+      primaryErr = (err as Error).message || 'Primary git-ops agent failed';
+    }
+
+    let message = sanitizeCommitMessage(rawOutput);
+    if (!message && resolved.fallback) {
+      try {
+        activeProvider = resolved.fallback.provider;
+        activeModel = resolved.fallback.model;
+        usedFallback = true;
+        fallbackReason = primaryErr ? `primary failed: ${primaryErr}` : 'primary returned empty output';
+        rawOutput = await runOneShotAgentPrompt(activeProvider, activeModel, prompt, cwd);
+        message = sanitizeCommitMessage(rawOutput);
+      } catch (err) {
+        return reply.code(502).send({
+          error: `Git agent failed (${resolved.provider}/${resolved.model} & fallback ${resolved.fallback.provider}/${resolved.fallback.model}): ${(err as Error).message}`,
+        });
+      }
+    }
+
+    if (!message) {
+      return reply.code(502).send({
+        error: primaryErr || `Git agent (${activeProvider}/${activeModel}) returned an empty commit message.`,
+      });
+    }
+
+    return {
+      message,
+      provider: activeProvider,
+      model: activeModel,
+      route: resolved.normalizedRole,
+      usedFallback,
+      fallbackReason,
+    };
+  }
+);
+
+app.post<{ Params: { id: string }; Body: { action: 'commit' | 'push' | 'merge'; message?: string } }>(
+  '/api/sessions/:id/vcs',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const project = projectsById.get(sess.project_id)!;
+    return workspace.runVcsAction(
+      project,
+      req.body.action,
+      sess.worktree_branch || 'main',
+      req.body.message,
+      sess.worktree_path || undefined
+    );
+  }
+);
+
+app.get('/api/vault/notes', async () => ({
+  notes: db.listVaultNotes(),
+  sync: couchVault.getStatus(),
+}));
+
+app.get('/api/vault/sync', async () => ({ status: couchVault.getStatus() }));
+
+app.post('/api/vault/sync', async () => {
+  const result = await couchVault.syncAll();
+  return { ...result, status: couchVault.getStatus(), notes: db.listVaultNotes() };
+});
+
+app.post<{
+  Body: {
+    id: string;
+    folder: string;
+    title: string;
+    isProposal?: boolean;
+    domain?: DomainName;
+    projectId?: string;
+    status?: ProposalStatus;
+    tags?: string[];
+    markdown: string;
+  };
+}>('/api/vault/notes', async (req) => {
+  const note = db.saveVaultNote({
+    id: req.body.id.replace(/[^a-zA-Z0-9_-]/g, '-'),
+    folder: req.body.folder || 'Learnings',
+    title: req.body.title,
+    isProposal: Boolean(req.body.isProposal),
+    domain: req.body.domain || 'PERSONAL',
+    projectId: req.body.projectId,
+    author: 'kaiserdrake',
+    status: req.body.status || (req.body.isProposal ? 'review' : 'evergreen'),
+    tags: req.body.tags || [],
+    markdown: req.body.markdown,
+  });
+  void couchVault.pushNote(note);
+  emitEvent('vault:updated', note);
+  return { note };
+});
+
+app.patch<{ Params: { id: string }; Body: { status: ProposalStatus } }>('/api/vault/notes/:id/status', async (req, reply) => {
+  const note = db.updateVaultNoteStatus(req.params.id, req.body.status);
+  if (!note) return reply.code(404).send({ error: 'Note not found' });
+  void couchVault.pushNote(note);
+  emitEvent('vault:updated', note);
+  return { note };
+});
+
+app.get('/api/skills', async () => ({ skills: db.listSkills() }));
+
+app.post<{
+  Body: { slug: string; promptTemplate: string; domains: DomainName[]; requiredMcps: string[] };
+}>('/api/skills/verify', async (req) => {
+  const validSlug = /^\/[a-z0-9-]+$/.test(req.body.slug.trim());
+  const envLeak = /\.env\b|printenv/i.test(req.body.promptTemplate);
+  const workSelected = req.body.domains.includes('WORK');
+  const blockedMcps = req.body.requiredMcps.filter((id) => {
+    const m = mcpServers.find((x) => x.id === id);
+    return m && !m.workAllowed;
+  });
+  const checks = [
+    { label: 'Valid trigger slug', ok: validSlug },
+    { label: 'No .env / secret leak patterns', ok: !envLeak },
+    { label: 'WORK domain MCP isolation', ok: !(workSelected && blockedMcps.length > 0) },
+  ];
+  const passed = checks.every((c) => c.ok);
+  return { passed, score: passed ? '97/100' : '60/100', checks };
+});
+
+app.post<{
+  Body: {
+    slug: string;
+    name: string;
+    role: string;
+    domains: DomainName[];
+    requiredMcps: string[];
+    promptTemplate: string;
+    source?: string;
+  };
+}>('/api/skills', async (req) => {
+  const skill = db.upsertSkill({
+    id: `skill-${crypto.randomUUID().slice(0, 6)}`,
+    slug: req.body.slug.startsWith('/') ? req.body.slug : `/${req.body.slug}`,
+    name: req.body.name,
+    version: '1.0.0',
+    source: req.body.source || 'local/wizard',
+    role: req.body.role || 'implementer',
+    domains: req.body.domains || ['PERSONAL'],
+    requiredMcps: req.body.requiredMcps || ['herdr-core'],
+    promptTemplate: req.body.promptTemplate,
+    verified: true,
+    reviewScore: '97/100',
+    reviewNotes: 'Verified via Hub Guard.',
+  });
+  return { skill };
+});
+
+app.post<{ Body: { slug: string } }>('/api/skills/run', async (req) => {
+  db.recordSkillRun(req.body.slug, true);
+  return { ok: true };
+});
+
+app.get('/api/research', async () => ({ sessions: db.listResearchSessions() }));
+
+app.post<{ Body: { title?: string; model?: string } }>('/api/research', async (req) => {
+  const def = router.getConfig().researchDefault;
+  const session = db.createResearchSession({
+    id: `res-${crypto.randomUUID().slice(0, 6)}`,
+    title: req.body.title || 'New Research',
+    provider: def.provider,
+    model: req.body.model || def.model,
+    ttlDays: def.autoDeleteDays || 7,
+  });
+  return { session };
+});
+
+app.patch<{ Params: { id: string }; Body: { archived: boolean } }>('/api/research/:id/archive', async (req, reply) => {
+  const updated = db.toggleResearchArchive(req.params.id, Boolean(req.body.archived));
+  if (!updated) return reply.code(404).send({ error: 'Research session not found' });
+  return { session: updated };
+});
+
+app.delete<{ Params: { id: string } }>('/api/research/:id', async (req, reply) => {
+  const deleted = db.deleteResearchSession(req.params.id);
+  if (!deleted) return reply.code(404).send({ error: 'Research session not found' });
+  return { ok: true, id: req.params.id };
+});
+
+app.post<{ Params: { id: string }; Body: { prompt?: string; attachments?: ChatAttachment[] } }>(
+  '/api/research/:id/messages',
+  async (req, reply) => {
+    const attached = Array.isArray(req.body.attachments) ? req.body.attachments : [];
+    const rawPrompt = (req.body.prompt || '').trim();
+    db.appendResearchMessage(req.params.id, 'user', rawPrompt, attached);
+    const attachmentSummary =
+      attached.length > 0 ? ` with ${attached.length} attachment(s): ${attached.map((a) => a.name).join(', ')}` : '';
+    const updated = db.appendResearchMessage(
+      req.params.id,
+      'assistant',
+      `[Research · Gemini Flash] Recorded prompt: "${rawPrompt || '(attachments only)'}"${attachmentSummary}. (Wire Gemini CLI adapter here for live responses.)`
+    );
+    if (!updated) return reply.code(404).send({ error: 'Research session not found' });
+    return { session: updated };
+  }
+);
+
+app.get('/ws/events', { websocket: true }, (socket) => {
+  eventClients.add(socket);
+  socket.send(JSON.stringify({ event: 'connected', ts: Date.now() }));
+  socket.on('close', () => eventClients.delete(socket));
+});
+
+app.get<{ Params: { herdrId: string } }>('/ws/hc/:herdrId', { websocket: true }, async (socket, req) => {
+  await terminals.attachHerdrTerminal(req.params.herdrId, socket);
+});
+
+app.get<{ Params: { sessionId: string } }>('/ws/terminal/:sessionId', { websocket: true }, async (socket, req) => {
+  const sess = db.getSession(req.params.sessionId);
+  if (!sess) {
+    socket.close(1008, 'Unknown session');
+    return;
+  }
+  const project = projectsById.get(sess.project_id)!;
+  await terminals.attachSession(sess.id, project, sess.worktree_path, socket);
+});
+
+app.post<{ Params: { id: string }; Body: { text?: string; execute?: boolean } }>(
+  '/api/sessions/:id/terminal/write',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const text = (req.body?.text || '').replace(/\r\n/g, '\n');
+    if (!text.trim()) return reply.code(400).send({ error: 'text is required' });
+    const project = projectsById.get(sess.project_id)!;
+    const payload = req.body?.execute ? `${text.trimEnd()}\r` : text.trimEnd();
+    await terminals.writeToSession(sess.id, project, sess.worktree_path, payload);
+    return { ok: true };
+  }
+);
+
+app.get('/ws/tmux', { websocket: true }, async (socket) => {
+  await terminals.attachGlobalTmux(socket);
+});
+
+
+// ---- Serve built apps/web/dist for single-port production / Tailscale Serve ----
+const WEB_DIST_DIR = path.join(ROOT_DIR, "apps/web/dist");
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+if (fs.existsSync(WEB_DIST_DIR)) {
+  app.setNotFoundHandler((req, reply) => {
+    if (req.method !== "GET" || req.url.startsWith("/api/") || req.url.startsWith("/ws/")) {
+      return reply.code(404).send({ error: "Not found" });
+    }
+    const urlPath = req.url.split("?")[0] || "/";
+    const relPath = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
+    const resolved = path.resolve(WEB_DIST_DIR, relPath);
+    const target =
+      resolved.startsWith(WEB_DIST_DIR + path.sep) &&
+      fs.existsSync(resolved) &&
+      fs.statSync(resolved).isFile()
+        ? resolved
+        : path.join(WEB_DIST_DIR, "index.html");
+    const ext = path.extname(target).toLowerCase();
+    return reply
+      .code(200)
+      .type(MIME_TYPES[ext] || "application/octet-stream")
+      .send(fs.readFileSync(target));
+  });
+}
+
+const stopHcEvents = herdr.startEventStream((ev) => {
+  if (ev.type === 'snapshot' && ev.terminals) {
+    for (const term of ev.terminals) {
+      void syncHcTerminalToSession(term);
+    }
+    return;
+  }
+  if (ev.type === 'created' && ev.data) {
+    void syncHcTerminalToSession(ev.data as unknown as HcTerminalInfo);
+    return;
+  }
+  if (ev.terminal && (ev.type === 'status' || ev.type === 'finished' || ev.type === 'title' || ev.type === 'labels')) {
+    void herdr.getTerminal(ev.terminal).then((term) => {
+      if (term) return syncHcTerminalToSession(term);
+    });
+    return;
+  }
+  if (ev.type === 'removed' && ev.terminal) {
+    const existing = db.findAgentByHerdrId(ev.terminal);
+    if (existing && existing.role !== 'orchestrator') {
+      db.deleteAgentRun(existing.id);
+      emitEvent('session:agents:refresh', { sessionId: existing.session_id });
+    }
+  }
+});
+
+app.addHook('onClose', async () => {
+  stopHcEvents();
+  couchVault.stop();
+});
+
+await app.listen({ host: HUB_HOST, port: HUB_PORT });
+couchVault.start();
+console.log(`==> niu-heimar Hub (herdr-core) listening on http://${HUB_HOST}:${HUB_PORT}`);

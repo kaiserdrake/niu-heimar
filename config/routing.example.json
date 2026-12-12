@@ -1,0 +1,288 @@
+{
+  "version": 2,
+  "allowAgentOverride": true,
+  "autoFallbackOnQuota": true,
+  "defaultOrchestrator": {
+    "provider": "claude",
+    "model": "sonnet"
+  },
+  "defaultOrchestratorFallback": {
+    "provider": "gemini-neon",
+    "model": "gemini-4-neon-medium"
+  },
+  "researchDefault": {
+    "provider": "gemini",
+    "model": "gemini-2.5-flash",
+    "autoDeleteDays": 7
+  },
+  "roles": {
+    "lead-orchestrator": {
+      "label": "Lead Orchestrator & Planning",
+      "description": "Spec breakdown, architecture planning, and cross-agent orchestration",
+      "default": {
+        "provider": "claude",
+        "model": "sonnet"
+      },
+      "fallback": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-neon-medium"
+      },
+      "rationale": "Sonnet excels at strict instruction-following and breaking down specs cleanly. Fallback to Gemini 4 Neon (High) when ingesting a massive repo with 1M-token context."
+    },
+    "ui-design": {
+      "label": "UI / Frontend Design",
+      "description": "Layouts, CSS/DOM changes, screenshots, mockups, and frontend polish",
+      "default": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-neon-medium"
+      },
+      "fallback": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-carbon-medium"
+      },
+      "rationale": "Native multimodal vision and Antigravity browser agent integration make Neon ideal for visual UI iteration."
+    },
+    "implementer-complex": {
+      "label": "Core Feature Implementor (Complex)",
+      "description": "High-complexity architecture, critical logic, tricky concurrency, and cross-cutting refactors",
+      "default": {
+        "provider": "claude",
+        "model": "opus"
+      },
+      "fallback": {
+        "provider": "gemini-neon",
+        "model": "claude-opus-5-5-high"
+      },
+      "rationale": "Use frontier reasoning models for complex multi-file architecture, subtle state bugs, and high-stakes implementation; fallback to Antigravity Claude Opus 5.5 for separate quota."
+    },
+    "implementer-medium": {
+      "label": "Core Feature Implementor (Medium)",
+      "description": "Standard multi-file feature implementation and refactoring",
+      "default": {
+        "provider": "gemini-neon",
+        "model": "gemini-pro-orchestrator-neon"
+      },
+      "fallback": {
+        "provider": "claude",
+        "model": "sonnet"
+      },
+      "rationale": "Antigravity Orchestrator delegates routine multi-file edits to fast Gemini 4 Hydrogen under Neon supervision, stretching quota."
+    },
+    "implementer-low": {
+      "label": "Core Feature Implementor (Low)",
+      "description": "Small, well-scoped tweaks, glue code, and straightforward feature additions",
+      "default": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-hydrogen-medium"
+      },
+      "fallback": {
+        "provider": "opencode",
+        "model": "opencode/deepseek-v4.1-flash-free"
+      },
+      "rationale": "Fast, low-cost models handle small well-specified edits without burning frontier quota."
+    },
+    "reviewer": {
+      "label": "Code Review & Auditing",
+      "description": "Cross-model diff review, edge cases, and architectural auditing",
+      "default": {
+        "provider": "claude",
+        "model": "sonnet"
+      },
+      "fallback": {
+        "provider": "gemini-neon",
+        "model": "claude-sonnet-5-5-high"
+      },
+      "rationale": "Cross-model review catches blind spots: Claude audits Gemini code conservatively for edge cases and security, with Antigravity Claude Sonnet 5.5 as cross-quota fallback."
+    },
+    "tester": {
+      "label": "Testing & QA Verification",
+      "description": "E2E browser flows, unit test authoring, and test-fixing loops",
+      "default": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-neon-medium"
+      },
+      "fallback": {
+        "provider": "opencode",
+        "model": "opencode/deepseek-v4.1-flash-free"
+      },
+      "rationale": "Use Antigravity browser agent for E2E/visual verification; offload unit test boilerplate to OpenCode free models."
+    },
+    "doc-writer": {
+      "label": "Documentation & Boilerplate",
+      "description": "READMEs, docstrings, type definitions, and commit summaries",
+      "default": {
+        "provider": "opencode",
+        "model": "opencode/deepseek-v4.1-flash-free"
+      },
+      "fallback": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-hydrogen-medium"
+      },
+      "rationale": "Avoid burning frontier quota on docs and boilerplate; use OpenCode free zero-retention models."
+    }
+  },
+  "taskRoutes": {
+    "repo-search": {
+      "label": "Repo Search (glob, grep, rg)",
+      "description": "Fast regex search, symbol lookup, and iterative file discovery",
+      "default": {
+        "provider": "opencode",
+        "model": "opencode/deepseek-v4.1-flash-free"
+      },
+      "fallback": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-hydrogen-medium"
+      },
+      "keywords": [
+        "search",
+        "grep",
+        "rg",
+        "glob",
+        "find file",
+        "locate",
+        "where is"
+      ],
+      "rationale": "Fast, cheap models handle regex generation and iterative file discovery without burning frontier thinking tokens."
+    },
+    "bash-build": {
+      "label": "Bash Commands & Build Loops",
+      "description": "Running npm test, cargo check, builds, and parsing command output",
+      "default": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-hydrogen-medium"
+      },
+      "fallback": {
+        "provider": "opencode",
+        "model": "opencode/glm-5.3-flash-free"
+      },
+      "keywords": [
+        "npm test",
+        "npm run",
+        "build",
+        "compile",
+        "cargo",
+        "pytest",
+        "bash",
+        "shell",
+        "typecheck"
+      ],
+      "rationale": "Build/test loops require fast command-output parsing rather than deep reasoning."
+    },
+    "git-ops": {
+      "label": "Git Operations (Commits, Diffs, Rebases)",
+      "description": "Staging, conventional commits, branch management, and diff summaries",
+      "default": {
+        "provider": "opencode",
+        "model": "opencode/deepseek-v4.1-flash-free"
+      },
+      "fallback": {
+        "provider": "claude",
+        "model": "sonnet"
+      },
+      "keywords": [
+        "git",
+        "commit",
+        "rebase",
+        "merge",
+        "cherry-pick",
+        "branch",
+        "diff",
+        "pr"
+      ],
+      "rationale": "Use free models for routine staging and commits; escalate complex merge conflicts to Sonnet."
+    },
+    "lint-format": {
+      "label": "Linting & Formatting Fixes",
+      "description": "Deterministic ESLint, Ruff, Clippy, and Prettier error fixes",
+      "default": {
+        "provider": "opencode",
+        "model": "opencode/glm-5.3-flash-free"
+      },
+      "fallback": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-hydrogen-medium"
+      },
+      "keywords": [
+        "lint",
+        "eslint",
+        "prettier",
+        "ruff",
+        "clippy",
+        "format",
+        "formatting"
+      ],
+      "rationale": "Mechanical linter/formatter fixes are deterministic and ideal for zero-cost models."
+    },
+    "security-audit": {
+      "label": "Security Review & Auth Auditing",
+      "description": "Auth flows, SQL/command injection checks, permission boundaries, and audits",
+      "default": {
+        "provider": "claude",
+        "model": "sonnet"
+      },
+      "fallback": {
+        "provider": "gemini-neon",
+        "model": "claude-opus-5-5-medium"
+      },
+      "keywords": [
+        "security",
+        "auth",
+        "oauth",
+        "jwt",
+        "injection",
+        "xss",
+        "csrf",
+        "audit",
+        "vulnerability",
+        "permission"
+      ],
+      "rationale": "Never rely on free/small models for security; use Sonnet/Opus for auth, injection, and boundary audits."
+    },
+    "deep-debug": {
+      "label": "Deep Debugging & Root Cause Analysis",
+      "description": "Tracing narrow state bugs, race conditions, and complex stack traces",
+      "default": {
+        "provider": "claude",
+        "model": "opus"
+      },
+      "fallback": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "keywords": [
+        "debug",
+        "root cause",
+        "race condition",
+        "deadlock",
+        "crash",
+        "stack trace",
+        "memory leak",
+        "flaky"
+      ],
+      "rationale": "Sonnet excels at tracing narrow state bugs; fallback to Neon Extra High for massive multi-file logs."
+    },
+    "visual-verify": {
+      "label": "Visual & Browser Verification",
+      "description": "DOM inspection, console errors, screenshots, and visual layout checks",
+      "default": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-neon-medium"
+      },
+      "fallback": {
+        "provider": "gemini-neon",
+        "model": "gemini-4-carbon-medium"
+      },
+      "keywords": [
+        "browser",
+        "visual",
+        "screenshot",
+        "layout",
+        "css",
+        "dom",
+        "ui check",
+        "responsive"
+      ],
+      "rationale": "Antigravity's native browser subagent handles DOM inspection, console errors, and visual checks directly."
+    }
+  }
+}

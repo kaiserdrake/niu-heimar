@@ -1,0 +1,119 @@
+import type { ProviderEntry, ProviderId, ProviderModelOption } from '../types';
+
+export interface LeadProviderPreset {
+  provider: ProviderId;
+  label: string;
+  models: Array<{ value: string; label: string }>;
+}
+
+export const LEAD_PROVIDER_PRESETS: LeadProviderPreset[] = [
+  {
+    provider: 'claude',
+    label: 'Claude',
+    models: [
+      { value: 'haiku', label: 'Haiku' },
+      { value: 'sonnet', label: 'Sonnet' },
+      { value: 'opus', label: 'Opus' },
+    ],
+  },
+  {
+    provider: 'gemini-neon',
+    label: 'Antigravity',
+    models: [
+      { value: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)' },
+      { value: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+      { value: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)' },
+      { value: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)' },
+      { value: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)' },
+      { value: 'gemini-4-carbon-high', label: 'Gemini 4 Carbon (High)' },
+      { value: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)' },
+      { value: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (High)' },
+      { value: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
+      { value: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' },
+      { value: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
+      { value: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium)' },
+    ],
+  },
+  {
+    provider: 'gemini',
+    label: 'Gemini',
+    models: [
+      { value: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)' },
+      { value: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+      { value: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)' },
+      { value: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)' },
+    ],
+  },
+  {
+    provider: 'codex',
+    label: 'Codex CLI',
+    models: [],
+  },
+  {
+    provider: 'opencode',
+    label: 'OpenCode',
+    models: [
+      { value: 'default', label: 'Default' },
+      { value: 'opencode/big-pickle', label: 'Big Pickle' },
+      { value: 'opencode/deepseek-v4.1-flash-free', label: 'DeepSeek v4.1 Flash (Free)' },
+      { value: 'opencode/glm-5.3-flash-free', label: 'GLM 5.3 Flash (Free)' },
+      { value: 'opencode/nemotron-3.5-super-vl-free', label: 'Nemotron 3.5 Super (Free)' },
+    ],
+  },
+  {
+    provider: 'ollama',
+    label: 'Ollama',
+    models: [
+      { value: 'qwen2.5-coder:32b', label: 'qwen2.5-coder:32b' },
+      { value: 'deepseek-r1:32b', label: 'deepseek-r1:32b' },
+    ],
+  },
+];
+
+export function getLeadProviderPreset(provider: string): LeadProviderPreset | undefined {
+  return LEAD_PROVIDER_PRESETS.find((p) => p.provider === provider);
+}
+
+export function defaultModelForProvider(provider: ProviderId): string {
+  const preset = getLeadProviderPreset(provider);
+  return preset && preset.models.length > 0 ? preset.models[0].value : 'default';
+}
+
+export function mergeProviderModels(entry: ProviderEntry): ProviderModelOption[] {
+  if (entry.cachedModels && entry.cachedModels.length > 0) {
+    return entry.cachedModels;
+  }
+  const preset = getLeadProviderPreset(entry.id);
+  if (preset && preset.models.length > 0) {
+    return preset.models.map((m) => ({ value: m.value, label: m.label, kind: 'model' }));
+  }
+  return [{ value: entry.defaultModel || 'default', label: entry.defaultModel || 'Default', kind: 'model' }];
+}
+
+export function getEnabledProviders(entries: ProviderEntry[]): ProviderEntry[] {
+  return entries.filter((p) => p.enabled);
+}
+
+export function isProviderReady(entry: ProviderEntry): boolean {
+  return Boolean(entry.status?.ready);
+}
+
+export function getModelContextWindow(provider?: string, model?: string): number {
+  const p = (provider || '').toLowerCase();
+  const m = (model || '').toLowerCase();
+  if (m.includes('1m')) return 1_000_000;
+  if (p === 'gemini-neon' || p === 'gemini') {
+    if (m.includes('claude')) return 200_000;
+    return 1_000_000;
+  }
+  if (p === 'claude' || p === 'codex') return 200_000;
+  if (p === 'opencode') return 128_000;
+  if (p === 'ollama') return 64_000;
+  return 200_000;
+}
+
+export function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
+  return String(Math.round(tokens));
+}

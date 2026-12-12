@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 1,
+  "pathDirs": [
+    "~/.local/bin",
+    "~/.opencode/bin",
+    "~/.herdr/bin"
+  ],
+  "configTemplates": [
+    { "example": ".env.example", "target": ".env", "mode": "600" },
+    { "example": "config/workspaces.example.json", "target": "config/workspaces.json" },
+    { "example": "config/ollama.example.json", "target": "config/ollama.json" },
+    { "example": "config/routing.example.json", "target": "config/routing.json" },
+    { "example": "config/mcps.example.json", "target": "config/mcps.json" },
+    { "example": "config/plugins.example.json", "target": "config/plugins.json" },
+    { "example": "config/providers.example.json", "target": "config/providers.json" }
+  ],
+  "dependencies": [
+    {
+      "id": "node",
+      "name": "Node.js (>=22.5 for node:sqlite)",
+      "category": "runtime",
+      "required": true,
+      "minVersion": "22.5.0",
+      "checkCmd": "node -v",
+      "install": {
+        "linux": "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash && . \"$HOME/.nvm/nvm.sh\" && nvm install 22 && nvm alias default 22",
+        "darwin": "brew install node@22"
+      },
+      "update": {
+        "linux": "echo 'Node.js is managed via nvm (run: nvm install --lts)'",
+        "darwin": "brew upgrade node@22"
+      }
+    },
+    {
+      "id": "git",
+      "name": "Git (worktree support)",
+      "category": "runtime",
+      "required": true,
+      "checkCmd": "git --version",
+      "install": {
+        "linux": "sudo apt-get update && sudo apt-get install -y git",
+        "darwin": "brew install git"
+      }
+    },
+    {
+      "id": "zsh",
+      "name": "Zsh (session PTY shell)",
+      "category": "shell",
+      "required": true,
+      "checkCmd": "zsh --version",
+      "install": {
+        "linux": "sudo apt-get update && sudo apt-get install -y zsh",
+        "darwin": "brew install zsh"
+      }
+    },
+    {
+      "id": "tmux",
+      "name": "tmux (/view tmux global terminal)",
+      "category": "shell",
+      "required": false,
+      "checkCmd": "tmux -V",
+      "install": {
+        "linux": "sudo apt-get update && sudo apt-get install -y tmux",
+        "darwin": "brew install tmux"
+      }
+    },
+    {
+      "id": "herdr-core",
+      "name": "herdr-core (hc agent PTY runtime)",
+      "category": "orchestrator",
+      "required": true,
+      "checkCmd": "hc --version",
+      "install": {
+        "any": "curl -fsSL https://releases.herdr.dev/core/install.sh | sh"
+      },
+      "update": {
+        "any": "hc update || curl -fsSL https://releases.herdr.dev/core/install.sh | sh"
+      }
+    },
+    {
+      "id": "agy",
+      "name": "Google Antigravity CLI (Gemini 4 Neon)",
+      "category": "ai-cli",
+      "required": true,
+      "checkCmd": "agy --version",
+      "install": {
+        "any": "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+      },
+      "update": {
+        "any": "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+      },
+      "authHint": "Run `agy` once interactively (prints SSH browser login URL + paste-back code)."
+    },
+    {
+      "id": "claude",
+      "name": "Claude Code CLI (Anthropic Pro)",
+      "category": "ai-cli",
+      "required": false,
+      "checkCmd": "claude --version",
+      "install": {
+        "any": "curl -fsSL https://claude.ai/install.sh | bash"
+      },
+      "update": {
+        "any": "claude update || curl -fsSL https://claude.ai/install.sh | bash"
+      },
+      "authHint": "Run `claude` once interactively to link your Claude Pro subscription."
+    },
+    {
+      "id": "codex",
+      "name": "OpenAI Codex CLI (Lead / Reviewer)",
+      "category": "ai-cli",
+      "required": false,
+      "checkCmd": "codex --version",
+      "install": {
+        "any": "npm install -g @openai/codex@latest"
+      },
+      "update": {
+        "any": "npm install -g @openai/codex@latest"
+      },
+      "authHint": "Run `codex` once interactively to sign in with ChatGPT or set OPENAI_API_KEY."
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode CLI (Reviewer & Tester)",
+      "category": "ai-cli",
+      "required": false,
+      "checkCmd": "opencode --version",
+      "install": {
+        "any": "curl -fsSL https://opencode.ai/install | bash || npm install -g opencode-ai@latest"
+      },
+      "update": {
+        "any": "curl -fsSL https://opencode.ai/install | bash || npm install -g opencode-ai@latest"
+      },
+      "authHint": "Run `opencode` and use `/connect` to configure providers."
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama (Local / LAN Explorer & WORK RAG)",
+      "category": "ai-cli",
+      "required": false,
+      "checkCmd": "ollama --version",
+      "install": {
+        "linux": "curl -fsSL https://ollama.com/install.sh | sh",
+        "darwin": "brew install ollama"
+      },
+      "authHint": "Configure remote LAN GPU endpoint in config/ollama.json if running Ollama on another host."
+    },
+    {
+      "id": "gh",
+      "name": "GitHub CLI (PERSONAL VCS)",
+      "category": "vcs",
+      "required": false,
+      "checkCmd": "gh --version",
+      "authCheckCmd": "gh auth status",
+      "install": {
+        "linux": "sudo apt-get update && sudo apt-get install -y gh",
+        "darwin": "brew install gh"
+      },
+      "authHint": "Run `gh auth login` to connect your personal GitHub account."
+    },
+    {
+      "id": "glab",
+      "name": "GitLab CLI (WORK VCS)",
+      "category": "vcs",
+      "required": false,
+      "checkCmd": "glab --version",
+      "authCheckCmd": "glab auth status",
+      "install": {
+        "linux": "sudo apt-get update && sudo apt-get install -y glab || curl -fsSL https://gitlab.com/gitlab-org/cli/-/raw/main/scripts/install.sh | sh",
+        "darwin": "brew install glab"
+      },
+      "authHint": "Run `glab auth login` for your corporate GitLab host."
+    }
+  ]
+}

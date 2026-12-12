@@ -1,0 +1,33 @@
+{
+  "name": "niu-heimar-ide",
+  "version": "0.2.0",
+  "private": true,
+  "description": "herdr-core powered Multi-LLM Agentic IDE with Worktrees, Routing, Skills, Obsidian Proposals Vault & Custom UI Plugins",
+  "workspaces": [
+    "apps/hub",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "npm --workspace=apps/hub run dev & npm --workspace=apps/web run dev & wait",
+    "dev:watch": "npm --workspace=apps/hub run dev:watch & npm --workspace=apps/web run dev & wait",
+    "dev:hub": "npm --workspace=apps/hub run dev",
+    "dev:web": "npm --workspace=apps/web run dev",
+    "build": "npm --workspace=apps/hub run build && npm --workspace=apps/web run build",
+    "start:hub": "npm --workspace=apps/hub run start",
+    "typecheck": "npm --workspace=apps/hub run typecheck && npm --workspace=apps/web run typecheck",
+    "health": "node scripts/healthcheck.mjs",
+    "healthcheck": "node scripts/niu-healthcheck.mjs",
+    "onboard": "node scripts/niu-healthcheck.mjs --onboard",
+    "doctor": "bash scripts/setup-deps.sh --check",
+    "setup": "bash scripts/setup-deps.sh",
+    "self-update": "bash scripts/setup-deps.sh --self-update"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "esbuild@0.25.12": true,
+    "node-pty@1.1.0": true
+  }
+}

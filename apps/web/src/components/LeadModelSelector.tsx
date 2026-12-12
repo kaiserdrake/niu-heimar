@@ -1,0 +1,251 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Layers,
+  MoreHorizontal,
+  Star,
+} from 'lucide-react';
+import { LEAD_PROVIDER_PRESETS, mergeProviderModels } from '../lib/providers';
+import { getProviderColor, type ThemeTokens } from '../theme';
+import type { ProviderEntry, ProviderId, RouteTarget } from '../types';
+
+export interface LeadModelSelectorProps {
+  currentProvider: ProviderId;
+  currentModel: string;
+  herdrId?: string;
+  primaryLead: RouteTarget;
+  secondaryLead: RouteTarget;
+  providers: ProviderEntry[];
+  onSelect: (provider: ProviderId, model: string) => void;
+  t: ThemeTokens;
+}
+
+export function LeadModelSelector({
+  currentProvider,
+  currentModel,
+  herdrId,
+  primaryLead,
+  secondaryLead,
+  providers,
+  onSelect,
+  t,
+}: LeadModelSelectorProps) {
+  const [open, setOpen] = useState(false);
+  const [showOthers, setShowOthers] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setShowOthers(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        setShowOthers(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const isPrimary =
+    currentProvider === primaryLead.provider && currentModel === primaryLead.model;
+  const isSecondary =
+    currentProvider === secondaryLead.provider && currentModel === secondaryLead.model;
+
+  const providerColor = getProviderColor(currentProvider, t);
+
+  const otherGroups = useMemo(() => {
+    const enabled = providers.filter((p) => p.enabled);
+    const source: Array<{ id: ProviderId; name: string; models: Array<{ value: string; label: string }> }> =
+      enabled.length > 0
+        ? enabled.map((p) => ({
+            id: p.id as ProviderId,
+            name: p.name,
+            models: mergeProviderModels(p),
+          }))
+        : LEAD_PROVIDER_PRESETS.map((p) => ({
+            id: p.provider,
+            name: p.label,
+            models: p.models.length > 0 ? p.models : [{ value: 'default', label: 'Default' }],
+          }));
+
+    return source
+      .map((g) => ({
+        ...g,
+        models: g.models.filter(
+          (m) =>
+            !(g.id === primaryLead.provider && m.value === primaryLead.model) &&
+            !(g.id === secondaryLead.provider && m.value === secondaryLead.model)
+        ),
+      }))
+      .filter((g) => g.models.length > 0);
+  }, [providers, primaryLead, secondaryLead]);
+
+  const pick = (provider: ProviderId, model: string) => {
+    setOpen(false);
+    setShowOthers(false);
+    onSelect(provider, model);
+  };
+
+  return (
+    <div ref={rootRef} className="relative inline-flex items-center shrink-0">
+      <button
+        type="button"
+        onClick={() => {
+          setOpen((prev) => {
+            if (prev) setShowOthers(false);
+            return !prev;
+          });
+        }}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="Select Lead model"
+        title={`${herdrId ? `${herdrId} · ` : ''}${currentModel} (${currentProvider}) — click to switch Lead model`}
+        className="h-6 inline-flex items-center gap-1.5 rounded-md px-2 text-[11px] font-medium font-mono leading-none cursor-pointer transition-colors hover:opacity-90 max-w-[200px]"
+        style={{
+          backgroundColor: `${providerColor}22`,
+          color: providerColor,
+        }}
+      >
+        {isPrimary && <Star className="w-2.5 h-2.5 shrink-0" style={{ color: t.yellow }} />}
+        {isSecondary && !isPrimary && <Layers className="w-2.5 h-2.5 shrink-0" style={{ color: t.cyan }} />}
+        <span className="truncate">{currentModel}</span>
+        <ChevronDown className="w-3 h-3 shrink-0 opacity-75" />
+      </button>
+
+      {open && (
+        <div
+          role="menu"
+          className="absolute bottom-full right-0 mb-1.5 w-64 rounded-xl shadow-2xl py-1.5 z-50 font-mono text-[11px]"
+          style={{
+            backgroundColor: t.bgChrome,
+            border: `1px solid ${t.border}`,
+          }}
+        >
+          {/* Top 1: Primary */}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => pick(primaryLead.provider, primaryLead.model)}
+            className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 niu-hover-surface transition-colors"
+            style={{ color: t.textPrimary }}
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <Star className="w-3.5 h-3.5 shrink-0" style={{ color: t.yellow }} />
+              <span className="truncate">{primaryLead.model}</span>
+            </span>
+            <span className="flex items-center gap-1.5 shrink-0">
+              <span
+                className="px-1.5 py-0.5 rounded text-[9.5px]"
+                style={{ backgroundColor: `${t.yellow}20`, color: t.yellow }}
+              >
+                Primary
+              </span>
+              {isPrimary && <Check className="w-3 h-3" style={{ color: t.green }} />}
+            </span>
+          </button>
+
+          {/* Top 2: Secondary */}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => pick(secondaryLead.provider, secondaryLead.model)}
+            className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 niu-hover-surface transition-colors"
+            style={{ color: t.textPrimary }}
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <Layers className="w-3.5 h-3.5 shrink-0" style={{ color: t.cyan }} />
+              <span className="truncate">{secondaryLead.model}</span>
+            </span>
+            <span className="flex items-center gap-1.5 shrink-0">
+              <span
+                className="px-1.5 py-0.5 rounded text-[9.5px]"
+                style={{ backgroundColor: `${t.cyan}1e`, color: t.cyan }}
+              >
+                Secondary
+              </span>
+              {isSecondary && !isPrimary && <Check className="w-3 h-3" style={{ color: t.green }} />}
+            </span>
+          </button>
+
+          <div className="my-1" style={{ borderTop: `1px solid ${t.borderSubtle}` }} />
+
+          {/* Item 3: Others... */}
+          <button
+            type="button"
+            role="menuitem"
+            aria-expanded={showOthers}
+            onClick={() => setShowOthers((s) => !s)}
+            className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 niu-hover-surface transition-colors"
+            style={{ color: showOthers ? t.textPrimary : t.textSecondary }}
+          >
+            <span className="flex items-center gap-2">
+              <MoreHorizontal className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />
+              <span>Others...</span>
+            </span>
+            {showOthers ? (
+              <ChevronDown className="w-3 h-3 shrink-0" style={{ color: t.textMuted }} />
+            ) : (
+              <ChevronRight className="w-3 h-3 shrink-0" style={{ color: t.textMuted }} />
+            )}
+          </button>
+
+          {showOthers && (
+            <div
+              className="mt-1 pt-1 max-h-56 overflow-y-auto space-y-1.5"
+              style={{ borderTop: `1px solid ${t.borderSubtle}` }}
+            >
+              {otherGroups.length === 0 ? (
+                <div className="px-3 py-2 text-[10.5px]" style={{ color: t.textMuted }}>
+                  No other models available.
+                </div>
+              ) : (
+                otherGroups.map((group) => {
+                  const gColor = getProviderColor(group.id, t);
+                  return (
+                    <div key={group.id}>
+                      <div
+                        className="px-3 py-0.5 text-[9.5px] uppercase tracking-wider font-semibold"
+                        style={{ color: gColor }}
+                      >
+                        {group.name}
+                      </div>
+                      {group.models.map((m) => {
+                        const active = currentProvider === group.id && currentModel === m.value;
+                        return (
+                          <button
+                            key={`${group.id}:${m.value}`}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => pick(group.id, m.value)}
+                            className="w-full px-3 py-1 text-left flex items-center justify-between gap-2 niu-hover-surface transition-colors"
+                            style={{ color: active ? t.textPrimary : t.textSecondary }}
+                            title={m.label && m.label !== m.value ? `${m.label} (${m.value})` : m.value}
+                          >
+                            <span className="truncate">{m.value}</span>
+                            {active && <Check className="w-3 h-3 shrink-0" style={{ color: t.green }} />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

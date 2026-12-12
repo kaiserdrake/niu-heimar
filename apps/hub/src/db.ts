@@ -1,0 +1,904 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  AgentEdgeRecord,
+  AgentRunRecord,
+  AgentStatus,
+  ChatAttachment,
+  DomainName,
+  ProposalStatus,
+  ProviderId,
+  ResearchSessionRecord,
+  SessionRecord,
+  SkillRecord,
+  UsageEventRecord,
+  VaultNoteRecord,
+} from './types.js';
+
+export function expandHome(p: string): string {
+  return p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p;
+}
+
+export class HubDatabase {
+  public readonly db: DatabaseSync;
+  public readonly dbPath: string;
+
+  constructor(stateDir?: string) {
+    const dir = expandHome(stateDir || process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    this.dbPath = path.join(dir, 'hub.db');
+
+    this.db = new DatabaseSync(this.dbPath);
+    try {
+      fs.chmodSync(this.dbPath, 0o600);
+    } catch {
+      // Ignore on filesystems without POSIX chmod
+    }
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.migrate();
+    this.seedDefaults();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        description_locked INTEGER NOT NULL DEFAULT 0,
+        project_id TEXT NOT NULL,
+        worktree_enabled INTEGER NOT NULL DEFAULT 1,
+        worktree_branch TEXT,
+        worktree_path TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS agent_runs (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        herdr_id TEXT NOT NULL,
+        parent_agent_id TEXT,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'idle',
+        tokens_in INTEGER NOT NULL DEFAULT 0,
+        tokens_out INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS agent_edges (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        from_agent_id TEXT NOT NULL,
+        to_agent_id TEXT NOT NULL,
+        edge_type TEXT NOT NULL,
+        label TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS vault_notes (
+        id TEXT PRIMARY KEY,
+        folder TEXT NOT NULL DEFAULT 'Learnings',
+        title TEXT NOT NULL,
+        is_proposal INTEGER NOT NULL DEFAULT 0,
+        domain TEXT NOT NULL DEFAULT 'PERSONAL',
+        project_id TEXT,
+        author TEXT NOT NULL DEFAULT 'kaiserdrake',
+        status TEXT NOT NULL DEFAULT 'evergreen',
+        version INTEGER NOT NULL DEFAULT 1,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        markdown TEXT NOT NULL DEFAULT '',
+        couch_rev TEXT,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS skills (
+        id TEXT PRIMARY KEY,
+        slug TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        version TEXT NOT NULL DEFAULT '1.0.0',
+        source TEXT NOT NULL DEFAULT 'hub/core',
+        role TEXT NOT NULL DEFAULT 'implementer',
+        domains_json TEXT NOT NULL DEFAULT '["WORK","PERSONAL","EXTRAS"]',
+        required_mcps_json TEXT NOT NULL DEFAULT '["herdr-core"]',
+        prompt_template TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        verified INTEGER NOT NULL DEFAULT 1,
+        review_score TEXT NOT NULL DEFAULT '95/100',
+        review_notes TEXT NOT NULL DEFAULT '',
+        runs_count INTEGER NOT NULL DEFAULT 0,
+        success_count INTEGER NOT NULL DEFAULT 0,
+        last_used_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS research_sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'gemini',
+        model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+        archived INTEGER NOT NULL DEFAULT 0,
+        messages_json TEXT NOT NULL DEFAULT '[]',
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS usage_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        domain TEXT NOT NULL DEFAULT 'PERSONAL',
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+
+    const sessionCols = this.db
+      .prepare('PRAGMA table_info(sessions)')
+      .all() as unknown as Array<{ name: string }>;
+    const sessionColNames = new Set(sessionCols.map((c) => c.name));
+    if (!sessionColNames.has('description')) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN description TEXT NOT NULL DEFAULT '';");
+    }
+    if (!sessionColNames.has('description_locked')) {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN description_locked INTEGER NOT NULL DEFAULT 0;');
+    }
+
+    const vaultCols = this.db
+      .prepare('PRAGMA table_info(vault_notes)')
+      .all() as unknown as Array<{ name: string }>;
+    if (!vaultCols.some((c) => c.name === 'couch_rev')) {
+      this.db.exec('ALTER TABLE vault_notes ADD COLUMN couch_rev TEXT;');
+    }
+
+    const usageCols = this.db
+      .prepare('PRAGMA table_info(usage_events)')
+      .all() as unknown as Array<{ name: string }>;
+    const usageColNames = new Set(usageCols.map((c) => c.name));
+    if (!usageColNames.has('herdr_id')) {
+      this.db.exec('ALTER TABLE usage_events ADD COLUMN herdr_id TEXT;');
+    }
+    if (!usageColNames.has('role')) {
+      this.db.exec('ALTER TABLE usage_events ADD COLUMN role TEXT;');
+    }
+    if (!usageColNames.has('cost_usd')) {
+      this.db.exec('ALTER TABLE usage_events ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0;');
+    }
+    if (!usageColNames.has('duration_ms')) {
+      this.db.exec('ALTER TABLE usage_events ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!usageColNames.has('source')) {
+      this.db.exec("ALTER TABLE usage_events ADD COLUMN source TEXT NOT NULL DEFAULT 'estimated';");
+    }
+  }
+
+  private seedDefaults(): void {
+    const skillCount = (
+      this.db.prepare('SELECT COUNT(*) AS c FROM skills').get() as unknown as { c: number }
+    ).c;
+    if (skillCount === 0) {
+      const insert = this.db.prepare(
+        `INSERT INTO skills (id, slug, name, version, source, role, domains_json, required_mcps_json, prompt_template, review_score, review_notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      insert.run(
+        'skill-develop',
+        '/develop',
+        'Design-First Development',
+        '1.4.0',
+        'hub/core',
+        'system-design',
+        JSON.stringify(['WORK', 'PERSONAL', 'EXTRAS']),
+        JSON.stringify(['herdr-core', 'obsidian-vault-mcp']),
+        'Spawn system-design (Claude Opus) to write a proposal note in Vault/Proposals/{{slug}}.md and await explicit approval before implementing.',
+        '98/100',
+        'Passed .env guard and WORK isolation checks.'
+      );
+      insert.run(
+        'skill-dual-review',
+        '/dual-review',
+        'Release Dual Review',
+        '1.2.1',
+        'hub/core',
+        'reviewer',
+        JSON.stringify(['WORK', 'PERSONAL']),
+        JSON.stringify(['herdr-core', 'remote-ssh']),
+        'Run reviewer and tester (OpenCode) in parallel on {{base}}...HEAD before release.',
+        '96/100',
+        'Verified OpenCode dual-review routing.'
+      );
+      insert.run(
+        'skill-ui-audit',
+        '/ui-audit',
+        'Live Preview UI Audit',
+        '0.9.0',
+        'hub/core',
+        'ui-design',
+        JSON.stringify(['PERSONAL', 'EXTRAS']),
+        JSON.stringify(['herdr-core']),
+        'Inspect annotated DOM pins from Live Browser Preview and propose One Dark Pro refinements.',
+        '95/100',
+        'Scoped to Gemini Pro UI design.'
+      );
+      insert.run(
+        'skill-git-stage',
+        '/git-stage',
+        'Safe Git Stage & Security Audit',
+        '1.0.0',
+        'hub/core',
+        'git-ops',
+        JSON.stringify(['WORK', 'PERSONAL', 'EXTRAS']),
+        JSON.stringify(['herdr-core']),
+        'Review all modified and untracked files for security issues and secret leaks, then stage only the safe files using routed subagents: (1) Inspect `git status --short` and diffs. (2) Delegate a read-only audit with `role: "security-audit"` to scan diffs and untracked files for API keys, tokens, credentials, private keys, dotenv/local config overrides (`config/workspaces.json`, `config/mcps.json`), stray dirs, or WORK/PERSONAL leaks. (3) Wait for the audit report and exclude any flagged files. (4) Delegate staging with `role: "git-ops"` to `git add` only the approved files. (5) Summarize staged files, skipped/flagged files, and audit verdict.',
+        '98/100',
+        'Passed secret guard and WORK isolation checks; routes through security-audit and git-ops.'
+      );
+    }
+  }
+
+  // ---- Sessions & Agents ----
+  listSessions(): SessionRecord[] {
+    return this.db
+      .prepare(
+        `SELECT s.*,
+          (SELECT a.summary FROM agent_runs a
+           WHERE a.session_id = s.id AND a.role = 'orchestrator' AND TRIM(a.summary) != ''
+           ORDER BY a.updated_at DESC LIMIT 1) AS lead_summary,
+          (SELECT a.provider FROM agent_runs a
+           WHERE a.session_id = s.id AND a.role = 'orchestrator'
+           ORDER BY a.updated_at DESC LIMIT 1) AS lead_provider,
+          (SELECT a.model FROM agent_runs a
+           WHERE a.session_id = s.id AND a.role = 'orchestrator'
+           ORDER BY a.updated_at DESC LIMIT 1) AS lead_model,
+          MAX(s.updated_at, COALESCE((SELECT MAX(a.updated_at) FROM agent_runs a WHERE a.session_id = s.id), s.updated_at)) AS last_active_at
+         FROM sessions s
+         ORDER BY last_active_at DESC`
+      )
+      .all() as unknown as SessionRecord[];
+  }
+
+  getSession(id: string): SessionRecord | undefined {
+    return this.db
+      .prepare(
+        `SELECT s.*,
+          (SELECT a.summary FROM agent_runs a
+           WHERE a.session_id = s.id AND a.role = 'orchestrator' AND TRIM(a.summary) != ''
+           ORDER BY a.updated_at DESC LIMIT 1) AS lead_summary,
+          (SELECT a.provider FROM agent_runs a
+           WHERE a.session_id = s.id AND a.role = 'orchestrator'
+           ORDER BY a.updated_at DESC LIMIT 1) AS lead_provider,
+          (SELECT a.model FROM agent_runs a
+           WHERE a.session_id = s.id AND a.role = 'orchestrator'
+           ORDER BY a.updated_at DESC LIMIT 1) AS lead_model,
+          MAX(s.updated_at, COALESCE((SELECT MAX(a.updated_at) FROM agent_runs a WHERE a.session_id = s.id), s.updated_at)) AS last_active_at
+         FROM sessions s
+         WHERE s.id = ?`
+      )
+      .get(id) as unknown as SessionRecord | undefined;
+  }
+
+  createSession(input: {
+    id: string;
+    title: string;
+    description?: string;
+    projectId: string;
+    worktreeEnabled: boolean;
+    worktreeBranch: string | null;
+    worktreePath: string | null;
+  }): SessionRecord {
+    const desc = (input.description || '').trim();
+    const locked = desc.length > 0 ? 1 : 0;
+    this.db
+      .prepare(
+        `INSERT INTO sessions (id, title, description, description_locked, project_id, worktree_enabled, worktree_branch, worktree_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.title,
+        desc,
+        locked,
+        input.projectId,
+        input.worktreeEnabled ? 1 : 0,
+        input.worktreeBranch,
+        input.worktreePath
+      );
+    return this.getSession(input.id)!;
+  }
+
+  updateSessionStatus(id: string, status: 'active' | 'archived'): SessionRecord | undefined {
+    this.db
+      .prepare(`UPDATE sessions SET status = ?, updated_at = datetime('now') WHERE id = ?`)
+      .run(status, id);
+    return this.getSession(id);
+  }
+
+  updateSessionDescription(
+    id: string,
+    description: string,
+    locked?: boolean
+  ): SessionRecord | undefined {
+    const trimmed = description.trim();
+    if (typeof locked === 'boolean') {
+      this.db
+        .prepare(
+          `UPDATE sessions SET description = ?, description_locked = ?, updated_at = datetime('now') WHERE id = ?`
+        )
+        .run(trimmed, locked ? 1 : 0, id);
+    } else {
+      this.db
+        .prepare(`UPDATE sessions SET description = ?, updated_at = datetime('now') WHERE id = ?`)
+        .run(trimmed, id);
+    }
+    return this.getSession(id);
+  }
+
+  deleteSession(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+    return Number(info.changes) > 0;
+  }
+
+  upsertAgentRun(input: {
+    id: string;
+    sessionId: string;
+    herdrId: string;
+    parentAgentId: string | null;
+    name: string;
+    role: string;
+    provider: ProviderId;
+    model: string;
+    status: AgentStatus;
+    summary: string;
+  }): AgentRunRecord {
+    this.db
+      .prepare(
+        `INSERT INTO agent_runs (id, session_id, herdr_id, parent_agent_id, name, role, provider, model, status, summary)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           role = excluded.role,
+           provider = excluded.provider,
+           model = excluded.model,
+           status = excluded.status,
+           summary = excluded.summary,
+           updated_at = datetime('now')`
+      )
+      .run(
+        input.id,
+        input.sessionId,
+        input.herdrId,
+        input.parentAgentId,
+        input.name,
+        input.role,
+        input.provider,
+        input.model,
+        input.status,
+        input.summary
+      );
+    return this.db
+      .prepare('SELECT * FROM agent_runs WHERE id = ?')
+      .get(input.id) as unknown as AgentRunRecord;
+  }
+
+  addAgentEdge(edge: {
+    id: string;
+    sessionId: string;
+    fromAgentId: string;
+    toAgentId: string;
+    edgeType: 'spawn' | 'message';
+    label: string;
+  }): AgentEdgeRecord {
+    this.db
+      .prepare(
+        `INSERT INTO agent_edges (id, session_id, from_agent_id, to_agent_id, edge_type, label)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(edge.id, edge.sessionId, edge.fromAgentId, edge.toAgentId, edge.edgeType, edge.label);
+    return this.db
+      .prepare('SELECT * FROM agent_edges WHERE id = ?')
+      .get(edge.id) as unknown as AgentEdgeRecord;
+  }
+
+  listSessionAgents(
+    sessionId: string,
+    options?: { includeParked?: boolean }
+  ): { nodes: AgentRunRecord[]; edges: AgentEdgeRecord[] } {
+    const includeParked = Boolean(options?.includeParked);
+    const nodes = (
+      includeParked
+        ? this.db
+            .prepare('SELECT * FROM agent_runs WHERE session_id = ? ORDER BY created_at ASC')
+            .all(sessionId)
+        : this.db
+            .prepare(
+              "SELECT * FROM agent_runs WHERE session_id = ? AND role != 'orchestrator-parked' ORDER BY created_at ASC"
+            )
+            .all(sessionId)
+    ) as unknown as AgentRunRecord[];
+    const edges = this.db
+      .prepare('SELECT * FROM agent_edges WHERE session_id = ? ORDER BY created_at ASC')
+      .all(sessionId) as unknown as AgentEdgeRecord[];
+    return { nodes, edges };
+  }
+
+  listAllActiveAgents(): AgentRunRecord[] {
+    return this.db
+      .prepare(
+        `SELECT a.* FROM agent_runs a
+         JOIN sessions s ON s.id = a.session_id
+         WHERE a.role != 'orchestrator-parked' AND s.status != 'archived'
+         ORDER BY a.updated_at DESC`
+      )
+      .all() as unknown as AgentRunRecord[];
+  }
+
+  updateAgentRole(id: string, role: string, summary?: string): AgentRunRecord | undefined {
+    if (summary !== undefined) {
+      this.db
+        .prepare("UPDATE agent_runs SET role = ?, summary = ?, updated_at = datetime('now') WHERE id = ?")
+        .run(role, summary, id);
+    } else {
+      this.db
+        .prepare("UPDATE agent_runs SET role = ?, updated_at = datetime('now') WHERE id = ?")
+        .run(role, id);
+    }
+    return this.db
+      .prepare('SELECT * FROM agent_runs WHERE id = ?')
+      .get(id) as unknown as AgentRunRecord | undefined;
+  }
+
+  findAgentByHerdrId(herdrId: string): AgentRunRecord | undefined {
+    return this.db
+      .prepare('SELECT * FROM agent_runs WHERE herdr_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(herdrId) as unknown as AgentRunRecord | undefined;
+  }
+
+  deleteAgentRun(id: string): void {
+    this.db.prepare('DELETE FROM agent_edges WHERE from_agent_id = ? OR to_agent_id = ?').run(id, id);
+    this.db.prepare('DELETE FROM agent_runs WHERE id = ?').run(id);
+  }
+
+  // ---- Vault Notes & Proposals ----
+  listVaultNotes(): VaultNoteRecord[] {
+    return this.db
+      .prepare('SELECT * FROM vault_notes ORDER BY updated_at DESC')
+      .all() as unknown as VaultNoteRecord[];
+  }
+
+  getVaultNote(id: string): VaultNoteRecord | undefined {
+    return this.db
+      .prepare('SELECT * FROM vault_notes WHERE id = ?')
+      .get(id) as unknown as VaultNoteRecord | undefined;
+  }
+
+  saveVaultNote(input: {
+    id: string;
+    folder: string;
+    title: string;
+    isProposal: boolean;
+    domain: DomainName;
+    projectId?: string | null;
+    author: string;
+    status: ProposalStatus;
+    tags: string[];
+    markdown: string;
+  }): VaultNoteRecord {
+    const existing = this.getVaultNote(input.id);
+    const nextVersion = existing ? existing.version + 1 : 1;
+    const nowIso = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO vault_notes (id, folder, title, is_proposal, domain, project_id, author, status, version, tags_json, markdown, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           folder = excluded.folder,
+           title = excluded.title,
+           is_proposal = excluded.is_proposal,
+           domain = excluded.domain,
+           project_id = excluded.project_id,
+           status = excluded.status,
+           version = excluded.version,
+           tags_json = excluded.tags_json,
+           markdown = excluded.markdown,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        input.id,
+        input.folder,
+        input.title,
+        input.isProposal ? 1 : 0,
+        input.domain,
+        input.projectId || null,
+        input.author,
+        input.status,
+        nextVersion,
+        JSON.stringify(input.tags),
+        input.markdown,
+        nowIso
+      );
+    return this.getVaultNote(input.id)!;
+  }
+
+  upsertVaultNoteFromRemote(input: {
+    id: string;
+    folder: string;
+    title: string;
+    isProposal: boolean;
+    domain: DomainName;
+    projectId: string | null;
+    author: string;
+    status: ProposalStatus;
+    version: number;
+    tags: string[];
+    markdown: string;
+    couchRev: string;
+    updatedAt: string;
+  }): VaultNoteRecord {
+    this.db
+      .prepare(
+        `INSERT INTO vault_notes (id, folder, title, is_proposal, domain, project_id, author, status, version, tags_json, markdown, couch_rev, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           folder = excluded.folder,
+           title = excluded.title,
+           is_proposal = excluded.is_proposal,
+           domain = excluded.domain,
+           project_id = excluded.project_id,
+           author = excluded.author,
+           status = excluded.status,
+           version = excluded.version,
+           tags_json = excluded.tags_json,
+           markdown = excluded.markdown,
+           couch_rev = excluded.couch_rev,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        input.id,
+        input.folder,
+        input.title,
+        input.isProposal ? 1 : 0,
+        input.domain,
+        input.projectId,
+        input.author,
+        input.status,
+        input.version,
+        JSON.stringify(input.tags),
+        input.markdown,
+        input.couchRev,
+        input.updatedAt
+      );
+    return this.getVaultNote(input.id)!;
+  }
+
+  setVaultNoteCouchRev(id: string, rev: string): void {
+    this.db.prepare('UPDATE vault_notes SET couch_rev = ? WHERE id = ?').run(rev, id);
+  }
+
+  updateVaultNoteStatus(id: string, status: ProposalStatus): VaultNoteRecord | undefined {
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare('UPDATE vault_notes SET status = ?, version = version + 1, updated_at = ? WHERE id = ?')
+      .run(status, nowIso, id);
+    return this.getVaultNote(id);
+  }
+
+  // ---- Installable Skills ----
+  listSkills(): SkillRecord[] {
+    return this.db
+      .prepare('SELECT * FROM skills ORDER BY runs_count DESC, slug ASC')
+      .all() as unknown as SkillRecord[];
+  }
+
+  upsertSkill(input: {
+    id: string;
+    slug: string;
+    name: string;
+    version: string;
+    source: string;
+    role: string;
+    domains: DomainName[];
+    requiredMcps: string[];
+    promptTemplate: string;
+    verified: boolean;
+    reviewScore: string;
+    reviewNotes: string;
+  }): SkillRecord {
+    this.db
+      .prepare(
+        `INSERT INTO skills (id, slug, name, version, source, role, domains_json, required_mcps_json, prompt_template, verified, review_score, review_notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET
+           name = excluded.name,
+           role = excluded.role,
+           domains_json = excluded.domains_json,
+           required_mcps_json = excluded.required_mcps_json,
+           prompt_template = excluded.prompt_template,
+           verified = excluded.verified,
+           review_score = excluded.review_score,
+           review_notes = excluded.review_notes`
+      )
+      .run(
+        input.id,
+        input.slug,
+        input.name,
+        input.version,
+        input.source,
+        input.role,
+        JSON.stringify(input.domains),
+        JSON.stringify(input.requiredMcps),
+        input.promptTemplate,
+        input.verified ? 1 : 0,
+        input.reviewScore,
+        input.reviewNotes
+      );
+    return this.db
+      .prepare('SELECT * FROM skills WHERE slug = ?')
+      .get(input.slug) as unknown as SkillRecord;
+  }
+
+  recordSkillRun(slug: string, ok = true): void {
+    this.db
+      .prepare(
+        `UPDATE skills
+         SET runs_count = runs_count + 1,
+             success_count = success_count + ?,
+             last_used_at = datetime('now')
+         WHERE slug = ?`
+      )
+      .run(ok ? 1 : 0, slug);
+  }
+
+  // ---- Projectless Research (7-Day Auto-Prune unless Archived) ----
+  pruneExpiredResearch(): number {
+    const info = this.db
+      .prepare(`DELETE FROM research_sessions WHERE archived = 0 AND expires_at <= datetime('now')`)
+      .run();
+    return Number(info.changes);
+  }
+
+  listResearchSessions(): ResearchSessionRecord[] {
+    this.pruneExpiredResearch();
+    return this.db
+      .prepare('SELECT * FROM research_sessions ORDER BY updated_at DESC')
+      .all() as unknown as ResearchSessionRecord[];
+  }
+
+  createResearchSession(input: {
+    id: string;
+    title: string;
+    provider: ProviderId;
+    model: string;
+    ttlDays: number;
+  }): ResearchSessionRecord {
+    this.db
+      .prepare(
+        `INSERT INTO research_sessions (id, title, provider, model, expires_at)
+         VALUES (?, ?, ?, ?, datetime('now', ?))`
+      )
+      .run(input.id, input.title, input.provider, input.model, `+${Math.max(1, input.ttlDays)} days`);
+    return this.db
+      .prepare('SELECT * FROM research_sessions WHERE id = ?')
+      .get(input.id) as unknown as ResearchSessionRecord;
+  }
+
+  toggleResearchArchive(id: string, archived: boolean): ResearchSessionRecord | undefined {
+    this.db
+      .prepare(`UPDATE research_sessions SET archived = ?, updated_at = datetime('now') WHERE id = ?`)
+      .run(archived ? 1 : 0, id);
+    return this.db
+      .prepare('SELECT * FROM research_sessions WHERE id = ?')
+      .get(id) as unknown as ResearchSessionRecord | undefined;
+  }
+
+  deleteResearchSession(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM research_sessions WHERE id = ?').run(id);
+    return Number(info.changes) > 0;
+  }
+
+  appendResearchMessage(
+    id: string,
+    role: 'user' | 'assistant',
+    text: string,
+    attachments?: ChatAttachment[]
+  ): ResearchSessionRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM research_sessions WHERE id = ?')
+      .get(id) as unknown as ResearchSessionRecord | undefined;
+    if (!row) return undefined;
+    const msgs = JSON.parse(row.messages_json) as Array<{
+      role: string;
+      text: string;
+      attachments?: ChatAttachment[];
+    }>;
+    msgs.push(attachments && attachments.length > 0 ? { role, text, attachments } : { role, text });
+    this.db
+      .prepare(`UPDATE research_sessions SET messages_json = ?, updated_at = datetime('now') WHERE id = ?`)
+      .run(JSON.stringify(msgs), id);
+    return this.db
+      .prepare('SELECT * FROM research_sessions WHERE id = ?')
+      .get(id) as unknown as ResearchSessionRecord | undefined;
+  }
+
+  // ---- Usage & Billing Telemetry ----
+  recordUsageEvent(input: {
+    sessionId?: string | null;
+    herdrId?: string | null;
+    role?: string | null;
+    provider: ProviderId;
+    model: string;
+    domain: DomainName;
+    inputTokens: number;
+    outputTokens: number;
+    costUsd: number;
+    durationMs: number;
+    source?: 'exact' | 'estimated';
+  }): void {
+    const inTok = Math.max(0, Math.round(input.inputTokens || 0));
+    const outTok = Math.max(0, Math.round(input.outputTokens || 0));
+    const cost = Math.max(0, Number(input.costUsd) || 0);
+    const dur = Math.max(0, Math.round(input.durationMs || 0));
+    this.db
+      .prepare(
+        `INSERT INTO usage_events (session_id, herdr_id, role, provider, model, domain, input_tokens, output_tokens, cost_usd, duration_ms, source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.sessionId ?? null,
+        input.herdrId ?? null,
+        input.role ?? null,
+        input.provider,
+        input.model || 'default',
+        input.domain || 'PERSONAL',
+        inTok,
+        outTok,
+        cost,
+        dur,
+        input.source || 'estimated'
+      );
+
+    if (input.sessionId && input.herdrId) {
+      this.db
+        .prepare(
+          `UPDATE agent_runs
+           SET tokens_in = tokens_in + ?, tokens_out = tokens_out + ?, updated_at = datetime('now')
+           WHERE session_id = ? AND herdr_id = ?`
+        )
+        .run(inTok, outTok, input.sessionId, input.herdrId);
+    }
+  }
+
+  getUsageReport(days: number): {
+    totals: {
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      costUsd: number;
+      durationMs: number;
+    };
+    byProvider: Array<{
+      provider: ProviderId;
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      costUsd: number;
+      durationMs: number;
+    }>;
+    byDomain: Array<{
+      domain: DomainName;
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      costUsd: number;
+    }>;
+    daily: Array<{
+      day: string;
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      costUsd: number;
+    }>;
+    recent: UsageEventRecord[];
+  } {
+    const hasWindow = Number.isFinite(days) && days > 0;
+    const whereClause = hasWindow ? `WHERE created_at >= datetime('now', ?)` : '';
+    const windowArg = `-${Math.floor(days)} days`;
+    const runAll = <T>(sql: string): T[] =>
+      (hasWindow ? this.db.prepare(sql).all(windowArg) : this.db.prepare(sql).all()) as unknown as T[];
+    const runGet = <T>(sql: string): T =>
+      (hasWindow ? this.db.prepare(sql).get(windowArg) : this.db.prepare(sql).get()) as unknown as T;
+
+    const totals = runGet<{
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      costUsd: number;
+      durationMs: number;
+    }>(
+      `SELECT
+         COUNT(*) AS requests,
+         COALESCE(SUM(input_tokens), 0) AS inputTokens,
+         COALESCE(SUM(output_tokens), 0) AS outputTokens,
+         COALESCE(SUM(cost_usd), 0) AS costUsd,
+         COALESCE(SUM(duration_ms), 0) AS durationMs
+       FROM usage_events ${whereClause}`
+    );
+
+    const byProvider = runAll<{
+      provider: ProviderId;
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      costUsd: number;
+      durationMs: number;
+    }>(
+      `SELECT
+         provider,
+         COUNT(*) AS requests,
+         COALESCE(SUM(input_tokens), 0) AS inputTokens,
+         COALESCE(SUM(output_tokens), 0) AS outputTokens,
+         COALESCE(SUM(cost_usd), 0) AS costUsd,
+         COALESCE(SUM(duration_ms), 0) AS durationMs
+       FROM usage_events ${whereClause}
+       GROUP BY provider
+       ORDER BY (inputTokens + outputTokens) DESC`
+    );
+
+    const byDomain = runAll<{
+      domain: DomainName;
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      costUsd: number;
+    }>(
+      `SELECT
+         domain,
+         COUNT(*) AS requests,
+         COALESCE(SUM(input_tokens), 0) AS inputTokens,
+         COALESCE(SUM(output_tokens), 0) AS outputTokens,
+         COALESCE(SUM(cost_usd), 0) AS costUsd
+       FROM usage_events ${whereClause}
+       GROUP BY domain
+       ORDER BY (inputTokens + outputTokens) DESC`
+    );
+
+    const daily = runAll<{
+      day: string;
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      costUsd: number;
+    }>(
+      `SELECT
+         substr(created_at, 1, 10) AS day,
+         COUNT(*) AS requests,
+         COALESCE(SUM(input_tokens), 0) AS inputTokens,
+         COALESCE(SUM(output_tokens), 0) AS outputTokens,
+         COALESCE(SUM(cost_usd), 0) AS costUsd
+       FROM usage_events ${whereClause}
+       GROUP BY substr(created_at, 1, 10)
+       ORDER BY day ASC`
+    );
+
+    const recent = runAll<UsageEventRecord>(
+      `SELECT * FROM usage_events ${whereClause} ORDER BY id DESC LIMIT 25`
+    );
+
+    return { totals, byProvider, byDomain, daily, recent };
+  }
+
+  clearUsageEvents(): void {
+    this.db.prepare('DELETE FROM usage_events').run();
+  }
+}

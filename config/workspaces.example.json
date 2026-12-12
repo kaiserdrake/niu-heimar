@@ -1,0 +1,93 @@
+{
+  "machines": [
+    {
+      "id": "local-dev",
+      "name": "Local Workstation",
+      "host": "localhost",
+      "type": "local",
+      "domains": [
+        {
+          "name": "WORK",
+          "vcs": "gitlab",
+          "allowPersonalMcps": false,
+          "projects": [
+            {
+              "id": "local-work-service",
+              "name": "work-service-a",
+              "path": "~/WORKSPACE/WORK/work-service-a"
+            }
+          ]
+        },
+        {
+          "name": "PERSONAL",
+          "vcs": "github",
+          "allowPersonalMcps": true,
+          "projects": [
+            {
+              "id": "local-personal-niu",
+              "name": "niu-heimar",
+              "path": "~/WORKSPACE/PERSONAL/niu-heimar"
+            }
+          ]
+        },
+        {
+          "name": "EXTRAS",
+          "vcs": "other",
+          "allowPersonalMcps": true,
+          "projects": [
+            {
+              "id": "local-extras-sandbox",
+              "name": "sandbox",
+              "path": "~/WORKSPACE/EXTRAS/sandbox"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "remote-build",
+      "name": "Remote Build Host",
+      "host": "remote-build",
+      "type": "ssh",
+      "sshAlias": "remote-build",
+      "domains": [
+        {
+          "name": "WORK",
+          "vcs": "gitlab",
+          "allowPersonalMcps": false,
+          "projects": [
+            {
+              "id": "remote-work-bsp",
+              "name": "work-firmware-bsp",
+              "path": "~/WORKSPACE/WORK/work-firmware-bsp"
+            }
+          ]
+        },
+        {
+          "name": "PERSONAL",
+          "vcs": "github",
+          "allowPersonalMcps": true,
+          "projects": [
+            {
+              "id": "remote-personal-cli",
+              "name": "personal-cli",
+              "path": "~/WORKSPACE/PERSONAL/personal-cli"
+            }
+          ]
+        },
+        {
+          "name": "EXTRAS",
+          "vcs": "other",
+          "allowPersonalMcps": true,
+          "projects": [
+            {
+              "id": "remote-extras-experiments",
+              "name": "experiments",
+              "path": "~/WORKSPACE/EXTRAS/experiments"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

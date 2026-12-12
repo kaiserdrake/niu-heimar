@@ -1,0 +1,237 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import type { WebSocket } from 'ws';
+import { expandHome } from './db.js';
+import { buildHcEnv } from './herdr.js';
+import type { ProjectConfig } from './types.js';
+import { buildSshArgs } from './workspace.js';
+
+interface ActivePty {
+  write: (data: string) => void;
+  resize: (cols: number, rows: number) => void;
+  kill: () => void;
+  listeners: Set<WebSocket>;
+  getScrollback: () => string;
+}
+
+export class TerminalManager {
+  private readonly ptys = new Map<string, ActivePty>();
+  private readonly hcBin = process.env.HERDR_BIN || 'hc';
+
+  async attachHerdrTerminal(herdrId: string, ws: WebSocket): Promise<void> {
+    if (!/^[a-zA-Z0-9._:/-]+$/.test(herdrId)) {
+      ws.send(JSON.stringify({ type: 'data', data: `\r\n[invalid hc terminal id: ${herdrId}]\r\n` }));
+      ws.close(1008, 'Invalid terminal id');
+      return;
+    }
+
+    const env = {
+      ...buildHcEnv(),
+      TERM: 'xterm-256color',
+      COLORTERM: 'truecolor',
+    } as Record<string, string>;
+
+    try {
+      const nodePty = await import('node-pty');
+      const ptyProc = nodePty.spawn(this.hcBin, ['attach', '--history', '500', herdrId], {
+        name: 'xterm-256color',
+        cols: 120,
+        rows: 34,
+        cwd: os.homedir(),
+        env,
+      });
+
+      let closed = false;
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          ptyProc.kill();
+        } catch {
+          // already exited
+        }
+      };
+
+      ptyProc.onData((chunk) => {
+        if (ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'data', data: chunk }));
+        }
+      });
+
+      ptyProc.onExit(({ exitCode }) => {
+        if (ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'exit', exitCode }));
+        }
+      });
+
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString('utf8'));
+          if (msg.type === 'input' && typeof msg.data === 'string') {
+            ptyProc.write(msg.data);
+          } else if (msg.type === 'resize' && msg.cols && msg.rows) {
+            const cols = Math.max(20, Math.min(400, Math.floor(Number(msg.cols))));
+            const rows = Math.max(5, Math.min(200, Math.floor(Number(msg.rows))));
+            ptyProc.resize(cols, rows);
+          }
+        } catch {
+          // Ignore malformed frames
+        }
+      });
+
+      ws.on('close', cleanup);
+      ws.on('error', cleanup);
+    } catch (err) {
+      if (ws.readyState === 1) {
+        ws.send(
+          JSON.stringify({
+            type: 'data',
+            data: `\r\n[error] Failed to attach to hc terminal ${herdrId}: ${(err as Error).message}\r\n`,
+          })
+        );
+      }
+      ws.close(1011, 'PTY attach failed');
+    }
+  }
+
+  async attachSession(sessionId: string, project: ProjectConfig, cwdOverride: string | null, ws: WebSocket): Promise<void> {
+    const key = `sess:${sessionId}`;
+    let entry = this.ptys.get(key);
+    if (!entry) {
+      entry = await this.spawnShellPty(key, project, cwdOverride);
+      this.ptys.set(key, entry);
+    }
+    this.wireSocket(entry, ws);
+  }
+
+  async writeToSession(
+    sessionId: string,
+    project: ProjectConfig,
+    cwdOverride: string | null,
+    data: string
+  ): Promise<void> {
+    const key = `sess:${sessionId}`;
+    let entry = this.ptys.get(key);
+    if (!entry) {
+      entry = await this.spawnShellPty(key, project, cwdOverride);
+      this.ptys.set(key, entry);
+      // Give the newly spawned login shell a brief moment to initialize before writing.
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    entry.write(data);
+  }
+
+  closeSession(sessionId: string): void {
+    const key = `sess:${sessionId}`;
+    const entry = this.ptys.get(key);
+    if (!entry) return;
+    this.ptys.delete(key);
+    try {
+      entry.kill();
+    } catch {
+      // already exited
+    }
+    for (const client of entry.listeners) {
+      try {
+        if (client.readyState === 1) client.close(1000, 'Session closed');
+      } catch {
+        // ignore
+      }
+    }
+    entry.listeners.clear();
+  }
+
+  async attachGlobalTmux(ws: WebSocket): Promise<void> {
+    const key = 'global:tmux';
+    let entry = this.ptys.get(key);
+    if (!entry) {
+      entry = await this.spawnTmuxPty(key);
+      this.ptys.set(key, entry);
+    }
+    this.wireSocket(entry, ws);
+  }
+
+  private wireSocket(entry: ActivePty, ws: WebSocket): void {
+    entry.listeners.add(ws);
+    const history = entry.getScrollback();
+    if (history) ws.send(JSON.stringify({ type: 'data', data: history }));
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.type === 'input' && typeof msg.data === 'string') entry.write(msg.data);
+        else if (msg.type === 'resize' && msg.cols && msg.rows) entry.resize(Number(msg.cols), Number(msg.rows));
+      } catch {
+        // Ignore malformed frames
+      }
+    });
+    ws.on('close', () => entry.listeners.delete(ws));
+  }
+
+  private async spawnShellPty(key: string, project: ProjectConfig, cwdOverride: string | null): Promise<ActivePty> {
+    const targetPath = cwdOverride || project.path;
+    const localCwd = expandHome(targetPath);
+    const cwd = fs.existsSync(localCwd) ? localCwd : os.homedir();
+    const cmd = project.type === 'local' ? process.env.SHELL || 'zsh' : 'ssh';
+    const args =
+      project.type === 'local'
+        ? ['-l', '-i']
+        : ['-tt', ...buildSshArgs(project.sshAlias || project.host), `cd ${targetPath} && exec zsh -l -i`];
+    return this.createProcessPty(key, cmd, args, cwd);
+  }
+
+  private async spawnTmuxPty(key: string): Promise<ActivePty> {
+    return this.createProcessPty(key, 'tmux', ['new-session', '-A', '-s', 'niu-hub'], os.homedir());
+  }
+
+  private async createProcessPty(key: string, cmd: string, args: string[], cwd: string): Promise<ActivePty> {
+    const listeners = new Set<WebSocket>();
+    let scrollback = '';
+    const broadcast = (chunk: string) => {
+      scrollback = (scrollback + chunk).slice(-32_000);
+      const payload = JSON.stringify({ type: 'data', data: chunk });
+      for (const client of listeners) {
+        if (client.readyState === 1) client.send(payload);
+      }
+    };
+
+    try {
+      const nodePty = await import('node-pty');
+      const ptyProc = nodePty.spawn(cmd, args, {
+        name: 'xterm-256color',
+        cols: 120,
+        rows: 30,
+        cwd,
+        env: { ...process.env, TERM: 'xterm-256color' } as Record<string, string>,
+      });
+      ptyProc.onData(broadcast);
+      ptyProc.onExit(() => {
+        broadcast('\r\n[PTY exited]\r\n');
+        this.ptys.delete(key);
+      });
+      return {
+        write: (d) => ptyProc.write(d),
+        resize: (c, r) => ptyProc.resize(c, r),
+        kill: () => ptyProc.kill(),
+        listeners,
+        getScrollback: () => scrollback,
+      };
+    } catch {
+      scrollback = `[notice] node-pty unavailable; using stdio fallback for ${cmd}\r\n`;
+      const child = spawn(cmd, args, { cwd, env: { ...process.env, TERM: 'xterm-256color' } });
+      child.stdout.on('data', (b: Buffer) => broadcast(b.toString('utf8')));
+      child.stderr.on('data', (b: Buffer) => broadcast(b.toString('utf8')));
+      child.on('exit', () => this.ptys.delete(key));
+      return {
+        write: (d) => child.stdin.write(d),
+        resize: () => {},
+        kill: () => {
+          child.kill();
+        },
+        listeners,
+        getScrollback: () => scrollback,
+      };
+    }
+  }
+}

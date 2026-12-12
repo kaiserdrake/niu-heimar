@@ -1,0 +1,4087 @@
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Archive,
+  ArchiveRestore,
+  BarChart3,
+  Bell,
+  BookOpen,
+  ChevronDown,
+  ChevronRight,
+  FileDiff,
+  FlaskConical,
+  Code2,
+  Folder,
+  GitBranch,
+  Globe,
+  LayoutGrid,
+  Loader2,
+  MessageSquare,
+  Monitor,
+  PanelLeft,
+  PanelRight,
+  Pencil,
+  Plug,
+  Plus,
+  RefreshCw,
+  Route,
+  Search,
+  Server,
+  Settings,
+  Sparkles,
+  SquareTerminal,
+  Terminal,
+  Trash2,
+} from 'lucide-react';
+import type { HealthcheckReport } from './HealthcheckPanel';
+import { LiveSessionDiffDrawer, ProviderIcon, TerminalSendContext, parseUnifiedDiffFiles } from './HerdrChat';
+import { HerdrPtyGrid, resolvePtySlotWorkers } from './HerdrPtyGrid';
+import { XtermPane } from './XtermPane';
+import { MachineProjectsModal } from './components/MachineProjectsModal';
+import { HcPillOverlay, type HcFlightEvent } from './components/HcPillOverlay';
+import { UsageLimitBar } from './components/UsageLimitBar';
+import type { ActiveBlockedPrompt } from './components/StreamPromptCard';
+import { errorMessage, hubFetch } from './api';
+import { useHubEvents } from './hooks/useHubEvents';
+import { formatRelativeShort } from './lib/format';
+import { formatCompactTokens, getLeadProviderPreset, getModelContextWindow } from './lib/providers';
+import {
+  DEFAULT_FONT_ID,
+  DEFAULT_FONT_SIZE,
+  DEFAULT_VIEW_SCALE,
+  getProviderColor,
+  getXtermTheme,
+  ONE_DARK_PRO_THEMES,
+  resolveFontStack,
+  syncFontCssVars,
+  syncThemeCssVars,
+  syncViewScale,
+} from './theme';
+import type { NiuTranscriptBlock } from './HerdrChat';
+import type { AgentEdge, AgentNode, ChatAttachment, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchSessionRecord, RouteTarget, RoutingConfig, RunActivityItem, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, UiPluginConfig, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
+import { ArcSpinner } from './components/ArcSpinner';
+import { CommandPalette, filterPaletteCommands, type PaletteCommand } from './components/CommandPalette';
+import { LeadModelSelector } from './components/LeadModelSelector';
+import { Modal } from './components/Modal';
+import { ModernTooltip } from './components/ModernTooltip';
+import { NewSessionModal, type NewSessionPayload } from './components/NewSessionModal';
+import { OnboardingModal } from './components/OnboardingModal';
+import { PluginSpecModal } from './components/PluginSpecModal';
+import { QuakeTerminalDrawer, type QuakeConnState } from './components/QuakeTerminalDrawer';
+import { SpawnModal } from './components/SpawnModal';
+import { ToastStack, type ToastItem } from './components/Toast';
+import { LAYOUT_CAPACITY } from './components/TuiLayoutIcons';
+import { SubAgentsContextPanel } from './panes/SubAgentsContextPanel';
+import { TuiView } from './views/TuiView';
+
+// Secondary views/panes are code-split: they load on first use instead of in the initial bundle.
+const GitVcsPluginPane = lazy(() => import('./panes/GitVcsPluginPane').then((m) => ({ default: m.GitVcsPluginPane })));
+const LiveBrowserPreviewPane = lazy(() =>
+  import('./panes/LiveBrowserPreviewPane').then((m) => ({ default: m.LiveBrowserPreviewPane }))
+);
+const DiffView = lazy(() => import('./views/DiffView').then((m) => ({ default: m.DiffView })));
+const NotesVaultView = lazy(() => import('./views/NotesVaultView').then((m) => ({ default: m.NotesVaultView })));
+const NotificationsView = lazy(() => import('./views/NotificationsView').then((m) => ({ default: m.NotificationsView })));
+const ResearchView = lazy(() => import('./views/ResearchView').then((m) => ({ default: m.ResearchView })));
+const RoutingView = lazy(() => import('./views/RoutingView').then((m) => ({ default: m.RoutingView })));
+const SettingsView = lazy(() => import('./views/SettingsView').then((m) => ({ default: m.SettingsView })));
+const SkillsView = lazy(() => import('./views/SkillsView').then((m) => ({ default: m.SkillsView })));
+const UsageView = lazy(() => import('./views/UsageView').then((m) => ({ default: m.UsageView })));
+
+const VIEW_TABS: Array<{ id: ViewId; label: string; title?: string; icon: typeof Code2 }> = [
+  { id: 'chat', label: 'ADE', title: 'ADE — Agentic Development Environment', icon: Code2 },
+  { id: 'tui', label: 'TUI', title: 'TUI — Multi-pane live agent terminals', icon: SquareTerminal },
+  { id: 'diff', label: 'Diff', icon: FileDiff },
+  { id: 'preview', label: 'Preview', icon: Globe },
+  { id: 'git', label: 'Git', icon: GitBranch },
+  { id: 'tmux', label: 'tmux', icon: LayoutGrid },
+];
+
+/** Keep long-running sessions from growing transcripts without bound. */
+const MAX_TRANSCRIPT_BLOCKS = 300;
+
+const TRANSCRIPTS_STORAGE_KEY = 'niu:transcripts:v1';
+
+function loadPersistedTranscripts(): Record<string, TranscriptBlock[]> {
+  try {
+    const raw = localStorage.getItem(TRANSCRIPTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, TranscriptBlock[]> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(v)) {
+        out[k] = (v as TranscriptBlock[]).slice(-MAX_TRANSCRIPT_BLOCKS);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+const isLeadNode = (a: AgentNode) => a.role === 'orchestrator' || !a.parent_agent_id;
+
+function mergeRichLeadTranscript(
+  existing: TranscriptBlock[],
+  richBlocks: TranscriptBlock[]
+): TranscriptBlock[] {
+  // Keep inline subagent run cards (sub:*) and hc-report cards, and merge chronologically with rich Lead turns
+  const preserved = existing.filter(
+    (b) => b.workerHerdrId || b.id.startsWith('sub:') || b.kind === 'hc-report'
+  );
+  const combined = [...richBlocks, ...preserved];
+  combined.sort((a, b) => {
+    const ta = a.startedAt ?? a.createdAt ?? 0;
+    const tb = b.startedAt ?? b.createdAt ?? 0;
+    return ta - tb;
+  });
+  return combined.slice(-MAX_TRANSCRIPT_BLOCKS);
+}
+
+// ============================================================================
+// Main Application (Wired to Live Hub Backend)
+// ============================================================================
+
+const VALID_NAV_IDS: ReadonlySet<NavId> = new Set([
+  'workspace',
+  'notes',
+  'skills',
+  'research',
+  'routing',
+  'usage',
+  'notifications',
+  'settings',
+]);
+const VALID_VIEW_IDS: ReadonlySet<ViewId> = new Set(['chat', 'tui', 'diff', 'preview', 'git', 'tmux']);
+type SettingsTabId = 'look' | 'providers' | 'machines' | 'mcp' | 'plugins' | 'alerts' | 'updates' | 'privacy';
+const VALID_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set([
+  'look',
+  'providers',
+  'machines',
+  'mcp',
+  'plugins',
+  'alerts',
+  'updates',
+  'privacy',
+]);
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (target.isContentEditable) return true;
+  if (target.closest('.xterm') !== null) return true;
+  if (target.closest('[role="textbox"], [role="combobox"]') !== null) return true;
+  return false;
+}
+
+function loadInitialRoute(): {
+  activeNav: NavId;
+  activeView: ViewId;
+  settingsOpen: boolean;
+  settingsTab: SettingsTabId;
+  initialQuakeOpen: boolean;
+} {
+  const savedNavRaw = localStorage.getItem('niu:activeNav') as NavId | null;
+  const savedViewRaw = localStorage.getItem('niu:activeView');
+  const savedTabRaw = localStorage.getItem('niu:settingsTab') as SettingsTabId | null;
+
+  let activeNav: NavId = savedNavRaw && VALID_NAV_IDS.has(savedNavRaw) ? savedNavRaw : 'workspace';
+  let initialQuakeOpen = savedViewRaw === 'terminal';
+  let activeView: ViewId =
+    savedViewRaw && VALID_VIEW_IDS.has(savedViewRaw as ViewId) ? (savedViewRaw as ViewId) : 'chat';
+  let settingsOpen = localStorage.getItem('niu:settingsOpen') === '1';
+  let settingsTab: SettingsTabId = savedTabRaw && VALID_SETTINGS_TABS.has(savedTabRaw) ? savedTabRaw : 'look';
+
+  const hash = window.location.hash.replace(/^#\/?/, '').trim();
+  if (hash) {
+    const [head, sub] = hash.split('/');
+    if (head === 'settings') {
+      settingsOpen = true;
+      if (sub && VALID_SETTINGS_TABS.has(sub as SettingsTabId)) {
+        settingsTab = sub as SettingsTabId;
+      }
+    } else if (head === 'workspace') {
+      settingsOpen = false;
+      activeNav = 'workspace';
+      if (sub === 'terminal') {
+        activeView = 'chat';
+        initialQuakeOpen = true;
+      } else if (sub && VALID_VIEW_IDS.has(sub as ViewId)) {
+        activeView = sub as ViewId;
+      }
+    } else if (VALID_NAV_IDS.has(head as NavId)) {
+      settingsOpen = false;
+      activeNav = head as NavId;
+    }
+  }
+
+  return { activeNav, activeView, settingsOpen, settingsTab, initialQuakeOpen };
+}
+
+export default function App() {
+  const initialRoute = useMemo(loadInitialRoute, []);
+  const [themeId, setThemeId] = useState<string>(() => localStorage.getItem('niu:theme') || 'one-dark-pro');
+  const t = ONE_DARK_PRO_THEMES[themeId] || ONE_DARK_PRO_THEMES['one-dark-pro'];
+  const [fontId, setFontId] = useState<string>(() => localStorage.getItem('niu:fontFamily') || DEFAULT_FONT_ID);
+  const [fontSize, setFontSize] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('niu:fontSize'));
+    return Number.isFinite(saved) && saved >= 10 && saved <= 18 ? saved : DEFAULT_FONT_SIZE;
+  });
+  const [viewScale, setViewScale] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('niu:viewScale'));
+    return Number.isFinite(saved) && saved >= 75 && saved <= 175 ? saved : DEFAULT_VIEW_SCALE;
+  });
+  const [paneGaps, setPaneGaps] = useState<boolean>(() => localStorage.getItem('niu:paneGaps') === '1');
+  const [settingsOpen, setSettingsOpen] = useState(initialRoute.settingsOpen);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>(initialRoute.settingsTab);
+  const [mcpMenuOpen, setMcpMenuOpen] = useState(false);
+  const [mcpToggleBusyId, setMcpToggleBusyId] = useState<string | null>(null);
+  const [mcpFailedIds, setMcpFailedIds] = useState<Record<string, string>>({});
+
+  const activeFontStack = useMemo(() => resolveFontStack(fontId), [fontId]);
+
+  useEffect(() => {
+    localStorage.setItem('niu:theme', themeId);
+    syncThemeCssVars(t);
+  }, [themeId]);
+
+  useEffect(() => {
+    localStorage.setItem('niu:fontFamily', fontId);
+    localStorage.setItem('niu:fontSize', String(fontSize));
+    syncFontCssVars(fontId, fontSize);
+  }, [fontId, fontSize]);
+
+  useEffect(() => {
+    localStorage.setItem('niu:viewScale', String(viewScale));
+    syncViewScale(viewScale);
+  }, [viewScale]);
+
+  useEffect(() => {
+    localStorage.setItem('niu:paneGaps', paneGaps ? '1' : '0');
+  }, [paneGaps]);
+
+  const [activeNav, setActiveNav] = useState<NavId>(initialRoute.activeNav);
+  const [activeView, setActiveView] = useState<ViewId>(initialRoute.activeView);
+  const [quakeOpen, setQuakeOpen] = useState<boolean>(initialRoute.initialQuakeOpen);
+  const [quakeFocusSeq, setQuakeFocusSeq] = useState(0);
+  const [quakeConn, setQuakeConn] = useState<QuakeConnState>('idle');
+  const toggleQuakeTerminal = () => {
+    setQuakeOpen((prev) => {
+      const next = !prev;
+      if (next) setQuakeFocusSeq((s) => s + 1);
+      return next;
+    });
+  };
+  const [ptySlots, setPtySlots] = useState<[string | null, string | null]>([null, null]);
+  const [tuiLayout, setTuiLayout] = useState<TuiLayoutId>(() => {
+    const saved = localStorage.getItem('niu:tuiLayout');
+    if (
+      saved === 'single' ||
+      saved === 'split-h' ||
+      saved === 'split-v' ||
+      saved === 'lead-stack' ||
+      saved === 'grid-2x2'
+    ) {
+      return saved;
+    }
+    return 'lead-stack';
+  });
+  const [tuiStateBySession, setTuiStateBySession] = useState<Record<string, TuiSessionPaneState>>({});
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('niu:tuiLayout', tuiLayout);
+    } catch {
+      // ignore
+    }
+  }, [tuiLayout]);
+  const [hcFlights, setHcFlights] = useState<HcFlightEvent[]>([]);
+  const hcFlightDedupeRef = useRef<Map<string, number>>(new Map());
+  const triggerHcFlight = (direction: 'to-lead' | 'to-agent', agentHerdrId: string, label: string, delayMs = 0) => {
+    const key = `${direction}:${agentHerdrId}`;
+    const now = Date.now();
+    const last = hcFlightDedupeRef.current.get(key) || 0;
+    if (now - last < 1200) return;
+    hcFlightDedupeRef.current.set(key, now);
+    const enqueue = () => {
+      setHcFlights((prev) => [
+        ...prev.slice(-8),
+        { id: `hc-${now}-${Math.random().toString(36).slice(2, 6)}`, label, direction, agentHerdrId },
+      ]);
+    };
+    if (delayMs > 0) window.setTimeout(enqueue, delayMs);
+    else enqueue();
+  };
+  const [leftOpen, setLeftOpen] = useState(true);
+  const [rightOpen, setRightOpen] = useState(true);
+
+  const [machines, setMachines] = useState<WorkspaceMachine[]>([]);
+  const [machineStatus, setMachineStatus] = useState<
+    Record<string, { online: boolean; latencyMs?: number; error?: string }>
+  >({});
+  const [checkingMachines, setCheckingMachines] = useState(false);
+  const [projects, setProjects] = useState<ProjectConfig[]>([]);
+  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => localStorage.getItem('niu:activeSessionId') || '');
+
+  useEffect(() => {
+    localStorage.setItem('niu:activeNav', activeNav);
+    localStorage.setItem('niu:activeView', activeView);
+    localStorage.setItem('niu:settingsOpen', settingsOpen ? '1' : '0');
+    localStorage.setItem('niu:settingsTab', settingsTab);
+    const nextHash = settingsOpen
+      ? `#/settings/${settingsTab}`
+      : activeNav === 'workspace'
+        ? `#/workspace/${activeView}`
+        : `#/${activeNav}`;
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(null, '', nextHash);
+    }
+  }, [activeNav, activeView, settingsOpen, settingsTab]);
+
+  useEffect(() => {
+    if (activeSessionId) {
+      localStorage.setItem('niu:activeSessionId', activeSessionId);
+    }
+  }, [activeSessionId]);
+  const [agents, setAgents] = useState<AgentNode[]>([]);
+  const [blockedAgentsByKey, setBlockedAgentsByKey] = useState<Record<string, AgentNode>>({});
+  const [blockedPromptsByKey, setBlockedPromptsByKey] = useState<Record<string, ActiveBlockedPrompt>>({});
+  const [edges, setEdges] = useState<AgentEdge[]>([]);
+  const [activeHerdrId, setActiveHerdrId] = useState('t1');
+  const [selectedNodeId, setSelectedNodeId] = useState('t1');
+
+  const [routing, setRouting] = useState<RoutingConfig | null>(null);
+  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
+  const [plugins, setPlugins] = useState<UiPluginConfig[]>([]);
+  const [worktreeByDefault, setWorktreeByDefault] = useState(true);
+  const [vaultNotes, setVaultNotes] = useState<VaultNoteRecord[]>([]);
+  const [skills, setSkills] = useState<SkillRecord[]>([]);
+  const [promptValue, setPromptValue] = useState('');
+  const [researchSessions, setResearchSessions] = useState<ResearchSessionRecord[]>([]);
+
+  const [transcriptsByKey, setTranscriptsByKey] = useState<Record<string, TranscriptBlock[]>>(loadPersistedTranscripts);
+  const [activeRunsByKey, setActiveRunsByKey] = useState<Record<string, { runId: string; startedAt: number }>>({});
+  const [recentDoneBySession, setRecentDoneBySession] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    try {
+      // Persist trimmed transcripts so Stream history survives Vite HMR reloads and browser refreshes.
+      const trimmed: Record<string, TranscriptBlock[]> = {};
+      for (const [k, blocks] of Object.entries(transcriptsByKey)) {
+        if (blocks.length > 0) trimmed[k] = blocks.slice(-MAX_TRANSCRIPT_BLOCKS);
+      }
+      localStorage.setItem(TRANSCRIPTS_STORAGE_KEY, JSON.stringify(trimmed));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [transcriptsByKey]);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const activeSessionIdRef = useRef(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const [bootState, setBootState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [spawnBusy, setSpawnBusy] = useState(false);
+  const [spawnError, setSpawnError] = useState<string | null>(null);
+  const [newSessionModalProjectId, setNewSessionModalProjectId] = useState<string | null>(null);
+  const [newSessionBusy, setNewSessionBusy] = useState(false);
+  const [newSessionError, setNewSessionError] = useState<string | null>(null);
+  const [editSummaryTarget, setEditSummaryTarget] = useState<SessionRecord | null>(null);
+  const [editSummaryDraft, setEditSummaryDraft] = useState('');
+  const [summaryBusy, setSummaryBusy] = useState(false);
+  const [providers, setProviders] = useState<ProviderEntry[]>([]);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [providersChecking, setProvidersChecking] = useState(false);
+  const [providersFetchingAll, setProvidersFetchingAll] = useState(false);
+  const [providerFetchingById, setProviderFetchingById] = useState<Record<string, boolean>>({});
+  const [providerFetchErrorById, setProviderFetchErrorById] = useState<Record<string, string | null>>({});
+  const [providerInstallingById, setProviderInstallingById] = useState<Record<string, boolean>>({});
+  const [fullDiffLoading, setFullDiffLoading] = useState(false);
+  const [fullDiffError, setFullDiffError] = useState<string | null>(null);
+  const [permissionMode, setPermissionMode] = useState<'ask' | 'accept-edits' | 'plan' | 'auto'>(() => {
+    try {
+      const saved = localStorage.getItem('niu:permissionMode');
+      if (saved === 'ask' || saved === 'accept-edits' || saved === 'plan' || saved === 'auto') return saved;
+      if (localStorage.getItem('niu:autoApprove') === 'true') return 'auto';
+    } catch {
+      // ignore
+    }
+    return 'ask';
+  });
+  const autoApprove = permissionMode === 'auto';
+  const [diffText, setDiffText] = useState('');
+  const [gitStatus, setGitStatus] = useState<{
+    staged: number;
+    modified: number;
+    untracked: number;
+    additions: number;
+    deletions: number;
+    clean: boolean;
+  } | null>(null);
+  const [chatDiffOpen, setChatDiffOpen] = useState(false);
+  const [chatDiffLoading, setChatDiffLoading] = useState(false);
+  const [titleAlert, setTitleAlert] = useState<string | null>(null);
+  const [ptyFocusRequest, setPtyFocusRequest] = useState<{ herdrId: string; seq: number } | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState('');
+  const [spawnModalOpen, setSpawnModalOpen] = useState(false);
+  const [pluginSpecOpen, setPluginSpecOpen] = useState(false);
+  const [spawnRole, setSpawnRole] = useState('ui-design');
+  const [spawnTask, setSpawnTask] = useState('');
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [spacesCollapsed, setSpacesCollapsed] = useState(() => localStorage.getItem('niu:spacesCollapsed') === '1');
+  const [sessionsCollapsed, setSessionsCollapsed] = useState(() => localStorage.getItem('niu:sessionsCollapsed') === '1');
+  useEffect(() => {
+    localStorage.setItem('niu:spacesCollapsed', spacesCollapsed ? '1' : '0');
+  }, [spacesCollapsed]);
+  useEffect(() => {
+    localStorage.setItem('niu:sessionsCollapsed', sessionsCollapsed ? '1' : '0');
+  }, [sessionsCollapsed]);
+  const [sessionMenu, setSessionMenu] = useState<{ sessionId: string; top: number; left: number } | null>(null);
+  const [collapsedMachines, setCollapsedMachines] = useState<Record<string, boolean>>({});
+  const [settingsOpenAddMachine, setSettingsOpenAddMachine] = useState(false);
+  const [projectPickerMachine, setProjectPickerMachine] = useState<WorkspaceMachine | null>(null);
+  const [sessionActionBusyId, setSessionActionBusyId] = useState<string | null>(null);
+  const [deleteSessionTarget, setDeleteSessionTarget] = useState<SessionRecord | null>(null);
+  const [deleteRemoveWorktree, setDeleteRemoveWorktree] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
+  const [healthReport, setHealthReport] = useState<HealthcheckReport | null>(null);
+  const [healthBusy, setHealthBusy] = useState<'check' | 'fix' | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
+
+  const loadHealthcheck = async (opts: { silent?: boolean } = {}) => {
+    setHealthBusy('check');
+    if (!opts.silent) setHealthError(null);
+    try {
+      const res = await hubFetch<HealthcheckReport>('/api/healthcheck');
+      setHealthReport(res);
+      setHealthError(null);
+    } catch (err) {
+      if (!opts.silent) {
+        setHealthError((err as Error).message);
+      }
+    } finally {
+      setHealthBusy(null);
+    }
+  };
+
+  const runHealthcheckFix = async (opts: { installDeps: boolean; includeOptional: boolean }) => {
+    setHealthBusy('fix');
+    setHealthError(null);
+    try {
+      const res = await hubFetch<HealthcheckReport>('/api/healthcheck/fix', {
+        method: 'POST',
+        body: JSON.stringify({
+          installDeps: opts.installDeps,
+          includeOptional: opts.includeOptional,
+          onboard: true,
+        }),
+      });
+      setHealthReport(res);
+      const fixedCount = (res.actionsTaken || []).filter((a) => a.status === 'fixed').length;
+      flashPill(
+        fixedCount > 0
+          ? `Healthcheck fixed ${fixedCount} issue${fixedCount === 1 ? '' : 's'} (${res.status})`
+          : `Healthcheck complete (${res.status})`
+      );
+    } catch (err) {
+      const msg = (err as Error).message;
+      setHealthError(msg);
+      notifyError(`Healthcheck failed: ${msg}`);
+    } finally {
+      setHealthBusy(null);
+    }
+  };
+
+  const toastSeqRef = useRef(0);
+  const dismissToast = (id: string) => setToasts((prev) => prev.filter((x) => x.id !== id));
+  /**
+   * Show a toast. info/success auto-dismiss after a few seconds; errors stay until dismissed so they
+   * can't be missed. At most 5 are kept on screen.
+   */
+  const notify = (message: string, kind: ToastItem['kind'] = 'info') => {
+    const id = `toast-${++toastSeqRef.current}`;
+    setToasts((prev) => [...prev.filter((x) => x.message !== message), { id, message, kind }].slice(-5));
+    if (kind !== 'error') window.setTimeout(() => dismissToast(id), 3500);
+  };
+  const flashPill = (msg: string) => notify(msg);
+  const notifyError = (msg: string) => notify(msg, 'error');
+
+  const [loadingLead, setLoadingLead] = useState(false);
+
+  const syncBlockedAgentNode = (sid: string, node: AgentNode) => {
+    if (!sid || !node?.herdr_id) return;
+    const key = `${sid}:${node.herdr_id}`;
+    setBlockedAgentsByKey((prev) => {
+      if (node.status === 'blocked' && node.role !== 'orchestrator-parked') {
+        if (
+          prev[key] &&
+          prev[key].status === node.status &&
+          prev[key].summary === node.summary &&
+          prev[key].name === node.name
+        ) {
+          return prev;
+        }
+        return { ...prev, [key]: node };
+      }
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const syncBlockedSessionNodes = (sid: string, nodes: AgentNode[]) => {
+    if (!sid) return;
+    const prefix = `${sid}:`;
+    setBlockedAgentsByKey((prev) => {
+      const next: Record<string, AgentNode> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) next[k] = v;
+      }
+      for (const n of nodes) {
+        if (n.status === 'blocked' && n.role !== 'orchestrator-parked') {
+          next[`${sid}:${n.herdr_id}`] = n;
+        }
+      }
+      return next;
+    });
+  };
+
+  const loadAttentionAgents = async () => {
+    try {
+      const res = await hubFetch<{ nodes: AgentNode[] }>('/api/agents/attention');
+      const next: Record<string, AgentNode> = {};
+      for (const n of res.nodes || []) {
+        if (n.status === 'blocked' && n.role !== 'orchestrator-parked') {
+          next[`${n.session_id}:${n.herdr_id}`] = n;
+        }
+      }
+      setBlockedAgentsByKey(next);
+    } catch {
+      // best-effort
+    }
+  };
+
+  const loadSessionAgents = async (sid: string, ensureLead = true) => {
+    if (!sid) return;
+    if (ensureLead) setLoadingLead(true);
+    try {
+      const data = ensureLead
+        ? await hubFetch<{ nodes: AgentNode[]; edges: AgentEdge[]; leadHerdrId?: string }>(
+            `/api/sessions/${encodeURIComponent(sid)}/ensure-lead`,
+            { method: 'POST', body: JSON.stringify({}) }
+          )
+        : await hubFetch<{ nodes: AgentNode[]; edges: AgentEdge[] }>(
+            `/api/sessions/${encodeURIComponent(sid)}/agents`
+          );
+      syncBlockedSessionNodes(sid, data.nodes);
+      // Drop responses for a session the user has already switched away from.
+      if (sid !== activeSessionIdRef.current) return;
+      setAgents(data.nodes);
+      setEdges(data.edges);
+      const fallback = (data.nodes.find(isLeadNode) || data.nodes[0])?.herdr_id;
+      if (fallback) {
+        // Functional updates: always compare against the *current* focus, never a stale closure value.
+        const keepOrFallback = (prev: string) => (data.nodes.some((n) => n.herdr_id === prev) ? prev : fallback);
+        setActiveHerdrId(keepOrFallback);
+        setSelectedNodeId(keepOrFallback);
+      }
+    } catch (err) {
+      if (sid === activeSessionIdRef.current) notifyError(`Could not load agents: ${errorMessage(err)}`);
+    } finally {
+      if (ensureLead && sid === activeSessionIdRef.current) setLoadingLead(false);
+    }
+  };
+
+  /** Switch the active session: clear the previous session's agents right away, then load the new ones. */
+  const selectSession = (sid: string) => {
+    if (!sid) return;
+    if (sid === activeSessionId && sid === activeSessionIdRef.current && agents.length > 0) {
+      return;
+    }
+    activeSessionIdRef.current = sid;
+    setActiveSessionId(sid);
+    if (sid !== activeSessionId) {
+      setAgents([]);
+      setEdges([]);
+      setDiffText('');
+    }
+    void loadSessionAgents(sid);
+  };
+
+  const loadVaultNotes = async () => {
+    const res = await hubFetch<{ notes: VaultNoteRecord[] }>('/api/vault/notes');
+    setVaultNotes(res.notes);
+  };
+
+  const loadSkills = async () => {
+    const res = await hubFetch<{ skills: SkillRecord[] }>('/api/skills');
+    setSkills(res.skills);
+  };
+
+  const loadResearch = async () => {
+    const res = await hubFetch<{ sessions: ResearchSessionRecord[] }>('/api/research');
+    setResearchSessions(res.sessions);
+  };
+
+  /**
+   * Load everything the shell needs. Each endpoint is independent: one failing endpoint only loses its own
+   * panel. Workspaces + sessions are essential; without them we show an error with Retry.
+   */
+  const loadBootstrap = async () => {
+    setBootState('loading');
+    const [ws, sess, rt, mcps, pls, wt, notes, sk, res, prov] = await Promise.allSettled([
+      hubFetch<{ machines: WorkspaceMachine[]; projects: ProjectConfig[] }>('/api/workspaces'),
+      hubFetch<{ sessions: SessionRecord[] }>('/api/sessions'),
+      hubFetch<{ routing: RoutingConfig }>('/api/routing'),
+      hubFetch<{ servers: McpServerConfig[] }>('/api/mcps'),
+      hubFetch<{ plugins: UiPluginConfig[] }>('/api/plugins'),
+      hubFetch<{ worktreeByDefault: boolean }>('/api/settings/worktree'),
+      hubFetch<{ notes: VaultNoteRecord[] }>('/api/vault/notes'),
+      hubFetch<{ skills: SkillRecord[] }>('/api/skills'),
+      hubFetch<{ sessions: ResearchSessionRecord[] }>('/api/research'),
+      hubFetch<ProvidersStatePayload>('/api/providers'),
+    ]);
+    if (ws.status === 'fulfilled') {
+      setMachines(ws.value.machines);
+      setProjects(ws.value.projects);
+    }
+    if (sess.status === 'fulfilled') setSessions(sess.value.sessions);
+    if (rt.status === 'fulfilled') setRouting(rt.value.routing);
+    if (mcps.status === 'fulfilled') setMcpServers(mcps.value.servers);
+    if (pls.status === 'fulfilled') setPlugins(pls.value.plugins);
+    if (wt.status === 'fulfilled') setWorktreeByDefault(wt.value.worktreeByDefault);
+    if (notes.status === 'fulfilled') setVaultNotes(notes.value.notes);
+    if (sk.status === 'fulfilled') setSkills(sk.value.skills);
+    if (res.status === 'fulfilled') setResearchSessions(res.value.sessions);
+    if (prov.status === 'fulfilled') {
+      setProviders(prov.value.providers);
+      if (!prov.value.onboardingCompleted) {
+        setOnboardingOpen(true);
+        void handleRecheckProviders();
+      }
+    }
+
+    const essentialFailure = [ws, sess].find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (essentialFailure) {
+      setBootError(errorMessage(essentialFailure.reason));
+      setBootState('error');
+      return;
+    }
+    const failedCount = [rt, mcps, pls, wt, notes, sk, res, prov].filter((r) => r.status === 'rejected').length;
+    if (failedCount > 0) notifyError(`Hub: ${failedCount} panel${failedCount === 1 ? '' : 's'} failed to load`);
+    setBootError(null);
+    setBootState('ready');
+
+    const list = sess.status === 'fulfilled' ? sess.value.sessions : [];
+    const current =
+      list.find((x) => x.id === activeSessionIdRef.current) ||
+      list.find((x) => x.status !== 'archived') ||
+      list[0];
+    if (current) selectSession(current.id);
+    void loadAttentionAgents();
+  };
+
+  const refreshMachineStatus = async (force = false) => {
+    setCheckingMachines(true);
+    try {
+      const res = await hubFetch<{
+        statuses: Record<string, { online: boolean; latencyMs?: number; error?: string }>;
+      }>(`/api/workspaces/machines/status${force ? '?refresh=1' : ''}`);
+      if (res.statuses) setMachineStatus(res.statuses);
+    } catch {
+      // Best-effort: local machines remain online even if endpoint isn't available yet
+    } finally {
+      setCheckingMachines(false);
+    }
+  };
+
+  useEffect(() => {
+    if (machines.length === 0) return;
+    void refreshMachineStatus(false);
+    const id = window.setInterval(() => void refreshMachineStatus(false), 60_000);
+    return () => window.clearInterval(id);
+  }, [machines.length]);
+
+  useEffect(() => {
+    void loadBootstrap();
+    loadHealthcheck({ silent: true });
+  }, []);
+
+  useEffect(() => {
+    if (settingsOpen) {
+      loadHealthcheck();
+    }
+  }, [settingsOpen]);
+
+  // Global Ctrl+Space Command Palette, Quake Terminal (` / ~ / Ctrl+`), and Escape handler
+  const quakeModalBlockedRef = useRef(false);
+  quakeModalBlockedRef.current = Boolean(
+    paletteOpen ||
+      spawnModalOpen ||
+      pluginSpecOpen ||
+      settingsOpen ||
+      onboardingOpen ||
+      newSessionModalProjectId ||
+      editSummaryTarget ||
+      deleteSessionTarget ||
+      projectPickerMachine
+  );
+
+  const adePromptFocusAllowedRef = useRef(false);
+  adePromptFocusAllowedRef.current =
+    activeNav === 'workspace' && activeView === 'chat' && !quakeOpen && !quakeModalBlockedRef.current;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      const isYenKey =
+        e.code === 'IntlYen' || e.code === 'Backslash' || e.key === '¥' || e.key === '\\';
+
+      // Press '>' in ADE view (when not already typing in a text field/terminal) to focus the chat input
+      if (
+        e.key === '>' &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        adePromptFocusAllowedRef.current &&
+        !isEditableEventTarget(e.target)
+      ) {
+        const promptEl = document.querySelector<HTMLTextAreaElement>('[data-hc-prompt="true"]');
+        if (promptEl) {
+          e.preventDefault();
+          e.stopPropagation();
+          promptEl.focus();
+          const len = promptEl.value.length;
+          promptEl.setSelectionRange(len, len);
+          return;
+        }
+      }
+
+      if (e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'Space') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        setPaletteOpen((p) => !p);
+        setPaletteQuery('');
+        return;
+      }
+      // Single universal toggle: Ctrl+¥ (shows when closed, hides when open — works anywhere)
+      if (e.ctrlKey && !e.altKey && !e.metaKey && isYenKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        toggleQuakeTerminal();
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (quakeModalBlockedRef.current || mcpMenuOpen || sessionMenu) {
+          setPaletteOpen(false);
+          setSpawnModalOpen(false);
+          setPluginSpecOpen(false);
+          setSettingsOpen(false);
+          setMcpMenuOpen(false);
+          setSessionMenu(null);
+        } else if (!(e.target instanceof HTMLElement && e.target.closest('.xterm'))) {
+          setQuakeOpen(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [mcpMenuOpen, sessionMenu]);
+
+  // 1-second live elapsed timer while any agent is running
+  const hasAnyActiveRun = Object.keys(activeRunsByKey).length > 0;
+  useEffect(() => {
+    if (!hasAnyActiveRun) return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasAnyActiveRun]);
+
+  // Live agent execution details from the Hub (/ws/events). Reconnects with backoff and resyncs on reconnect.
+  const hubStatus = useHubEvents(
+    (event, p) => {
+      if (event === 'agent:run:start') {
+        const sid = String(p.sessionId || '');
+        const hid = String(p.herdrId || '');
+        const runId = String(p.runId || '');
+        const startedAt = typeof p.startedAt === 'number' ? p.startedAt : Date.now();
+        if (!sid || !hid) return;
+        const key = `${sid}:${hid}`;
+        setActiveRunsByKey((prev) => ({ ...prev, [key]: { runId, startedAt } }));
+        if (runId) {
+          const workerHerdrId = typeof p.workerHerdrId === 'string' && p.workerHerdrId ? p.workerHerdrId : undefined;
+          const workerName = typeof p.workerName === 'string' ? p.workerName : workerHerdrId;
+          const workerProvider = typeof p.workerProvider === 'string' ? (p.workerProvider as ProviderId) : undefined;
+          const workerModel = typeof p.workerModel === 'string' ? p.workerModel : undefined;
+          const initActs = Array.isArray(p.activities) ? (p.activities as RunActivityItem[]) : [];
+          setTranscriptsByKey((prev) => {
+            const list = prev[key] || [];
+            if (list.some((b) => b.id === runId || b.runId === runId)) return prev;
+            const block: TranscriptBlock = {
+              id: runId,
+              kind: 'run',
+              runId,
+              startedAt,
+              status: 'running',
+              ...(workerHerdrId ? { workerName, workerHerdrId, workerProvider, workerModel } : {}),
+              activities: initActs,
+            };
+            return { ...prev, [key]: [...list, block] };
+          });
+        }
+      } else if (event === 'agent:run:activity') {
+        const sid = String(p.sessionId || '');
+        const hid = String(p.herdrId || '');
+        const runId = String(p.runId || '');
+        const activity = p.activity as RunActivityItem | undefined;
+        if (!sid || !hid || !activity) return;
+        const key = `${sid}:${hid}`;
+        setTranscriptsByKey((prev) => {
+          const list = prev[key] || [];
+          const idx = list.findIndex((b) => b.id === runId || b.runId === runId);
+          if (idx < 0) return prev;
+          const target = list[idx];
+          const acts = [...(target.activities || [])];
+          const actIdx = acts.findIndex((a) => a.id === activity.id);
+          if (actIdx >= 0) acts[actIdx] = activity;
+          else acts.push(activity);
+          const next = [...list];
+          next[idx] = { ...target, activities: acts };
+          return { ...prev, [key]: next };
+        });
+      } else if (event === 'agent:run:done') {
+        const sid = String(p.sessionId || '');
+        const hid = String(p.herdrId || '');
+        const runId = String(p.runId || '');
+        const durationMs = typeof p.durationMs === 'number' ? p.durationMs : undefined;
+        const activities = Array.isArray(p.activities) ? (p.activities as RunActivityItem[]) : undefined;
+        const output = typeof p.output === 'string' ? p.output : undefined;
+        const runStatus: 'done' | 'error' = p.status === 'error' ? 'error' : 'done';
+        if (!sid || !hid) return;
+        const key = `${sid}:${hid}`;
+        setActiveRunsByKey((prev) => {
+          if (!prev[key]) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        setRecentDoneBySession((prev) => ({ ...prev, [sid]: Date.now() }));
+        if (runId) {
+          const finishedAt = Date.now();
+          setTranscriptsByKey((prev) => {
+            const list = prev[key] || [];
+            const idx = list.findIndex((b) => b.id === runId || b.runId === runId);
+            if (idx < 0) return prev;
+            const target = list[idx];
+            if (sid === activeSessionIdRef.current && target.workerHerdrId) {
+              triggerHcFlight(
+                'to-lead',
+                target.workerHerdrId,
+                `<hc from="${target.workerHerdrId} ${target.workerName || ''}">`.replace(/\s+">/g, '">')
+              );
+            }
+            const rawActs = activities && activities.length > 0 ? activities : target.activities;
+            const finalizedActs = rawActs?.map((a) =>
+              a.status === 'running' ? { ...a, status: runStatus } : a
+            );
+            const next = [...list];
+            next[idx] = {
+              ...target,
+              status: runStatus,
+              finishedAt,
+              durationMs: durationMs ?? target.durationMs ?? Math.max(0, finishedAt - (target.startedAt || finishedAt)),
+              activities: finalizedActs,
+              text: output && output.length > 0 ? output : target.text,
+            };
+            return { ...prev, [key]: next };
+          });
+        }
+      } else if (event === 'agent:transcript:sync') {
+        const sid = String(p.sessionId || '');
+        const hid = String(p.herdrId || '');
+        const blocks = Array.isArray(p.blocks) ? (p.blocks as TranscriptBlock[]) : null;
+        if (sid && hid && blocks && blocks.length > 0) {
+          const key = `${sid}:${hid}`;
+          setTranscriptsByKey((prev) => ({
+            ...prev,
+            [key]: mergeRichLeadTranscript(prev[key] || [], blocks),
+          }));
+        }
+      } else if (event === 'agent:prompt:blocked') {
+        const sid = String(p.sessionId || '');
+        const hid = String(p.herdrId || '');
+        if (sid && hid && Array.isArray(p.options)) {
+          const prompt = p as unknown as ActiveBlockedPrompt;
+          setBlockedPromptsByKey((prev) => ({ ...prev, [`${sid}:${hid}`]: prompt }));
+        }
+      } else if (event === 'agent:prompt:cleared') {
+        const sid = String(p.sessionId || '');
+        const hid = String(p.herdrId || '');
+        if (sid && hid) {
+          setBlockedPromptsByKey((prev) => {
+            const k = `${sid}:${hid}`;
+            if (!(k in prev)) return prev;
+            const next = { ...prev };
+            delete next[k];
+            return next;
+          });
+        }
+      } else if (event === 'hc:message') {
+        const sid = String(p.sessionId || '');
+        const agentHerdrId = String(p.agentHerdrId || p.fromHerdrId || p.toHerdrId || '');
+        const label = String(p.label || '');
+        const direction = p.direction === 'to-lead' ? 'to-lead' : 'to-agent';
+        if (sid && sid === activeSessionIdRef.current && agentHerdrId && label) {
+          triggerHcFlight(direction, agentHerdrId, label, direction === 'to-agent' ? 80 : 0);
+        }
+      } else if (event === 'agent:steered') {
+        const sid = String(p.sessionId || '');
+        const hid = String(p.herdrId || '');
+        if (sid && sid === activeSessionIdRef.current && hid) {
+          const targetAgent = agents.find((a) => a.herdr_id === hid);
+          if (targetAgent && targetAgent.role !== 'orchestrator') {
+            triggerHcFlight('to-agent', hid, `<hc send="${hid} ${targetAgent.name}">`);
+          }
+        }
+      } else if (event === 'agent:updated') {
+        const sid = String(p.sessionId || '');
+        const node = p.node as AgentNode | undefined;
+        if (sid && node) {
+          syncBlockedAgentNode(sid, node);
+        }
+        if (sid && sid === activeSessionIdRef.current && node && node.role !== 'orchestrator-parked') {
+          setAgents((prev) => {
+            const exists = prev.some((a) => a.id === node.id);
+            return exists ? prev.map((a) => (a.id === node.id ? node : a)) : [...prev, node];
+          });
+        }
+      } else if (event === 'agent:spawned') {
+        const sid = String(p.sessionId || '');
+        const node = p.node as AgentNode | undefined;
+        const edge = p.edge as AgentEdge | undefined;
+        if (sid && node) {
+          syncBlockedAgentNode(sid, node);
+        }
+        if (sid && sid === activeSessionIdRef.current) {
+          if (node && node.role !== 'orchestrator-parked') {
+            setAgents((prev) => (prev.some((a) => a.id === node.id) ? prev : [...prev, node]));
+            if (node.role !== 'orchestrator') {
+              triggerHcFlight('to-agent', node.herdr_id, `<hc to="${node.herdr_id} ${node.name}">`, 100);
+            }
+          }
+          if (edge) {
+            setEdges((prev) => (prev.some((e) => e.id === edge.id) ? prev : [...prev, edge]));
+          }
+        }
+      } else if (event === 'session:agents:refresh') {
+        const sid = String(p.sessionId || '');
+        if (sid && sid === activeSessionIdRef.current) {
+          void loadSessionAgents(sid, false);
+        }
+      } else if (event === 'session:created') {
+        const created = p as unknown as SessionRecord;
+        if (created?.id) {
+          setSessions((prev) => (prev.some((s) => s.id === created.id) ? prev : [created, ...prev]));
+        }
+      } else if (event === 'session:updated') {
+        const updated = p as unknown as SessionRecord;
+        if (updated?.id) {
+          setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        }
+      } else if (event === 'session:deleted') {
+        const deletedId = String(p.id || '');
+        if (deletedId) {
+          setBlockedAgentsByKey((prev) => {
+            const prefix = `${deletedId}:`;
+            let changed = false;
+            const next: Record<string, AgentNode> = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (k.startsWith(prefix)) changed = true;
+              else next[k] = v;
+            }
+            return changed ? next : prev;
+          });
+          setSessions((prev) => {
+            const next = prev.filter((s) => s.id !== deletedId);
+            if (deletedId === activeSessionIdRef.current) {
+              const fallback = next.find((s) => s.status !== 'archived') || next[0];
+              if (fallback) {
+                window.setTimeout(() => selectSession(fallback.id), 0);
+              } else {
+                activeSessionIdRef.current = '';
+                setActiveSessionId('');
+                setAgents([]);
+                setEdges([]);
+                setDiffText('');
+              }
+            }
+            return next;
+          });
+        }
+      }
+    },
+    () => {
+      // Events were missed while disconnected: refetch sessions and the active session's agents.
+      void hubFetch<{ sessions: SessionRecord[] }>('/api/sessions')
+        .then((r) => setSessions(r.sessions))
+        .catch(() => undefined);
+      if (activeSessionIdRef.current) void loadSessionAgents(activeSessionIdRef.current, false);
+      void loadAttentionAgents();
+    }
+  );
+
+  useEffect(() => {
+    if (!sessionMenu && !mcpMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (sessionMenu && !target?.closest('[data-session-tab-menu]')) {
+        setSessionMenu(null);
+      }
+      if (mcpMenuOpen && !target?.closest('[data-mcp-quick-menu]')) {
+        setMcpMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, [sessionMenu, mcpMenuOpen]);
+
+  const activeSessions = useMemo(() => sessions.filter((s) => s.status !== 'archived'), [sessions]);
+  const archivedSessions = useMemo(() => sessions.filter((s) => s.status === 'archived'), [sessions]);
+  const tabSessions = useMemo(() => {
+    const active = sessions.filter((s) => s.status !== 'archived');
+    const selectedArchived = sessions.find((s) => s.id === activeSessionId && s.status === 'archived');
+    return selectedArchived ? [...active, selectedArchived] : active;
+  }, [sessions, activeSessionId]);
+  const needsYouItems = useMemo(() => {
+    const items: Array<{
+      id: string;
+      sessionId: string;
+      herdrId: string;
+      label: string;
+      detail: string;
+      provider?: string;
+      model?: string;
+      role?: string;
+    }> = [];
+    const seen = new Set<string>();
+    const allBlocked = [...agents.filter((a) => a.status === 'blocked'), ...Object.values(blockedAgentsByKey)];
+    for (const a of allBlocked) {
+      if (a.status === 'blocked' && a.role !== 'orchestrator-parked') {
+        const k = `${a.session_id}:${a.herdr_id}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        items.push({
+          id: `blocked-${a.id}`,
+          sessionId: a.session_id,
+          herdrId: a.herdr_id,
+          label: a.name || a.role || a.herdr_id,
+          detail: a.summary || 'Waiting for your input',
+          provider: a.provider,
+          model: a.model,
+          role: a.role,
+        });
+      }
+    }
+    for (const [key, blocks] of Object.entries(transcriptsByKey)) {
+      const unresolved = blocks.find((b) => b.kind === 'approval' && !b.resolved);
+      if (unresolved && !seen.has(key)) {
+        const [sid, hid] = key.split(':');
+        const ag = agents.find((a) => a.session_id === sid && a.herdr_id === hid) || blockedAgentsByKey[key];
+        seen.add(key);
+        items.push({
+          id: `approval-${unresolved.id}`,
+          sessionId: sid,
+          herdrId: hid,
+          label: ag?.name || hid || 'Agent',
+          detail: unresolved.text || 'Approval required',
+          provider: ag?.provider,
+          model: ag?.model,
+          role: ag?.role,
+        });
+      }
+    }
+    return items;
+  }, [agents, blockedAgentsByKey, transcriptsByKey]);
+  const activeSession = sessions.find((s) => s.id === activeSessionId) || activeSessions[0] || sessions[0];
+  const activeProject = projects.find((p) => p.id === activeSession?.project_id) || projects[0];
+  const currentAgent = agents.find((a) => a.herdr_id === activeHerdrId) || agents[0];
+  const leadAgent = agents.find(isLeadNode) || agents[0];
+  const transcriptKey = `${activeSessionId}:${currentAgent?.herdr_id || 't1'}`;
+  const sessionRunningCount = Object.keys(activeRunsByKey).filter((k) => k.startsWith(`${activeSessionId}:`)).length;
+  const isSessionRunning = sessionRunningCount > 0 || agents.some((a) => a.status === 'working');
+  const pendingProposalsCount = vaultNotes.filter((n) => n.is_proposal && n.status === 'review').length;
+
+  const chatDiffStats = useMemo(() => {
+    if (!diffText.trim()) return null;
+    const files = parseUnifiedDiffFiles(diffText);
+    if (files.length === 0) return null;
+    return {
+      files: files.length,
+      additions: files.reduce((sum, f) => sum + f.additions, 0),
+      removals: files.reduce((sum, f) => sum + f.removals, 0),
+    };
+  }, [diffText]);
+
+  const refreshChatDiff = async (sid = activeSessionId) => {
+    if (!sid) return;
+    setChatDiffLoading(true);
+    try {
+      const res = await hubFetch<{ diff: string }>(`/api/sessions/${encodeURIComponent(sid)}/diff`);
+      setDiffText(res.diff || '');
+    } catch {
+      // ignore diff fetch errors
+    } finally {
+      setChatDiffLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (chatDiffOpen && activeSessionId) {
+      void refreshChatDiff(activeSessionId);
+    }
+  }, [chatDiffOpen, activeSessionId]);
+
+  useEffect(() => {
+    const base = `${activeProject?.name || 'niu-heimar'} — niu-heimar`;
+    const prefix = titleAlert ? `[!] ${titleAlert} — ` : isSessionRunning ? '◌ ' : '';
+    document.title = titleAlert ? `${prefix}niu-heimar` : `${prefix}${base}`;
+  }, [titleAlert, activeProject?.name, isSessionRunning]);
+
+  const appendBlock = (key: string, ...blocks: TranscriptBlock[]) => {
+    setTranscriptsByKey((prev) => ({ ...prev, [key]: [...(prev[key] || []), ...blocks].slice(-MAX_TRANSCRIPT_BLOCKS) }));
+  };
+
+  const handleRecheckProviders = async () => {
+    setProvidersChecking(true);
+    try {
+      const res = await hubFetch<{ providers: ProviderEntry[] }>('/api/providers/check', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setProviders(res.providers);
+    } catch (err) {
+      notifyError(`Provider check failed: ${errorMessage(err)}`);
+    } finally {
+      setProvidersChecking(false);
+    }
+  };
+
+  const handleToggleProviderEnabled = async (id: string, enabled: boolean) => {
+    const prev = providers;
+    setProviders((list) => list.map((p) => (p.id === id ? { ...p, enabled } : p)));
+    try {
+      const res = await hubFetch<{ providers: ProviderEntry[] }>(
+        `/api/providers/${encodeURIComponent(id)}`,
+        { method: 'PATCH', body: JSON.stringify({ enabled }) }
+      );
+      setProviders(res.providers);
+      flashPill(`${enabled ? 'Enabled' : 'Disabled'} provider ${id}`);
+    } catch (err) {
+      setProviders(prev);
+      notifyError(`Failed to update provider ${id}: ${errorMessage(err)}`);
+    }
+  };
+
+  const handleUpdateProvider = async (id: string, patch: Partial<ProviderConfig>) => {
+    try {
+      const res = await hubFetch<{ providers: ProviderEntry[] }>(
+        `/api/providers/${encodeURIComponent(id)}`,
+        { method: 'PATCH', body: JSON.stringify(patch) }
+      );
+      setProviders(res.providers);
+      flashPill(`Saved ${id} settings`);
+    } catch (err) {
+      notifyError(`Failed to save ${id}: ${errorMessage(err)}`);
+    }
+  };
+
+  const handleRegisterProvider = async (input: NewProviderInput) => {
+    const res = await hubFetch<{ provider: ProviderEntry; providers: ProviderEntry[] }>('/api/providers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    setProviders(res.providers);
+    flashPill(`Registered provider ${res.provider.name}`);
+  };
+
+  const handleDeleteProvider = async (id: string) => {
+    try {
+      const res = await hubFetch<{ providers: ProviderEntry[] }>(
+        `/api/providers/${encodeURIComponent(id)}`,
+        { method: 'DELETE' }
+      );
+      setProviders(res.providers);
+      flashPill(`Deleted custom provider ${id}`);
+    } catch (err) {
+      notifyError(`Delete provider failed: ${errorMessage(err)}`);
+    }
+  };
+
+  const handleFetchProviderModels = async (id: string) => {
+    setProviderFetchingById((prev) => ({ ...prev, [id]: true }));
+    setProviderFetchErrorById((prev) => ({ ...prev, [id]: null }));
+    try {
+      const res = await hubFetch<{
+        models: Array<{ value: string; label: string }>;
+        source: 'live' | 'preset';
+        error?: string;
+        providers: ProviderEntry[];
+      }>(`/api/providers/${encodeURIComponent(id)}/models/fetch`, { method: 'POST', body: JSON.stringify({}) });
+      setProviders(res.providers);
+      if (res.error) {
+        setProviderFetchErrorById((prev) => ({ ...prev, [id]: res.error || null }));
+      } else {
+        flashPill(`Fetched ${res.models.length} model${res.models.length === 1 ? '' : 's'} for ${id} (${res.source})`);
+      }
+    } catch (err) {
+      const msg = errorMessage(err);
+      setProviderFetchErrorById((prev) => ({ ...prev, [id]: msg }));
+      notifyError(`Fetch models failed for ${id}: ${msg}`);
+    } finally {
+      setProviderFetchingById((prev) => ({ ...prev, [id]: false }));
+    }
+  };
+
+  const handleFetchAllProviderModels = async () => {
+    setProvidersFetchingAll(true);
+    try {
+      const res = await hubFetch<{
+        results: Record<string, { ok: boolean; count: number; source: 'live' | 'preset'; error?: string }>;
+        providers: ProviderEntry[];
+      }>('/api/providers/models/fetch', { method: 'POST', body: JSON.stringify({}) });
+      setProviders(res.providers);
+      const nextErrs: Record<string, string | null> = {};
+      for (const [pid, r] of Object.entries(res.results || {})) {
+        nextErrs[pid] = r.error || null;
+      }
+      setProviderFetchErrorById((prev) => ({ ...prev, ...nextErrs }));
+      const total = Object.values(res.results || {}).reduce((acc, r) => acc + r.count, 0);
+      flashPill(`Fetched ${total} models across enabled providers`);
+    } catch (err) {
+      notifyError(`Fetch all models failed: ${errorMessage(err)}`);
+    } finally {
+      setProvidersFetchingAll(false);
+    }
+  };
+
+  const handleInstallProviderDep = async (depId: string) => {
+    setProviderInstallingById((prev) => ({ ...prev, [depId]: true }));
+    try {
+      const res = await hubFetch<{ ok: boolean; output: string }>('/api/deps/install', {
+        method: 'POST',
+        body: JSON.stringify({ id: depId }),
+      });
+      if (res.ok) {
+        flashPill(`Installed ${depId}`);
+      } else {
+        notifyError(`Install ${depId} failed: ${res.output.slice(0, 140)}`);
+      }
+      await handleRecheckProviders();
+    } catch (err) {
+      notifyError(`Install ${depId} failed: ${errorMessage(err)}`);
+    } finally {
+      setProviderInstallingById((prev) => ({ ...prev, [depId]: false }));
+    }
+  };
+
+  const handleCompleteOnboarding = async (payload: {
+    defaultOrchestrator: RouteTarget;
+    defaultOrchestratorFallback?: RouteTarget;
+    worktreeByDefault: boolean;
+  }) => {
+    try {
+      const res = await hubFetch<{
+        ok: boolean;
+        routing: RoutingConfig;
+        worktreeByDefault: boolean;
+      }>('/api/providers/onboarding/complete', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setRouting(res.routing);
+      setWorktreeByDefault(res.worktreeByDefault);
+      setOnboardingOpen(false);
+      flashPill(`Setup complete · Main Lead: ${res.routing.defaultOrchestrator.provider}/${res.routing.defaultOrchestrator.model}`);
+    } catch (err) {
+      notifyError(`Failed to save onboarding setup: ${errorMessage(err)}`);
+    }
+  };
+
+  const handleSkipOnboarding = async () => {
+    try {
+      await hubFetch('/api/providers/onboarding/complete', {
+        method: 'POST',
+        body: JSON.stringify({ skipped: true }),
+      });
+    } catch {
+      // still allow closing so user is never trapped
+    }
+    setOnboardingOpen(false);
+  };
+
+  const providerActions = {
+    checkingAll: providersChecking,
+    fetchingAll: providersFetchingAll,
+    fetchingById: providerFetchingById,
+    fetchErrorById: providerFetchErrorById,
+    installingById: providerInstallingById,
+    onToggleEnabled: handleToggleProviderEnabled,
+    onUpdateProvider: handleUpdateProvider,
+    onRegisterProvider: handleRegisterProvider,
+    onDeleteProvider: handleDeleteProvider,
+    onRecheckAll: handleRecheckProviders,
+    onFetchModels: handleFetchProviderModels,
+    onFetchAllModels: handleFetchAllProviderModels,
+    onInstallDep: handleInstallProviderDep,
+  };
+
+  const getSessionBrief = (s: SessionRecord): string => {
+    return (s.description || '').trim();
+  };
+
+  const handleSaveSessionSummary = async () => {
+    if (!editSummaryTarget || summaryBusy) return;
+    setSummaryBusy(true);
+    try {
+      const res = await hubFetch<{ session: SessionRecord }>(
+        `/api/sessions/${encodeURIComponent(editSummaryTarget.id)}/summary`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ description: editSummaryDraft.trim() }),
+        }
+      );
+      setSessions((prev) => prev.map((x) => (x.id === res.session.id ? res.session : x)));
+      setEditSummaryTarget(null);
+      flashPill(editSummaryDraft.trim() ? 'Saved session summary' : 'Cleared summary (auto-summary enabled)');
+    } catch (err) {
+      notifyError(`Save summary failed: ${errorMessage(err)}`);
+    } finally {
+      setSummaryBusy(false);
+    }
+  };
+
+  const handleRefreshSessionSummary = async (sess: SessionRecord) => {
+    if (summaryBusy) return;
+    setSummaryBusy(true);
+    flashPill(`Summarizing ${sess.id}…`);
+    try {
+      const res = await hubFetch<{ session: SessionRecord; summary: string }>(
+        `/api/sessions/${encodeURIComponent(sess.id)}/summary/refresh`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      setSessions((prev) => prev.map((x) => (x.id === res.session.id ? res.session : x)));
+      flashPill(`Updated summary for ${sess.id}`);
+    } catch (err) {
+      notifyError(`Summarize failed: ${errorMessage(err)}`);
+    } finally {
+      setSummaryBusy(false);
+    }
+  };
+
+  const openSessionContextMenu = (e: React.MouseEvent, sessionId: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const zoom = Number(getComputedStyle(document.documentElement).zoom) || 1;
+    const vw = window.innerWidth / zoom;
+    const vh = window.innerHeight / zoom;
+    const menuWidth = 192;
+    const menuHeight = 175;
+    const left = Math.max(8, Math.min(e.clientX / zoom, vw - menuWidth - 8));
+    const top = Math.max(8, Math.min(e.clientY / zoom, vh - menuHeight - 8));
+    setSessionMenu({ sessionId, top, left });
+  };
+
+  const openNewSessionModal = (projectId?: string) => {
+    const targetId = projectId || activeProject?.id || projects[0]?.id || '';
+    if (!targetId) {
+      notifyError('No project available to create a session');
+      return;
+    }
+    setNewSessionError(null);
+    setNewSessionModalProjectId(targetId);
+  };
+
+  const handleCreateSession = async ({ projectId, description, worktree }: NewSessionPayload) => {
+    if (newSessionBusy) return;
+    setNewSessionBusy(true);
+    setNewSessionError(null);
+    let created: SessionRecord;
+    try {
+      created = await hubFetch<SessionRecord>('/api/sessions', {
+        method: 'POST',
+        body: JSON.stringify({
+          projectId,
+          description: description || undefined,
+          worktree,
+        }),
+      });
+    } catch (err) {
+      const msg = errorMessage(err);
+      setNewSessionError(msg);
+      notifyError(`New session failed: ${msg}`);
+      setNewSessionBusy(false);
+      return;
+    }
+    setNewSessionBusy(false);
+    setNewSessionModalProjectId(null);
+    setSessions((prev) =>
+      prev.some((s) => s.id === created.id)
+        ? prev.map((s) => (s.id === created.id ? created : s))
+        : [created, ...prev]
+    );
+    setActiveNav('workspace');
+    setActiveView('chat');
+    selectSession(created.id);
+    flashPill(created.worktree_enabled ? `New session on ${created.worktree_branch}` : 'New session (no worktree: project dir)');
+  };
+
+  const handleArchiveSession = async (sess: SessionRecord, archived: boolean) => {
+    if (sessionActionBusyId) return;
+    setSessionActionBusyId(sess.id);
+    try {
+      const res = await hubFetch<{ session: SessionRecord }>(
+        `/api/sessions/${encodeURIComponent(sess.id)}/archive`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ archived }),
+        }
+      );
+      const updated = res.session;
+      setSessions((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      if (archived) {
+        setActiveRunsByKey((prev) => {
+          const next = { ...prev };
+          for (const k of Object.keys(next)) {
+            if (k.startsWith(`${sess.id}:`)) delete next[k];
+          }
+          return next;
+        });
+        if (sess.id === activeSessionIdRef.current) {
+          const nextActive = sessions.find((x) => x.id !== sess.id && x.status !== 'archived');
+          if (nextActive) {
+            selectSession(nextActive.id);
+          } else {
+            setAgents([]);
+            setEdges([]);
+          }
+        }
+        flashPill(`Archived "${sess.title}"`);
+      } else {
+        selectSession(updated.id);
+        flashPill(`Restored "${sess.title}"`);
+      }
+    } catch (err) {
+      notifyError(`${archived ? 'Archive' : 'Restore'} failed: ${errorMessage(err)}`);
+    } finally {
+      setSessionActionBusyId(null);
+    }
+  };
+
+  const openDeleteSessionModal = (sess: SessionRecord) => {
+    setDeleteRemoveWorktree(false);
+    setDeleteSessionTarget(sess);
+  };
+
+  const handleConfirmDeleteSession = async () => {
+    if (!deleteSessionTarget || deleteBusy) return;
+    const target = deleteSessionTarget;
+    setDeleteBusy(true);
+    try {
+      const res = await hubFetch<{ ok: boolean; id: string; worktreeRemoved?: boolean; worktreeError?: string }>(
+        `/api/sessions/${encodeURIComponent(target.id)}`,
+        {
+          method: 'DELETE',
+          body: JSON.stringify({ removeWorktree: deleteRemoveWorktree }),
+        }
+      );
+      const remaining = sessions.filter((x) => x.id !== target.id);
+      setSessions(remaining);
+      setTranscriptsByKey((prev) => {
+        const next = { ...prev };
+        for (const k of Object.keys(next)) {
+          if (k.startsWith(`${target.id}:`)) delete next[k];
+        }
+        return next;
+      });
+      setActiveRunsByKey((prev) => {
+        const next = { ...prev };
+        for (const k of Object.keys(next)) {
+          if (k.startsWith(`${target.id}:`)) delete next[k];
+        }
+        return next;
+      });
+      if (target.id === activeSessionIdRef.current) {
+        const fallback = remaining.find((x) => x.status !== 'archived') || remaining[0];
+        if (fallback) {
+          selectSession(fallback.id);
+        } else {
+          activeSessionIdRef.current = '';
+          setActiveSessionId('');
+          setAgents([]);
+          setEdges([]);
+          setDiffText('');
+        }
+      }
+      setDeleteSessionTarget(null);
+      if (deleteRemoveWorktree && res.worktreeError) {
+        notifyError(`Session deleted, but worktree cleanup failed: ${res.worktreeError}`);
+      } else if (res.worktreeRemoved) {
+        flashPill(`Deleted "${target.title}" and removed worktree`);
+      } else {
+        flashPill(`Deleted "${target.title}"`);
+      }
+    } catch (err) {
+      notifyError(`Delete session failed: ${errorMessage(err)}`);
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
+  const handleSpawnSubagent = async (role: string, task: string) => {
+    if (!activeSessionId || spawnBusy) return;
+    setSpawnBusy(true);
+    setSpawnError(null);
+    let res: { node: AgentNode; simulated: boolean };
+    try {
+      res = await hubFetch<{ node: AgentNode; simulated: boolean }>(
+        `/api/sessions/${encodeURIComponent(activeSessionId)}/spawn`,
+        { method: 'POST', body: JSON.stringify({ role, task: task || `Execute ${role} task` }) }
+      );
+    } catch (err) {
+      // Keep the modal open with the task text so the user can retry.
+      setSpawnError(errorMessage(err));
+      return;
+    } finally {
+      setSpawnBusy(false);
+    }
+    await loadSessionAgents(activeSessionId, false);
+    appendBlock(transcriptKey, {
+      id: `sp-${Date.now()}`,
+      kind: 'hc-report',
+      from: `${res.node.herdr_id} ${res.node.role} (${res.node.provider}/${res.node.model})`,
+      workerName: res.node.name || res.node.role,
+      workerProvider: res.node.provider,
+      workerHerdrId: res.node.herdr_id,
+      createdAt: Date.now(),
+      text: res.node.summary,
+    });
+    setRightOpen(true);
+    setSpawnModalOpen(false);
+    setSpawnTask('');
+    flashPill(`Spawned ${res.node.herdr_id} (${res.node.provider}/${res.node.model})`);
+  };
+
+  const handleSwitchOrchestrator = async (provider: ProviderId, model: string) => {
+    if (!activeSessionId) return;
+    let res: { node: AgentNode; reused?: boolean; handoffSent?: boolean };
+    try {
+      res = await hubFetch<{ node: AgentNode; reused?: boolean; handoffSent?: boolean }>(
+        `/api/sessions/${encodeURIComponent(activeSessionId)}/orchestrator`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ provider, model, bypassPermissions: autoApprove, permissionMode }),
+        }
+      );
+    } catch (err) {
+      notifyError(`Switch lead failed: ${errorMessage(err)}`);
+      return;
+    }
+    await loadSessionAgents(activeSessionId, false);
+    if (res.node?.herdr_id) {
+      setActiveHerdrId(res.node.herdr_id);
+      setSelectedNodeId(res.node.herdr_id);
+    }
+    if (res.reused) {
+      flashPill(`Re-attached live Lead -> ${provider}/${model}`);
+    } else if (res.handoffSent) {
+      flashPill(`Main Lead -> ${provider}/${model} (with context handoff)`);
+    } else {
+      flashPill(`Main Lead -> ${provider}/${model}`);
+    }
+  };
+
+  const handlePermissionModeChange = async (next: 'ask' | 'accept-edits' | 'plan' | 'auto') => {
+    if (next === permissionMode) return;
+    setPermissionMode(next);
+    try {
+      localStorage.setItem('niu:permissionMode', next);
+    } catch {
+      // ignore storage errors
+    }
+
+    const modeLabels: Record<'ask' | 'accept-edits' | 'plan' | 'auto', string> = {
+      ask: 'Ask',
+      'accept-edits': 'Accept Edits',
+      plan: 'Plan',
+      auto: 'Auto',
+    };
+
+    if (activeSessionId && leadAgent) {
+      flashPill(`Switching Lead mode -> ${modeLabels[next]}...`);
+      try {
+        const res = await hubFetch<{ node: AgentNode; handoffSent?: boolean }>(
+          `/api/sessions/${encodeURIComponent(activeSessionId)}/orchestrator`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              provider: leadAgent.provider,
+              model: leadAgent.model,
+              bypassPermissions: next === 'auto',
+              permissionMode: next,
+              forceRestart: true,
+            }),
+          }
+        );
+        await loadSessionAgents(activeSessionId, false);
+        if (res.node?.herdr_id) {
+          setActiveHerdrId(res.node.herdr_id);
+          setSelectedNodeId(res.node.herdr_id);
+        }
+        flashPill(`Lead mode -> ${modeLabels[next]}`);
+        return;
+      } catch (err) {
+        notifyError(`Mode switch failed: ${errorMessage(err)}`);
+      }
+    }
+    flashPill(`Mode -> ${modeLabels[next]}`);
+  };
+
+  const handleSendToTerminal = async (code: string) => {
+    const cleaned = code.trim();
+    if (!cleaned || !activeSessionId) return;
+    try {
+      setQuakeOpen(true);
+      setQuakeFocusSeq((s) => s + 1);
+      await hubFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/terminal/write`, {
+        method: 'POST',
+        body: JSON.stringify({ text: cleaned, execute: false }),
+      });
+      flashPill('Pasted to Terminal — press Enter to run');
+    } catch (err) {
+      notifyError(`Paste to Terminal failed: ${errorMessage(err)}`);
+    }
+  };
+
+  const handleRestartAgent = async (herdrId: string) => {
+    if (!activeSessionId) return;
+    let res: { node: AgentNode };
+    try {
+      res = await hubFetch<{ node: AgentNode }>(
+        `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(herdrId)}/restart`,
+        { method: 'POST', body: JSON.stringify({ bypassPermissions: autoApprove, permissionMode }) }
+      );
+    } catch (err) {
+      notifyError(`Restart ${herdrId} failed: ${errorMessage(err)}`);
+      return;
+    }
+    await loadSessionAgents(activeSessionId, false);
+    if (res.node?.herdr_id) {
+      const nextId = res.node.herdr_id;
+      setActiveHerdrId(nextId);
+      setSelectedNodeId(nextId);
+      setTuiStateBySession((prev) => {
+        const cur = prev[activeSessionId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [activeSessionId]: {
+            openHerdrIds: cur.openHerdrIds.map((id) => (id === herdrId ? nextId : id)),
+            pinnedHerdrIds: cur.pinnedHerdrIds.map((id) => (id === herdrId ? nextId : id)),
+            maximizedHerdrId: cur.maximizedHerdrId === herdrId ? nextId : cur.maximizedHerdrId,
+          },
+        };
+      });
+    }
+    flashPill(`Restarted ${herdrId} -> ${res.node?.herdr_id || herdrId}`);
+  };
+
+  const handleCloseAgent = async (herdrId: string) => {
+    if (!activeSessionId) return;
+    const agent = agents.find((a) => a.herdr_id === herdrId);
+    const label = agent ? `${agent.name || agent.role} (${herdrId})` : herdrId;
+    if (!window.confirm(`Close ${label}? This kills its terminal and any work in progress.`)) return;
+    try {
+      await hubFetch(
+        `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(herdrId)}`,
+        { method: 'DELETE' }
+      );
+    } catch (err) {
+      notifyError(`Close ${herdrId} failed: ${errorMessage(err)}`);
+      return;
+    }
+    await loadSessionAgents(activeSessionId, false);
+    flashPill(`Closed ${herdrId}`);
+  };
+
+  const resolveApprovalBlock = (key: string, blockId: string, decision: 'approved' | 'denied') => {
+    setTranscriptsByKey((prev) => ({
+      ...prev,
+      [key]: (prev[key] || []).map((b) => (b.id === blockId ? { ...b, resolved: decision } : b)),
+    }));
+  };
+
+  const handleSelectBlockedOption = async (herdrId: string, keys: string[], optionLabel: string) => {
+    if (!activeSessionId) return;
+    try {
+      await hubFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(herdrId)}/keys`, {
+        method: 'POST',
+        body: JSON.stringify({ keys }),
+      });
+      setBlockedPromptsByKey((prev) => {
+        const k = `${activeSessionId}:${herdrId}`;
+        if (!(k in prev)) return prev;
+        const next = { ...prev };
+        delete next[k];
+        return next;
+      });
+      flashPill(`${herdrId}: ${optionLabel}`);
+    } catch (err: unknown) {
+      notifyError(`Send choice to ${herdrId} failed: ${errorMessage(err)}`);
+    }
+  };
+
+  // Poll compact git status summary for the active session's worktree
+  useEffect(() => {
+    if (activeNav !== 'workspace' || !activeSessionId) return;
+    let cancelled = false;
+    const loadGitStatus = () => {
+      void hubFetch<{
+        status: {
+          staged: number;
+          modified: number;
+          untracked: number;
+          additions: number;
+          deletions: number;
+          clean: boolean;
+        };
+      }>(`/api/sessions/${encodeURIComponent(activeSessionId)}/git-status`)
+        .then((res) => {
+          if (!cancelled && res.status) setGitStatus(res.status);
+        })
+        .catch(() => {});
+    };
+    loadGitStatus();
+    const id = window.setInterval(loadGitStatus, 12_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeNav, activeSessionId]);
+
+  // Hydrate rich JSONL transcript (thinking, tool calls, full responses) for Code view
+  useEffect(() => {
+    if (!activeSessionId || !leadAgent?.herdr_id) return;
+    const key = `${activeSessionId}:${leadAgent.herdr_id}`;
+    void hubFetch<{ blocks: TranscriptBlock[] }>(
+      `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(leadAgent.herdr_id)}/transcript`
+    )
+      .then((res) => {
+        if (Array.isArray(res.blocks) && res.blocks.length > 0) {
+          setTranscriptsByKey((prev) => ({
+            ...prev,
+            [key]: mergeRichLeadTranscript(prev[key] || [], res.blocks),
+          }));
+        }
+      })
+      .catch(() => {});
+  }, [activeSessionId, leadAgent?.herdr_id]);
+
+  // On-demand fetch for any already-blocked agent in the active session
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const blockedHere = agents.filter((a) => a.status === 'blocked');
+    for (const ag of blockedHere) {
+      const k = `${activeSessionId}:${ag.herdr_id}`;
+      if (blockedPromptsByKey[k]) continue;
+      void hubFetch<{ blocked: boolean; prompt: ActiveBlockedPrompt | null }>(
+        `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(ag.herdr_id)}/prompt`
+      )
+        .then((res) => {
+          if (res.blocked && res.prompt) {
+            setBlockedPromptsByKey((prev) => ({ ...prev, [k]: res.prompt! }));
+          }
+        })
+        .catch(() => {});
+    }
+  }, [activeSessionId, agents]);
+
+  const handleApproveBlock = (herdrId: string, block: NiuTranscriptBlock, decision: 'approved' | 'denied') => {
+    const key = `${activeSessionId}:${herdrId}`;
+    resolveApprovalBlock(key, block.id, decision);
+    const pending = (transcriptsByKey[key] || []).find((b) => b.id === block.id);
+    if (decision === 'approved' && pending?.pendingMessage) {
+      void handleSteerAgent(herdrId, pending.pendingMessage, true, pending.pendingAttachments || []);
+    }
+  };
+
+  const handleInterruptAgent = async (herdrId: string) => {
+    if (!activeSessionId) return;
+    const key = `${activeSessionId}:${herdrId}`;
+    try {
+      await hubFetch(
+        `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(herdrId)}/interrupt`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      setActiveRunsByKey((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setTranscriptsByKey((prev) => {
+        const list = prev[key];
+        if (!list) return prev;
+        return {
+          ...prev,
+          [key]: list.map((b) =>
+            b.kind === 'run' && b.status === 'running'
+              ? { ...b, status: 'done', finishedAt: Date.now() }
+              : b
+          ),
+        };
+      });
+      flashPill(`Stopped ${herdrId}`);
+    } catch (err) {
+      notifyError(`Stop ${herdrId} failed: ${errorMessage(err)}`);
+    }
+  };
+
+  const handleSteerAgent = async (
+    herdrId: string,
+    message: string,
+    isRetryApproval = false,
+    attached: ChatAttachment[] = []
+  ): Promise<boolean> => {
+    if (!activeSessionId) return false;
+    const allowPermissions = isRetryApproval || autoApprove;
+    const key = `${activeSessionId}:${herdrId}`;
+    const startedAt = Date.now();
+
+    // Handle /btw <message>: send additional context without interrupting the active run
+    const btwMatch = !isRetryApproval ? /^\/btw(?:\s+([\s\S]+))?$/i.exec(message.trim()) : null;
+    if (btwMatch) {
+      const btwNote = (btwMatch[1] || '').trim();
+      if (!btwNote && attached.length === 0) {
+        flashPill('Usage: /btw <additional note for Lead>');
+        return false;
+      }
+      const isAlreadyWorking =
+        Boolean(activeRunsByKey[key]) ||
+        agents.some((a) => a.herdr_id === herdrId && a.status === 'working');
+      if (isAlreadyWorking) {
+        appendBlock(key, {
+          id: `p-${startedAt}`,
+          kind: 'prompt',
+          text: `/btw ${btwNote}`,
+          attachments: attached.length > 0 ? attached : undefined,
+          createdAt: startedAt,
+        });
+        try {
+          await hubFetch(
+            `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(herdrId)}/send`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                message: btwNote,
+                approveOnce: allowPermissions,
+                attachments: attached.length > 0 ? attached : undefined,
+                btw: true,
+              }),
+            }
+          );
+          flashPill(`Added /btw context to ${herdrId}`);
+          return true;
+        } catch (err) {
+          notifyError(`/btw failed: ${errorMessage(err)}`);
+          return false;
+        }
+      }
+      // If Lead is currently idle, fall through and run the note normally
+      message = btwNote;
+    }
+
+    const runId = `run-${startedAt}-${Math.random().toString(36).slice(2, 7)}`;
+
+    // Expand registered /skill slugs (at start OR inline mid-sentence) into their full
+    // prompt_template for the agent while keeping the user's clean bubble in Stream view.
+    let outboundMessage = message;
+    if (!isRetryApproval) {
+      const enabledSkills = skills.filter((sk) => sk.enabled !== 0);
+      const slugRegex = /(?:^|[\s(])(\/[a-z0-9-]+)(?=$|[\s),.;:!?])/gi;
+      const matchedSkills: SkillRecord[] = [];
+      const seenSlugs = new Set<string>();
+      let m: RegExpExecArray | null;
+      while ((m = slugRegex.exec(message)) !== null) {
+        const token = m[1].toLowerCase();
+        if (seenSlugs.has(token)) continue;
+        const found = enabledSkills.find((sk) => sk.slug.toLowerCase() === token);
+        if (found) {
+          seenSlugs.add(token);
+          matchedSkills.push(found);
+        }
+      }
+      if (matchedSkills.length > 0) {
+        const blocks = matchedSkills.map(
+          (sk) => `[Skill ${sk.slug} — ${sk.name}]\n${sk.prompt_template}`
+        );
+        outboundMessage = `${message}\n\n---\n${blocks.join('\n\n')}`;
+        for (const sk of matchedSkills) {
+          void hubFetch('/api/skills/run', {
+            method: 'POST',
+            body: JSON.stringify({ slug: sk.slug }),
+          }).catch(() => {});
+        }
+      }
+    }
+
+    const initialBlocks: TranscriptBlock[] = [];
+    if (!isRetryApproval) {
+      initialBlocks.push({
+        id: `p-${startedAt}`,
+        kind: 'prompt',
+        text: message,
+        attachments: attached.length > 0 ? attached : undefined,
+        createdAt: startedAt,
+      });
+    }
+    initialBlocks.push({
+      id: runId,
+      runId,
+      kind: 'run',
+      status: 'running',
+      startedAt,
+      activities: [],
+      text: '',
+    });
+    appendBlock(key, ...initialBlocks);
+    setActiveRunsByKey((prev) => ({ ...prev, [key]: { runId, startedAt } }));
+    setNowTick(startedAt);
+
+    try {
+      const res = await hubFetch<{
+        output: string;
+        pending?: boolean;
+        deliveredVia?: 'hc-pty' | 'headless' | 'simulated';
+        needsApproval?: boolean;
+        durationMs?: number;
+        activities?: RunActivityItem[];
+      }>(
+        `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(herdrId)}/send`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            message: outboundMessage,
+            approveOnce: allowPermissions,
+            attachments: attached.length > 0 ? attached : undefined,
+            runId,
+          }),
+        }
+      );
+      if (res.pending || res.deliveredVia === 'hc-pty') {
+        flashPill(isRetryApproval ? `Approved once (${herdrId})` : `Sent to ${herdrId} · running…`);
+        return true;
+      }
+      const finishedAt = Date.now();
+      setActiveRunsByKey((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setTranscriptsByKey((prev) => {
+        const next = (prev[key] || []).map((b) =>
+          b.id === runId
+            ? {
+                ...b,
+                status: 'done' as const,
+                finishedAt,
+                durationMs: res.durationMs ?? finishedAt - startedAt,
+                activities: res.activities && res.activities.length > 0 ? res.activities : b.activities || [],
+                text: res.output,
+              }
+            : b
+        );
+        if (res.needsApproval && !allowPermissions) {
+          next.push({
+            id: `ap-${Date.now() + 2}`,
+            kind: 'approval',
+            text: 'Command permission required by agent.',
+            herdrId,
+            pendingMessage: message,
+            pendingAttachments: attached.length > 0 ? attached : undefined,
+          });
+        }
+        return { ...prev, [key]: next };
+      });
+      flashPill(isRetryApproval ? `Approved once (${herdrId})` : `hc send ${herdrId}`);
+      return true;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const finishedAt = Date.now();
+      setActiveRunsByKey((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setTranscriptsByKey((prev) => ({
+        ...prev,
+        [key]: (prev[key] || []).map((b) =>
+          b.id === runId
+            ? {
+                ...b,
+                status: 'error' as const,
+                finishedAt,
+                durationMs: finishedAt - startedAt,
+                text: `Request failed: ${msg}`,
+              }
+            : b
+        ),
+      }));
+      notifyError(`${herdrId}: ${msg}`);
+      return false;
+    }
+  };
+
+  const handleToggleMcp = async (mcpId: string, enabled: boolean) => {
+    setMcpToggleBusyId(mcpId);
+    try {
+      const res = await hubFetch<{ servers: McpServerConfig[] }>(`/api/mcps/${encodeURIComponent(mcpId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled }),
+      });
+      setMcpServers(res.servers);
+      setMcpFailedIds((prev) => {
+        if (!prev[mcpId]) return prev;
+        const next = { ...prev };
+        delete next[mcpId];
+        return next;
+      });
+      const target = res.servers.find((m) => m.id === mcpId);
+      flashPill(`${target?.name || mcpId}: ${enabled ? 'enabled' : 'disabled'}`);
+    } catch (err: unknown) {
+      const msg = errorMessage(err);
+      setMcpFailedIds((prev) => ({ ...prev, [mcpId]: msg }));
+      notifyError(`MCP toggle failed: ${msg}`);
+    } finally {
+      setMcpToggleBusyId(null);
+    }
+  };
+
+  const handleDefaultOrchestratorChange = async (provider: ProviderId, model: string) => {
+    if (!routing) return;
+    const nextRouting: RoutingConfig = {
+      ...routing,
+      defaultOrchestrator: { provider, model },
+    };
+    setRouting(nextRouting);
+    try {
+      const res = await hubFetch<{ routing: RoutingConfig }>('/api/routing', {
+        method: 'PUT',
+        body: JSON.stringify(nextRouting),
+      });
+      setRouting(res.routing);
+      const preset = getLeadProviderPreset(provider);
+      flashPill(`Default Lead: ${preset?.label || provider}${model && model !== 'default' ? ` · ${model}` : ''}`);
+    } catch (err: unknown) {
+      notifyError(`Failed to save default Lead: ${errorMessage(err)}`);
+    }
+  };
+
+  const switchView = async (next: ViewId) => {
+    setActiveNav('workspace');
+    setActiveView(next);
+    if (next === 'diff' && activeSessionId) {
+      setFullDiffLoading(true);
+      setFullDiffError(null);
+      try {
+        const res = await hubFetch<{ diff: string }>(`/api/sessions/${encodeURIComponent(activeSessionId)}/diff`);
+        setDiffText(res.diff);
+      } catch (err) {
+        setFullDiffError(errorMessage(err));
+      } finally {
+        setFullDiffLoading(false);
+      }
+    }
+  };
+
+  const defaultTuiStateForAgents = (sessionAgents: AgentNode[], layoutId: TuiLayoutId): TuiSessionPaneState => {
+    const cap = LAYOUT_CAPACITY[layoutId];
+    const lead = sessionAgents.find((a) => a.role === 'orchestrator' || !a.parent_agent_id) || sessionAgents[0];
+    const workers = lead ? sessionAgents.filter((a) => a.id !== lead.id) : [];
+    const rankedWorkers = [...workers].sort((a, b) => {
+      const rank = (s: string) => (s === 'working' ? 3 : s === 'blocked' ? 2 : 1);
+      return rank(b.status) - rank(a.status);
+    });
+    const openHerdrIds: string[] = [];
+    if (lead) openHerdrIds.push(lead.herdr_id);
+    for (const w of rankedWorkers) {
+      if (openHerdrIds.length >= cap) break;
+      openHerdrIds.push(w.herdr_id);
+    }
+    return { openHerdrIds, pinnedHerdrIds: [], maximizedHerdrId: null };
+  };
+
+  const activeTuiPaneState: TuiSessionPaneState = useMemo(() => {
+    const existing = activeSessionId ? tuiStateBySession[activeSessionId] : undefined;
+    if (existing) return existing;
+    return defaultTuiStateForAgents(agents, tuiLayout);
+  }, [activeSessionId, tuiStateBySession, agents, tuiLayout]);
+
+  const updateActiveTuiState = (updater: (prev: TuiSessionPaneState) => TuiSessionPaneState) => {
+    if (!activeSessionId) return;
+    setTuiStateBySession((prev) => {
+      const base = prev[activeSessionId] || defaultTuiStateForAgents(agents, tuiLayout);
+      return { ...prev, [activeSessionId]: updater(base) };
+    });
+  };
+
+  const openAgentInTui = (herdrId: string) => {
+    setActiveNav('workspace');
+    setActiveView('tui');
+    setActiveHerdrId(herdrId);
+    setSelectedNodeId(herdrId);
+    updateActiveTuiState((prev) => {
+      const cap = LAYOUT_CAPACITY[tuiLayout];
+      const existingIdx = prev.openHerdrIds.indexOf(herdrId);
+      let nextOpen = [...prev.openHerdrIds];
+      if (existingIdx === -1) {
+        if (nextOpen.length < cap) {
+          nextOpen.push(herdrId);
+        } else {
+          // Replace last unpinned visible slot, or last visible slot
+          let replaceIdx = cap - 1;
+          for (let i = cap - 1; i >= 0; i--) {
+            if (!prev.pinnedHerdrIds.includes(nextOpen[i])) {
+              replaceIdx = i;
+              break;
+            }
+          }
+          nextOpen[replaceIdx] = herdrId;
+        }
+      } else if (existingIdx >= cap) {
+        const dest = cap - 1;
+        [nextOpen[dest], nextOpen[existingIdx]] = [nextOpen[existingIdx], nextOpen[dest]];
+      }
+      return {
+        ...prev,
+        openHerdrIds: nextOpen,
+        maximizedHerdrId:
+          prev.maximizedHerdrId && prev.maximizedHerdrId !== herdrId ? herdrId : prev.maximizedHerdrId,
+      };
+    });
+    setPtyFocusRequest((prev) => ({ herdrId, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
+  const allPaletteCommands: PaletteCommand[] = [
+    {
+      id: 'v-ade',
+      label: '/view ade',
+      desc: 'ADE (Agentic Development Environment) — Main Lead conversation & workspace',
+      run: () => {
+        setPtyFocusRequest(null);
+        void switchView('chat');
+      },
+    },
+    {
+      id: 'v-tui',
+      label: '/view tui',
+      desc: 'Multi-pane live agent TUIs',
+      run: () => switchView('tui'),
+    },
+    {
+      id: 'tui-single',
+      label: '/tui layout single',
+      desc: 'TUI: Single (1×1) layout',
+      run: () => {
+        setTuiLayout('single');
+        void switchView('tui');
+      },
+    },
+    {
+      id: 'tui-split-h',
+      label: '/tui layout split-h',
+      desc: 'TUI: Split Horizontal (2-col)',
+      run: () => {
+        setTuiLayout('split-h');
+        void switchView('tui');
+      },
+    },
+    {
+      id: 'tui-split-v',
+      label: '/tui layout split-v',
+      desc: 'TUI: Split Vertical (2-row)',
+      run: () => {
+        setTuiLayout('split-v');
+        void switchView('tui');
+      },
+    },
+    {
+      id: 'tui-lead-stack',
+      label: '/tui layout lead-stack',
+      desc: 'TUI: Lead + 2 Stack (3 panes)',
+      run: () => {
+        setTuiLayout('lead-stack');
+        void switchView('tui');
+      },
+    },
+    {
+      id: 'tui-grid-2x2',
+      label: '/tui layout 2x2',
+      desc: 'TUI: 2×2 Grid (4 panes)',
+      run: () => {
+        setTuiLayout('grid-2x2');
+        void switchView('tui');
+      },
+    },
+    {
+      id: 'v-term',
+      label: '/terminal',
+      desc: 'Toggle Quake drop-down terminal (Ctrl+¥)',
+      run: () => toggleQuakeTerminal(),
+    },
+    { id: 'v-diff', label: '/view diff', desc: 'Live git diff of active worktree', run: () => switchView('diff') },
+    { id: 'v-preview', label: '/view preview', desc: 'Live Browser Preview + UI Annotations', run: () => switchView('preview') },
+    { id: 'v-git', label: '/view git', desc: 'GitHub / GitLab Commit, Push & Merge', run: () => switchView('git') },
+    { id: 'v-tmux', label: '/view tmux', desc: 'Global persistent tmux terminal', run: () => switchView('tmux') },
+    { id: 'v-notes', label: '/view proposals', desc: 'Obsidian-style Notes & Proposals Vault', run: () => setActiveNav('notes') },
+    { id: 'v-skills', label: '/skills', desc: 'Installable Skills, Wizard & Stats', run: () => setActiveNav('skills') },
+    { id: 'v-research', label: '/research', desc: 'Projectless Research (Gemini Flash)', run: () => setActiveNav('research') },
+    {
+      id: 's-btw',
+      label: '/btw',
+      desc: 'Add additional context to Lead without interrupting current work',
+      run: () => setPromptValue('/btw '),
+    },
+    { id: 's-new', label: '/session new', desc: 'Create new isolated worktree session', run: () => openNewSessionModal(activeProject?.id) },
+    { id: 's-spawn', label: '/spawn', desc: 'Spawn routed sub-agent via herdr-core', run: () => setSpawnModalOpen(true) },
+    {
+      id: 'sys-providers',
+      label: '/providers',
+      desc: 'Enable/register AI providers & fetch available models/agents',
+      run: () => {
+        setSettingsTab('providers');
+        setSettingsOpen(true);
+      },
+    },
+    {
+      id: 'sys-healthcheck',
+      label: '/healthcheck',
+      desc: 'Open System Doctor (niu-healthcheck) & run diagnostics',
+      run: () => {
+        setSettingsTab('updates');
+        setSettingsOpen(true);
+        loadHealthcheck();
+      },
+    },
+  ];
+  const paletteCommands = filterPaletteCommands(allPaletteCommands, paletteQuery);
+
+  return (
+    <div
+      className="h-full w-full overflow-hidden flex flex-col text-sm relative"
+      style={{ backgroundColor: t.bgMain, color: t.textPrimary }}
+    >
+      <div className="flex-1 min-h-0 w-full flex overflow-hidden relative">
+      {/* Far-Left Activity Bar */}
+      <aside
+        className="w-12 shrink-0 flex flex-col items-center justify-between py-2.5 z-50"
+        style={{ backgroundColor: t.bgChrome, borderRight: `1px solid ${t.border}` }}
+      >
+        <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
+          {[
+            { id: 'workspace' as const, icon: Code2, label: 'Workspace' },
+            { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
+            { id: 'skills' as const, icon: Sparkles, label: 'Installable Skills & Wizard' },
+            { id: 'research' as const, icon: FlaskConical, label: 'Research (Projectless · Gemini Flash)' },
+            { id: 'routing' as const, icon: Route, label: 'Agent Routing' },
+          ].map((item) => {
+            const Icon = item.icon;
+            const active = !settingsOpen && !mcpMenuOpen && activeNav === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setMcpMenuOpen(false);
+                  setActiveNav(item.id);
+                }}
+                title={item.label}
+                className="w-9 h-9 rounded-lg flex items-center justify-center relative transition-colors"
+                style={{
+                  backgroundColor: active ? t.bgElevated : 'transparent',
+                  color: active ? t.blue : t.textSecondary,
+                }}
+              >
+                {active && (
+                  <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r" style={{ backgroundColor: t.blue }} />
+                )}
+                <Icon className="w-4 h-4" />
+                {item.badge && item.badge > 0 ? (
+                  <span
+                    className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full text-[9px] font-bold flex items-center justify-center"
+                    style={{ backgroundColor: t.purple, color: '#ffffff' }}
+                  >
+                    {item.badge}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+
+          {/* MCP Quick Toggle Shortcut (right after Agent Routing) */}
+          {(() => {
+            const failedChecks = (healthReport?.checks || []).filter(
+              (c) => c.status === 'fail' && /\bmcp\b/i.test(`${c.category} ${c.name}`)
+            );
+            const hasMcpFailure = failedChecks.length > 0 || Object.keys(mcpFailedIds).length > 0;
+            return (
+              <button
+                type="button"
+                data-mcp-quick-menu
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setMcpMenuOpen((o) => !o);
+                }}
+                aria-pressed={mcpMenuOpen}
+                title={
+                  hasMcpFailure
+                    ? 'MCP Servers — connection failure detected'
+                    : `MCP Servers (${mcpServers.filter((m) => m.enabled).length}/${mcpServers.length} enabled)`
+                }
+                className="w-9 h-9 rounded-lg flex items-center justify-center relative transition-colors"
+                style={{
+                  backgroundColor: mcpMenuOpen ? t.bgElevated : 'transparent',
+                  color: mcpMenuOpen ? t.cyan : t.textSecondary,
+                }}
+              >
+                {mcpMenuOpen && (
+                  <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r" style={{ backgroundColor: t.cyan }} />
+                )}
+                <Plug className="w-4 h-4" />
+                {hasMcpFailure && (
+                  <span
+                    className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full"
+                    style={{ backgroundColor: t.red }}
+                  />
+                )}
+              </button>
+            );
+          })()}
+
+          {[
+            { id: 'usage' as const, icon: BarChart3, label: 'Usage Monitor' },
+            { id: 'notifications' as const, icon: Bell, label: 'Discord Notifications' },
+          ].map((item) => {
+            const Icon = item.icon;
+            const active = !settingsOpen && !mcpMenuOpen && activeNav === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setMcpMenuOpen(false);
+                  setActiveNav(item.id);
+                }}
+                title={item.label}
+                className="w-9 h-9 rounded-lg flex items-center justify-center relative transition-colors"
+                style={{
+                  backgroundColor: active ? t.bgElevated : 'transparent',
+                  color: active ? t.blue : t.textSecondary,
+                }}
+              >
+                {active && (
+                  <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r" style={{ backgroundColor: t.blue }} />
+                )}
+                <Icon className="w-4 h-4" />
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMcpMenuOpen(false);
+            setSettingsTab('look');
+            setSettingsOpen((open) => !open);
+          }}
+          aria-pressed={settingsOpen}
+          title={
+            settingsOpen
+              ? 'Close Settings'
+              : healthReport?.summary
+                ? `Settings (${healthReport.status}: ${healthReport.summary.ok} ok, ${healthReport.summary.warn} warn, ${healthReport.summary.fail} fail)`
+                : 'Settings'
+          }
+          className="w-9 h-9 rounded-lg flex items-center justify-center relative transition-colors"
+          style={{
+            backgroundColor: settingsOpen ? t.bgElevated : 'transparent',
+            color: settingsOpen ? t.blue : t.textSecondary,
+          }}
+        >
+          {settingsOpen && (
+            <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r" style={{ backgroundColor: t.blue }} />
+          )}
+          <Settings className="w-4 h-4" />
+          {healthReport && healthReport.status !== 'healthy' && (
+            <span
+              className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full"
+              style={{ backgroundColor: healthReport.status === 'unhealthy' ? t.red : t.yellow }}
+            />
+          )}
+        </button>
+      </aside>
+
+      {/* Quick MCP Enable/Disable Popover (anchored beside MCP icon in Activity Bar) */}
+      {mcpMenuOpen && (
+        <div
+          data-mcp-quick-menu
+          role="dialog"
+          aria-label="MCP Servers"
+          className="fixed left-14 top-48 z-50 w-72 rounded-2xl shadow-2xl overflow-hidden"
+          style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
+        >
+          <div
+            className="px-3.5 py-2.5 flex items-center justify-between gap-2"
+            style={{ borderBottom: `1px solid ${t.borderSubtle}` }}
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: t.textPrimary }}>
+              <Plug className="w-3.5 h-3.5" style={{ color: t.cyan }} />
+              <span>MCP Servers</span>
+            </div>
+            <span className="text-[10.5px]" style={{ color: t.textMuted }}>
+              {mcpServers.filter((m) => m.enabled).length}/{mcpServers.length} on
+            </span>
+          </div>
+
+          <div className="max-h-72 overflow-y-auto p-2 space-y-1">
+            {mcpServers.length === 0 && (
+              <div className="px-2 py-4 text-center text-[11px]" style={{ color: t.textMuted }}>
+                No MCP servers configured
+              </div>
+            )}
+            {mcpServers.map((mcp) => {
+              const busy = mcpToggleBusyId === mcp.id;
+              return (
+                <div
+                  key={mcp.id}
+                  className="px-2.5 py-2 rounded-xl flex items-center justify-between gap-2.5 transition-colors niu-hover-surface"
+                  style={{ backgroundColor: t.bgMain }}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[11.5px]">
+                      <span
+                        className="font-semibold truncate"
+                        style={{ color: mcp.enabled ? t.textPrimary : t.textMuted }}
+                      >
+                        {mcp.name}
+                      </span>
+                      <span
+                        className="text-[9.5px] shrink-0"
+                        style={{ color: mcp.workAllowed ? t.green : t.yellow }}
+                      >
+                        {mcp.workAllowed ? 'WORK' : 'no-WORK'}
+                      </span>
+                    </div>
+                    {mcp.description && (
+                      <div className="text-[10px] truncate" style={{ color: t.textMuted }}>
+                        {mcp.description}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={mcp.enabled}
+                    aria-label={`Toggle ${mcp.name}`}
+                    disabled={busy}
+                    onClick={() => void handleToggleMcp(mcp.id, !mcp.enabled)}
+                    className="w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center disabled:opacity-40"
+                    style={{
+                      backgroundColor: mcp.enabled ? t.green : t.bgElevated,
+                      justifyContent: mcp.enabled ? 'flex-end' : 'flex-start',
+                    }}
+                  >
+                    <span className="w-4 h-4 rounded-full bg-white shadow-sm block" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <div
+            className="px-3 py-2 flex items-center justify-end"
+            style={{ borderTop: `1px solid ${t.borderSubtle}` }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setMcpMenuOpen(false);
+                setSettingsTab('mcp');
+                setSettingsOpen(true);
+              }}
+              className="text-[11px] font-medium hover:underline"
+              style={{ color: t.cyan }}
+            >
+              Manage MCPs in Settings →
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Secondary Activity Bar Views */}
+      <Suspense fallback={<ViewLoading t={t} />}>
+      {activeNav === 'notes' && (
+        <NotesVaultView
+          notes={vaultNotes}
+          activeDomain={activeProject?.domain || 'PERSONAL'}
+          activeProjectId={activeProject?.id}
+          onReloadNotes={loadVaultNotes}
+          onProposalAction={async (id, status) => {
+            try {
+              await hubFetch(`/api/vault/notes/${encodeURIComponent(id)}/status`, {
+                method: 'PATCH',
+                body: JSON.stringify({ status }),
+              });
+            } catch (err) {
+              notifyError(`Proposal update failed: ${errorMessage(err)}`);
+              return;
+            }
+            await loadVaultNotes();
+            flashPill(`Proposal ${id}: ${status}`);
+          }}
+          t={t}
+        />
+      )}
+
+      {activeNav === 'skills' && (
+        <SkillsView
+          skills={skills}
+          mcpServers={mcpServers}
+          roleKeys={routing ? Object.keys(routing.roles) : ['lead-orchestrator', 'ui-design', 'implementer-complex', 'implementer-medium', 'implementer-low', 'reviewer', 'tester', 'doc-writer']}
+          onReloadSkills={loadSkills}
+          onRunSkillInChat={(sk) => {
+            setActiveNav('workspace');
+            setActiveView('chat');
+            setPromptValue(`${sk.slug} `);
+          }}
+          onNotify={flashPill}
+          t={t}
+        />
+      )}
+
+      {activeNav === 'research' && (
+        <ResearchView
+          sessions={researchSessions}
+          defaultModel={routing?.researchDefault.model || 'gemini-2.5-flash'}
+          onReload={loadResearch}
+          t={t}
+        />
+      )}
+
+      {activeNav === 'routing' && routing && (
+        <RoutingView
+          routing={routing}
+          providers={providers}
+          onChange={setRouting}
+          onSave={async () => {
+            try {
+              const res = await hubFetch<{ routing: RoutingConfig }>('/api/routing', {
+                method: 'PUT',
+                body: JSON.stringify(routing),
+              });
+              setRouting(res.routing);
+              flashPill('Saved config/routing.json');
+            } catch (err) {
+              notifyError(`Save routing failed: ${errorMessage(err)}`);
+            }
+          }}
+          t={t}
+        />
+      )}
+
+      {activeNav === 'usage' && (
+        <UsageView sessions={sessions} agents={agents} skills={skills} notes={vaultNotes} t={t} />
+      )}
+
+      {activeNav === 'notifications' && <NotificationsView t={t} />}
+      </Suspense>
+
+      {/* Primary Workspace View */}
+      {activeNav === 'workspace' && (
+        <div className="flex-1 flex min-w-0 overflow-hidden">
+          {leftOpen && activeView !== 'tmux' && (
+            <aside
+              className="w-64 shrink-0 flex flex-col overflow-hidden select-none"
+              style={{ backgroundColor: t.bgChrome, borderRight: `1px solid ${t.borderSubtle}` }}
+            >
+              {/* Top Search / Command Palette pill + Sidebar collapse toggle (matches reference) */}
+              <div className="h-11 px-2.5 flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPaletteOpen(true);
+                    setPaletteQuery('');
+                  }}
+                  className="flex-1 min-w-0 h-8 px-2.5 rounded-lg flex items-center justify-between gap-2 text-xs transition-colors niu-hover-surface"
+                  style={{
+                    backgroundColor: t.bgElevated,
+                    border: `1px solid ${t.borderSubtle}`,
+                    color: t.textSecondary,
+                  }}
+                  title="Search or run command (Ctrl+Space)"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Search className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />
+                    <span className="truncate">Search or run</span>
+                  </span>
+                  <span className="text-[10px] shrink-0" style={{ color: t.textMuted }}>
+                    Ctrl+Space
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLeftOpen(false)}
+                  className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 niu-hover-surface transition-colors"
+                  style={{ color: t.textSecondary }}
+                  title="Hide sidebar"
+                  aria-label="Hide sidebar"
+                >
+                  <PanelLeft className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto px-2.5 py-2 space-y-5">
+                {/* Spaces section */}
+                <div>
+                  <div className="px-1.5 mb-2 flex items-center justify-between">
+                    <button
+                      type="button"
+                      onClick={() => setSpacesCollapsed((c) => !c)}
+                      className="flex items-center gap-1 text-[11px] font-medium hover:opacity-80"
+                      style={{ color: t.textMuted }}
+                      aria-expanded={!spacesCollapsed}
+                    >
+                      {spacesCollapsed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                      <span>Spaces</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsTab('machines');
+                        setSettingsOpenAddMachine(true);
+                        setSettingsOpen(true);
+                      }}
+                      className="p-1 rounded niu-hover-surface transition-colors"
+                      style={{ color: t.textMuted }}
+                      title="Add remote SSH machine"
+                      aria-label="Add remote SSH machine"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  {!spacesCollapsed && (
+                  <div className="space-y-1.5">
+                    {machines.map((m) => {
+                      const isCollapsed = Boolean(collapsedMachines[m.id]);
+                      return (
+                        <div key={m.id} className="space-y-0.5">
+                          <div className="px-1.5 py-1 rounded-md flex items-center justify-between gap-1 text-[11.5px] niu-hover-surface">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCollapsedMachines((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                              }
+                              className="flex-1 min-w-0 flex items-center gap-2 text-left"
+                              style={{ color: t.textSecondary }}
+                            >
+                              {m.type === 'ssh' ? (
+                                <Server className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />
+                              ) : (
+                                <Monitor className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />
+                              )}
+                              <span className="truncate font-medium">{m.name}</span>
+                            </button>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setProjectPickerMachine(m)}
+                                className="p-0.5 rounded hover:opacity-80"
+                                style={{ color: t.textMuted }}
+                                title={`Select projects on ${m.name}`}
+                                aria-label={`Select projects on ${m.name}`}
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                              {(() => {
+                                const st = machineStatus[m.id];
+                                const isLocal = m.type === 'local';
+                                const isOnline = isLocal ? true : st ? st.online : null;
+                                const glyph =
+                                  isOnline === true
+                                    ? '\u{F0318}' // nf-md-lan_connect
+                                    : isOnline === false
+                                      ? '\u{F0319}' // nf-md-lan_disconnect
+                                      : '\u{F031A}'; // nf-md-lan_pending
+                                const color =
+                                  isOnline === true
+                                    ? t.green
+                                    : isOnline === false
+                                      ? t.red
+                                      : t.yellow;
+                                const statusText =
+                                  isOnline === true
+                                    ? `Online (${isLocal ? 'Local' : `SSH${st?.latencyMs != null ? ` · ${st.latencyMs}ms` : ''}`})`
+                                    : isOnline === false
+                                      ? `Offline (${st?.error || 'SSH unreachable'})`
+                                      : 'Checking connection…';
+                                return (
+                                  <button
+                                    type="button"
+                                    disabled={checkingMachines}
+                                    onClick={() => void refreshMachineStatus(true)}
+                                    className="px-0.5 text-[13px] leading-none font-mono shrink-0 hover:opacity-80 disabled:opacity-60"
+                                    style={{ color }}
+                                    title={`${statusText} · Click to re-check`}
+                                    aria-label={`${m.name}: ${statusText}`}
+                                  >
+                                    {glyph}
+                                  </button>
+                                );
+                              })()}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCollapsedMachines((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                                }
+                                className="p-0.5 rounded hover:opacity-80"
+                                style={{ color: t.textMuted }}
+                                aria-label={isCollapsed ? `Expand ${m.name}` : `Collapse ${m.name}`}
+                              >
+                                {isCollapsed ? (
+                                  <ChevronRight className="w-3 h-3" />
+                                ) : (
+                                  <ChevronDown className="w-3 h-3" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          {!isCollapsed && (
+                            <div className="pl-2.5 space-y-0.5">
+                              {m.domains.map((dom) => {
+                                const domainColor =
+                                  dom.name === 'WORK' ? t.yellow : dom.name === 'EXTRAS' ? t.purple : t.cyan;
+                                return dom.projects.map((p) => (
+                                  <div key={p.id} className="group flex items-center justify-between gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const s = activeSessions.find((x) => x.project_id === p.id);
+                                        if (s) {
+                                          selectSession(s.id);
+                                        } else {
+                                          openNewSessionModal(p.id);
+                                        }
+                                      }}
+                                      className="flex-1 min-w-0 px-2 py-1 rounded-md text-left text-[11.5px] truncate flex items-center gap-2 niu-hover-surface transition-colors"
+                                      style={{
+                                        backgroundColor: p.id === activeProject?.id ? t.bgElevated : 'transparent',
+                                        color: p.id === activeProject?.id ? t.textPrimary : t.textSecondary,
+                                      }}
+                                      title={`${dom.name} · ${p.name}`}
+                                    >
+                                      <span
+                                        className="w-2 h-2 rounded-full shrink-0"
+                                        style={{ backgroundColor: domainColor }}
+                                      />
+                                      <span className="truncate">{p.name}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openNewSessionModal(p.id)}
+                                      className="p-1 rounded opacity-0 group-hover:opacity-100 hover:opacity-80 transition-opacity"
+                                      style={{ color: t.textMuted }}
+                                      title={`New worktree session on ${p.name}`}
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                ));
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  )}
+                </div>
+
+                {/* ATTENTION NEEDED section */}
+                <div>
+                  <div className="px-1.5 mb-2 flex items-center justify-between">
+                    <span className="text-[10.5px] font-semibold uppercase tracking-wider flex items-center gap-1.5" style={{ color: t.textMuted }}>
+                      ATTENTION NEEDED
+                      {(needsYouItems.length > 0 || titleAlert) && (
+                        <span
+                          className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold"
+                          style={{ backgroundColor: `${t.yellow}26`, color: t.yellow }}
+                        >
+                          {needsYouItems.length + (titleAlert ? 1 : 0)}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+
+                  <div className="space-y-1">
+                    {titleAlert && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveView('chat');
+                          if (leadAgent?.herdr_id) {
+                            setActiveHerdrId(leadAgent.herdr_id);
+                            setSelectedNodeId(leadAgent.herdr_id);
+                            setPtyFocusRequest((prev) => ({
+                              herdrId: leadAgent.herdr_id,
+                              seq: (prev?.seq ?? 0) + 1,
+                            }));
+                          }
+                          setTitleAlert(null);
+                        }}
+                        className="w-full p-2 rounded-lg text-left space-y-0.5 transition-colors hover:opacity-90"
+                        style={{
+                          backgroundColor: `${t.yellow}18`,
+                          border: `1px solid ${t.yellow}44`,
+                        }}
+                      >
+                        <div className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: t.yellow }}>
+                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{titleAlert}</span>
+                        </div>
+                      </button>
+                    )}
+
+                    {needsYouItems.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          if (item.sessionId && item.sessionId !== activeSessionId) {
+                            selectSession(item.sessionId);
+                          }
+                          if (item.herdrId) {
+                            setActiveHerdrId(item.herdrId);
+                            setSelectedNodeId(item.herdrId);
+                            setPtyFocusRequest((prev) => ({
+                              herdrId: item.herdrId,
+                              seq: (prev?.seq ?? 0) + 1,
+                            }));
+                          }
+                          setActiveView('chat');
+                        }}
+                        className="w-full p-2 rounded-lg text-left space-y-1 transition-colors niu-hover-surface"
+                        style={{
+                          backgroundColor: `${t.yellow}14`,
+                          border: `1px solid ${t.yellow}44`,
+                        }}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <AlertTriangle className="w-3 h-3 shrink-0" style={{ color: t.yellow }} />
+                          <span className="text-[11.5px] font-medium truncate" style={{ color: t.textPrimary }}>
+                            {item.label}
+                          </span>
+                          <span className="text-[10px] ml-auto shrink-0" style={{ color: t.textMuted }}>
+                            {item.herdrId}
+                          </span>
+                        </div>
+                        <div className="text-[10.5px] truncate" style={{ color: t.yellow }}>
+                          {item.detail}
+                        </div>
+                      </button>
+                    ))}
+
+                    {needsYouItems.length === 0 && !titleAlert && (
+                      <div className="px-2 py-2 text-[11px]" style={{ color: t.textMuted }}>
+                        No agents waiting for input
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Active Sessions section in Left Sidebar */}
+                  <div className="mt-4">
+                    <div className="px-1.5 mb-1.5 flex items-center justify-between">
+                      <button
+                        type="button"
+                        onClick={() => setSessionsCollapsed((c) => !c)}
+                        className="flex items-center gap-1 text-[11px] font-medium hover:opacity-80"
+                        style={{ color: t.textMuted }}
+                        aria-expanded={!sessionsCollapsed}
+                      >
+                        {sessionsCollapsed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                        <span>Sessions ({tabSessions.filter((s) => s.status !== 'archived').length})</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openNewSessionModal(activeProject?.id)}
+                        className="p-1 rounded niu-hover-surface transition-colors"
+                        style={{ color: t.textMuted }}
+                        title={
+                          activeProject
+                            ? `New session in ${activeProject.name} (${activeProject.domain})`
+                            : 'New session'
+                        }
+                        aria-label={
+                          activeProject ? `New session in ${activeProject.name}` : 'New session'
+                        }
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {!sessionsCollapsed && (
+                    <div className="space-y-0.5">
+                      {tabSessions
+                        .filter((s) => s.status !== 'archived')
+                        .map((s) => {
+                          const isAct = s.id === activeSessionId;
+                          const sessRunning =
+                            Object.keys(activeRunsByKey).some((k) => k.startsWith(`${s.id}:`)) ||
+                            (isAct && leadAgent?.status === 'working');
+                          const sessBlocked = Object.values(blockedAgentsByKey).some((a) => a.session_id === s.id);
+                          const sessError = isAct && agents.some((a) => a.status === 'error');
+                          const recentDoneTs = recentDoneBySession[s.id] || 0;
+                          const sessRecentDone = !sessRunning && !sessBlocked && recentDoneTs > 0 && Date.now() - recentDoneTs < 180_000;
+                          const proj = projects.find((p) => p.id === s.project_id);
+                          const iconProvider: ProviderId =
+                            (isAct && leadAgent?.provider) ||
+                            s.lead_provider ||
+                            routing?.defaultOrchestrator?.provider ||
+                            'claude';
+                          const iconModel =
+                            (isAct && leadAgent?.model) ||
+                            s.lead_model ||
+                            routing?.defaultOrchestrator?.model ||
+                            'default';
+                          const dotColor = sessError
+                            ? t.red
+                            : sessBlocked
+                              ? t.yellow
+                              : sessRunning
+                                ? t.blue
+                                : sessRecentDone
+                                  ? t.green
+                                  : null;
+                          const statusLabel = sessError
+                            ? 'Error'
+                            : sessBlocked
+                              ? 'Waiting for input'
+                              : sessRunning
+                                ? 'Working'
+                                : sessRecentDone
+                                  ? 'Recently completed'
+                                  : 'Idle';
+                          return (
+                            <div
+                              key={s.id}
+                              onContextMenu={(e) => openSessionContextMenu(e, s.id)}
+                              className="group rounded-lg flex items-center gap-1 px-2 py-1.5 transition-colors niu-hover-surface"
+                              style={{
+                                backgroundColor: isAct ? t.bgElevated : 'transparent',
+                                color: isAct ? t.textPrimary : t.textSecondary,
+                              }}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => selectSession(s.id)}
+                                className="flex-1 min-w-0 flex items-center gap-2 text-left"
+                                title={
+                                  getSessionBrief(s) ||
+                                  `${s.title}${proj ? ` (${proj.domain} · ${proj.name})` : ''} · ${statusLabel}`
+                                }
+                              >
+                                <ProviderIcon
+                                  provider={iconProvider}
+                                  model={iconModel}
+                                  role="orchestrator"
+                                  size={13}
+                                  t={t}
+                                />
+                                <div className="min-w-0 flex-1 leading-tight">
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="text-[11.5px] font-mono font-medium truncate">
+                                      {s.id}
+                                    </span>
+                                    {(() => {
+                                      const rel = formatRelativeShort(s.last_active_at || s.updated_at, nowTick);
+                                      return rel ? (
+                                        <span
+                                          className="text-[9.5px] font-mono shrink-0 tabular-nums"
+                                          style={{ color: t.textMuted }}
+                                        >
+                                          {rel}
+                                        </span>
+                                      ) : null;
+                                    })()}
+                                  </div>
+                                  <div className="text-[10px] truncate" style={{ color: t.textMuted }}>
+                                    {proj?.name || s.title.replace(/^Session\s*·?\s*/i, '')}
+                                  </div>
+                                </div>
+                                {dotColor && (
+                                  <span
+                                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                      sessRunning || sessBlocked ? 'animate-pulse' : ''
+                                    }`}
+                                    style={{ backgroundColor: dotColor }}
+                                    title={statusLabel}
+                                  />
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })}
+                    </div>
+                    )}
+                  </div>
+
+                  {archivedSessions.length > 0 && (
+                    <div className="mt-4">
+                      <button
+                        type="button"
+                        onClick={() => setArchivedOpen((o) => !o)}
+                        className="w-full px-1.5 py-1 flex items-center justify-between text-[10.5px] font-medium rounded niu-hover-surface"
+                        style={{ color: t.textMuted }}
+                        aria-expanded={archivedOpen}
+                      >
+                        <span className="flex items-center gap-1">
+                          {archivedOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                          Archived ({archivedSessions.length})
+                        </span>
+                      </button>
+                      {archivedOpen && (
+                        <div className="mt-1 space-y-1">
+                          {archivedSessions.map((s) => {
+                            const isAct = s.id === activeSessionId;
+                            const busy = sessionActionBusyId === s.id;
+                            return (
+                              <div
+                                key={s.id}
+                                onContextMenu={(e) => openSessionContextMenu(e, s.id)}
+                                className="group rounded-lg flex items-center gap-1 px-2 py-1 opacity-75 hover:opacity-100 transition-opacity"
+                                style={{
+                                  backgroundColor: isAct ? t.bgElevated : 'transparent',
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => selectSession(s.id)}
+                                  className="flex-1 min-w-0 text-left flex items-center gap-1.5"
+                                  title={getSessionBrief(s) || s.title}
+                                >
+                                  <Archive className="w-3 h-3 shrink-0" style={{ color: t.textMuted }} />
+                                  <span className="text-[11px] truncate" style={{ color: t.textSecondary }}>
+                                    {s.title}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleArchiveSession(s, false)}
+                                  className="p-1 rounded niu-hover-surface disabled:opacity-40"
+                                  style={{ color: t.green }}
+                                  title="Restore session"
+                                >
+                                  <ArchiveRestore className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => openDeleteSessionModal(s)}
+                                  className="p-1 rounded niu-hover-surface disabled:opacity-40"
+                                  style={{ color: t.red }}
+                                  title="Delete session"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </aside>
+          )}
+
+          {/* Center Pane */}
+          <main className="relative flex-1 flex flex-col min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
+            {sessionMenu && (() => {
+              const target = sessions.find((x) => x.id === sessionMenu.sessionId);
+              if (!target) return null;
+              const isArchived = target.status === 'archived';
+              const busy = sessionActionBusyId === target.id;
+              return (
+                <div
+                  data-session-tab-menu
+                  role="menu"
+                  className="fixed w-48 rounded-lg shadow-2xl py-1 z-50 text-[11.5px]"
+                  style={{
+                    top: sessionMenu.top,
+                    left: sessionMenu.left,
+                    backgroundColor: t.bgElevated,
+                    border: `1px solid ${t.border}`,
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy || summaryBusy}
+                    onClick={() => {
+                      setSessionMenu(null);
+                      setEditSummaryTarget(target);
+                      setEditSummaryDraft(target.description || '');
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 niu-hover-surface disabled:opacity-40"
+                    style={{ color: t.textPrimary }}
+                  >
+                    <Pencil className="w-3.5 h-3.5 shrink-0" style={{ color: t.cyan }} />
+                    <span>Edit summary</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy || summaryBusy}
+                    onClick={() => {
+                      setSessionMenu(null);
+                      void handleRefreshSessionSummary(target);
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 niu-hover-surface disabled:opacity-40"
+                    style={{ color: t.textPrimary }}
+                  >
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" style={{ color: t.purple }} />
+                    <span>Refresh summary</span>
+                  </button>
+                  <div className="my-1" style={{ borderTop: `1px solid ${t.borderSubtle}` }} />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={() => {
+                      setSessionMenu(null);
+                      void handleArchiveSession(target, !isArchived);
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 niu-hover-surface disabled:opacity-40"
+                    style={{ color: t.textPrimary }}
+                  >
+                    {isArchived ? (
+                      <>
+                        <ArchiveRestore className="w-3.5 h-3.5 shrink-0" style={{ color: t.green }} />
+                        <span>Restore this session</span>
+                      </>
+                    ) : (
+                      <>
+                        <Archive className="w-3.5 h-3.5 shrink-0" style={{ color: t.textSecondary }} />
+                        <span>Archive this session</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={() => {
+                      setSessionMenu(null);
+                      openDeleteSessionModal(target);
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 niu-hover-surface disabled:opacity-40"
+                    style={{ color: t.red }}
+                  >
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Delete this session</span>
+                  </button>
+                </div>
+              );
+            })()}
+
+            {activeView === 'chat' && bootState === 'error' && (
+              <div className="flex-1 flex items-center justify-center p-6" style={{ backgroundColor: t.bgMain }}>
+                <div
+                  role="alert"
+                  className="max-w-md w-full rounded-xl p-5 space-y-3"
+                  style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.red}55` }}
+                >
+                  <div className="flex items-center gap-2 font-semibold" style={{ color: t.red }}>
+                    <AlertTriangle className="w-4 h-4" /> Could not reach the niu-heimar Hub
+                  </div>
+                  <p className="text-xs font-mono break-words" style={{ color: t.textSecondary }}>{bootError}</p>
+                  <p className="text-xs" style={{ color: t.textMuted }}>
+                    Check that the hub is running (npm run dev:hub) and that HUB_HOST/HUB_PORT match the web proxy.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void loadBootstrap()}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5"
+                    style={{ backgroundColor: t.blue, color: '#fff' }}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Retry
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {activeView === 'chat' && bootState !== 'error' && (
+              <TerminalSendContext.Provider value={(code) => void handleSendToTerminal(code)}>
+              <div className="flex-1 min-h-0 flex flex-col" style={{ backgroundColor: t.bgChrome }}>
+                <HerdrPtyGrid
+                  hidePanelToggles
+                  onApproveBlock={handleApproveBlock}
+                  agents={agents}
+                  sessionId={activeSessionId}
+                  sessionTitle={activeSession?.title || ''}
+                  workspacePath={activeSession?.worktree_path || activeProject?.path}
+                  transcriptsByKey={transcriptsByKey}
+                  nowTick={nowTick}
+                  leadPromptValue={promptValue}
+                  onLeadPromptChange={setPromptValue}
+                  onSendToAgent={(hid, text, atts) => handleSteerAgent(hid, text, false, atts)}
+                  onInterruptAgent={handleInterruptAgent}
+                  onOpenPalette={() => {
+                    setPaletteOpen(true);
+                    setPaletteQuery('');
+                  }}
+                  skills={skills}
+                  routing={routing}
+                  slashCommands={allPaletteCommands}
+                  leftOpen={leftOpen}
+                  onToggleLeft={() => setLeftOpen((o) => !o)}
+                  rightOpen={rightOpen}
+                  onToggleRight={() => setRightOpen((o) => !o)}
+                  fontSize={fontSize}
+                  fontFamily={activeFontStack}
+                  paneGaps={paneGaps}
+                  ptyFocusRequest={ptyFocusRequest}
+                  leadMode="stream"
+                  ptySlots={ptySlots}
+                  onUnpinSlot={(slotIdx) =>
+                    setPtySlots((prev) => (slotIdx === 0 ? [null, prev[1]] : [prev[0], null]))
+                  }
+                  onJumpToSubagentPty={(hid) => openAgentInTui(hid)}
+                  blockedPrompts={Object.values(blockedPromptsByKey).filter(
+                    (p) => p.sessionId === activeSessionId
+                  )}
+                  onSelectBlockedOption={handleSelectBlockedOption}
+                  leadFooter={
+                    <div
+                      className="px-4 py-0.5 flex items-center justify-between gap-2 select-none text-[11px] font-mono"
+                      style={{ color: t.textSecondary }}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        {(() => {
+                          const branchLabel =
+                            activeSession?.worktree_branch || activeProject?.name || 'workspace';
+                          const editedCount = (gitStatus?.modified || 0) + (gitStatus?.untracked || 0);
+                          return (
+                            <>
+                              <span
+                                className="inline-flex items-center gap-1.5 truncate max-w-[220px]"
+                                title={activeSession?.worktree_path || branchLabel}
+                              >
+                                <GitBranch className="w-3 h-3 shrink-0" style={{ color: t.textMuted }} />
+                                <span className="truncate">{branchLabel}</span>
+                              </span>
+                              {gitStatus && !gitStatus.clean && (
+                                <button
+                                  type="button"
+                                  onClick={() => void switchView('diff')}
+                                  className="inline-flex items-center gap-1.5 text-[10.5px] font-mono shrink-0 hover:opacity-80"
+                                  title={`${gitStatus.staged} staged · ${editedCount} modified/untracked · +${gitStatus.additions} / -${gitStatus.deletions} lines (click for Diff)`}
+                                >
+                                  {gitStatus.staged > 0 && (
+                                    <span style={{ color: t.green }}>●{gitStatus.staged}</span>
+                                  )}
+                                  {editedCount > 0 && (
+                                    <span style={{ color: t.yellow }}>✎{editedCount}</span>
+                                  )}
+                                  {gitStatus.additions > 0 && (
+                                    <span style={{ color: t.green }}>+{gitStatus.additions}</span>
+                                  )}
+                                  {gitStatus.deletions > 0 && (
+                                    <span style={{ color: t.red }}>-{gitStatus.deletions}</span>
+                                  )}
+                                </button>
+                              )}
+                              {leadAgent && (() => {
+                                const leadKey = `${activeSessionId}:${leadAgent.herdr_id}`;
+                                const blocks = transcriptsByKey[leadKey] || [];
+                                const transcriptChars = blocks.reduce((acc, b) => {
+                                  let n = (b.text || '').length;
+                                  if (b.activities) {
+                                    for (const a of b.activities) {
+                                      n += (a.label?.length || 0) + (a.target?.length || 0) + (a.detail?.length || 0);
+                                    }
+                                  }
+                                  return acc + n;
+                                }, 0);
+                                const dbTokens = (leadAgent.tokens_in || 0) + (leadAgent.tokens_out || 0);
+                                const usedTokens = Math.max(dbTokens, Math.ceil(transcriptChars / 4));
+                                const maxTokens = getModelContextWindow(leadAgent.provider, leadAgent.model);
+                                const rawPct = maxTokens > 0 ? (usedTokens / maxTokens) * 100 : 0;
+                                const pct = Math.min(100, Math.round(rawPct));
+                                const ctxLabel = usedTokens > 0 && pct === 0 ? '<1%' : `${pct}%`;
+                                const ctxColor =
+                                  pct >= 85 ? t.red : pct >= 60 ? t.yellow : t.textMuted;
+                                return (
+                                  <>
+                                    <span className="h-3 w-px shrink-0" style={{ backgroundColor: t.borderSubtle }} />
+                                    <span
+                                      className="inline-flex items-center gap-1.5 text-[10.5px] font-mono shrink-0 tabular-nums"
+                                      style={{ color: ctxColor }}
+                                      title={`Estimated context: ~${formatCompactTokens(usedTokens)} / ${formatCompactTokens(maxTokens)} tokens (${rawPct.toFixed(1)}%)`}
+                                    >
+                                      <span
+                                        className="w-8 h-1.5 rounded-full overflow-hidden shrink-0"
+                                        style={{ backgroundColor: `${t.textMuted}28` }}
+                                      >
+                                        <span
+                                          className="block h-full rounded-full transition-all"
+                                          style={{
+                                            width: `${Math.max(pct, usedTokens > 0 ? 4 : 0)}%`,
+                                            backgroundColor: pct >= 85 ? t.red : pct >= 60 ? t.yellow : t.cyan,
+                                          }}
+                                        />
+                                      </span>
+                                      <span>{ctxLabel} ctx</span>
+                                    </span>
+                                  </>
+                                );
+                              })()}
+                            </>
+                          );
+                        })()}
+                      </div>
+
+                      {leadAgent && (() => {
+                        const primaryLead =
+                          routing?.defaultOrchestrator ||
+                          routing?.roles?.['lead-orchestrator']?.default || {
+                            provider: 'claude' as ProviderId,
+                            model: 'sonnet',
+                          };
+                        const secondaryLead =
+                          routing?.defaultOrchestratorFallback ||
+                          routing?.roles?.['lead-orchestrator']?.fallback || {
+                            provider: 'gemini-neon' as ProviderId,
+                            model: 'gemini-4-neon-medium',
+                          };
+                        const modeColor =
+                          permissionMode === 'auto'
+                            ? t.green
+                            : permissionMode === 'accept-edits'
+                              ? t.cyan
+                              : permissionMode === 'plan'
+                                ? t.purple
+                                : t.textMuted;
+                        return (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <select
+                              value={permissionMode}
+                              onChange={(e) =>
+                                void handlePermissionModeChange(
+                                  e.target.value as 'ask' | 'accept-edits' | 'plan' | 'auto'
+                                )
+                              }
+                              title="Orchestrator permission mode (Ask · Accept Edits · Plan · Auto)"
+                              aria-label="Orchestrator permission mode"
+                              className="h-6 rounded-md px-2 text-[11px] font-medium font-mono leading-none outline-none cursor-pointer transition-colors hover:opacity-90"
+                              style={{
+                                backgroundColor: permissionMode === 'ask' ? t.bgElevated : `${modeColor}22`,
+                                color: modeColor,
+                                border: 'none',
+                              }}
+                            >
+                              <option value="ask" style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
+                                Ask
+                              </option>
+                              <option value="accept-edits" style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
+                                Edits
+                              </option>
+                              <option value="plan" style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
+                                Plan
+                              </option>
+                              <option value="auto" style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
+                                Auto
+                              </option>
+                            </select>
+                            <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: t.borderSubtle }} />
+                            <LeadModelSelector
+                              currentProvider={leadAgent.provider}
+                              currentModel={leadAgent.model}
+                              herdrId={leadAgent.herdr_id}
+                              primaryLead={primaryLead}
+                              secondaryLead={secondaryLead}
+                              providers={providers}
+                              onSelect={(prov, mod) => void handleSwitchOrchestrator(prov, mod)}
+                              t={t}
+                            />
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  }
+                  activeHerdrId={currentAgent?.herdr_id || activeHerdrId}
+                  onFocusAgent={(hid) => {
+                    setActiveHerdrId(hid);
+                    setSelectedNodeId(hid);
+                  }}
+                  onSpawnClick={() => setSpawnModalOpen(true)}
+                  onRestartAgent={(hid) => void handleRestartAgent(hid)}
+                  onCloseAgent={(hid) => void handleCloseAgent(hid)}
+                  diffOpen={chatDiffOpen}
+                  diffStats={chatDiffStats}
+                  onToggleDiff={() => setChatDiffOpen((v) => !v)}
+                  loadingLead={loadingLead}
+                  diffDrawer={
+                    <LiveSessionDiffDrawer
+                      diffText={diffText}
+                      loading={chatDiffLoading}
+                      onRefresh={() => void refreshChatDiff(activeSessionId)}
+                      onOpenFullDiff={() => {
+                        setChatDiffOpen(false);
+                        void switchView('diff');
+                      }}
+                      onClose={() => setChatDiffOpen(false)}
+                      t={t}
+                    />
+                  }
+                  t={t}
+                />
+              </div>
+              </TerminalSendContext.Provider>
+            )}
+
+            {activeView === 'tui' && bootState !== 'error' && (
+              <TuiView
+                agents={agents}
+                loadingLead={loadingLead}
+                layout={tuiLayout}
+                onLayoutChange={setTuiLayout}
+                paneState={activeTuiPaneState}
+                onPaneStateChange={updateActiveTuiState}
+                activeHerdrId={currentAgent?.herdr_id || ''}
+                onFocusAgent={(hid) => {
+                  setActiveHerdrId(hid);
+                  setSelectedNodeId(hid);
+                  setPtyFocusRequest((prev) => ({ herdrId: hid, seq: (prev?.seq ?? 0) + 1 }));
+                }}
+                focusRequest={ptyFocusRequest}
+                onRestartAgent={(hid) => void handleRestartAgent(hid)}
+                onKillAgent={(hid) => void handleCloseAgent(hid)}
+                onSpawnClick={() => setSpawnModalOpen(true)}
+                fontSize={fontSize}
+                fontFamily={activeFontStack}
+                paneGaps={paneGaps}
+                t={t}
+              />
+            )}
+
+            {activeView === 'tmux' && (
+              <div className="flex-1 min-h-0 overflow-hidden px-3 py-2" style={{ backgroundColor: t.bgPty }}>
+                <XtermPane
+                  wsPath="/ws/tmux"
+                  fontSize={fontSize}
+                  fontFamily={activeFontStack}
+                  theme={getXtermTheme(t, { cursor: t.blue })}
+                  autoFocus
+                />
+              </div>
+            )}
+
+            <Suspense fallback={<ViewLoading t={t} />}>
+            {activeView === 'diff' && (
+              <DiffView
+                diffText={diffText}
+                onRefresh={() => switchView('diff')}
+                loading={fullDiffLoading}
+                error={fullDiffError}
+                t={t}
+              />
+            )}
+
+            {activeView === 'preview' && (
+              <LiveBrowserPreviewPane
+                onSendAnnotationsToAgent={(url, pins) => {
+                  const summary = pins.map((p) => `#${p.id} (${p.selector}): ${p.note}`).join('\n');
+                  const targetHerdrId = currentAgent?.herdr_id || activeHerdrId;
+                  setActiveView('chat');
+                  if (activeSessionId && targetHerdrId) {
+                    void handleSteerAgent(targetHerdrId, `@preview ${url}\n${summary}`).then((ok) => {
+                      if (ok) flashPill(`Sent ${pins.length} UI pins to ${targetHerdrId}`);
+                    });
+                  }
+                }}
+                t={t}
+              />
+            )}
+
+            {activeView === 'git' && activeSessionId && (
+              <GitVcsPluginPane
+                sessionId={activeSessionId}
+                project={activeProject}
+                branch={activeSession?.worktree_branch || 'main'}
+                onNotify={flashPill}
+                t={t}
+              />
+            )}
+            </Suspense>
+            <ToastStack
+              toasts={toasts}
+              onDismiss={dismissToast}
+              positionClassName={
+                activeView === 'chat'
+                  ? 'absolute bottom-40 right-8'
+                  : 'absolute bottom-14 right-8'
+              }
+              t={t}
+            />
+          </main>
+
+          {rightOpen && activeView !== 'tmux' && (() => {
+            const subWorkers = agents.filter((a) => a.role !== 'orchestrator');
+            const resolvedSlots = resolvePtySlotWorkers(subWorkers, ptySlots);
+            const resolvedSlotIds: [string | null, string | null] = [
+              resolvedSlots.find((s) => s.slotIndex === 0)?.worker.herdr_id || null,
+              resolvedSlots.find((s) => s.slotIndex === 1)?.worker.herdr_id || null,
+            ];
+            return (
+              <aside className="w-[360px] shrink-0 overflow-hidden">
+                <SubAgentsContextPanel
+                  ptySlots={ptySlots}
+                  resolvedSlotIds={resolvedSlotIds}
+                  onAssignSlot={(slotIdx, hid) => {
+                    setPtySlots((prev) => {
+                      if (!hid) return slotIdx === 0 ? [null, prev[1]] : [prev[0], null];
+                      if (slotIdx === 0) return [hid, prev[1] === hid ? null : prev[1]];
+                      return [prev[0] === hid ? null : prev[0], hid];
+                    });
+                    if (hid) {
+                      setActiveHerdrId(hid);
+                      setSelectedNodeId(hid);
+                    }
+                  }}
+                  agents={agents}
+                  edges={edges}
+                  selectedNodeId={selectedNodeId}
+                  activeHerdrId={currentAgent?.herdr_id || 't1'}
+                  onSelectNode={setSelectedNodeId}
+                  onFocusAgentTui={(hid) => openAgentInTui(hid)}
+                  onSteerAgent={handleSteerAgent}
+                  onOpenSpawn={() => setSpawnModalOpen(true)}
+                  plugins={plugins}
+                  titleAlert={titleAlert}
+                  onTriggerTitleAlert={setTitleAlert}
+                  onClearTitleAlert={() => setTitleAlert(null)}
+                  onOpenPluginSpec={() => setPluginSpecOpen(true)}
+                  onClose={() => setRightOpen(false)}
+                  t={t}
+                />
+              </aside>
+            );
+          })()}
+        </div>
+      )}
+
+      <HcPillOverlay
+        flights={hcFlights}
+        onComplete={(id) => setHcFlights((prev) => prev.filter((f) => f.id !== id))}
+      />
+      {activeNav !== 'workspace' && (
+        <ToastStack toasts={toasts} onDismiss={dismissToast} t={t} />
+      )}
+
+      {paletteOpen && (
+        <CommandPalette
+          query={paletteQuery}
+          onQueryChange={setPaletteQuery}
+          commands={paletteCommands}
+          onClose={() => setPaletteOpen(false)}
+          t={t}
+        />
+      )}
+
+      {onboardingOpen && (
+        <OnboardingModal
+          providers={providers}
+          routing={routing}
+          worktreeByDefault={worktreeByDefault}
+          onComplete={handleCompleteOnboarding}
+          onSkip={handleSkipOnboarding}
+          providerActions={providerActions}
+          t={t}
+        />
+      )}
+
+      {newSessionModalProjectId !== null && (
+        <NewSessionModal
+          projects={projects}
+          initialProjectId={newSessionModalProjectId}
+          worktreeByDefault={worktreeByDefault}
+          routing={routing}
+          busy={newSessionBusy}
+          error={newSessionError}
+          onCancel={() => {
+            setNewSessionModalProjectId(null);
+            setNewSessionError(null);
+          }}
+          onCreate={(payload) => void handleCreateSession(payload)}
+          t={t}
+        />
+      )}
+
+      {spawnModalOpen && (
+        <SpawnModal
+          routing={routing}
+          role={spawnRole}
+          onRoleChange={setSpawnRole}
+          task={spawnTask}
+          onTaskChange={setSpawnTask}
+          onCancel={() => {
+            setSpawnModalOpen(false);
+            setSpawnError(null);
+          }}
+          onSpawn={() => void handleSpawnSubagent(spawnRole, spawnTask)}
+          busy={spawnBusy}
+          error={spawnError}
+          t={t}
+        />
+      )}
+
+      {pluginSpecOpen && <PluginSpecModal onClose={() => setPluginSpecOpen(false)} t={t} />}
+
+      {editSummaryTarget && (
+        <Modal
+          onClose={() => {
+            if (!summaryBusy) setEditSummaryTarget(null);
+          }}
+          labelledBy="niu-edit-summary-title"
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSaveSessionSummary();
+            }}
+            className="w-full max-w-lg rounded-xl p-5 space-y-3.5 shadow-2xl"
+            style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2
+                id="niu-edit-summary-title"
+                className="text-sm font-semibold font-mono"
+                style={{ color: t.textPrimary }}
+              >
+                Session Summary · {editSummaryTarget.id}
+              </h2>
+              <span className="text-[10.5px] font-mono" style={{ color: t.textMuted }}>
+                {editSummaryTarget.description_locked ? 'Manual' : 'Auto-maintained'}
+              </span>
+            </div>
+
+            <textarea
+              autoFocus
+              rows={4}
+              disabled={summaryBusy}
+              value={editSummaryDraft}
+              onChange={(e) => setEditSummaryDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleSaveSessionSummary();
+                }
+              }}
+              placeholder="Brief summary of what this session is about (leave blank to let auto-summary maintain it)..."
+              className="w-full rounded-lg px-3 py-2.5 text-sm leading-relaxed font-sans outline-none resize-y disabled:opacity-50 niu-composer-textarea"
+              style={{
+                backgroundColor: t.bgMain,
+                border: `1px solid ${t.border}`,
+                color: t.textPrimary,
+              }}
+            />
+
+            <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+              <button
+                type="button"
+                disabled={summaryBusy}
+                onClick={() => {
+                  const target = editSummaryTarget;
+                  setEditSummaryTarget(null);
+                  void handleRefreshSessionSummary(target);
+                }}
+                className="px-2.5 py-1.5 rounded-lg inline-flex items-center gap-1.5 font-mono disabled:opacity-40"
+                style={{
+                  backgroundColor: `${t.purple}1c`,
+                  color: t.purple,
+                  border: `1px solid ${t.purple}44`,
+                }}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Auto-summarize
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={summaryBusy}
+                  onClick={() => setEditSummaryTarget(null)}
+                  className="px-3 py-1.5 rounded-lg niu-hover-surface disabled:opacity-40"
+                  style={{ color: t.textSecondary }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={summaryBusy}
+                  className="px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                  style={{ backgroundColor: t.blue, color: '#fff' }}
+                >
+                  {summaryBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Save
+                </button>
+              </div>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {deleteSessionTarget && (
+        <Modal
+          onClose={() => {
+            if (!deleteBusy) setDeleteSessionTarget(null);
+          }}
+          labelledBy="delete-session-modal-title"
+        >
+          <div
+            className="w-full max-w-md rounded-xl shadow-2xl overflow-hidden"
+            style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
+          >
+            <div
+              className="px-4 py-3 flex items-center gap-2"
+              style={{ borderBottom: `1px solid ${t.border}` }}
+            >
+              <Trash2 className="w-4 h-4 shrink-0" style={{ color: t.red }} />
+              <h2
+                id="delete-session-modal-title"
+                className="text-sm font-semibold"
+                style={{ color: t.textPrimary }}
+              >
+                Delete Session
+              </h2>
+            </div>
+            <div className="p-4 space-y-3 text-xs">
+              <p style={{ color: t.textSecondary }}>
+                Permanently delete <strong style={{ color: t.textPrimary }}>{deleteSessionTarget.title}</strong>? Any
+                running agent terminals and shell PTYs for this session will be stopped.
+              </p>
+              {Boolean(
+                deleteSessionTarget.worktree_enabled &&
+                  deleteSessionTarget.worktree_path &&
+                  deleteSessionTarget.worktree_path.includes('/.worktrees/')
+              ) && (
+                <label
+                  className="flex items-start gap-2 p-2.5 rounded-lg cursor-pointer"
+                  style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}` }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={deleteRemoveWorktree}
+                    onChange={(e) => setDeleteRemoveWorktree(e.target.checked)}
+                    disabled={deleteBusy}
+                    className="mt-0.5"
+                  />
+                  <span className="space-y-0.5">
+                    <span className="block font-medium" style={{ color: t.textPrimary }}>
+                      Also remove git worktree &amp; branch
+                    </span>
+                    <span className="block font-mono text-[10.5px]" style={{ color: t.textMuted }}>
+                      {deleteSessionTarget.worktree_branch || deleteSessionTarget.worktree_path}
+                    </span>
+                  </span>
+                </label>
+              )}
+            </div>
+            <div
+              className="px-4 py-3 flex items-center justify-end gap-2"
+              style={{ borderTop: `1px solid ${t.border}`, backgroundColor: t.bgMain }}
+            >
+              <button
+                type="button"
+                disabled={deleteBusy}
+                onClick={() => setDeleteSessionTarget(null)}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium niu-hover-surface disabled:opacity-50"
+                style={{ color: t.textSecondary, border: `1px solid ${t.border}` }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleteBusy}
+                onClick={() => void handleConfirmDeleteSession()}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                style={{ backgroundColor: t.red, color: '#1b1d24' }}
+              >
+                {deleteBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Delete Session
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Settings Modal Overlay (click Gear again, Esc, ×, or backdrop to close) */}
+      {settingsOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Settings"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setSettingsOpen(false);
+          }}
+          className="fixed top-0 right-0 bottom-0 left-12 z-40 flex items-center justify-center p-4 sm:p-8"
+          style={{ backgroundColor: 'rgba(0, 0, 0, 0.56)', backdropFilter: 'blur(4px)' }}
+        >
+          <div
+            className="w-full max-w-4xl h-[min(84vh,720px)] rounded-2xl overflow-hidden shadow-2xl flex"
+            style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}` }}
+          >
+            <Suspense fallback={<ViewLoading t={t} />}>
+              <SettingsView
+                initialTab={settingsTab}
+                initialAddMachineOpen={settingsOpenAddMachine}
+                onClose={() => {
+                  setSettingsOpen(false);
+                  setSettingsOpenAddMachine(false);
+                }}
+                providers={providers}
+                defaultLead={routing?.defaultOrchestrator}
+                providerActions={providerActions}
+                onOpenOnboarding={() => {
+                  setSettingsOpen(false);
+                  setOnboardingOpen(true);
+                  void handleRecheckProviders();
+                }}
+                machines={machines}
+                onWorkspacesChange={(nextMachines, nextProjects) => {
+                  setMachines(nextMachines);
+                  setProjects(nextProjects);
+                }}
+                healthReport={healthReport}
+                healthBusy={healthBusy}
+                healthError={healthError}
+                onRunHealthcheck={() => loadHealthcheck()}
+                onRunHealthcheckFix={runHealthcheckFix}
+                worktreeByDefault={worktreeByDefault}
+                onWorktreeByDefaultChange={setWorktreeByDefault}
+                mcpServers={mcpServers}
+                onMcpServersChange={setMcpServers}
+                onToggleMcp={handleToggleMcp}
+                plugins={plugins}
+                onPluginsChange={setPlugins}
+                onOpenPluginSpec={() => setPluginSpecOpen(true)}
+                onOpenNotifications={() => setActiveNav('notifications')}
+                themeId={themeId}
+                onThemeChange={setThemeId}
+                fontId={fontId}
+                onFontChange={setFontId}
+                fontSize={fontSize}
+                onFontSizeChange={setFontSize}
+                viewScale={viewScale}
+                onViewScaleChange={setViewScale}
+                paneGaps={paneGaps}
+                onPaneGapsChange={setPaneGaps}
+                onNotify={flashPill}
+                t={t}
+              />
+            </Suspense>
+          </div>
+        </div>
+      )}
+
+      {projectPickerMachine && (
+        <MachineProjectsModal
+          machine={projectPickerMachine}
+          onClose={() => setProjectPickerMachine(null)}
+          onSaved={(nextMachines, nextProjects) => {
+            setMachines(nextMachines);
+            setProjects(nextProjects);
+            flashPill(`Updated projects on ${projectPickerMachine.name}`);
+          }}
+          t={t}
+        />
+      )}
+
+      <QuakeTerminalDrawer
+        open={quakeOpen}
+        onClose={() => setQuakeOpen(false)}
+        sessionId={activeSessionId}
+        branchName={activeSession?.worktree_branch || activeProject?.name}
+        worktreePath={activeSession?.worktree_path || activeProject?.path}
+        fontSize={fontSize}
+        fontFamily={activeFontStack}
+        focusSeq={quakeFocusSeq}
+        onSendSelectionToChat={(text) => {
+          const snippet = `\`\`\`\n${text}\n\`\`\``;
+          setPromptValue((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}` : snippet));
+          setQuakeOpen(false);
+          setActiveNav('workspace');
+          void switchView('chat');
+          flashPill('Sent selection to ADE prompt');
+        }}
+        onOpenInTmux={() => {
+          setQuakeOpen(false);
+          setActiveNav('workspace');
+          void switchView('tmux');
+        }}
+        onNotify={(msg, kind) => notify(msg, kind)}
+        onConnChange={setQuakeConn}
+        t={t}
+      />
+
+      <ModernTooltip />
+      </div>
+      <UsageLimitBar
+        onOpenUsage={() => {
+          setSettingsOpen(false);
+          setMcpMenuOpen(false);
+          setActiveNav('usage');
+        }}
+        leftSlot={
+          activeNav === 'workspace' && activeView !== 'tmux' && !leftOpen ? (
+            <button
+              type="button"
+              onClick={() => setLeftOpen(true)}
+              className="p-1 rounded shrink-0 niu-hover-surface transition-colors"
+              style={{ color: t.textSecondary }}
+              title="Show sidebar"
+              aria-label="Show sidebar"
+            >
+              <PanelLeft className="w-3.5 h-3.5" />
+            </button>
+          ) : undefined
+        }
+        rightSlot={
+          <>
+            {activeNav === 'workspace' && (
+              <>
+                <nav aria-label="Workspace views" className="flex items-center gap-0.5">
+                  {VIEW_TABS.map(({ id, label, title, icon: Icon }) => {
+                    const active = activeView === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => void switchView(id)}
+                        aria-pressed={active}
+                        title={title || label}
+                        className="px-2 py-0.5 rounded flex items-center gap-1 text-[11px] font-mono transition-colors niu-hover-surface whitespace-nowrap"
+                        style={{
+                          backgroundColor: active ? t.bgElevated : 'transparent',
+                          color: active ? t.textPrimary : t.textSecondary,
+                        }}
+                      >
+                        <Icon className="w-3 h-3 shrink-0" />
+                        <span className="hidden md:inline">{label}</span>
+                      </button>
+                    );
+                  })}
+                </nav>
+
+                <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: t.borderSubtle }} />
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={toggleQuakeTerminal}
+              aria-pressed={quakeOpen}
+              aria-expanded={quakeOpen}
+              title={quakeOpen ? 'Hide Quake Terminal (Esc)' : 'Open Quake Terminal (Ctrl+¥)'}
+              className="px-2 py-0.5 rounded flex items-center gap-1.5 text-[11px] font-mono transition-colors niu-hover-surface whitespace-nowrap"
+              style={{
+                backgroundColor: quakeOpen ? `${t.cyan}1f` : 'transparent',
+                color: quakeOpen ? t.cyan : t.textSecondary,
+                border: quakeOpen ? `1px solid ${t.cyan}55` : '1px solid transparent',
+              }}
+            >
+              <span className="relative inline-flex items-center">
+                <Terminal className="w-3 h-3 shrink-0" />
+                {!quakeOpen && quakeConn !== 'idle' && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full ml-1 shrink-0"
+                    style={{
+                      backgroundColor:
+                        quakeConn === 'open'
+                          ? t.green
+                          : quakeConn === 'exited'
+                            ? t.red
+                            : t.yellow,
+                    }}
+                  />
+                )}
+              </span>
+              <span className="hidden md:inline">Terminal</span>
+              <kbd
+                className="text-[9.5px] px-1 rounded leading-tight"
+                style={{ backgroundColor: `${t.textMuted}22`, color: quakeOpen ? t.cyan : t.textMuted }}
+              >
+                ^¥
+              </kbd>
+            </button>
+
+            {activeNav === 'workspace' && activeView !== 'tmux' && (
+              <>
+                <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: t.borderSubtle }} />
+                <button
+                  type="button"
+                  onClick={() => setRightOpen((o) => !o)}
+                  className="p-1 rounded shrink-0 niu-hover-surface transition-colors"
+                  style={{ color: rightOpen ? t.textPrimary : t.textSecondary }}
+                  title={rightOpen ? 'Hide agents panel' : 'Show agents panel'}
+                  aria-label={rightOpen ? 'Hide agents panel' : 'Show agents panel'}
+                  aria-pressed={rightOpen}
+                >
+                  <PanelRight className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
+          </>
+        }
+        t={t}
+      />
+    </div>
+  );
+}
+
+function ViewLoading({ t }: { t: { bgMain: string; textSecondary: string; yellow: string } }) {
+  return (
+    <div
+      className="flex-1 flex items-center justify-center gap-2 text-[13px]"
+      style={{ backgroundColor: t.bgMain, color: t.textSecondary }}
+      role="status"
+    >
+      <Loader2 className="w-4 h-4 animate-spin" style={{ color: t.yellow }} /> Loading…
+    </div>
+  );
+}

@@ -1,0 +1,296 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
+import { hubFetch } from '../api';
+import { ProviderIcon } from '../HerdrChat';
+import type { ThemeTokens } from '../theme';
+import type { ProviderId } from '../types';
+
+interface QuotaLimitItem {
+  id: string;
+  label: string;
+  window: '5h' | 'weekly' | 'monthly' | 'other';
+  usedPct: number;
+  remainingPct: number;
+  resetsAt: string | null;
+  severity: 'normal' | 'warning' | 'critical';
+}
+
+interface QuotaSnapshot {
+  provider: ProviderId;
+  displayName: string;
+  planLabel?: string;
+  available: boolean;
+  limits: QuotaLimitItem[];
+  note?: string;
+  checkedAt: string;
+}
+
+interface CompactUsagePill {
+  id: string;
+  provider: ProviderId;
+  title: string;
+  pct5h?: number;
+  pctWk?: number;
+  textLabel?: string;
+  barPct: number;
+  severity: 'normal' | 'warning' | 'critical';
+}
+
+const STORAGE_KEY = 'niu:usageLimitsBar';
+export const USAGE_BAR_HIDDEN_STORAGE_KEY = 'niu:usageStatusBarHidden';
+export const USAGE_BAR_PREFS_EVENT = 'niu:usage-status-bar-prefs';
+
+export function readHiddenStatusBarProviders(): string[] {
+  try {
+    const raw = localStorage.getItem(USAGE_BAR_HIDDEN_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function setStatusBarProviderVisible(provider: string, visible: boolean): string[] {
+  const current = new Set(readHiddenStatusBarProviders());
+  if (visible) {
+    current.delete(provider);
+  } else {
+    current.add(provider);
+  }
+  const next = Array.from(current);
+  try {
+    localStorage.setItem(USAGE_BAR_HIDDEN_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  window.dispatchEvent(new CustomEvent(USAGE_BAR_PREFS_EVENT, { detail: next }));
+  return next;
+}
+
+function readCached(): QuotaSnapshot[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as QuotaSnapshot[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function toCompactPills(snapshots: QuotaSnapshot[]): CompactUsagePill[] {
+  const pills: CompactUsagePill[] = [];
+
+  for (const snap of snapshots) {
+    if (!snap.available) continue;
+
+    if (snap.provider === 'opencode' && snap.limits.length === 0) {
+      const msgMatch = /(\d+)\s+messages/i.exec(snap.note || '');
+      const inMatch = /In\s+([^\s/]+)/i.exec(snap.note || '');
+      const compactText = inMatch
+        ? `Free · ${inMatch[1]} in`
+        : msgMatch
+          ? `Free · ${msgMatch[1]} msgs`
+          : 'Free';
+      pills.push({
+        id: 'opencode',
+        provider: 'opencode',
+        title: `OpenCode (${snap.planLabel || 'Free / BYOK'})${snap.note ? ` · ${snap.note}` : ''}`,
+        textLabel: compactText,
+        barPct: 0,
+        severity: 'normal',
+      });
+      continue;
+    }
+
+    if (snap.limits.length === 0) continue;
+
+    if (snap.provider === 'gemini-neon') {
+      // Split Antigravity's Gemini Models and Claude/GPT Models into separate compact pills
+      const groups: Array<{ id: string; match: RegExp; provider: ProviderId; title: string }> = [
+        { id: 'agy-gemini', match: /gemini/i, provider: 'gemini-neon', title: 'Antigravity · Gemini Models' },
+        { id: 'agy-claude', match: /claude|gpt/i, provider: 'codex', title: 'Antigravity · Claude & GPT Models' },
+      ];
+      for (const g of groups) {
+        const subset = snap.limits.filter((l) => g.match.test(l.label));
+        if (subset.length === 0) continue;
+        const l5 = subset.find((l) => l.window === '5h');
+        const lw = subset.find((l) => l.window === 'weekly');
+        const p5 = l5 ? Math.round(l5.usedPct) : undefined;
+        const pw = lw ? Math.round(lw.usedPct) : undefined;
+        const barPct = Math.max(p5 ?? 0, pw ?? 0);
+        const severity = barPct >= 90 ? 'critical' : barPct >= 75 ? 'warning' : 'normal';
+        pills.push({
+          id: g.id,
+          provider: g.provider,
+          title: `${g.title}${p5 != null ? ` · 5h: ${p5}%` : ''}${pw != null ? ` · Weekly: ${pw}%` : ''}`,
+          pct5h: p5,
+          pctWk: pw,
+          barPct,
+          severity,
+        });
+      }
+      continue;
+    }
+
+    const l5 = snap.limits.find((l) => l.window === '5h');
+    const lw = snap.limits.find((l) => l.window === 'weekly');
+    if (!l5 && !lw) continue;
+    const p5 = l5 ? Math.round(l5.usedPct) : undefined;
+    const pw = lw ? Math.round(lw.usedPct) : undefined;
+    const barPct = Math.max(p5 ?? 0, pw ?? 0);
+    const severity = barPct >= 90 ? 'critical' : barPct >= 75 ? 'warning' : 'normal';
+    pills.push({
+      id: snap.provider,
+      provider: snap.provider,
+      title: `${snap.planLabel || snap.displayName}${p5 != null ? ` · 5h: ${p5}%` : ''}${pw != null ? ` · Weekly: ${pw}%` : ''}`,
+      pct5h: p5,
+      pctWk: pw,
+      barPct,
+      severity,
+    });
+  }
+
+  return pills;
+}
+
+export function UsageLimitBar({
+  onOpenUsage,
+  leftSlot,
+  rightSlot,
+  t,
+}: {
+  onOpenUsage: () => void;
+  leftSlot?: React.ReactNode;
+  rightSlot?: React.ReactNode;
+  t: ThemeTokens;
+}) {
+  const [snapshots, setSnapshots] = useState<QuotaSnapshot[]>(readCached);
+  const [hiddenProviders, setHiddenProviders] = useState<string[]>(readHiddenStatusBarProviders);
+  const [refreshing, setRefreshing] = useState(false);
+
+  useEffect(() => {
+    const onPrefs = (e: Event) => {
+      const detail = (e as CustomEvent<string[]>).detail;
+      setHiddenProviders(Array.isArray(detail) ? detail : readHiddenStatusBarProviders());
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === USAGE_BAR_HIDDEN_STORAGE_KEY) {
+        setHiddenProviders(readHiddenStatusBarProviders());
+      }
+    };
+    window.addEventListener(USAGE_BAR_PREFS_EVENT, onPrefs);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(USAGE_BAR_PREFS_EVENT, onPrefs);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const loadLimits = useCallback(async (force = false) => {
+    if (force) setRefreshing(true);
+    try {
+      const res = await hubFetch<{ limits: QuotaSnapshot[] }>(
+        `/api/usage/limits${force ? '?refresh=1' : ''}`
+      );
+      if (Array.isArray(res.limits)) {
+        setSnapshots(res.limits);
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(res.limits));
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // keep cached values
+    } finally {
+      if (force) setRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadLimits(false);
+    const id = window.setInterval(() => void loadLimits(false), 120_000);
+    return () => window.clearInterval(id);
+  }, [loadLimits]);
+
+  const hiddenSet = new Set(hiddenProviders);
+  const pills = toCompactPills(snapshots.filter((s) => !hiddenSet.has(s.provider)));
+
+  return (
+    <div
+      className="h-8 px-3 flex items-center justify-between gap-3 shrink-0 select-none overflow-x-auto text-[11px] font-mono"
+      style={{ backgroundColor: t.bgChrome, borderTop: `1px solid ${t.border}` }}
+    >
+      <div className="flex items-center gap-4 min-w-0">
+        {leftSlot}
+        {pills.map((pill) => {
+          const barColor =
+            pill.severity === 'critical'
+              ? t.red
+              : pill.severity === 'warning'
+                ? t.yellow
+                : t.textMuted;
+          const clamped = Math.max(0, Math.min(100, pill.barPct));
+          return (
+            <button
+              key={pill.id}
+              type="button"
+              onClick={onOpenUsage}
+              title={`${pill.title} · Click to open Usage`}
+              className="flex items-center gap-2 shrink-0 hover:opacity-85 transition-opacity"
+              style={{ color: t.textSecondary }}
+            >
+              <ProviderIcon provider={pill.provider} size={13} t={t} />
+              {pill.textLabel ? (
+                <span className="whitespace-nowrap" style={{ color: t.textMuted }}>
+                  {pill.textLabel}
+                </span>
+              ) : (
+                <>
+                  <span
+                    className="w-11 h-1.5 rounded-full overflow-hidden shrink-0"
+                    style={{ backgroundColor: `${t.textMuted}28` }}
+                  >
+                    <span
+                      className="block h-full rounded-full transition-all"
+                      style={{ width: `${Math.max(clamped, 4)}%`, backgroundColor: barColor }}
+                    />
+                  </span>
+                  <span className="whitespace-nowrap">
+                    {pill.pct5h != null && <span>{pill.pct5h}% 5h</span>}
+                    {pill.pct5h != null && pill.pctWk != null && (
+                      <span className="mx-1.5" style={{ color: t.textMuted }}>
+                        ·
+                      </span>
+                    )}
+                    {pill.pctWk != null && (
+                      <span style={{ color: pill.pctWk >= 90 ? t.red : pill.pctWk >= 75 ? t.yellow : undefined }}>
+                        {pill.pctWk}% wk
+                      </span>
+                    )}
+                  </span>
+                </>
+              )}
+            </button>
+          );
+        })}
+
+        <button
+          type="button"
+          disabled={refreshing}
+          onClick={() => void loadLimits(true)}
+          className="p-1 rounded hover:opacity-80 disabled:opacity-50 shrink-0"
+          style={{ color: t.textMuted }}
+          title="Refresh usage limits"
+          aria-label="Refresh usage limits"
+        >
+          <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
+        </button>
+      </div>
+
+      {rightSlot && <div className="flex items-center gap-1.5 shrink-0">{rightSlot}</div>}
+    </div>
+  );
+}

@@ -1,0 +1,571 @@
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import {
+  Loader2,
+  Paperclip,
+  Square,
+} from 'lucide-react';
+import { hubFetch, readFileAsBase64 } from '../api';
+import { ProviderIcon } from '../HerdrChat';
+import type { ThemeTokens } from '../theme';
+import type { ChatAttachment, RoutingConfig, SkillRecord } from '../types';
+import { AttachmentList } from '../components/AttachmentList';
+
+export interface PromptSlashCommand {
+  id: string;
+  label: string;
+  desc: string;
+  run: () => void;
+}
+
+type SlashSuggestion =
+  | { kind: 'command'; id: string; label: string; desc: string; badge: string; run: () => void }
+  | { kind: 'route'; id: string; label: string; desc: string; badge: string; insert: string }
+  | { kind: 'skill'; id: string; label: string; desc: string; badge: string; skill: SkillRecord };
+
+// ============================================================================
+// Multi-Line Herdr-Style Terminal Prompt Bar (Shift+Enter + /skills Picker)
+// ============================================================================
+
+export function HerdrTerminalPromptBar({
+  promptLabel = '❯',
+  accentColor,
+  value,
+  onChange,
+  onSubmit,
+  placeholder,
+  skills = [],
+  routing,
+  slashCommands = [],
+  onSelectSkill,
+  onOpenPalette,
+  leftHint,
+  rightHint,
+  working = false,
+  workingLabel,
+  workingProvider,
+  workingModel,
+  onStop,
+  fontSize,
+  t,
+}: {
+  promptLabel?: string;
+  accentColor?: string;
+  value: string;
+  onChange: (v: string) => void;
+  onSubmit: (e?: React.FormEvent, val?: string, attachments?: ChatAttachment[]) => void;
+  placeholder: string;
+  skills?: SkillRecord[];
+  routing?: RoutingConfig | null;
+  slashCommands?: PromptSlashCommand[];
+  onSelectSkill?: (sk: SkillRecord) => void;
+  onOpenPalette?: () => void;
+  leftHint?: React.ReactNode;
+  rightHint?: React.ReactNode;
+  working?: boolean;
+  workingLabel?: string;
+  workingProvider?: string;
+  workingModel?: string;
+  onStop?: () => void;
+  fontSize?: number;
+  t: ThemeTokens;
+}) {
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [selectedSuggestIdx, setSelectedSuggestIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [caretPos, setCaretPos] = useState<number>(value.length);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+  }, [value, fontSize]);
+
+  useEffect(() => {
+    setSlashDismissed(false);
+    setSelectedSuggestIdx(0);
+    const el = textareaRef.current;
+    if (el && document.activeElement === el) {
+      setCaretPos(el.selectionStart ?? value.length);
+    } else {
+      setCaretPos(value.length);
+    }
+  }, [value]);
+
+  const slashContext = useMemo<{
+    isStart: boolean;
+    startIdx: number;
+    endIdx: number;
+    query: string;
+    queryNoSlash: string;
+  } | null>(() => {
+    if (slashDismissed || !value) return null;
+    const pos = Math.max(0, Math.min(caretPos, value.length));
+    const beforeCaret = value.slice(0, pos);
+
+    // Leading "/" on a single-line prompt -> full command + route + skill suggestions
+    if (value.startsWith('/') && !value.includes('\n')) {
+      const q = value.trim().toLowerCase();
+      return {
+        isStart: true,
+        startIdx: 0,
+        endIdx: value.length,
+        query: q,
+        queryNoSlash: q.slice(1),
+      };
+    }
+
+    // Mid-sentence "/" (preceded by whitespace or "(" so file paths & URLs don't trigger)
+    const inlineMatch = /(^|[\s(])(\/[a-zA-Z0-9_-]*)$/.exec(beforeCaret);
+    if (!inlineMatch) return null;
+    const token = inlineMatch[2];
+    const startIdx = pos - token.length;
+    const q = token.toLowerCase();
+    return {
+      isStart: startIdx === 0 && !value.includes('\n'),
+      startIdx,
+      endIdx: pos,
+      query: q,
+      queryNoSlash: q.slice(1),
+    };
+  }, [slashDismissed, value, caretPos]);
+
+  const slashSuggestions = useMemo<SlashSuggestion[]>(() => {
+    if (!slashContext) return [];
+    const { isStart, query: q, queryNoSlash: qNoSlash } = slashContext;
+    const items: SlashSuggestion[] = [];
+
+    // CMD suggestions only when "/" is at the start of the prompt
+    if (isStart) {
+      for (const cmd of slashCommands) {
+        const hay = `${cmd.label} ${cmd.desc}`.toLowerCase();
+        if (!qNoSlash || hay.includes(qNoSlash) || cmd.label.toLowerCase().startsWith(q)) {
+          items.push({
+            kind: 'command',
+            id: `cmd:${cmd.id}`,
+            label: cmd.label,
+            desc: cmd.desc,
+            badge: 'CMD',
+            run: cmd.run,
+          });
+        }
+      }
+    }
+
+    if (routing) {
+      const routeEntries = [
+        ...Object.entries(routing.roles || {}),
+        ...Object.entries(routing.taskRoutes || {}),
+      ];
+      for (const [rk, rule] of routeEntries) {
+        const slashLabel = `/route ${rk}`;
+        const hay = `${slashLabel} ${rule.label} ${rule.default.provider} ${rule.default.model}`.toLowerCase();
+        if (!qNoSlash || hay.includes(qNoSlash)) {
+          items.push({
+            kind: 'route',
+            id: `route:${rk}`,
+            label: slashLabel,
+            desc: `${rule.label} → ${rule.default.provider}/${rule.default.model}`,
+            badge: 'ROUTE',
+            insert: `/delegate ${rk} `,
+          });
+        }
+      }
+    }
+
+    for (const sk of skills) {
+      if (!sk.enabled) continue;
+      const hay = `${sk.slug} ${sk.name} ${sk.role}`.toLowerCase();
+      if (!qNoSlash || hay.includes(qNoSlash) || sk.slug.toLowerCase().startsWith(q)) {
+        items.push({
+          kind: 'skill',
+          id: `skill:${sk.id}`,
+          label: sk.slug,
+          desc: `${sk.name} · ${sk.role}`,
+          badge: 'SKILL',
+          skill: sk,
+        });
+      }
+    }
+
+    return items.slice(0, 14);
+  }, [slashContext, slashCommands, routing, skills]);
+
+  const applySuggestion = (item: SlashSuggestion) => {
+    if (item.kind === 'command') {
+      onChange('');
+      item.run();
+      return;
+    }
+
+    const insertText = item.kind === 'route' ? item.insert : `${item.skill.slug} `;
+    if (slashContext && !slashContext.isStart) {
+      const nextVal = `${value.slice(0, slashContext.startIdx)}${insertText}${value.slice(slashContext.endIdx)}`;
+      const nextCaret = slashContext.startIdx + insertText.length;
+      onChange(nextVal);
+      setCaretPos(nextCaret);
+      setSlashDismissed(true);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+      return;
+    }
+
+    if (item.kind === 'route') {
+      onChange(item.insert);
+      textareaRef.current?.focus();
+    } else if (item.kind === 'skill') {
+      if (onSelectSkill) onSelectSkill(item.skill);
+      else onChange(`${item.skill.slug} `);
+      textareaRef.current?.focus();
+    }
+  };
+
+  const inferFileName = (file: File): string => {
+    if (file.name && file.name.trim()) return file.name;
+    const mime = (file.type || '').toLowerCase();
+    const extMap: Record<string, string> = {
+      'image/png': '.png',
+      'image/jpeg': '.jpg',
+      'image/gif': '.gif',
+      'image/webp': '.webp',
+      'image/svg+xml': '.svg',
+      'application/pdf': '.pdf',
+      'text/plain': '.txt',
+    };
+    return `pasted-${Date.now()}${extMap[mime] || ''}`;
+  };
+
+  const uploadFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    setUploading(true);
+    setUploadError(null);
+    try {
+      const payload = await Promise.all(
+        files.map(async (file) => ({
+          name: inferFileName(file),
+          mimeType: file.type || 'application/octet-stream',
+          dataBase64: await readFileAsBase64(file),
+        }))
+      );
+      const res = await hubFetch<{ attachments: ChatAttachment[] }>('/api/attachments', {
+        method: 'POST',
+        body: JSON.stringify({ files: payload }),
+      });
+      setAttachments((prev) => [...prev, ...res.attachments]);
+    } catch (err: unknown) {
+      setUploadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const canSend = (value.trim().length > 0 || attachments.length > 0) && !uploading;
+
+  const triggerSubmit = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!canSend) return;
+    const toSend = attachments;
+    setAttachments([]);
+    setUploadError(null);
+    onSubmit(e, value, toSend);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashSuggestions.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSelectedSuggestIdx((i) => (i + 1) % slashSuggestions.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSelectedSuggestIdx((i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey)) {
+        const picked = slashSuggestions[selectedSuggestIdx] || slashSuggestions[0];
+        if (picked) {
+          e.preventDefault();
+          applySuggestion(picked);
+          return;
+        }
+      }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (canSend) triggerSubmit();
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0) {
+      e.preventDefault();
+      void uploadFiles(files);
+      return;
+    }
+    const items = e.clipboardData?.items;
+    if (items && items.length > 0) {
+      const pastedFiles: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) pastedFiles.push(f);
+        }
+      }
+      if (pastedFiles.length > 0) {
+        e.preventDefault();
+        void uploadFiles(pastedFiles);
+      }
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      void uploadFiles(e.dataTransfer.files);
+    }
+  };
+
+  return (
+    <div
+      className="relative px-4 py-2.5 shrink-0 font-mono text-xs"
+      style={{ backgroundColor: t.bgChrome, borderTop: `1px solid ${t.border}` }}
+    >
+      {slashSuggestions.length > 0 && (
+        <div
+          className="absolute bottom-full left-4 right-4 mb-1.5 rounded-xl overflow-hidden shadow-2xl z-30"
+          style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
+        >
+          <div
+            className="px-3 py-1 flex items-center justify-between text-[10px] uppercase tracking-wider"
+            style={{ backgroundColor: t.bgMain, color: t.textMuted, borderBottom: `1px solid ${t.borderSubtle}` }}
+          >
+            <span>
+              {slashContext?.isStart
+                ? 'Slash Suggestions · Commands · Routes · Skills'
+                : 'Inline Suggestions · Routes · Skills'}
+            </span>
+            <span className="font-mono normal-case">↑↓ · ↵/Tab · Esc</span>
+          </div>
+          <div className="max-h-56 overflow-y-auto divide-y" style={{ borderColor: t.borderSubtle }}>
+            {slashSuggestions.map((item, idx) => {
+              const active = idx === selectedSuggestIdx;
+              const badgeColor =
+                item.kind === 'command' ? t.cyan : item.kind === 'route' ? t.blue : t.purple;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onMouseEnter={() => setSelectedSuggestIdx(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySuggestion(item);
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 transition-colors"
+                  style={{
+                    backgroundColor: active ? t.bgElevated : 'transparent',
+                    color: t.textPrimary,
+                  }}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="text-[9px] font-mono px-1.5 py-0.5 rounded shrink-0"
+                      style={{ backgroundColor: `${badgeColor}22`, color: badgeColor }}
+                    >
+                      {item.badge}
+                    </span>
+                    <span className="font-semibold font-mono truncate" style={{ color: badgeColor }}>
+                      {item.label}
+                    </span>
+                  </div>
+                  <span className="text-[10.5px] truncate text-right" style={{ color: t.textSecondary }}>
+                    {item.desc}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files) void uploadFiles(e.target.files);
+        }}
+      />
+
+      <form onSubmit={triggerSubmit} className="space-y-1.5">
+        {working && (
+          <div
+            role="status"
+            className="flex items-center justify-between gap-2 px-1 text-[11px]"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {workingProvider ? (
+                <span
+                  className="relative inline-flex items-center justify-center w-5 h-5 shrink-0"
+                  title={`Processing with ${workingProvider}${workingModel ? ` (${workingModel})` : ''}`}
+                >
+                  <svg
+                    className="absolute inset-0 w-5 h-5 animate-spin"
+                    viewBox="0 0 20 20"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <circle
+                      cx="10"
+                      cy="10"
+                      r="8.5"
+                      stroke={`${accentColor || t.blue}33`}
+                      strokeWidth="1.5"
+                    />
+                    <path
+                      d="M10 1.5A8.5 8.5 0 0 1 18.5 10"
+                      stroke={accentColor || t.blue}
+                      strokeWidth="1.75"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                  <span className="animate-pulse inline-flex items-center justify-center">
+                    <ProviderIcon provider={workingProvider} model={workingModel} size={11} t={t} />
+                  </span>
+                </span>
+              ) : (
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" style={{ color: accentColor || t.yellow }} />
+              )}
+              <span className="text-[10.5px] font-mono truncate" style={{ color: t.textMuted }}>
+                /btw to add context
+              </span>
+            </div>
+            {onStop && (
+              <button
+                type="button"
+                onClick={onStop}
+                title="Stop current processing (Ctrl+C)"
+                aria-label="Stop processing"
+                className="w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer transition-colors hover:opacity-90 shrink-0"
+                style={{
+                  backgroundColor: `${t.red}22`,
+                  color: t.red,
+                }}
+              >
+                <Square className="w-2.5 h-2.5 fill-current shrink-0" />
+              </button>
+            )}
+          </div>
+        )}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!isDragging) setIsDragging(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setIsDragging(false);
+            }
+          }}
+          onDrop={handleDrop}
+          className="rounded-xl px-3 py-2 space-y-2 transition-colors"
+          style={{
+            backgroundColor: t.bgPty,
+            border: `1px solid ${isDragging ? accentColor || t.blue : t.border}`,
+          }}
+        >
+          {(attachments.length > 0 || uploading || uploadError) && (
+            <div className="space-y-1.5 pb-1" style={{ borderBottom: `1px solid ${t.borderSubtle}` }}>
+              <AttachmentList
+                attachments={attachments}
+                t={t}
+                compact
+                onRemove={(id) => setAttachments((prev) => prev.filter((a) => a.id !== id))}
+              />
+              {uploading && (
+                <div className="flex items-center gap-1.5 text-[11px]" style={{ color: t.cyan }}>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Uploading attachment(s)...</span>
+                </div>
+              )}
+              {uploadError && (
+                <div className="text-[11px]" style={{ color: t.red }}>
+                  Upload failed: {uploadError}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div
+            className="flex items-start gap-2"
+            style={{ fontSize: fontSize ? `${fontSize}px` : 'var(--niu-font-size, 12px)' }}
+          >
+            <span className="font-bold pt-0.5 shrink-0 select-none" style={{ color: accentColor || t.blue }}>
+              {promptLabel}
+            </span>
+            <textarea
+              ref={textareaRef}
+              data-hc-prompt="true"
+              rows={1}
+              value={value}
+              onChange={(e) => {
+                setCaretPos(e.target.selectionStart ?? e.target.value.length);
+                onChange(e.target.value);
+              }}
+              onClick={(e) => setCaretPos(e.currentTarget.selectionStart ?? value.length)}
+              onKeyUp={(e) => setCaretPos(e.currentTarget.selectionStart ?? value.length)}
+              onSelect={(e) => setCaretPos(e.currentTarget.selectionStart ?? value.length)}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              placeholder={placeholder}
+              className="flex-1 bg-transparent outline-none resize-none leading-relaxed overflow-y-auto"
+              style={{
+                color: t.textPrimary,
+                fontSize: fontSize ? `${fontSize}px` : 'var(--niu-font-size, 12px)',
+                minHeight: 22,
+                maxHeight: 168,
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={uploading}
+              className="p-1.5 rounded-lg shrink-0 hover:opacity-80 disabled:opacity-40"
+              style={{ backgroundColor: t.bgElevated, color: t.textSecondary, border: `1px solid ${t.border}` }}
+              title="Attach image(s) or file(s)"
+            >
+              <Paperclip className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {(leftHint || rightHint) && (
+          <div className="flex items-center justify-between gap-2 text-[10.5px] px-1" style={{ color: t.textMuted }}>
+            <div className="flex items-center gap-2 truncate">{leftHint}</div>
+            <div className="shrink-0">{rightHint}</div>
+          </div>
+        )}
+      </form>
+    </div>
+  );
+}
