@@ -133,7 +133,7 @@ export function SkillsView({
       >
         <div className="flex items-center gap-2">
           <Sparkles className="w-4 h-4" style={{ color: t.purple }} />
-          <span className="text-sm font-semibold" style={{ color: t.textPrimary }}>Installable Skills</span>
+          <span className="text-sm font-semibold" style={{ color: t.textPrimary }}>Skills</span>
           <span className="text-[11px] font-mono" style={{ color: t.textMuted }}>(Invoke via /slug in chat)</span>
         </div>
 

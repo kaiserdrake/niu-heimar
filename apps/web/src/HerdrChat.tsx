@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownLeft,
   ArrowUpRight,
   Check,
   CheckCircle2,
@@ -12,8 +13,10 @@ import {
   FilePenLine,
   FilePlus2,
   RefreshCw,
+  ShieldAlert,
   Terminal,
   X,
+  XCircle,
 } from 'lucide-react';
 
 import { isLightTheme, type ThemePalette } from './theme';
@@ -631,8 +634,446 @@ export function InlineDiffBlock({
   );
 }
 
+export type BlockedResolutionKind =
+  | 'waiting'
+  | 'approved'
+  | 'approved_once'
+  | 'rejected'
+  | 'resolved';
+
+export interface BlockedNoticeResolution {
+  kind: BlockedResolutionKind;
+  label: string;
+  detail?: string;
+}
+
+export interface BlockedResolutionRecord {
+  herdrId: string;
+  kind: Exclude<BlockedResolutionKind, 'waiting'>;
+  optionLabel?: string;
+  resolvedAt: number;
+}
+
+export interface HerdrAgentBrief {
+  herdr_id: string;
+  name?: string;
+  role?: string;
+  provider?: string;
+  status?: string;
+}
+
+export interface ParsedBlockedNotice {
+  targetHerdrId: string;
+  reason: string;
+  cleanSummary: string;
+  hasInspectAction: boolean;
+}
+
+export type PromptTurnItem =
+  | { kind: 'user-prompt'; text: string }
+  | { kind: 'agent-message'; from: string; body: string }
+  | { kind: 'blocked-notice'; notice: ParsedBlockedNotice; rawBody: string }
+  | { kind: 'system-notice'; body: string };
+
+export function classifyBlockedOptionResolution(
+  optionLabel: string,
+  optionKind?: 'approve' | 'deny' | 'neutral'
+): Exclude<BlockedResolutionKind, 'waiting'> {
+  const lower = optionLabel.toLowerCase();
+  if (optionKind === 'deny' || /\b(no|deny|reject|cancel|decline|abort|skip|esc)\b/.test(lower)) {
+    return 'rejected';
+  }
+  if (/\b(once|this time|allow once|single)\b/.test(lower)) {
+    return 'approved_once';
+  }
+  if (optionKind === 'approve' || /\b(yes|allow|approve|accept|always|confirm|continue|ok)\b/.test(lower)) {
+    return 'approved';
+  }
+  return 'resolved';
+}
+
+function resolutionLabelForKind(kind: Exclude<BlockedResolutionKind, 'waiting'>): string {
+  switch (kind) {
+    case 'approved':
+      return 'Approved';
+    case 'approved_once':
+      return 'Approved once';
+    case 'rejected':
+      return 'Rejected';
+    default:
+      return 'Resolved';
+  }
+}
+
+const BLOCKED_BODY_RE =
+  /^([a-zA-Z0-9_-]+)\s+is\s+blocked(?:\s*\(([^)]+)\))?\.?(?:\s*See:\s*hc\s+read\s+([a-zA-Z0-9_-]+)\.?)?$/i;
+
+export function parseBlockedNoticeBody(body: string): ParsedBlockedNotice | null {
+  const m = BLOCKED_BODY_RE.exec(body.trim());
+  if (!m) return null;
+  const targetHerdrId = m[1];
+  const reason = (m[2] || 'attention').trim().toLowerCase();
+  const cleanSummary =
+    reason === 'permission'
+      ? 'permission'
+      : reason === 'auth'
+        ? 'authentication'
+        : reason === 'input'
+          ? 'input'
+          : reason;
+  return {
+    targetHerdrId,
+    reason,
+    cleanSummary,
+    hasInspectAction: Boolean(m[3] || targetHerdrId),
+  };
+}
+
+export function splitPromptTurnItems(input: string): PromptTurnItem[] {
+  const items: PromptTurnItem[] = [];
+  const hcRegex = /<hc(?:\s+from="([^"]+)")?>([\s\S]*?)<\/hc>/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = hcRegex.exec(input)) !== null) {
+    if (match.index > last) {
+      const before = input.slice(last, match.index).trim();
+      if (before) items.push({ kind: 'user-prompt', text: before });
+    }
+    const from = match[1]?.trim();
+    const body = match[2].trim();
+    if (from) {
+      items.push({ kind: 'agent-message', from, body });
+    } else {
+      const parsed = parseBlockedNoticeBody(body);
+      if (parsed) {
+        items.push({ kind: 'blocked-notice', notice: parsed, rawBody: body });
+      } else if (body) {
+        items.push({ kind: 'system-notice', body });
+      }
+    }
+    last = match.index + match[0].length;
+  }
+  if (last < input.length) {
+    const rest = input.slice(last).trim();
+    if (rest) items.push({ kind: 'user-prompt', text: rest });
+  }
+  return items;
+}
+
+function resolveBlockedNoticeState({
+  targetHerdrId,
+  reason,
+  blockIndex,
+  segmentIndex,
+  blocks,
+  activeBlockedPrompts,
+  agentsById,
+  resolutionsByHerdrId,
+}: {
+  targetHerdrId: string;
+  reason: string;
+  blockIndex: number;
+  segmentIndex: number;
+  blocks: NiuTranscriptBlock[];
+  activeBlockedPrompts?: Array<{ herdrId: string }>;
+  agentsById: Map<string, HerdrAgentBrief>;
+  resolutionsByHerdrId?: Record<string, BlockedResolutionRecord[]>;
+}): BlockedNoticeResolution {
+  // Count ordinal index of this blocked notice for targetHerdrId and detect subsequent activity
+  let ordinal = 0;
+  let hasLaterNotice = false;
+  let hasSubsequentActivity = false;
+
+  for (let bi = 0; bi < blocks.length; bi++) {
+    const blk = blocks[bi];
+    if (blk.kind === 'prompt') {
+      const segs = splitPromptTurnItems(blk.text || '');
+      for (let si = 0; si < segs.length; si++) {
+        const seg = segs[si];
+        const isBefore = bi < blockIndex || (bi === blockIndex && si < segmentIndex);
+        const isAfter = bi > blockIndex || (bi === blockIndex && si > segmentIndex);
+        if (seg.kind === 'blocked-notice' && seg.notice.targetHerdrId === targetHerdrId) {
+          if (isBefore) ordinal++;
+          if (isAfter) {
+            hasLaterNotice = true;
+            hasSubsequentActivity = true;
+          }
+        } else if (isAfter && seg.kind === 'agent-message' && seg.from === targetHerdrId) {
+          hasSubsequentActivity = true;
+        }
+      }
+    } else if (bi > blockIndex) {
+      if (blk.kind === 'hc-report' && (blk.workerHerdrId === targetHerdrId || blk.from === targetHerdrId)) {
+        hasSubsequentActivity = true;
+      } else if (blk.kind === 'run' && blk.workerHerdrId === targetHerdrId && blk.status === 'done') {
+        hasSubsequentActivity = true;
+      }
+    }
+  }
+
+  const records = resolutionsByHerdrId?.[targetHerdrId] || [];
+  const matchedRecord =
+    records[ordinal] ||
+    (!hasLaterNotice && records.length > 0 && hasSubsequentActivity ? records[records.length - 1] : undefined);
+
+  // Tier 1: Explicit resolution record
+  if (matchedRecord) {
+    return {
+      kind: matchedRecord.kind,
+      label: resolutionLabelForKind(matchedRecord.kind),
+      detail: matchedRecord.optionLabel,
+    };
+  }
+
+  // Tier 2: Subsequent activity in transcript (multi-item turns / reloads)
+  if (hasSubsequentActivity) {
+    return { kind: 'resolved', label: 'Resolved' };
+  }
+
+  // Tier 3: Live blocked state (only for the latest notice for this agent)
+  const isCurrentlyBlocked =
+    Boolean(activeBlockedPrompts?.some((p) => p.herdrId === targetHerdrId)) ||
+    agentsById.get(targetHerdrId)?.status === 'blocked';
+  if (isCurrentlyBlocked && !hasLaterNotice) {
+    const waitingLabel =
+      reason === 'auth'
+        ? 'Waiting for auth'
+        : reason === 'input'
+          ? 'Waiting for input'
+          : 'Waiting for approval';
+    return { kind: 'waiting', label: waitingLabel };
+  }
+
+  // Tier 4: Historical fallback
+  return { kind: 'resolved', label: 'Resolved' };
+}
+
+function AgentMessageCard({
+  from,
+  body,
+  agent,
+  onJumpToAgent,
+  t,
+}: {
+  from: string;
+  body: string;
+  agent?: HerdrAgentBrief;
+  onJumpToAgent?: (herdrId: string) => void;
+  t: HerdrThemeTokens;
+}) {
+  const light = isLightTheme(t);
+  const agentLabel = agent?.name || agent?.role;
+  return (
+    <div className="flex justify-start">
+      <div
+        className="max-w-[82%] rounded-xl px-4 py-3 text-[13.5px] leading-relaxed break-words space-y-2"
+        style={{
+          backgroundColor: light ? `${t.yellow}10` : `${t.yellow}14`,
+          border: `1px solid ${light ? `${t.yellow}44` : `${t.yellow}38`}`,
+          borderLeft: `3px solid ${t.yellow}`,
+          color: t.textPrimary,
+        }}
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <ArrowDownLeft className="w-3.5 h-3.5 shrink-0" style={{ color: t.yellow }} />
+            <span className="text-[11px] font-mono" style={{ color: t.textMuted }}>
+              from
+            </span>
+            <span
+              className="px-1.5 py-0.5 rounded font-mono text-[10.5px] font-semibold shrink-0"
+              style={{ backgroundColor: `${t.yellow}20`, color: t.yellow }}
+            >
+              {from}
+            </span>
+            {agentLabel && agentLabel !== from && (
+              <span className="text-[11.5px] font-medium truncate" style={{ color: t.textPrimary }}>
+                {agentLabel}
+              </span>
+            )}
+          </div>
+          {onJumpToAgent && (
+            <button
+              type="button"
+              onClick={() => onJumpToAgent(from)}
+              className="text-[10.5px] font-mono inline-flex items-center gap-0.5 shrink-0 transition-colors hover:underline"
+              style={{ color: t.textMuted }}
+              title={`Open ${from} in TUI`}
+            >
+              <span>Open TUI</span>
+              <ArrowUpRight className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+        <div className="min-w-0">
+          <RichTerminalText text={body} t={t} parseHc={false} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function BlockedNoticeCard({
+  notice,
+  agent,
+  resolution,
+  onJumpToAgent,
+  t,
+}: {
+  notice: ParsedBlockedNotice;
+  agent?: HerdrAgentBrief;
+  resolution: BlockedNoticeResolution;
+  onJumpToAgent?: (herdrId: string) => void;
+  t: HerdrThemeTokens;
+}) {
+  const light = isLightTheme(t);
+  const agentLabel = agent?.name || agent?.role;
+  const isWaiting = resolution.kind === 'waiting';
+  const isApproved = resolution.kind === 'approved' || resolution.kind === 'approved_once';
+  const isRejected = resolution.kind === 'rejected';
+
+  const cardBg = isWaiting
+    ? light
+      ? `${t.yellow}12`
+      : `${t.yellow}16`
+    : isApproved
+      ? light
+        ? `${t.green}0e`
+        : `${t.green}10`
+      : isRejected
+        ? light
+          ? `${t.red}0e`
+          : `${t.red}10`
+        : t.bgChrome;
+
+  const cardBorder = isWaiting
+    ? light
+      ? `${t.yellow}55`
+      : `${t.yellow}4d`
+    : isApproved
+      ? light
+        ? `${t.green}40`
+        : `${t.green}36`
+      : isRejected
+        ? light
+          ? `${t.red}40`
+          : `${t.red}36`
+        : light
+          ? t.border
+          : t.borderSubtle;
+
+  const accentColor = isWaiting ? t.yellow : isApproved ? t.green : isRejected ? t.red : t.textMuted;
+
+  const pillBg = isWaiting
+    ? `${t.yellow}24`
+    : isApproved
+      ? `${t.green}22`
+      : isRejected
+        ? `${t.red}22`
+        : t.bgElevated;
+
+  const pillColor = isWaiting ? t.yellow : isApproved ? t.green : isRejected ? t.red : t.textSecondary;
+
+  const statusVerb = isWaiting
+    ? notice.reason === 'input'
+      ? 'needs input'
+      : `is waiting for ${notice.cleanSummary}`
+    : `requested ${notice.cleanSummary}`;
+
+  return (
+    <div className="flex justify-start">
+      <div
+        className="max-w-[82%] rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-[12.5px]"
+        style={{
+          backgroundColor: cardBg,
+          border: `1px solid ${cardBorder}`,
+          borderLeft: `3px solid ${accentColor}`,
+          color: t.textPrimary,
+        }}
+      >
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+          {isWaiting ? (
+            <ShieldAlert className="w-4 h-4 shrink-0" style={{ color: t.yellow }} />
+          ) : isRejected ? (
+            <XCircle className="w-4 h-4 shrink-0" style={{ color: t.red }} />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: isApproved ? t.green : t.textMuted }} />
+          )}
+          <span
+            className="px-1.5 py-0.5 rounded font-mono text-[10.5px] font-semibold shrink-0"
+            style={{ backgroundColor: `${accentColor}22`, color: isWaiting || isApproved || isRejected ? accentColor : t.textPrimary }}
+          >
+            {notice.targetHerdrId}
+          </span>
+          {agentLabel && agentLabel !== notice.targetHerdrId && (
+            <span className="font-medium truncate" style={{ color: t.textPrimary }}>
+              {agentLabel}
+            </span>
+          )}
+          <span style={{ color: t.textSecondary }}>{statusVerb}</span>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <span
+            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-mono font-semibold"
+            style={{ backgroundColor: pillBg, color: pillColor }}
+            title={resolution.detail || resolution.label}
+          >
+            {isWaiting && (
+              <span
+                className="w-1.5 h-1.5 rounded-full animate-pulse"
+                style={{ backgroundColor: t.yellow }}
+              />
+            )}
+            {resolution.label}
+          </span>
+          {onJumpToAgent && notice.hasInspectAction && (
+            <button
+              type="button"
+              onClick={() => onJumpToAgent(notice.targetHerdrId)}
+              className="px-2 py-0.5 rounded-md font-mono text-[10.5px] inline-flex items-center gap-0.5 transition-colors hover:brightness-110"
+              style={{
+                backgroundColor: t.bgMain,
+                border: `1px solid ${t.borderSubtle}`,
+                color: t.textSecondary,
+              }}
+              title={`Inspect ${notice.targetHerdrId} in TUI`}
+            >
+              <span>Inspect TUI</span>
+              <ArrowUpRight className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SystemNoticeCard({ body, t }: { body: string; t: HerdrThemeTokens }) {
+  return (
+    <div className="flex justify-start">
+      <div
+        className="max-w-[82%] rounded-xl px-4 py-2.5 text-[13px] leading-relaxed break-words space-y-1.5"
+        style={{
+          backgroundColor: t.bgChrome,
+          border: `1px solid ${t.borderSubtle}`,
+          borderLeft: `3px solid ${t.cyan}`,
+          color: t.textPrimary,
+        }}
+      >
+        <div className="text-[10.5px] font-mono font-semibold uppercase tracking-wide" style={{ color: t.cyan }}>
+          Agent notice
+        </div>
+        <div className="min-w-0">
+          <RichTerminalText text={body} t={t} parseHc={false} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ============================================================================
-// Rich Terminal Text (fenced diff blocks, code blocks, <hc> callouts)
+// Rich Terminal Text (fenced diff blocks, code blocks, inter-agent callouts)
 // ============================================================================
 
 type TextSegment =
@@ -1224,28 +1665,21 @@ export function RichTerminalText({
     <div className="space-y-2">
       {segments.map((seg, i) => {
         if (seg.kind === 'hc') {
-          return (
-            <div
-              key={i}
-              className="px-3.5 py-2.5 rounded-xl space-y-2 text-[13px] leading-relaxed break-words"
-              style={{
-                backgroundColor: seg.from ? 'rgba(229, 192, 123, 0.14)' : `${t.bgElevated}aa`,
-                border: `1px solid ${seg.from ? `${t.yellow}44` : t.borderSubtle}`,
-                borderLeft: `3px solid ${seg.from ? t.yellow : t.textMuted}`,
-                color: t.textPrimary,
-              }}
-            >
-              <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold">
-                <span style={{ color: t.textMuted }}>›</span>
-                <span style={{ color: seg.from ? t.yellow : t.textSecondary }}>
-                  {seg.from ? `<hc from="${seg.from}">` : '<hc>'}
-                </span>
-              </div>
-              <div className="min-w-0">
-                <RichTerminalText text={seg.body} t={t} parseHc={false} />
-              </div>
-            </div>
-          );
+          if (seg.from) {
+            return <AgentMessageCard key={i} from={seg.from} body={seg.body} t={t} />;
+          }
+          const parsedBlocked = parseBlockedNoticeBody(seg.body);
+          if (parsedBlocked) {
+            return (
+              <BlockedNoticeCard
+                key={i}
+                notice={parsedBlocked}
+                resolution={{ kind: 'resolved', label: 'Resolved' }}
+                t={t}
+              />
+            );
+          }
+          return <SystemNoticeCard key={i} body={seg.body} t={t} />;
         }
         if (seg.kind === 'code') {
           if (seg.lang === 'diff' || seg.lang === 'patch') {
@@ -1614,6 +2048,9 @@ export function NiuTranscriptStream({
   agentSummary,
   agentStatus,
   waitingForSubagent = false,
+  agents,
+  activeBlockedPrompts,
+  blockedResolutionsByHerdrId,
   nowTick,
   onJumpToAgent,
   onApproveBlock,
@@ -1628,11 +2065,21 @@ export function NiuTranscriptStream({
   agentSummary?: string;
   agentStatus?: string;
   waitingForSubagent?: boolean;
+  agents?: HerdrAgentBrief[];
+  activeBlockedPrompts?: Array<{ herdrId: string }>;
+  blockedResolutionsByHerdrId?: Record<string, BlockedResolutionRecord[]>;
   nowTick: number;
   onJumpToAgent?: (herdrId: string) => void;
   onApproveBlock?: (block: NiuTranscriptBlock, decision: 'approved' | 'denied') => void;
   t: HerdrThemeTokens;
 }) {
+  const agentsById = useMemo(() => {
+    const map = new Map<string, HerdrAgentBrief>();
+    for (const a of agents || []) {
+      map.set(a.herdr_id, a);
+    }
+    return map;
+  }, [agents]);
   const lastLeadRunId = useMemo(() => {
     for (let i = blocks.length - 1; i >= 0; i--) {
       if (blocks[i].kind === 'run' && !blocks[i].workerHerdrId) return blocks[i].id;
@@ -1760,8 +2207,8 @@ export function NiuTranscriptStream({
             Ready for instructions
           </div>
           <div className="text-[12px] max-w-sm" style={{ color: t.textMuted }}>
-            Ask anything below, type <span className="font-mono">/</span> for installed skills, or switch to{' '}
-            <span className="font-mono">PTY</span> in the tab bar to view the raw interactive terminal.
+            Ask anything below, type <span className="font-mono">/</span> for skills, or open{' '}
+            <span className="font-mono">TUI</span> in the tab bar to view live agent terminals.
           </div>
         </div>
       )}
@@ -1773,20 +2220,65 @@ export function NiuTranscriptStream({
         </div>
       )}
 
-      {blocks.map((b) => {
+      {blocks.map((b, blockIndex) => {
         if (b.kind === 'prompt') {
+          const items = splitPromptTurnItems(b.text || '');
+          if (items.length === 0) return null;
           return (
-            <div key={b.id} className="flex justify-end">
-              <div
-                className="max-w-[82%] rounded-xl px-4 py-3 text-[13.5px] leading-relaxed break-words"
-                style={{
-                  backgroundColor: t.bgElevated,
-                  border: `1px solid ${t.borderSubtle}`,
-                  color: t.textPrimary,
-                }}
-              >
-                <RichTerminalText text={b.text || ''} t={t} />
-              </div>
+            <div key={b.id} className="space-y-2">
+              {items.map((item, idx) => {
+                if (item.kind === 'user-prompt') {
+                  return (
+                    <div key={idx} className="flex justify-end">
+                      <div
+                        className="max-w-[82%] rounded-xl px-4 py-3 text-[13.5px] leading-relaxed break-words"
+                        style={{
+                          backgroundColor: t.bgElevated,
+                          border: `1px solid ${t.borderSubtle}`,
+                          color: t.textPrimary,
+                        }}
+                      >
+                        <RichTerminalText text={item.text} t={t} parseHc={false} />
+                      </div>
+                    </div>
+                  );
+                }
+                if (item.kind === 'agent-message') {
+                  return (
+                    <AgentMessageCard
+                      key={idx}
+                      from={item.from}
+                      body={item.body}
+                      agent={agentsById.get(item.from)}
+                      onJumpToAgent={onJumpToAgent}
+                      t={t}
+                    />
+                  );
+                }
+                if (item.kind === 'blocked-notice') {
+                  const resolution = resolveBlockedNoticeState({
+                    targetHerdrId: item.notice.targetHerdrId,
+                    reason: item.notice.reason,
+                    blockIndex,
+                    segmentIndex: idx,
+                    blocks,
+                    activeBlockedPrompts,
+                    agentsById,
+                    resolutionsByHerdrId: blockedResolutionsByHerdrId,
+                  });
+                  return (
+                    <BlockedNoticeCard
+                      key={idx}
+                      notice={item.notice}
+                      agent={agentsById.get(item.notice.targetHerdrId)}
+                      resolution={resolution}
+                      onJumpToAgent={onJumpToAgent}
+                      t={t}
+                    />
+                  );
+                }
+                return <SystemNoticeCard key={idx} body={item.body} t={t} />;
+              })}
             </div>
           );
         }

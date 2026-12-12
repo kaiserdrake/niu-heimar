@@ -261,6 +261,27 @@ function parseBlockedTerminalPrompt(
 }
 
 const activeBlockedPrompts = new Map<string, string>();
+const lastPromptActionByKey = new Map<
+  string,
+  { resolutionKind: 'approved' | 'approved_once' | 'rejected' | 'resolved'; optionLabel?: string; at: number }
+>();
+
+function classifyServerPromptResolution(
+  optionLabel?: string,
+  optionKind?: 'approve' | 'deny' | 'neutral'
+): 'approved' | 'approved_once' | 'rejected' | 'resolved' {
+  const lower = (optionLabel || '').toLowerCase();
+  if (optionKind === 'deny' || /\b(no|deny|reject|cancel|decline|abort|skip|esc)\b/.test(lower)) {
+    return 'rejected';
+  }
+  if (/\b(once|this time|allow once|single)\b/.test(lower)) {
+    return 'approved_once';
+  }
+  if (optionKind === 'approve' || /\b(yes|allow|approve|accept|always|confirm|continue|ok)\b/.test(lower)) {
+    return 'approved';
+  }
+  return 'resolved';
+}
 const lastTranscriptMtime = new Map<string, number>();
 
 // Keep Lead Stream transcripts continuously synced even when the user works directly in PTY mode.
@@ -303,9 +324,15 @@ const leadPtyStreamPoller = setInterval(() => {
           }
         } else if (activeBlockedPrompts.has(bKey)) {
           activeBlockedPrompts.delete(bKey);
+          const recentAction = lastPromptActionByKey.get(bKey);
+          const hasRecent = recentAction && Date.now() - recentAction.at < 15_000;
+          if (recentAction) lastPromptActionByKey.delete(bKey);
           emitEvent('agent:prompt:cleared', {
             sessionId: ag.session_id,
             herdrId: ag.herdr_id,
+            ...(hasRecent
+              ? { resolutionKind: recentAction.resolutionKind, optionLabel: recentAction.optionLabel }
+              : {}),
           });
         }
       }
@@ -544,7 +571,12 @@ async function syncHcTerminalToSession(term: HcTerminalInfo): Promise<void> {
   const { nodes, edges } = db.listSessionAgents(sessionId, { includeParked: true });
   const existing = nodes.find((n) => n.herdr_id === term.address);
   const inferred = inferProviderFromArgv(term.argv, term.labels);
-  const status = mapHcTerminalStatus(term);
+  const rawStatus = mapHcTerminalStatus(term);
+  // For interactive CLIs without herdr-core status hooks (e.g. opencode), preserve 'done' once completed.
+  const status =
+    !term.status && term.state === 'live' && existing?.status === 'done'
+      ? 'done'
+      : rawStatus;
   const parentNode = term.parent ? nodes.find((n) => n.herdr_id === term.parent) : undefined;
   const summary =
     term.status?.msg ||
@@ -581,7 +613,7 @@ async function syncHcTerminalToSession(term: HcTerminalInfo): Promise<void> {
         fromAgentId: parentNode.id,
         toAgentId: runId,
         edgeType: 'spawn',
-        label: `hc run ${inferred.role}`,
+        label: `Spawn ${inferred.role}`,
       });
     }
     emitEvent('agent:spawned', { sessionId, node, edge });
@@ -706,7 +738,7 @@ if (db.listSessions().length === 0) {
       provider: defOrch.provider,
       model: defOrch.model,
       status: 'idle',
-      summary: 'Ready via herdr-core.',
+      summary: 'Ready.',
     });
   }
 }
@@ -1716,6 +1748,9 @@ function watchSpawnedSubagentForStream(params: {
 
   let lastSummary = '';
   let sawWorking = false;
+  let lastScreenText = '';
+  let sawScreenActivity = false;
+  let stableIdleChecks = 0;
   let actSeq = 0;
   let polls = 0;
   const maxPolls = 400; // ~10 min at 1.5s interval
@@ -1727,6 +1762,22 @@ function watchSpawnedSubagentForStream(params: {
         const term = await herdr.getTerminal(workerHerdrId);
         if (!term) {
           clearInterval(timer);
+          const existingNode = db.findAgentByHerdrId(workerHerdrId);
+          if (existingNode && existingNode.status !== 'done' && existingNode.status !== 'error') {
+            const updatedNode = db.upsertAgentRun({
+              id: existingNode.id,
+              sessionId: existingNode.session_id,
+              herdrId: existingNode.herdr_id,
+              parentAgentId: existingNode.parent_agent_id,
+              name: existingNode.name,
+              role: existingNode.role,
+              provider: existingNode.provider,
+              model: existingNode.model,
+              status: 'done',
+              summary: lastSummary || existingNode.summary,
+            });
+            emitEvent('agent:updated', { sessionId, node: updatedNode });
+          }
           emitEvent('agent:run:done', {
             sessionId,
             herdrId: leadHerdrId,
@@ -1737,6 +1788,9 @@ function watchSpawnedSubagentForStream(params: {
           return;
         }
         const st = mapHcTerminalStatus(term);
+        const hasStructuredStatus = Boolean(
+          term.status && (typeof term.status === 'string' ? term.status : term.status.state)
+        );
         const rawSummary = extractTerminalStatusSummary(term);
         if (st === 'working') sawWorking = true;
         if (rawSummary && rawSummary !== lastSummary) {
@@ -1758,15 +1812,62 @@ function watchSpawnedSubagentForStream(params: {
           });
         }
 
+        // Fallback completion detection for interactive CLIs that herdr-core does not track natively (e.g. opencode)
+        let untrackedFinished = false;
+        if (!hasStructuredStatus && term.state === 'live' && polls % 2 === 0) {
+          try {
+            const screenRaw = await herdr.readTerminalText(workerHerdrId, 40);
+            const normalized = screenRaw
+              .split('\n')
+              .map((l) => l.trimEnd())
+              .filter((l) => l.trim().length > 0)
+              .join('\n');
+            const isBusyScreen =
+              /\b(esc\s+interrupt|thinking|generating|working\.\.\.|running\s+command)\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]/i.test(
+                normalized
+              );
+            if (isBusyScreen || (lastScreenText && normalized !== lastScreenText)) {
+              sawScreenActivity = true;
+              stableIdleChecks = 0;
+            } else if (!isBusyScreen && normalized.length > 0 && normalized === lastScreenText) {
+              stableIdleChecks += 1;
+            }
+            lastScreenText = normalized;
+            untrackedFinished =
+              (sawScreenActivity && stableIdleChecks >= 2 && Date.now() - startedAt > 6000) ||
+              (stableIdleChecks >= 4 && Date.now() - startedAt > 12000);
+          } catch {
+            // ignore transient read errors
+          }
+        }
+
         const finished =
           term.state === 'finished' ||
           st === 'done' ||
           st === 'error' ||
           (sawWorking && st === 'idle' && Date.now() - startedAt > 4000) ||
+          untrackedFinished ||
           polls >= maxPolls;
 
         if (finished) {
           clearInterval(timer);
+          const finalStatus: 'error' | 'done' = st === 'error' ? 'error' : 'done';
+          const existingNode = db.findAgentByHerdrId(workerHerdrId);
+          if (existingNode && existingNode.status !== finalStatus) {
+            const updatedNode = db.upsertAgentRun({
+              id: existingNode.id,
+              sessionId: existingNode.session_id,
+              herdrId: existingNode.herdr_id,
+              parentAgentId: existingNode.parent_agent_id,
+              name: existingNode.name,
+              role: existingNode.role,
+              provider: existingNode.provider,
+              model: existingNode.model,
+              status: finalStatus,
+              summary: lastSummary || existingNode.summary,
+            });
+            emitEvent('agent:updated', { sessionId, node: updatedNode });
+          }
           let tail = '';
           try {
             const raw = await herdr.readTerminalText(workerHerdrId, 50);
@@ -1785,7 +1886,7 @@ function watchSpawnedSubagentForStream(params: {
             fromHerdrId: workerHerdrId,
             toHerdrId: leadHerdrId,
             agentHerdrId: workerHerdrId,
-            label: `<hc from="${workerHerdrId} ${workerName}">`,
+            label: `from ${workerHerdrId} · ${workerName}`,
             direction: 'to-lead',
           });
           emitEvent('agent:run:done', {
@@ -1812,7 +1913,7 @@ function watchSpawnedSubagentForStream(params: {
       fromHerdrId: parentHerdrId,
       toHerdrId: spawned.herdrId,
       agentHerdrId: spawned.herdrId,
-      label: `<hc to="${spawned.herdrId} ${node.name}">`,
+      label: `to ${spawned.herdrId} · ${node.name}`,
       direction: 'to-agent',
     });
     watchSpawnedSubagentForStream({
@@ -2214,7 +2315,7 @@ app.post<{
         fromHerdrId: agent.parent_agent_id.split(':').pop() || 'lead',
         toHerdrId: req.params.herdrId,
         agentHerdrId: req.params.herdrId,
-        label: `<hc send="${req.params.herdrId} ${agent.name}">`,
+        label: `send → ${req.params.herdrId} · ${agent.name}`,
         direction: 'to-agent',
       });
     }
@@ -2445,7 +2546,10 @@ app.get<{ Params: { id: string; herdrId: string } }>(
   }
 );
 
-app.post<{ Params: { id: string; herdrId: string }; Body: { keys?: string[] } }>(
+app.post<{
+  Params: { id: string; herdrId: string };
+  Body: { keys?: string[]; optionLabel?: string; optionKind?: 'approve' | 'deny' | 'neutral' };
+}>(
   '/api/sessions/:id/agents/:herdrId/keys',
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
@@ -2454,6 +2558,15 @@ app.post<{ Params: { id: string; herdrId: string }; Body: { keys?: string[] } }>
     if (keys.length === 0) return reply.code(400).send({ error: 'keys array is required' });
     const result = await herdr.sendKeys(req.params.herdrId, keys);
     if (!result.ok) return reply.code(400).send({ error: result.output });
+    if (req.body?.optionLabel || req.body?.optionKind) {
+      const bKey = `${req.params.id}:${req.params.herdrId}`;
+      const safeLabel = typeof req.body.optionLabel === 'string' ? req.body.optionLabel.slice(0, 120) : undefined;
+      lastPromptActionByKey.set(bKey, {
+        resolutionKind: classifyServerPromptResolution(safeLabel, req.body.optionKind),
+        optionLabel: safeLabel,
+        at: Date.now(),
+      });
+    }
     return result;
   }
 );
@@ -2801,16 +2914,86 @@ app.post<{ Params: { id: string } }>(
   }
 );
 
-app.post<{ Params: { id: string }; Body: { action: 'commit' | 'push' | 'merge'; message?: string } }>(
+app.get('/api/sessions/vcs/summary', async () => {
+  const active = db.listSessions().filter((s) => s.status !== 'archived');
+  const entries = await Promise.all(
+    active.map(async (sess) => {
+      const project = projectsById.get(sess.project_id);
+      if (!project) return [sess.id, null] as const;
+      try {
+        const overview = await workspace.getVcsOverview(project, sess.worktree_path || undefined);
+        const stagedCount = overview.stagedFiles.length;
+        const unstagedCount = overview.unstagedCount;
+        const unpushedCount = overview.unpushedCommits.length;
+        const pushProposalsCount = overview.pushProposals.length;
+        const highProposal = overview.pushProposals.find((p) => p.priority === 'high');
+        const actionNeeded = pushProposalsCount > 0 || stagedCount > 0 || unstagedCount > 0;
+        const parts: string[] = [];
+        if (highProposal) parts.push(highProposal.title);
+        if (stagedCount > 0) parts.push(`${stagedCount} staged`);
+        if (unstagedCount > 0) parts.push(`${unstagedCount} unstaged`);
+        if (unpushedCount > 0) parts.push(`${unpushedCount} unpushed commit${unpushedCount === 1 ? '' : 's'}`);
+        const priority: 'high' | 'normal' = highProposal || stagedCount > 0 ? 'high' : 'normal';
+        return [
+          sess.id,
+          {
+            actionNeeded,
+            priority,
+            reason: parts.join(' · ') || 'Git action needed',
+            stagedCount,
+            unstagedCount,
+            unpushedCount,
+            pushProposalsCount,
+          },
+        ] as const;
+      } catch {
+        return [sess.id, null] as const;
+      }
+    })
+  );
+  const summary: Record<
+    string,
+    {
+      actionNeeded: boolean;
+      priority: 'high' | 'normal';
+      reason: string;
+      stagedCount: number;
+      unstagedCount: number;
+      unpushedCount: number;
+      pushProposalsCount: number;
+    }
+  > = {};
+  for (const [id, val] of entries) {
+    if (val) summary[id] = val;
+  }
+  return { summary };
+});
+
+app.get<{ Params: { id: string } }>(
+  '/api/sessions/:id/vcs/status',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const project = projectsById.get(sess.project_id);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    return workspace.getVcsOverview(project, sess.worktree_path || undefined);
+  }
+);
+
+app.post<{ Params: { id: string }; Body: { action: 'commit' | 'push' | 'merge'; message?: string; branch?: string } }>(
   '/api/sessions/:id/vcs',
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
     const project = projectsById.get(sess.project_id)!;
+    const requestedBranch = req.body.branch?.trim();
+    if (requestedBranch && (!/^[a-zA-Z0-9._][a-zA-Z0-9._/-]*$/.test(requestedBranch) || requestedBranch.includes('..'))) {
+      return reply.code(400).send({ error: 'Invalid branch name' });
+    }
     return workspace.runVcsAction(
       project,
       req.body.action,
-      sess.worktree_branch || 'main',
+      requestedBranch || sess.worktree_branch || 'main',
       req.body.message,
       sess.worktree_path || undefined
     );

@@ -312,7 +312,7 @@ export function NotesVaultView({
                       className="px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1 disabled:opacity-40"
                       style={{ backgroundColor: t.green, color: '#1e2227' }}
                     >
-                      <Check className="w-3.5 h-3.5" /> Approve (hc send)
+                      <Check className="w-3.5 h-3.5" /> Approve &amp; Send
                     </button>
                     <button
                       type="button"

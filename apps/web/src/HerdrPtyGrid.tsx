@@ -14,6 +14,7 @@ import {
   NiuTranscriptStream,
   ProviderIcon,
   getProviderMeta,
+  type BlockedResolutionRecord,
   type HerdrAgentSummary,
   type NiuTranscriptBlock,
 } from './HerdrChat';
@@ -77,7 +78,13 @@ interface HerdrPtyGridProps {
   onJumpToSubagentPty?: (herdrId: string) => void;
   /** Active blocked approval/selection prompts for inline answering in Stream mode. */
   blockedPrompts?: ActiveBlockedPrompt[];
-  onSelectBlockedOption?: (herdrId: string, keys: string[], optionLabel: string) => Promise<void>;
+  blockedResolutionsByHerdrId?: Record<string, BlockedResolutionRecord[]>;
+  onSelectBlockedOption?: (
+    herdrId: string,
+    keys: string[],
+    optionLabel: string,
+    optionKind?: 'approve' | 'deny' | 'neutral'
+  ) => Promise<void>;
   /** Compact status/controls row merged into the bottom of the Main Lead pane. */
   leadFooter?: React.ReactNode;
   t: ThemeTokens;
@@ -170,8 +177,15 @@ interface NiuPaneProps {
   controlledMode?: 'pty' | 'stream';
   onModeChange?: (mode: 'pty' | 'stream') => void;
   slotBadge?: { index: 1 | 2; pinned: boolean; onUnpin?: () => void };
+  allAgents?: HerdrPtyAgent[];
   blockedPrompts?: ActiveBlockedPrompt[];
-  onSelectBlockedOption?: (herdrId: string, keys: string[], optionLabel: string) => Promise<void>;
+  blockedResolutionsByHerdrId?: Record<string, BlockedResolutionRecord[]>;
+  onSelectBlockedOption?: (
+    herdrId: string,
+    keys: string[],
+    optionLabel: string,
+    optionKind?: 'approve' | 'deny' | 'neutral'
+  ) => Promise<void>;
   waitingForSubagent?: boolean;
   footerSlot?: React.ReactNode;
   t: ThemeTokens;
@@ -217,7 +231,9 @@ function NiuAgentPane({
   controlledMode,
   onModeChange,
   slotBadge,
+  allAgents,
   blockedPrompts,
+  blockedResolutionsByHerdrId,
   onSelectBlockedOption,
   waitingForSubagent = false,
   footerSlot,
@@ -320,7 +336,7 @@ function NiuAgentPane({
               }}
               className="w-7 h-7 rounded-md flex items-center justify-center hover:bg-white/5 transition-colors shrink-0"
               style={{ color: t.textMuted }}
-              title="Spawn worker agent (hc run)"
+              title="Spawn worker agent"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
@@ -443,6 +459,9 @@ function NiuAgentPane({
               agentSummary={agent.summary}
               agentStatus={agent.status}
               waitingForSubagent={isLead && waitingForSubagent}
+              agents={allAgents}
+              activeBlockedPrompts={blockedPrompts}
+              blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
               nowTick={nowTick}
               onJumpToAgent={onJumpToAgent}
               onApproveBlock={onApproveBlock}
@@ -543,6 +562,7 @@ export function HerdrPtyGrid({
   onUnpinSlot,
   onJumpToSubagentPty,
   blockedPrompts = [],
+  blockedResolutionsByHerdrId,
   onSelectBlockedOption,
   leadFooter,
   t,
@@ -569,7 +589,7 @@ export function HerdrPtyGrid({
         style={{ backgroundColor: t.bgMain, color: t.textSecondary }}
       >
         <Loader2 className="w-4 h-4 animate-spin" style={{ color: t.yellow }} />
-        <span>{loadingLead ? 'Starting herdr-core session...' : 'Waiting for active session...'}</span>
+        <span>{loadingLead ? 'Starting agent session…' : 'Waiting for active session...'}</span>
       </div>
     );
   }
@@ -667,7 +687,9 @@ export function HerdrPtyGrid({
           fontFamily={fontFamily}
           controlledMode={isLead ? leadMode : 'pty'}
           onModeChange={isLead ? onLeadModeChange : undefined}
+          allAgents={agents}
           blockedPrompts={isLead ? blockedPrompts : undefined}
+          blockedResolutionsByHerdrId={isLead ? blockedResolutionsByHerdrId : undefined}
           onSelectBlockedOption={isLead ? onSelectBlockedOption : undefined}
           footerSlot={isLead ? leadFooter : undefined}
           t={t}
@@ -732,7 +754,9 @@ export function HerdrPtyGrid({
           fontFamily={fontFamily}
           controlledMode={leadMode}
           onModeChange={onLeadModeChange}
+          allAgents={agents}
           blockedPrompts={blockedPrompts}
+          blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
           onSelectBlockedOption={onSelectBlockedOption}
           waitingForSubagent={hasActiveSubagents}
           footerSlot={leadFooter}
@@ -800,7 +824,9 @@ export function HerdrPtyGrid({
           fontFamily={fontFamily}
           controlledMode={leadMode}
           onModeChange={onLeadModeChange}
+          allAgents={agents}
           blockedPrompts={blockedPrompts}
+          blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
           onSelectBlockedOption={onSelectBlockedOption}
           waitingForSubagent={hasActiveSubagents}
           footerSlot={leadFooter}

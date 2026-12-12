@@ -29,7 +29,12 @@ export function StreamPromptCard({
   t,
 }: {
   prompts: ActiveBlockedPrompt[];
-  onSelectOption: (herdrId: string, keys: string[], optionLabel: string) => Promise<void>;
+  onSelectOption: (
+    herdrId: string,
+    keys: string[],
+    optionLabel: string,
+    optionKind?: 'approve' | 'deny' | 'neutral'
+  ) => Promise<void>;
   onOpenPty?: (herdrId: string) => void;
   t: ThemeTokens;
 }) {
@@ -123,7 +128,7 @@ export function StreamPromptCard({
                       disabled={busy}
                       onClick={() => {
                         setSendingId(p.herdrId);
-                        void onSelectOption(p.herdrId, opt.keys, opt.label).finally(() => {
+                        void onSelectOption(p.herdrId, opt.keys, opt.label, opt.kind).finally(() => {
                           setSendingId((cur) => (cur === p.herdrId ? null : cur));
                         });
                       }}
