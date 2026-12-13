@@ -225,23 +225,6 @@ function filesAreIdentical(fileA, fileB) {
   }
 }
 
-function checkSystemdUnitPath() {
-  const serviceFile = path.join(ROOT_DIR, 'deploy/niu-hub.service');
-  if (!fs.existsSync(serviceFile)) return null;
-  try {
-    const text = fs.readFileSync(serviceFile, 'utf8');
-    const match = /^WorkingDirectory=(.+)$/m.exec(text);
-    if (!match) return null;
-    const configured = match[1].trim().replace(/^%h/, os.homedir());
-    if (path.resolve(configured) !== path.resolve(ROOT_DIR)) {
-      return { configured: match[1].trim(), actual: ROOT_DIR };
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
 function inspectOnboardingState(fileEnv, deps, scaffoldedFiles) {
   const getEnv = (key, fallback) => process.env[key] ?? fileEnv[key] ?? fallback;
   const stateDir = expandHome(getEnv('NIU_STATE_DIR', '~/.local/state/niu-heimar-ide'));
@@ -408,20 +391,12 @@ function buildManualSteps(healthReport, deps, opts) {
     }
 
     if (check.category === 'services' && check.name === 'Hub API') {
-      const unitMismatch = checkSystemdUnitPath();
       const cmds = [
         'Dev mode (Hub + Web UI): npm run dev',
         'Hub only: npm run dev:hub',
       ];
       if (process.platform === 'linux') {
-        cmds.push(
-          'Background service: mkdir -p ~/.config/systemd/user && cp deploy/niu-hub.service ~/.config/systemd/user/niu-hub.service && systemctl --user daemon-reload && systemctl --user enable --now niu-hub.service'
-        );
-        if (unitMismatch) {
-          cmds.push(
-            `Note: deploy/niu-hub.service sets WorkingDirectory=${unitMismatch.configured}, which differs from this repo (${unitMismatch.actual}) — update WorkingDirectory and EnvironmentFile in ~/.config/systemd/user/niu-hub.service.`
-          );
-        }
+        cmds.push('Production service (not for a development checkout): see docs/DEPLOY.md');
       }
       addStep('high', 'Start the Hub API service', check.detail, cmds);
       continue;

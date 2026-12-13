@@ -1,12 +1,13 @@
+# Production service. See docs/DEPLOY.md; do not install it for a development checkout.
 [Unit]
 Description=niu-heimar Multi-LLM Agentic IDE Hub (herdr-core)
 After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/WORKSPACE/PERSONAL/niu-heimar
-EnvironmentFile=-%h/WORKSPACE/PERSONAL/niu-heimar/.env
-ExecStart=/usr/bin/env npm run start:hub
+WorkingDirectory=%h/apps/niu-heimar
+EnvironmentFile=-%h/apps/niu-heimar/.env
+ExecStart=%h/apps/niu-heimar/scripts/start-prod.sh
 Restart=on-failure
 RestartSec=3
 

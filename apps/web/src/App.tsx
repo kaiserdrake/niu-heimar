@@ -61,7 +61,7 @@ import {
   syncViewScale,
 } from './theme';
 import { classifyBlockedOptionResolution, type BlockedResolutionRecord, type NiuTranscriptBlock } from './HerdrChat';
-import type { AgentEdge, AgentNode, ChatAttachment, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchSessionRecord, RouteTarget, RoutingConfig, RunActivityItem, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, UiPluginConfig, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
+import type { AgentEdge, AgentNode, ChatAttachment, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchSessionRecord, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, UiPluginConfig, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
 import { ArcSpinner } from './components/ArcSpinner';
 import { CommandPalette, filterPaletteCommands, type PaletteCommand } from './components/CommandPalette';
 import { LeadModelSelector } from './components/LeadModelSelector';
@@ -320,6 +320,9 @@ export default function App() {
     else enqueue();
   };
   const [leftOpen, setLeftOpen] = useState(true);
+  const [layout, setLayout] = useState<IdeLayout>(() =>
+    localStorage.getItem('niu:layout') === 'focus' ? 'focus' : 'default'
+  );
   const [rightOpen, setRightOpen] = useState(true);
   const [panelMode, setPanelMode] = useState('agents');
 
@@ -826,6 +829,14 @@ export default function App() {
           promptEl.setSelectionRange(len, len);
           return;
         }
+      }
+
+      // Ctrl+Shift+F toggles Focus mode from anywhere.
+      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === 'KeyF') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) setLayout((l) => (l === 'focus' ? 'default' : 'focus'));
+        return;
       }
 
       if (e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'Space') {
@@ -2241,6 +2252,24 @@ export default function App() {
     }
   };
 
+  // Focus mode closes both sidebars on entry and restores them on exit. Either can still be
+  // opened by hand meanwhile. Declared before the Diff effect, which may reopen the right one.
+  const sidebarsRef = useRef({ left: leftOpen, right: rightOpen });
+  sidebarsRef.current = { left: leftOpen, right: rightOpen };
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  useEffect(() => {
+    localStorage.setItem('niu:layout', layout);
+    if (layout !== 'focus') return;
+    const before = sidebarsRef.current;
+    setLeftOpen(false);
+    setRightOpen(false);
+    return () => {
+      setLeftOpen(before.left);
+      setRightOpen(before.right);
+    };
+  }, [layout]);
+
   // The Diff view borrows the sidepanel for Files, and hands it back as it was on leaving.
   const inDiffView = activeNav === 'workspace' && activeView === 'diff';
   const panelRef = useRef({ mode: panelMode, open: rightOpen });
@@ -2252,7 +2281,7 @@ export default function App() {
     setRightOpen(true);
     return () => {
       setPanelMode(before.mode);
-      setRightOpen(before.open);
+      setRightOpen(before.open && layoutRef.current !== 'focus');
     };
   }, [inDiffView]);
 
@@ -2457,7 +2486,6 @@ export default function App() {
         style={{ backgroundColor: t.bgChrome, borderRight: `1px solid ${t.border}` }}
       >
         <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
-          <img src="/icon-96x96.png" alt="Niu-Heimar" title="Niu-Heimar" className="w-7 h-7 mb-1" />
           {[
             { id: 'workspace' as const, icon: Code2, label: 'Workspace' },
             { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
@@ -4066,6 +4094,8 @@ export default function App() {
                 onViewScaleChange={setViewScale}
                 paneGaps={paneGaps}
                 onPaneGapsChange={setPaneGaps}
+                layout={layout}
+                onLayoutChange={setLayout}
                 onNotify={flashPill}
                 t={t}
               />

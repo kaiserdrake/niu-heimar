@@ -73,6 +73,7 @@ export function LockScreen() {
       <div className="m-auto flex flex-col items-center gap-4 text-center max-w-xs">
         {lock.mode === 'setup' ? <SetPinForm /> : <UnlockForm lock={lock} />}
       </div>
+      <img src="/icon-96x96.png" alt="Niu-Heimar" className="fixed bottom-4 right-4 w-12 h-12 pointer-events-none" />
     </div>,
     lockHost()
   );
@@ -155,7 +156,6 @@ function UnlockForm({ lock }: { lock: LockSnapshot }) {
 
   return (
     <>
-      <img src="/icon-96x96.png" alt="Niu-Heimar" className="w-12 h-12" />
       <h1 className="text-base font-semibold">Screen locked</h1>
       <p className="text-xs" style={hint}>
         Enter your PIN. Agents and terminals keep running.

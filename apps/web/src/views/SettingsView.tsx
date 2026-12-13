@@ -33,8 +33,7 @@ import type {
   DomainName,
   ProjectConfig,
   UiPluginConfig,
-  WorkspaceMachine,
-} from '../types';
+  WorkspaceMachine, IdeLayout } from '../types';
 
 export interface HealthcheckFixOptions {
   installDeps: boolean;
@@ -70,6 +69,8 @@ export interface SettingsViewProps {
   onViewScaleChange: (scale: number) => void;
   paneGaps: boolean;
   onPaneGapsChange: (value: boolean) => void;
+  layout: IdeLayout;
+  onLayoutChange: (layout: IdeLayout) => void;
   onNotify: (message: string) => void;
   t: ThemeTokens;
 }
@@ -83,6 +84,60 @@ const SETTINGS_NAV: Array<{ id: SettingsTabId; label: string; icon: typeof Palet
   { id: 'privacy', label: 'Privacy', icon: Shield },
   { id: 'security', label: 'Security', icon: Lock },
 ];
+
+const LAYOUT_CHOICES: Array<{ id: IdeLayout; label: string; desc: string }> = [
+  { id: 'default', label: 'Default', desc: 'Sidebars for spaces and agents around the chat or split terminals.' },
+  { id: 'focus', label: 'Focus', desc: 'Both sidebars hidden. Toggle with Ctrl+Shift+F.' },
+];
+
+/** Thumbnail of a layout: the main panes, with or without the sidebars either side. */
+function LayoutPreview({ sidebars, paneGaps, t }: { sidebars: boolean; paneGaps: boolean; t: ThemeTokens }) {
+  const bar = (width: string, opacity: number) => (
+    <div className={`h-1 rounded-sm ${width}`} style={{ backgroundColor: t.textMuted, opacity }} />
+  );
+  const gap = paneGaps ? 'gap-1' : 'gap-0.5';
+  return (
+    <div aria-hidden className="w-full h-24 rounded-xl p-2 flex gap-1.5" style={{ backgroundColor: t.bgPty }}>
+      {sidebars && (
+        <div className="w-8 shrink-0 rounded-sm p-1 space-y-1" style={{ backgroundColor: t.bgElevated }}>
+          {bar('w-full', 0.45)}
+          {bar('w-4', 0.3)}
+          {bar('w-4', 0.25)}
+          {bar('w-4', 0.25)}
+        </div>
+      )}
+      <div className="flex-1 min-w-0 flex flex-col gap-1">
+        <div className="flex items-center gap-1">
+          <div className="h-2 w-9 rounded-t-sm" style={{ backgroundColor: t.bgElevated }} />
+          {bar('w-5', 0.3)}
+        </div>
+        <div className={`flex-1 grid grid-cols-2 ${gap}`}>
+          <div className="rounded-sm p-1.5 space-y-1" style={{ backgroundColor: t.bgElevated }}>
+            {bar('w-8', 0.5)}
+            {bar('w-6', 0.3)}
+            {bar('w-7', 0.3)}
+          </div>
+          <div className={`flex flex-col ${gap}`}>
+            <div className="flex-1 rounded-sm p-1 space-y-1" style={{ backgroundColor: t.bgElevated }}>
+              {bar('w-6', 0.4)}
+              {bar('w-4', 0.25)}
+            </div>
+            <div className="flex-1 rounded-sm p-1" style={{ backgroundColor: t.bgElevated }}>
+              {bar('w-5', 0.4)}
+            </div>
+          </div>
+        </div>
+      </div>
+      {sidebars && (
+        <div className="w-7 shrink-0 rounded-sm p-1 space-y-1" style={{ backgroundColor: t.bgElevated }}>
+          {bar('w-full', 0.45)}
+          {bar('w-4', 0.3)}
+          {bar('w-full', 0.25)}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function SettingsView({
   initialTab = 'look',
@@ -111,6 +166,8 @@ export function SettingsView({
   onViewScaleChange,
   paneGaps,
   onPaneGapsChange,
+  layout,
+  onLayoutChange,
   onNotify,
   t,
 }: SettingsViewProps) {
@@ -291,77 +348,41 @@ export function SettingsView({
                 <h2 className="text-[15px] font-semibold" style={{ color: t.textPrimary }}>
                   Layout
                 </h2>
+                <div className="grid grid-cols-2 gap-3">
+                  {LAYOUT_CHOICES.map(({ id, label, desc }) => {
+                    const active = layout === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => onLayoutChange(id)}
+                        className="rounded-2xl p-3 space-y-2.5 text-left niu-hover-surface"
+                        style={{ backgroundColor: t.bgChrome, border: `2px solid ${active ? t.blue : t.borderSubtle}` }}
+                      >
+                        <LayoutPreview sidebars={id === 'default'} paneGaps={paneGaps} t={t} />
+                        <div className="text-sm font-semibold" style={{ color: t.textPrimary }}>
+                          {label}
+                          {active && <span style={{ color: t.blue }}> · selected</span>}
+                        </div>
+                        <div className="text-xs leading-relaxed" style={{ color: t.textSecondary }}>
+                          {desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
                 <div
                   className="rounded-2xl overflow-hidden"
                   style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.borderSubtle}` }}
                 >
-                  {/* Herdr Layout Preview */}
-                  <div className="p-4 flex items-center gap-4">
-                    <div
-                      className="w-44 h-24 rounded-xl p-2 shrink-0 flex gap-1.5"
-                      style={{
-                        backgroundColor: t.bgPty,
-                        border: `2px solid ${t.blue}`,
-                      }}
-                    >
-                      {/* Mini sidebar */}
-                      <div className="w-10 flex flex-col gap-1.5 pt-0.5">
-                        <div className="h-2 rounded-sm w-8" style={{ backgroundColor: t.textMuted, opacity: 0.45 }} />
-                        <div className="space-y-1 mt-1">
-                          <div className="h-1 rounded-sm w-7" style={{ backgroundColor: t.textMuted, opacity: 0.35 }} />
-                          <div className="h-1 rounded-sm w-5" style={{ backgroundColor: t.textMuted, opacity: 0.25 }} />
-                          <div className="h-1 rounded-sm w-6" style={{ backgroundColor: t.textMuted, opacity: 0.25 }} />
-                        </div>
-                        <div className="space-y-1 mt-auto pb-0.5">
-                          <div className="h-1 rounded-sm w-6" style={{ backgroundColor: t.textMuted, opacity: 0.3 }} />
-                          <div className="h-1 rounded-sm w-8" style={{ backgroundColor: t.textMuted, opacity: 0.2 }} />
-                        </div>
-                      </div>
-                      {/* Mini main tabs + split panes */}
-                      <div className="flex-1 flex flex-col gap-1">
-                        <div className="flex items-center gap-1">
-                          <div className="h-2 w-9 rounded-t-sm" style={{ backgroundColor: t.bgElevated }} />
-                          <div className="h-1.5 w-5 rounded-sm" style={{ backgroundColor: t.textMuted, opacity: 0.3 }} />
-                        </div>
-                        <div className={`flex-1 grid grid-cols-2 ${paneGaps ? 'gap-1' : 'gap-0.5'}`}>
-                          <div className="rounded-sm p-1.5 space-y-1" style={{ backgroundColor: t.bgElevated }}>
-                            <div className="h-1 w-8 rounded-sm" style={{ backgroundColor: t.textMuted, opacity: 0.5 }} />
-                            <div className="h-1 w-6 rounded-sm" style={{ backgroundColor: t.textMuted, opacity: 0.3 }} />
-                            <div className="h-1 w-7 rounded-sm" style={{ backgroundColor: t.textMuted, opacity: 0.3 }} />
-                          </div>
-                          <div className={`flex flex-col ${paneGaps ? 'gap-1' : 'gap-0.5'}`}>
-                            <div className="flex-1 rounded-sm p-1 space-y-1" style={{ backgroundColor: t.bgElevated }}>
-                              <div className="h-1 w-6 rounded-sm" style={{ backgroundColor: t.textMuted, opacity: 0.4 }} />
-                              <div className="h-1 w-4 rounded-sm" style={{ backgroundColor: t.textMuted, opacity: 0.25 }} />
-                            </div>
-                            <div className="flex-1 rounded-sm p-1 space-y-1" style={{ backgroundColor: t.bgElevated }}>
-                              <div className="h-1 w-5 rounded-sm" style={{ backgroundColor: t.textMuted, opacity: 0.4 }} />
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1 min-w-0">
-                      <div className="text-sm font-semibold" style={{ color: t.textPrimary }}>
-                        Herdr
-                      </div>
-                      <div className="text-xs leading-relaxed" style={{ color: t.textSecondary }}>
-                        Session tabs on top with Spaces &amp; ATTENTION NEEDED sidebar and split agent PTY/Stream panes.
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Herdr options */}
-                  <div
-                    className="px-4 py-3.5 space-y-3"
-                    style={{ borderTop: `1px solid ${t.borderSubtle}` }}
-                  >
+                  <div className="px-4 py-3.5 space-y-3">
                     <div className="flex items-center gap-2 text-[11px]" style={{ color: t.textMuted }}>
                       <span className="font-medium" style={{ color: t.textSecondary }}>
-                        Herdr options
+                        Pane options
                       </span>
-                      <span>Only affects this layout</span>
+                      <span>Applies to every layout</span>
                     </div>
 
                     <div className="flex items-center justify-between gap-4">

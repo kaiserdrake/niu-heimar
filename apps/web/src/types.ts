@@ -7,6 +7,9 @@ export type DomainName = 'WORK' | 'PERSONAL' | 'EXTRAS';
 export type VcsType = 'github' | 'gitlab' | 'other';
 export type ProposalStatus = 'draft' | 'review' | 'approved' | 'changes_requested' | 'rejected' | 'evergreen';
 export type NavId = 'workspace' | 'notes' | 'skills' | 'research' | 'routing' | 'usage' | 'notifications' | 'providers' | 'settings';
+/** "focus" hides both sidebars. */
+export type IdeLayout = 'default' | 'focus';
+
 export type ViewId = 'chat' | 'tui' | 'diff' | 'preview' | 'git' | 'tmux';
 export type TuiLayoutId = 'single' | 'split-h' | 'split-v' | 'lead-stack' | 'grid-2x2';
 
