@@ -11,8 +11,8 @@
     "model": "gemini-4-neon-medium"
   },
   "researchDefault": {
-    "provider": "gemini",
-    "model": "gemini-2.5-flash",
+    "provider": "gemini-neon",
+    "model": "gemini-4-hydrogen-medium",
     "autoDeleteDays": 7
   },
   "roles": {

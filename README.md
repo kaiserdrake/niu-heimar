@@ -4,7 +4,7 @@ Self-hosted Multi-LLM Agentic IDE built on **`herdr-core` (`hc`)**, Fastify, SQL
 
 ## Core Capabilities
 
-- **Herdr TUI Multi-Agent Spawning (`hc`)**: Real interactive PTYs for Claude Code Pro, Gemini CLI, OpenCode, and Ollama with OSC 7501 status detection (`working` / `blocked` / `done`), `hc run --bg`, `hc send`, and `hc ls`.
+- **Herdr TUI Multi-Agent Spawning (`hc`)**: Real interactive PTYs for Claude Code Pro, Antigravity CLI, OpenCode, and Ollama with OSC 7501 status detection (`working` / `blocked` / `done`), `hc run --bg`, `hc send`, and `hc ls`.
 - **Worktree by Default**: Sessions start in isolated git worktree branches (`wt/<session>-<slug>`), toggleable in Settings.
 - **3 Workspace Domains**: `WORK` (corporate GitLab, strict privacy, personal MCPs locked), `PERSONAL` (GitHub), and `EXTRAS` across the local Hub host and `Vanaheim` (Hub-Auth SSH ControlMaster).
 - **Default Agent Routing (`config/routing.json`)**:

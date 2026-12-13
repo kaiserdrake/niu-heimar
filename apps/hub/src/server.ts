@@ -9,7 +9,7 @@ import Fastify from 'fastify';
 import type { WebSocket } from 'ws';
 import { AttachmentStore, formatPromptWithAttachments } from './attachments.js';
 import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
-import { readRichAgentTranscript } from './transcriptTailer.js';
+import { INTERNAL_PROMPT_MARKER, readRichAgentTranscript } from './transcriptTailer.js';
 import { CouchVaultSync } from './couchdb.js';
 import { HubDatabase, expandHome } from './db.js';
 import { DependencyManager } from './deps.js';
@@ -341,7 +341,7 @@ const leadPtyStreamPoller = setInterval(() => {
         const key = `${lead.session_id}:${lead.herdr_id}`;
 
         // 1. Rich structured JSONL transcript sync for Claude Code & Antigravity (thinking, tool calls, full prose)
-        if (lead.provider === 'gemini-neon' || lead.provider === 'gemini' || lead.provider === 'claude') {
+        if (lead.provider === 'gemini-neon' || lead.provider === 'claude') {
           const sess = db.getSession(lead.session_id);
           const proj = sess ? projectsById.get(sess.project_id) : undefined;
           const cwd = sess?.worktree_path || proj?.path;
@@ -472,6 +472,30 @@ function stripAnsiForHandoff(raw: string): string {
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+/** Leads that already received the delegation brief (key: `${sessionId}:${herdrId}`). */
+const briefedLeads = new Set<string>();
+
+const DELEGATION_BRIEF_OPEN = '<niu-delegation-policy>';
+const DELEGATION_BRIEF_CLOSE = '</niu-delegation-policy>';
+
+/**
+ * Tells a Main Lead that it is an orchestrator inside niu-heimar and how to hand work to routed workers.
+ * Without this, nothing in the lead's context mentions the delegate API, so it just does everything itself.
+ */
+function buildLeadDelegationBrief(sessionId: string): string {
+  const hubUrl = `http://${HUB_HOST === '0.0.0.0' ? '127.0.0.1' : HUB_HOST}:${HUB_PORT}`;
+  return [
+    DELEGATION_BRIEF_OPEN,
+    'You are the Main Lead orchestrator of a niu-heimar session. Do not do all the work yourself:',
+    '- Delegate self-contained subtasks (implementation, research, tests, code review, docs) to routed worker agents so they run in parallel and on the cheapest suitable model.',
+    '- Do small, trivial edits and coordination yourself. Break larger requests into independent subtasks, delegate them, then review and integrate the results.',
+    '- Always say which workers you spawned and summarize their results to the user.',
+    '',
+    router.renderDelegationPolicy(sessionId, hubUrl),
+    DELEGATION_BRIEF_CLOSE,
+  ].join('\n');
 }
 
 async function buildLeadHandoffPrompt(params: {
@@ -641,7 +665,16 @@ async function ensureSessionLeadTerminal(sessionId: string): Promise<string | nu
     const lead = nodes.find((n) => n.role === 'orchestrator' || !n.parent_agent_id) || nodes[0];
 
     // 1. Check if current lead herdr_id is already live in hc
-    if (lead && liveTerms.some((t) => t.address === lead.herdr_id && t.state === 'live')) {
+    // New sessions carry a placeholder address ('t1') that may belong to another session's PTY.
+    if (
+      lead &&
+      liveTerms.some(
+        (t) =>
+          t.address === lead.herdr_id &&
+          t.state === 'live' &&
+          (!t.labels?.session || t.labels.session === sessionId)
+      )
+    ) {
       return lead.herdr_id;
     }
 
@@ -1185,7 +1218,6 @@ async function getExhaustedProviders(): Promise<Set<ProviderId>> {
       if (!snap.available) continue;
       if (snap.limits.some((l) => l.window !== 'monthly' && l.usedPct >= 95)) {
         exhausted.add(snap.provider);
-        if (snap.provider === 'gemini-neon') exhausted.add('gemini');
       }
     }
   } catch {
@@ -1338,12 +1370,7 @@ function filterLimitsByEnabledProviders<T extends { provider: string }>(limits: 
       .map((p) => p.id)
   );
   if (enabled.size === 0) return limits;
-  return limits.filter((snap) => {
-    if (enabled.has(snap.provider)) return true;
-    // Antigravity (gemini-neon) and Gemini share the same `agy` quota pool
-    if (snap.provider === 'gemini-neon' && enabled.has('gemini')) return true;
-    return false;
-  });
+  return limits.filter((snap) => enabled.has(snap.provider));
 }
 
 app.get<{ Querystring: { days?: string; refresh?: string } }>('/api/usage', async (req) => {
@@ -1440,7 +1467,16 @@ app.post<{ Body: UiPluginConfig }>('/api/plugins', async (req) => {
 
 app.get('/api/sessions', async () => ({ sessions: db.listSessions() }));
 
-app.post<{ Body: { title?: string; description?: string; projectId: string; worktree?: boolean } }>('/api/sessions', async (req, reply) => {
+app.post<{
+  Body: {
+    title?: string;
+    description?: string;
+    projectId: string;
+    worktree?: boolean;
+    provider?: ProviderId;
+    model?: string;
+  };
+}>('/api/sessions', async (req, reply) => {
   const project = projectsById.get(req.body.projectId);
   if (!project) return reply.code(404).send({ error: 'Unknown projectId' });
 
@@ -1469,7 +1505,11 @@ app.post<{ Body: { title?: string; description?: string; projectId: string; work
     worktreePath: wtPath,
   });
 
+  // The lead PTY is spawned later by ensure-lead, using the provider/model recorded here.
   const defOrch = router.getConfig().defaultOrchestrator;
+  const lead = req.body.provider
+    ? { provider: req.body.provider, model: req.body.model?.trim() || 'default' }
+    : defOrch;
   db.upsertAgentRun({
     id: `${sess.id}:t1`,
     sessionId: sess.id,
@@ -1477,8 +1517,8 @@ app.post<{ Body: { title?: string; description?: string; projectId: string; work
     parentAgentId: null,
     name: 'Main Lead',
     role: 'orchestrator',
-    provider: defOrch.provider,
-    model: defOrch.model,
+    provider: lead.provider,
+    model: lead.model,
     status: 'idle',
     summary: description
       ? `${description} · Initialized in ${branch || 'default branch'}.`
@@ -2079,10 +2119,11 @@ app.patch<{
       sessionId: sess.id,
       role: 'orchestrator',
       name: 'Main Lead',
-      task: handoffTask,
+      task: handoffTask ? `${buildLeadDelegationBrief(sess.id)}\n\n${handoffTask}` : handoffTask,
       bypassPermissions: Boolean(req.body.bypassPermissions),
       permissionMode: req.body.permissionMode,
     });
+    if (handoffTask && !spawned.simulated) briefedLeads.add(`${sess.id}:${spawned.herdrId}`);
 
     const node = db.upsertAgentRun({
       id: `${sess.id}:${spawned.herdrId}`,
@@ -2268,7 +2309,15 @@ app.post<{
         isImage: (att.mimeType || resolved.mimeType).startsWith('image/'),
       });
     }
-    const promptText = formatPromptWithAttachments(req.body.message || '', attached);
+    let promptText = formatPromptWithAttachments(req.body.message || '', attached);
+    // Brief the Main Lead on delegation once per lead process, so routing actually gets used.
+    if (agent?.role === 'orchestrator' && !req.body.btw) {
+      const briefKey = `${sess.id}:${agent.herdr_id}`;
+      if (!briefedLeads.has(briefKey)) {
+        briefedLeads.add(briefKey);
+        promptText = `${buildLeadDelegationBrief(sess.id)}\n\n${promptText}`;
+      }
+    }
     const runId = req.body.runId || `run-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
     const startedAt = Date.now();
     const resolvedProvider = agent?.provider || router.getConfig().defaultOrchestrator.provider;
@@ -2759,6 +2808,9 @@ async function runOneShotAgentPrompt(
   const { buildHcEnv } = await import('./herdr.js');
   const env = buildHcEnv();
 
+  // Tag as hub-internal so the lead transcript lookup ignores this run's conversation file.
+  prompt = `${INTERNAL_PROMPT_MARKER}\n${prompt}`;
+
   const trimmed = (model || '').trim();
   const hasExplicitModel = Boolean(trimmed && trimmed !== 'default' && trimmed !== 'auto');
 
@@ -2780,7 +2832,6 @@ async function runOneShotAgentPrompt(
       if (hasExplicitModel) args.push('--model', trimmed);
       break;
     }
-    case 'gemini':
     case 'gemini-neon': {
       cmd = 'agy';
       args = [
@@ -3141,7 +3192,7 @@ app.post<{ Params: { id: string }; Body: { prompt?: string; attachments?: ChatAt
     const updated = db.appendResearchMessage(
       req.params.id,
       'assistant',
-      `[Research · Gemini Flash] Recorded prompt: "${rawPrompt || '(attachments only)'}"${attachmentSummary}. (Wire Gemini CLI adapter here for live responses.)`
+      `[Research · Antigravity] Recorded prompt: "${rawPrompt || '(attachments only)'}"${attachmentSummary}. (Wire Antigravity CLI adapter here for live responses.)`
     );
     if (!updated) return reply.code(404).send({ error: 'Research session not found' });
     return { session: updated };

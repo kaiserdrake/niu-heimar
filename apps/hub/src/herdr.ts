@@ -127,15 +127,8 @@ function providerToCliBinary(
       if (task) args.push(task);
       return args;
     }
-    case 'gemini':
     case 'gemini-neon': {
-      const args = ['agy'];
-      const resolvedModel = hasExplicitModel
-        ? trimmed
-        : provider === 'gemini-neon'
-          ? 'gemini-4-neon-medium'
-          : '';
-      if (resolvedModel) args.push('--model', resolvedModel);
+      const args = ['agy', '--model', hasExplicitModel ? trimmed : 'gemini-4-neon-medium'];
       if (mode === 'auto') args.push('--dangerously-skip-permissions');
       else if (mode === 'accept-edits') args.push('--mode', 'accept-edits');
       else if (mode === 'plan') args.push('--mode', 'plan');
@@ -181,7 +174,6 @@ function providerToHeadlessArgs(
   const resolvedModel = hasExplicitModel ? trimmed : 'gemini-4-neon-medium';
   const addDirFlags = addDirs.flatMap((dir) => ['--add-dir', dir]);
   switch (provider) {
-    case 'gemini':
     case 'gemini-neon':
       return {
         cmd: 'agy',

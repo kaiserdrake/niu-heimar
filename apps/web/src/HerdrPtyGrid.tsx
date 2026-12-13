@@ -7,6 +7,7 @@ import {
   PanelRight,
   Plus,
   RotateCw,
+  TriangleAlert,
   X,
 } from 'lucide-react';
 import {
@@ -23,6 +24,7 @@ import { StreamPromptCard, type ActiveBlockedPrompt } from './components/StreamP
 import { getXtermTheme, type ThemeTokens } from './theme';
 import type { ChatAttachment, RoutingConfig, SkillRecord } from './types';
 import { XtermPane } from './XtermPane';
+import { displayModelName, isAdeSupportedLead } from './lib/providers';
 
 export interface HerdrPtyAgent extends HerdrAgentSummary {
   parent_agent_id?: string | null;
@@ -477,6 +479,36 @@ function NiuAgentPane({
                 }}
                 t={t}
               />
+            )}
+            {isLead && !isAdeSupportedLead(agent.provider, agent.model) && (
+              <div
+                role="alert"
+                className="mx-3 mb-1.5 px-3 py-2 rounded-lg flex items-start gap-2 text-[11.5px] leading-snug"
+                style={{
+                  backgroundColor: `${t.yellow}1a`,
+                  border: `1px solid ${t.yellow}55`,
+                  color: t.textPrimary,
+                }}
+              >
+                <TriangleAlert className="w-3.5 h-3.5 mt-0.5 shrink-0" style={{ color: t.yellow }} />
+                <span className="min-w-0 flex-1">
+                  <span className="font-mono">
+                    {meta.displayName}/{displayModelName(agent.model)}
+                  </span>{' '}
+                  is not officially supported as a Lead in ADE chat (reasoning and tool traces may be missing or
+                  wrong). Use the TUI instead.
+                </span>
+                {onModeChange && (
+                  <button
+                    type="button"
+                    onClick={() => onModeChange('pty')}
+                    className="shrink-0 px-2 py-0.5 rounded-md font-mono text-[11px] niu-hover-surface"
+                    style={{ color: t.yellow, border: `1px solid ${t.yellow}55` }}
+                  >
+                    Open TUI
+                  </button>
+                )}
+              </div>
             )}
             <HerdrTerminalPromptBar
               accentColor={meta.accent}

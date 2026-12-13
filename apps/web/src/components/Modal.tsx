@@ -37,6 +37,8 @@ export function Modal({
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        // Let an open dropdown menu inside the dialog take Escape first.
+        if (container?.querySelector('[aria-haspopup="menu"][aria-expanded="true"]')) return;
         e.preventDefault();
         e.stopPropagation();
         onCloseRef.current();

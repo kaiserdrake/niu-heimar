@@ -11,7 +11,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { getProviderColor, type ThemeTokens } from '../theme';
+import { getAgentStatusColor, getProviderColor, type ThemeTokens } from '../theme';
 import type { AgentEdge, AgentNode, UiPluginConfig } from '../types';
 import { CustomPluginPane } from '../panes/CustomPluginPane';
 
@@ -271,8 +271,8 @@ export function SubAgentsContextPanel({
                   onClick={() => onSelectNode(ag.herdr_id)}
                   className="rounded-xl overflow-hidden cursor-pointer transition-all"
                   style={{
-                    backgroundColor: t.bgChrome,
-                    border: `1px solid ${isFocused || selectedNodeId === ag.herdr_id ? pColor : t.border}`,
+                    backgroundColor: isFocused || selectedNodeId === ag.herdr_id ? t.bgElevated : t.bgChrome,
+                    border: `1px solid ${getAgentStatusColor(ag.status, t)}`,
                   }}
                 >
                   <div
@@ -428,8 +428,8 @@ export function SubAgentsContextPanel({
                     left: ag.x,
                     top: ag.y,
                     width: 158,
-                    backgroundColor: t.bgChrome,
-                    border: `1.5px solid ${isBlocked ? t.yellow : selectedNodeId === ag.herdr_id ? pColor : t.border}`,
+                    backgroundColor: selectedNodeId === ag.herdr_id ? t.bgElevated : t.bgChrome,
+                    border: `1.5px solid ${getAgentStatusColor(ag.status, t)}`,
                   }}
                   className="absolute rounded-xl p-2.5 cursor-pointer"
                 >

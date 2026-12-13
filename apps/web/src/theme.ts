@@ -1,4 +1,5 @@
 import type { ITheme } from '@xterm/xterm';
+import type { AgentNode } from './types';
 
 /** Colors shared by every themed component. */
 export interface ThemePalette {
@@ -231,7 +232,6 @@ export function getProviderColor(provider: string, t: ThemePalette): string {
       return t.yellow;
     case 'codex':
       return isLightTheme(t) ? '#4c5fd5' : '#8b9dff';
-    case 'gemini':
     case 'gemini-neon':
       return t.blue;
     case 'opencode':
@@ -240,6 +240,22 @@ export function getProviderColor(provider: string, t: ThemePalette): string {
       return t.green;
     default:
       return t.cyan;
+  }
+}
+
+/** Border color for an agent's processing status; matches the session status dots. */
+export function getAgentStatusColor(status: AgentNode['status'], t: ThemePalette): string {
+  switch (status) {
+    case 'working':
+      return t.blue;
+    case 'blocked':
+      return t.yellow;
+    case 'done':
+      return t.green;
+    case 'error':
+      return t.red;
+    default:
+      return t.border;
   }
 }
 

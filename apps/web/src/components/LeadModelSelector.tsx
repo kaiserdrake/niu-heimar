@@ -7,7 +7,7 @@ import {
   MoreHorizontal,
   Star,
 } from 'lucide-react';
-import { LEAD_PROVIDER_PRESETS, mergeProviderModels } from '../lib/providers';
+import { LEAD_PROVIDER_PRESETS, displayModelName, mergeProviderModels } from '../lib/providers';
 import { getProviderColor, type ThemeTokens } from '../theme';
 import type { ProviderEntry, ProviderId, RouteTarget } from '../types';
 
@@ -19,6 +19,9 @@ export interface LeadModelSelectorProps {
   secondaryLead: RouteTarget;
   providers: ProviderEntry[];
   onSelect: (provider: ProviderId, model: string) => void;
+  /** Which side of the trigger the menu opens on. */
+  placement?: 'top' | 'bottom';
+  disabled?: boolean;
   t: ThemeTokens;
 }
 
@@ -30,6 +33,8 @@ export function LeadModelSelector({
   secondaryLead,
   providers,
   onSelect,
+  placement = 'top',
+  disabled = false,
   t,
 }: LeadModelSelectorProps) {
   const [open, setOpen] = useState(false);
@@ -86,11 +91,12 @@ export function LeadModelSelector({
         models: g.models.filter(
           (m) =>
             !(g.id === primaryLead.provider && m.value === primaryLead.model) &&
-            !(g.id === secondaryLead.provider && m.value === secondaryLead.model)
+            !(g.id === secondaryLead.provider && m.value === secondaryLead.model) &&
+            !(!isPrimary && !isSecondary && g.id === currentProvider && m.value === currentModel)
         ),
       }))
       .filter((g) => g.models.length > 0);
-  }, [providers, primaryLead, secondaryLead]);
+  }, [providers, primaryLead, secondaryLead, currentProvider, currentModel, isPrimary, isSecondary]);
 
   const pick = (provider: ProviderId, model: string) => {
     setOpen(false);
@@ -102,6 +108,7 @@ export function LeadModelSelector({
     <div ref={rootRef} className="relative inline-flex items-center shrink-0">
       <button
         type="button"
+        disabled={disabled}
         onClick={() => {
           setOpen((prev) => {
             if (prev) setShowOthers(false);
@@ -112,7 +119,7 @@ export function LeadModelSelector({
         aria-expanded={open}
         aria-label="Select Lead model"
         title={`${herdrId ? `${herdrId} · ` : ''}${currentModel} (${currentProvider}) — click to switch Lead model`}
-        className="h-6 inline-flex items-center gap-1.5 rounded-md px-2 text-[11px] font-medium font-mono leading-none cursor-pointer transition-colors hover:opacity-90 max-w-[200px]"
+        className="h-6 inline-flex items-center gap-1.5 rounded-md px-2 text-[11px] font-medium font-mono leading-none cursor-pointer transition-colors hover:opacity-90 max-w-[200px] disabled:opacity-50"
         style={{
           backgroundColor: `${providerColor}22`,
           color: providerColor,
@@ -120,14 +127,14 @@ export function LeadModelSelector({
       >
         {isPrimary && <Star className="w-2.5 h-2.5 shrink-0" style={{ color: t.yellow }} />}
         {isSecondary && !isPrimary && <Layers className="w-2.5 h-2.5 shrink-0" style={{ color: t.cyan }} />}
-        <span className="truncate">{currentModel}</span>
+        <span className="truncate">{displayModelName(currentModel)}</span>
         <ChevronDown className="w-3 h-3 shrink-0 opacity-75" />
       </button>
 
       {open && (
         <div
           role="menu"
-          className="absolute bottom-full right-0 mb-1.5 w-64 rounded-xl shadow-2xl py-1.5 z-50 font-mono text-[11px]"
+          className={`absolute right-0 ${placement === 'top' ? 'bottom-full mb-1.5' : 'top-full mt-1.5'} w-64 rounded-xl shadow-2xl py-1.5 z-50 font-mono text-[11px]`}
           style={{
             backgroundColor: t.bgChrome,
             border: `1px solid ${t.border}`,
@@ -138,12 +145,13 @@ export function LeadModelSelector({
             type="button"
             role="menuitem"
             onClick={() => pick(primaryLead.provider, primaryLead.model)}
+            title={`${primaryLead.model} (${primaryLead.provider})`}
             className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 niu-hover-surface transition-colors"
             style={{ color: t.textPrimary }}
           >
             <span className="flex items-center gap-2 min-w-0">
               <Star className="w-3.5 h-3.5 shrink-0" style={{ color: t.yellow }} />
-              <span className="truncate">{primaryLead.model}</span>
+              <span className="truncate">{displayModelName(primaryLead.model)}</span>
             </span>
             <span className="flex items-center gap-1.5 shrink-0">
               <span
@@ -161,12 +169,13 @@ export function LeadModelSelector({
             type="button"
             role="menuitem"
             onClick={() => pick(secondaryLead.provider, secondaryLead.model)}
+            title={`${secondaryLead.model} (${secondaryLead.provider})`}
             className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 niu-hover-surface transition-colors"
             style={{ color: t.textPrimary }}
           >
             <span className="flex items-center gap-2 min-w-0">
               <Layers className="w-3.5 h-3.5 shrink-0" style={{ color: t.cyan }} />
-              <span className="truncate">{secondaryLead.model}</span>
+              <span className="truncate">{displayModelName(secondaryLead.model)}</span>
             </span>
             <span className="flex items-center gap-1.5 shrink-0">
               <span
@@ -178,6 +187,35 @@ export function LeadModelSelector({
               {isSecondary && !isPrimary && <Check className="w-3 h-3" style={{ color: t.green }} />}
             </span>
           </button>
+
+          {/* Current: shown only when it is neither Primary nor Secondary */}
+          {!isPrimary && !isSecondary && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => pick(currentProvider, currentModel)}
+              title={`${currentModel} (${currentProvider})`}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 niu-hover-surface transition-colors"
+              style={{ color: t.textPrimary }}
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <span
+                  className="w-3.5 h-3.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: `${providerColor}55`, border: `1px solid ${providerColor}` }}
+                />
+                <span className="truncate">{displayModelName(currentModel)}</span>
+              </span>
+              <span className="flex items-center gap-1.5 shrink-0">
+                <span
+                  className="px-1.5 py-0.5 rounded text-[9.5px]"
+                  style={{ backgroundColor: `${providerColor}22`, color: providerColor }}
+                >
+                  Current
+                </span>
+                <Check className="w-3 h-3" style={{ color: t.green }} />
+              </span>
+            </button>
+          )}
 
           <div className="my-1" style={{ borderTop: `1px solid ${t.borderSubtle}` }} />
 
@@ -233,7 +271,7 @@ export function LeadModelSelector({
                             style={{ color: active ? t.textPrimary : t.textSecondary }}
                             title={m.label && m.label !== m.value ? `${m.label} (${m.value})` : m.value}
                           >
-                            <span className="truncate">{m.value}</span>
+                            <span className="truncate">{displayModelName(m.value)}</span>
                             {active && <Check className="w-3 h-3 shrink-0" style={{ color: t.green }} />}
                           </button>
                         );

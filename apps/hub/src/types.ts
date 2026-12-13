@@ -1,4 +1,4 @@
-export type ProviderId = 'claude' | 'gemini' | 'gemini-neon' | 'codex' | 'opencode' | 'ollama';
+export type ProviderId = 'claude' | 'gemini-neon' | 'codex' | 'opencode' | 'ollama';
 export type DomainName = 'WORK' | 'PERSONAL' | 'EXTRAS';
 export type VcsType = 'github' | 'gitlab' | 'other';
 export type MachineType = 'local' | 'ssh';
@@ -124,6 +124,8 @@ export interface ProviderConfig {
   allowInWorkDomain: boolean;
   defaultModel: string;
   cachedModels: ProviderModelOption[];
+  /** Model values hidden from the model pickers. Newly discovered models start enabled. */
+  disabledModels?: string[];
   modelsFetchedAt: string | null;
   modelsSource: 'live' | 'preset';
 }

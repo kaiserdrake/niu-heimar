@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { NiuStatusGlyph, ProviderIcon, getProviderMeta } from '../HerdrChat';
+import { displayModelName } from '../lib/providers';
 import { XtermPane } from '../XtermPane';
 import { getXtermTheme, type ThemeTokens } from '../theme';
 import type { AgentNode } from '../types';
@@ -208,7 +209,7 @@ export function TuiPane({
             style={{ color: t.textMuted }}
             title={`${agent.provider} / ${agent.model}`}
           >
-            {agent.model}
+            {displayModelName(agent.model)}
           </span>
         </div>
 

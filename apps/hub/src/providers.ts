@@ -31,12 +31,6 @@ const BUILTIN_PRESET_MODELS: Record<string, ProviderModelOption[]> = {
     { value: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)', kind: 'model' },
     { value: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', kind: 'agent' },
   ],
-  gemini: [
-    { value: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', kind: 'model' },
-    { value: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', kind: 'model' },
-    { value: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)', kind: 'model' },
-    { value: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)', kind: 'model' },
-  ],
   codex: [{ value: 'default', label: 'Default', kind: 'model' }],
   opencode: [
     { value: 'default', label: 'Default', kind: 'model' },
@@ -104,7 +98,7 @@ export class ProviderRegistry {
       try {
         const parsed = JSON.parse(fs.readFileSync(this.configPath, 'utf8')) as ProvidersConfigFile;
         if (Array.isArray(parsed.providers)) {
-          return this.hydrateOllamaUrl(parsed);
+          return this.hydrateOllamaUrl(this.dropRetiredProviders(parsed));
         }
       } catch {
         // Fall through to example template
@@ -132,6 +126,16 @@ export class ProviderRegistry {
     const hydrated = this.hydrateOllamaUrl(base);
     this.persist(hydrated);
     return hydrated;
+  }
+
+  /** The built-in `gemini` provider duplicated Antigravity (both drove `agy`) and was removed. */
+  private dropRetiredProviders(cfg: ProvidersConfigFile): ProvidersConfigFile {
+    const kept = cfg.providers.filter((p) => !(p.id === 'gemini' && p.builtIn));
+    if (kept.length !== cfg.providers.length) {
+      cfg.providers = kept;
+      this.persist(cfg);
+    }
+    return cfg;
   }
 
   private hydrateOllamaUrl(cfg: ProvidersConfigFile): ProvidersConfigFile {
@@ -309,6 +313,9 @@ export class ProviderRegistry {
     if (typeof patch.defaultModel === 'string' && patch.defaultModel.trim()) {
       prov.defaultModel = patch.defaultModel.trim();
     }
+    if (Array.isArray(patch.disabledModels)) {
+      prov.disabledModels = patch.disabledModels.map(String);
+    }
     if (typeof patch.allowInWorkDomain === 'boolean') {
       prov.allowInWorkDomain = patch.allowInWorkDomain;
     }
@@ -400,14 +407,14 @@ export class ProviderRegistry {
     let fetchError: string | undefined;
 
     try {
-      if (prov.id === 'gemini-neon' || prov.id === 'gemini') {
+      if (prov.id === 'gemini-neon') {
         const parsedCmd = splitSimpleCommand(prov.modelsCmd || 'agy models');
         if (parsedCmd) {
           const { stdout } = await execFileAsync(parsedCmd[0], parsedCmd[1], { timeout: 10_000, env });
           for (const rawLine of stdout.replace(/\r/g, '\n').split('\n')) {
             const line = rawLine.trim();
             if (!line || line.startsWith('Fetching') || /^[\u2800-\u28ff]/.test(line)) continue;
-            const m = /^([a-zA-Z0-9._:/-]+)\s{2,}(.+)$/.exec(line);
+            const m = /^([a-zA-Z0-9._:/-]+)(?:\t|\s{2,})\s*(.+)$/.exec(line);
             if (m) {
               const val = m[1].trim();
               const label = m[2].trim();
@@ -478,7 +485,7 @@ export class ProviderRegistry {
           for (const rawLine of stdout.split('\n')) {
             const line = rawLine.trim();
             if (!line) continue;
-            const m = /^([a-zA-Z0-9._:/-]+)\s{2,}(.+)$/.exec(line);
+            const m = /^([a-zA-Z0-9._:/-]+)(?:\t|\s{2,})\s*(.+)$/.exec(line);
             if (m) {
               discovered.push({ value: m[1].trim(), label: m[2].trim(), kind: 'model' });
             } else {
@@ -497,7 +504,7 @@ export class ProviderRegistry {
       prov.modelsSource = 'live';
       prov.modelsFetchedAt = now;
       if (!discovered.some((m) => m.value === prov.defaultModel)) {
-        prov.defaultModel = discovered[0].value;
+        prov.defaultModel = (discovered.find((m) => !prov.disabledModels?.includes(m.value)) || discovered[0]).value;
       }
       this.persist();
       return {
@@ -542,7 +549,8 @@ export class ProviderRegistry {
         p.cachedModels.length > 0
           ? p.cachedModels
           : BUILTIN_PRESET_MODELS[p.id] || [{ value: p.defaultModel || 'default', label: p.defaultModel || 'Default' }];
-      out[p.id] = list.map((m) => ({ value: m.value, label: m.label }));
+      const disabled = new Set(p.disabledModels);
+      out[p.id] = list.filter((m) => !disabled.has(m.value)).map((m) => ({ value: m.value, label: m.label }));
     }
     return out;
   }

@@ -1,16 +1,15 @@
 import { useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, Layers, Loader2, Play, Save, ShieldCheck, Wrench } from 'lucide-react';
 import { hubFetch } from '../api';
-import { getLeadProviderPreset } from '../lib/providers';
+import { displayModelName, getLeadProviderPreset, mergeProviderModels } from '../lib/providers';
 import { getProviderColor, type ThemeTokens } from '../theme';
 import type { ProviderEntry, ProviderId, RoleRoutingRule, RouteTarget, RoutingConfig } from '../types';
 
-const PROVIDER_OPTIONS: ProviderId[] = ['claude', 'gemini-neon', 'gemini', 'opencode', 'codex', 'ollama'];
+const PROVIDER_OPTIONS: ProviderId[] = ['claude', 'gemini-neon', 'opencode', 'codex', 'ollama'];
 
 const PROVIDER_LABELS: Record<ProviderId, string> = {
   claude: 'Claude Code',
   'gemini-neon': 'Antigravity',
-  gemini: 'Gemini',
   opencode: 'OpenCode',
   codex: 'Codex CLI',
   ollama: 'Ollama',
@@ -63,7 +62,7 @@ function TargetSelector({
       : PROVIDER_OPTIONS.map((p) => ({ id: p, label: PROVIDER_LABELS[p], enabled: true }));
 
   return (
-    <div className="flex items-center gap-1.5 min-w-0">
+    <div className="flex items-center gap-1.5 min-w-0 w-full">
       <select
         aria-label={`${ariaPrefix} provider`}
         value={target.provider}
@@ -90,19 +89,20 @@ function TargetSelector({
       </select>
       <select
         aria-label={`${ariaPrefix} model`}
+        title={target.model}
         value={target.model}
         onChange={(e) => onChange({ ...target, model: e.target.value })}
-        className="flex-1 min-w-0 rounded-lg px-2 py-1.5 text-[11.5px] font-mono outline-none truncate"
+        className="w-0 flex-1 min-w-0 max-w-full rounded-lg px-2 py-1.5 text-[11.5px] font-mono outline-none truncate text-ellipsis overflow-hidden"
         style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
       >
         {options.map((m) => (
-          <option key={m.value} value={m.value} style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
-            {m.label}
+          <option key={m.value} value={m.value} title={m.value} style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
+            {displayModelName(m.label)}
           </option>
         ))}
         {!hasCurrent && target.model && (
           <option value={target.model} style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
-            {target.model}
+            {displayModelName(target.model)}
           </option>
         )}
       </select>
@@ -154,7 +154,7 @@ export function RoutingView({ routing, providers, onChange, onSave, t }: Routing
   if (providers) {
     for (const p of providers) {
       if (p.cachedModels && p.cachedModels.length > 0) {
-        mergedLiveModels[p.id as ProviderId] = p.cachedModels.map((m) => ({ value: m.value, label: m.label }));
+        mergedLiveModels[p.id as ProviderId] = mergeProviderModels(p).map((m) => ({ value: m.value, label: m.label }));
       }
     }
   }

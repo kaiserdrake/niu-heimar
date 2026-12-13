@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ProviderId, ResolvedRoute, RoleRoutingRule, RoutingConfigFile, TaskComplexity } from './types.js';
 
-const VALID_PROVIDERS = new Set<ProviderId>(['claude', 'gemini', 'gemini-neon', 'codex', 'opencode', 'ollama']);
+const VALID_PROVIDERS = new Set<ProviderId>(['claude', 'gemini-neon', 'codex', 'opencode', 'ollama']);
 
 const ROLE_ALIASES: Record<string, string> = {
   lead: 'lead-orchestrator',
@@ -63,7 +63,12 @@ export class AgentRouter {
     this.primaryPath = path.join(rootDir, 'config/routing.json');
     this.fallbackPath = path.join(rootDir, 'config/routing.example.json');
     const target = fs.existsSync(this.primaryPath) ? this.primaryPath : this.fallbackPath;
-    this.config = JSON.parse(fs.readFileSync(target, 'utf8')) as RoutingConfigFile;
+    // Saved configs may still name the removed `gemini` provider; it now maps to Antigravity.
+    this.config = JSON.parse(fs.readFileSync(target, 'utf8'), (_key, value) => {
+      if (value?.provider !== 'gemini') return value;
+      const retiredModel = /^(default|auto|gemini-2\.)/.test(value.model || 'default');
+      return { ...value, provider: 'gemini-neon', model: retiredModel ? 'gemini-4-hydrogen-medium' : value.model };
+    }) as RoutingConfigFile;
   }
 
   getConfig(): RoutingConfigFile {

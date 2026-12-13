@@ -45,26 +45,6 @@
       "modelsSource": "preset"
     },
     {
-      "id": "gemini",
-      "name": "Gemini",
-      "builtIn": true,
-      "enabled": true,
-      "transport": "cli",
-      "depId": "agy",
-      "command": "agy",
-      "modelsCmd": "agy models",
-      "allowInWorkDomain": true,
-      "defaultModel": "gemini-4-neon-medium",
-      "cachedModels": [
-        { "value": "gemini-4-neon-medium", "label": "Gemini 4 Neon (Medium)", "kind": "model" },
-        { "value": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)", "kind": "model" },
-        { "value": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)", "kind": "model" },
-        { "value": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)", "kind": "model" }
-      ],
-      "modelsFetchedAt": null,
-      "modelsSource": "preset"
-    },
-    {
       "id": "codex",
       "name": "Codex CLI",
       "builtIn": true,

@@ -11,6 +11,7 @@ import {
   FileDiff,
   FlaskConical,
   Code2,
+  Cpu,
   Folder,
   GitBranch,
   Globe,
@@ -38,13 +39,14 @@ import { LiveSessionDiffDrawer, ProviderIcon, TerminalSendContext, parseUnifiedD
 import { HerdrPtyGrid, resolvePtySlotWorkers } from './HerdrPtyGrid';
 import { XtermPane } from './XtermPane';
 import { MachineProjectsModal } from './components/MachineProjectsModal';
+import { McpAddForm } from './components/McpAddForm';
 import { HcPillOverlay, type HcFlightEvent } from './components/HcPillOverlay';
 import { UsageLimitBar } from './components/UsageLimitBar';
 import type { ActiveBlockedPrompt } from './components/StreamPromptCard';
 import { errorMessage, hubFetch } from './api';
 import { useHubEvents } from './hooks/useHubEvents';
 import { formatRelativeShort } from './lib/format';
-import { formatCompactTokens, getLeadProviderPreset, getModelContextWindow } from './lib/providers';
+import { formatCompactTokens, getLeadProviderPreset, getModelContextWindow, resolveLeadTargets } from './lib/providers';
 import {
   DEFAULT_FONT_ID,
   DEFAULT_FONT_SIZE,
@@ -84,6 +86,7 @@ const NotesVaultView = lazy(() => import('./views/NotesVaultView').then((m) => (
 const NotificationsView = lazy(() => import('./views/NotificationsView').then((m) => ({ default: m.NotificationsView })));
 const ResearchView = lazy(() => import('./views/ResearchView').then((m) => ({ default: m.ResearchView })));
 const RoutingView = lazy(() => import('./views/RoutingView').then((m) => ({ default: m.RoutingView })));
+const ProvidersView = lazy(() => import('./views/ProvidersView').then((m) => ({ default: m.ProvidersView })));
 const SettingsView = lazy(() => import('./views/SettingsView').then((m) => ({ default: m.SettingsView })));
 const SkillsView = lazy(() => import('./views/SkillsView').then((m) => ({ default: m.SkillsView })));
 const UsageView = lazy(() => import('./views/UsageView').then((m) => ({ default: m.UsageView })));
@@ -151,15 +154,14 @@ const VALID_NAV_IDS: ReadonlySet<NavId> = new Set([
   'routing',
   'usage',
   'notifications',
+  'providers',
   'settings',
 ]);
 const VALID_VIEW_IDS: ReadonlySet<ViewId> = new Set(['chat', 'tui', 'diff', 'preview', 'git', 'tmux']);
-type SettingsTabId = 'look' | 'providers' | 'machines' | 'mcp' | 'plugins' | 'alerts' | 'updates' | 'privacy';
+type SettingsTabId = 'look' | 'machines' | 'plugins' | 'alerts' | 'updates' | 'privacy';
 const VALID_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set([
   'look',
-  'providers',
   'machines',
-  'mcp',
   'plugins',
   'alerts',
   'updates',
@@ -1502,7 +1504,7 @@ export default function App() {
     setNewSessionModalProjectId(targetId);
   };
 
-  const handleCreateSession = async ({ projectId, description, worktree }: NewSessionPayload) => {
+  const handleCreateSession = async ({ projectId, description, worktree, lead }: NewSessionPayload) => {
     if (newSessionBusy) return;
     setNewSessionBusy(true);
     setNewSessionError(null);
@@ -1514,6 +1516,8 @@ export default function App() {
           projectId,
           description: description || undefined,
           worktree,
+          provider: lead?.provider,
+          model: lead?.model,
         }),
       });
     } catch (err) {
@@ -2374,8 +2378,8 @@ export default function App() {
       label: '/providers',
       desc: 'Enable/register AI providers & fetch available models/agents',
       run: () => {
-        setSettingsTab('providers');
-        setSettingsOpen(true);
+        setSettingsOpen(false);
+        setActiveNav('providers');
       },
     },
     {
@@ -2407,7 +2411,8 @@ export default function App() {
             { id: 'workspace' as const, icon: Code2, label: 'Workspace' },
             { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
             { id: 'skills' as const, icon: Sparkles, label: 'Skills' },
-            { id: 'research' as const, icon: FlaskConical, label: 'Research (Projectless · Gemini Flash)' },
+            { id: 'research' as const, icon: FlaskConical, label: 'Research (Projectless · Antigravity)' },
+            { id: 'providers' as const, icon: Cpu, label: 'Providers' },
             { id: 'routing' as const, icon: Route, label: 'Agent Routing' },
           ].map((item) => {
             const Icon = item.icon;
@@ -2626,23 +2631,7 @@ export default function App() {
             })}
           </div>
 
-          <div
-            className="px-3 py-2 flex items-center justify-end"
-            style={{ borderTop: `1px solid ${t.borderSubtle}` }}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setMcpMenuOpen(false);
-                setSettingsTab('mcp');
-                setSettingsOpen(true);
-              }}
-              className="text-[11px] font-medium hover:underline"
-              style={{ color: t.cyan }}
-            >
-              Manage MCPs in Settings →
-            </button>
-          </div>
+          <McpAddForm onAdded={setMcpServers} t={t} />
         </div>
       )}
 
@@ -2690,7 +2679,7 @@ export default function App() {
       {activeNav === 'research' && (
         <ResearchView
           sessions={researchSessions}
-          defaultModel={routing?.researchDefault.model || 'gemini-2.5-flash'}
+          defaultModel={routing?.researchDefault.model || 'gemini-4-hydrogen-medium'}
           onReload={loadResearch}
           t={t}
         />
@@ -2722,6 +2711,19 @@ export default function App() {
       )}
 
       {activeNav === 'notifications' && <NotificationsView t={t} />}
+
+      {activeNav === 'providers' && (
+        <ProvidersView
+          providers={providers}
+          defaultLead={routing?.defaultOrchestrator}
+          onOpenOnboarding={() => {
+            setOnboardingOpen(true);
+            void handleRecheckProviders();
+          }}
+          {...providerActions}
+          t={t}
+        />
+      )}
       </Suspense>
 
       {/* Primary Workspace View */}
@@ -3507,18 +3509,7 @@ export default function App() {
                       </div>
 
                       {leadAgent && (() => {
-                        const primaryLead =
-                          routing?.defaultOrchestrator ||
-                          routing?.roles?.['lead-orchestrator']?.default || {
-                            provider: 'claude' as ProviderId,
-                            model: 'sonnet',
-                          };
-                        const secondaryLead =
-                          routing?.defaultOrchestratorFallback ||
-                          routing?.roles?.['lead-orchestrator']?.fallback || {
-                            provider: 'gemini-neon' as ProviderId,
-                            model: 'gemini-4-neon-medium',
-                          };
+                        const { primaryLead, secondaryLead } = resolveLeadTargets(routing);
                         const modeColor =
                           permissionMode === 'auto'
                             ? t.green
@@ -3777,6 +3768,7 @@ export default function App() {
           initialProjectId={newSessionModalProjectId}
           worktreeByDefault={worktreeByDefault}
           routing={routing}
+          providers={providers}
           busy={newSessionBusy}
           error={newSessionError}
           onCancel={() => {
@@ -4010,14 +4002,6 @@ export default function App() {
                   setSettingsOpen(false);
                   setSettingsOpenAddMachine(false);
                 }}
-                providers={providers}
-                defaultLead={routing?.defaultOrchestrator}
-                providerActions={providerActions}
-                onOpenOnboarding={() => {
-                  setSettingsOpen(false);
-                  setOnboardingOpen(true);
-                  void handleRecheckProviders();
-                }}
                 machines={machines}
                 onWorkspacesChange={(nextMachines, nextProjects) => {
                   setMachines(nextMachines);
@@ -4030,9 +4014,6 @@ export default function App() {
                 onRunHealthcheckFix={runHealthcheckFix}
                 worktreeByDefault={worktreeByDefault}
                 onWorktreeByDefaultChange={setWorktreeByDefault}
-                mcpServers={mcpServers}
-                onMcpServersChange={setMcpServers}
-                onToggleMcp={handleToggleMcp}
                 plugins={plugins}
                 onPluginsChange={setPlugins}
                 onOpenPluginSpec={() => setPluginSpecOpen(true)}

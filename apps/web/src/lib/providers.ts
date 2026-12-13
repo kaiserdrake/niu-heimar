@@ -1,4 +1,4 @@
-import type { ProviderEntry, ProviderId, ProviderModelOption } from '../types';
+import type { ProviderEntry, ProviderId, ProviderModelOption, RouteTarget, RoutingConfig } from '../types';
 
 export interface LeadProviderPreset {
   provider: ProviderId;
@@ -32,16 +32,6 @@ export const LEAD_PROVIDER_PRESETS: LeadProviderPreset[] = [
       { value: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' },
       { value: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
       { value: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium)' },
-    ],
-  },
-  {
-    provider: 'gemini',
-    label: 'Gemini',
-    models: [
-      { value: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)' },
-      { value: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
-      { value: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)' },
-      { value: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)' },
     ],
   },
   {
@@ -79,7 +69,14 @@ export function defaultModelForProvider(provider: ProviderId): string {
   return preset && preset.models.length > 0 ? preset.models[0].value : 'default';
 }
 
+/** Models the user has left enabled; use for pickers. */
 export function mergeProviderModels(entry: ProviderEntry): ProviderModelOption[] {
+  const disabled = new Set(entry.disabledModels);
+  return allProviderModels(entry).filter((m) => !disabled.has(m.value));
+}
+
+/** Every known model, including disabled ones. */
+export function allProviderModels(entry: ProviderEntry): ProviderModelOption[] {
   if (entry.cachedModels && entry.cachedModels.length > 0) {
     return entry.cachedModels;
   }
@@ -102,7 +99,7 @@ export function getModelContextWindow(provider?: string, model?: string): number
   const p = (provider || '').toLowerCase();
   const m = (model || '').toLowerCase();
   if (m.includes('1m')) return 1_000_000;
-  if (p === 'gemini-neon' || p === 'gemini') {
+  if (p === 'gemini-neon') {
     if (m.includes('claude')) return 200_000;
     return 1_000_000;
   }
@@ -116,4 +113,41 @@ export function formatCompactTokens(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
   if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
   return String(Math.round(tokens));
+}
+
+/** Primary and secondary Lead choices from routing config, with built-in fallbacks. */
+export function resolveLeadTargets(routing: RoutingConfig | null): {
+  primaryLead: RouteTarget;
+  secondaryLead: RouteTarget;
+} {
+  return {
+    primaryLead:
+      routing?.defaultOrchestrator ||
+      routing?.roles?.['lead-orchestrator']?.default || { provider: 'claude', model: 'sonnet' },
+    secondaryLead:
+      routing?.defaultOrchestratorFallback ||
+      routing?.roles?.['lead-orchestrator']?.fallback || {
+        provider: 'gemini-neon',
+        model: 'gemini-4-neon-medium',
+      },
+  };
+}
+
+/**
+ * ADE chat (rich transcript + reasoning trace) is officially supported for Lead agents only on
+ * Claude Code and on Antigravity with Gemini or Claude models. Anything else should use the TUI.
+ */
+export function isAdeSupportedLead(provider: string | undefined, model: string | undefined): boolean {
+  const p = (provider || '').toLowerCase();
+  const m = (model || '').toLowerCase();
+  if (p === 'claude') return true;
+  if (p === 'gemini-neon' || p === 'antigravity') {
+    return /gemini|claude|sonnet|opus|haiku/.test(m);
+  }
+  return false;
+}
+
+/** Display-only: drops the redundant `opencode/` namespace. The raw value is still what gets sent to the CLI. */
+export function displayModelName(model: string | undefined | null): string {
+  return (model || '').replace(/^opencode\//, '');
 }

@@ -89,6 +89,11 @@ export function resolveProviderKey(provider?: string, model?: string, role?: str
   const p = (provider || '').toLowerCase();
   const m = (model || '').toLowerCase();
   const r = (role || '').toLowerCase();
+  // An explicit provider always wins over model-name heuristics, so the same model
+  // (e.g. claude-sonnet) served by Antigravity is not mistaken for Claude Code.
+  if (p === 'gemini-neon' || p === 'gemini' || p === 'antigravity') return 'gemini';
+  if (p === 'opencode') return 'opencode';
+  if (p === 'ollama') return 'ollama';
   if (p.includes('grok') || m.includes('grok')) {
     return 'grok';
   }
@@ -115,6 +120,7 @@ export function getProviderMeta(
 ): ProviderMeta {
   const key = resolveProviderKey(provider, model, role);
   const light = isLightTheme(t);
+  const isAntigravity = ['gemini-neon', 'antigravity'].includes((provider || '').toLowerCase());
   switch (key) {
     case 'claude':
       return {
@@ -143,8 +149,8 @@ export function getProviderMeta(
     case 'gemini':
       return {
         id: 'gemini',
-        displayName: 'Gemini',
-        shortName: 'Gemini',
+        displayName: isAntigravity ? 'Antigravity' : 'Gemini',
+        shortName: isAntigravity ? 'Antigravity' : 'Gemini',
         accent: t.blue,
         badgeBg: `${t.blue}22`,
       };

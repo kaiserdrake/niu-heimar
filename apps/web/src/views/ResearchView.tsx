@@ -25,7 +25,7 @@ export function ResearchView({
   t: ThemeTokens;
 }) {
   const [activeId, setActiveId] = useState(sessions[0]?.id || '');
-  const [model, setModel] = useState(defaultModel || 'gemini-2.5-flash');
+  const [model, setModel] = useState(defaultModel || 'gemini-4-hydrogen-medium');
   const [promptInput, setPromptInput] = useState('');
   const [researchError, setResearchError] = useState<string | null>(null);
 
@@ -104,8 +104,8 @@ export function ResearchView({
               className="rounded px-1.5 py-0.5 outline-none"
               style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.blue }}
             >
-              <option value="gemini-2.5-flash">gemini-2.5-flash (default)</option>
-              <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+              <option value="gemini-4-hydrogen-medium">gemini-4-hydrogen-medium (default)</option>
+              <option value="gemini-4-neon-medium">gemini-4-neon-medium</option>
               <option value="sonnet">claude/sonnet</option>
               <option value="qwen2.5-coder:32b">ollama/qwen2.5-coder</option>
             </select>

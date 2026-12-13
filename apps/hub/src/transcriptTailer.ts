@@ -25,10 +25,15 @@ function truncateWithEllipsis(raw: string, maxLen: number): string {
   return `${cut.replace(/[,:;.\-_]+$/, '')}…`;
 }
 
+/** Hides the hub-injected delegation brief from the chat's prompt bubble. */
+function stripDelegationBrief(raw: string): string {
+  return raw.replace(/<niu-delegation-policy>[\s\S]*?<\/niu-delegation-policy>\s*/gi, '').trim();
+}
+
 function stripUserRequestTags(raw: string): string {
   const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(raw);
   const body = (m ? m[1] : raw).trim();
-  return body.replace(/\n*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '').trim();
+  return stripDelegationBrief(body).replace(/\n*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '').trim();
 }
 
 function normalizeToolActivity(
@@ -88,9 +93,50 @@ function parseIsoMs(v: unknown, fallback: number): number {
   return fallback;
 }
 
+/**
+ * Marker prepended to every hub-internal one-shot prompt (session summary, commit message, …).
+ * Those `agy -p` / `claude -p` runs write their own conversation transcripts into the same
+ * project, so the lead transcript lookup must skip them.
+ */
+export const INTERNAL_PROMPT_MARKER = '[niu-internal]';
+
+// agy JSONL: `<USER_REQUEST>\n[niu-internal]…` (literal backslash-n); claude JSONL: `"content":"[niu-internal]…`.
+const INTERNAL_PROMPT_RE =
+  /(?:USER_REQUEST>(?:\\n|\s)*|"content":\s*")(?:\[niu-internal\]|Summarize what this software\/work session|Generate a single Conventional Commit message)/;
+
+function isInternalTranscript(file: string): boolean {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(8192);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      return INTERNAL_PROMPT_RE.test(buf.slice(0, n).toString('utf8'));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function headMentionsCwd(file: string, needle: string): boolean {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(16384);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      return buf.slice(0, n).toString('utf8').includes(needle);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 export function findActiveTranscriptFile(provider: ProviderId, cwd?: string): string | null {
   try {
-    if (provider === 'gemini-neon' || provider === 'gemini') {
+    if (provider === 'gemini-neon') {
       const brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
       if (!fs.existsSync(brainDir)) return null;
       const candidates: Array<{ file: string; mtimeMs: number }> = [];
@@ -102,18 +148,16 @@ export function findActiveTranscriptFile(provider: ProviderId, cwd?: string): st
         if (st.size > 0) candidates.push({ file: f, mtimeMs: st.mtimeMs });
       }
       candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-      if (cwd && candidates.length > 1) {
+      // Skip hub-internal one-shot conversations (session summary, commit message, …).
+      const real = candidates.filter((c) => !isInternalTranscript(c.file));
+      if (cwd && real.length > 1) {
+        // Prefer the newest conversation that belongs to this lead's project folder.
         const needle = cwd.replace(/^~/, os.homedir());
-        for (const c of candidates.slice(0, 6)) {
-          try {
-            const head = fs.readFileSync(c.file, 'utf8').slice(0, 8192);
-            if (head.includes(needle)) return c.file;
-          } catch {
-            // ignore
-          }
+        for (const c of real.slice(0, 25)) {
+          if (headMentionsCwd(c.file, needle)) return c.file;
         }
       }
-      return candidates[0]?.file || null;
+      return real[0]?.file || null;
     }
 
     if (provider === 'claude') {
@@ -145,7 +189,10 @@ export function findActiveTranscriptFile(provider: ProviderId, cwd?: string): st
         }
       }
       candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-      return candidates[0]?.file || null;
+      for (const c of candidates.slice(0, 25)) {
+        if (!isInternalTranscript(c.file)) return c.file;
+      }
+      return null;
     }
   } catch {
     // ignore fs errors
@@ -328,7 +375,7 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number): StructuredStream
           id: `cc-prompt-${i}`,
           kind: 'prompt',
           createdAt: ts,
-          text: content.trim(),
+          text: stripDelegationBrief(content.trim()) || content.trim(),
         });
         currentRun = {
           id: `cc-run-${i}`,

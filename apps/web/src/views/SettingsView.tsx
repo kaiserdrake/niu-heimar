@@ -3,13 +3,11 @@ import {
   AlertCircle,
   Bell,
   Check,
-  Cpu,
   Download,
   ExternalLink,
   Minus,
   Monitor,
   Palette,
-  Plug,
   Plus,
   Puzzle,
   RefreshCw,
@@ -19,7 +17,6 @@ import {
   X,
 } from 'lucide-react';
 import { HealthcheckPanel, type HealthcheckReport } from '../HealthcheckPanel';
-import { ProvidersManager, type ProvidersManagerProps } from '../components/ProvidersManager';
 import { hubFetch } from '../api';
 import {
   FONT_SIZE_OPTIONS,
@@ -32,10 +29,7 @@ import {
 import type {
   DepStatusItem,
   DomainName,
-  McpServerConfig,
   ProjectConfig,
-  ProviderEntry,
-  RouteTarget,
   UiPluginConfig,
   WorkspaceMachine,
 } from '../types';
@@ -45,16 +39,12 @@ export interface HealthcheckFixOptions {
   includeOptional: boolean;
 }
 
-export type SettingsTabId = 'look' | 'providers' | 'machines' | 'mcp' | 'plugins' | 'alerts' | 'updates' | 'privacy';
+export type SettingsTabId = 'look' | 'machines' | 'plugins' | 'alerts' | 'updates' | 'privacy';
 
 export interface SettingsViewProps {
   initialTab?: SettingsTabId;
   initialAddMachineOpen?: boolean;
   onClose?: () => void;
-  providers?: ProviderEntry[];
-  defaultLead?: RouteTarget;
-  providerActions?: Omit<ProvidersManagerProps, 'mode' | 'providers' | 'defaultLead' | 'onOpenOnboarding' | 't'>;
-  onOpenOnboarding?: () => void;
   machines?: WorkspaceMachine[];
   onWorkspacesChange?: (machines: WorkspaceMachine[], projects: ProjectConfig[]) => void;
   healthReport: HealthcheckReport | null;
@@ -64,9 +54,6 @@ export interface SettingsViewProps {
   onRunHealthcheckFix: (opts: HealthcheckFixOptions) => Promise<void>;
   worktreeByDefault: boolean;
   onWorktreeByDefaultChange: (value: boolean) => void;
-  mcpServers: McpServerConfig[];
-  onMcpServersChange: (servers: McpServerConfig[]) => void;
-  onToggleMcp?: (mcpId: string, enabled: boolean) => Promise<void> | void;
   plugins: UiPluginConfig[];
   onPluginsChange: (plugins: UiPluginConfig[]) => void;
   onOpenPluginSpec: () => void;
@@ -87,9 +74,7 @@ export interface SettingsViewProps {
 
 const SETTINGS_NAV: Array<{ id: SettingsTabId; label: string; icon: typeof Palette }> = [
   { id: 'look', label: 'Look', icon: Palette },
-  { id: 'providers', label: 'Providers', icon: Cpu },
   { id: 'machines', label: 'Machines', icon: Server },
-  { id: 'mcp', label: 'MCP', icon: Plug },
   { id: 'plugins', label: 'Plugins', icon: Puzzle },
   { id: 'alerts', label: 'Alerts', icon: Bell },
   { id: 'updates', label: 'Updates', icon: RefreshCw },
@@ -100,10 +85,6 @@ export function SettingsView({
   initialTab = 'look',
   initialAddMachineOpen = false,
   onClose,
-  providers = [],
-  defaultLead,
-  providerActions,
-  onOpenOnboarding,
   machines = [],
   onWorkspacesChange,
   healthReport,
@@ -113,9 +94,6 @@ export function SettingsView({
   onRunHealthcheckFix,
   worktreeByDefault,
   onWorktreeByDefaultChange,
-  mcpServers,
-  onMcpServersChange,
-  onToggleMcp,
   plugins,
   onPluginsChange,
   onOpenPluginSpec,
@@ -140,10 +118,7 @@ export function SettingsView({
   const [depsError, setDepsError] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [worktreeBusy, setWorktreeBusy] = useState(false);
-  const [mcpBusy, setMcpBusy] = useState(false);
   const [pluginBusy, setPluginBusy] = useState(false);
-  const [newMcpName, setNewMcpName] = useState('');
-  const [newMcpCmd, setNewMcpCmd] = useState('');
   const [newPluginTitle, setNewPluginTitle] = useState('');
   const [newPluginUrl, setNewPluginUrl] = useState('');
   const [addMachineOpen, setAddMachineOpen] = useState(initialAddMachineOpen);
@@ -182,9 +157,6 @@ export function SettingsView({
   useEffect(() => {
     if (activeTab === 'updates') {
       void loadDepsStatus();
-    }
-    if (activeTab === 'providers' && providerActions && !providers.some((p) => p.status)) {
-      void providerActions.onRecheckAll();
     }
   }, [activeTab]);
 
@@ -624,27 +596,6 @@ export function SettingsView({
           )}
 
           {/* ======================== MACHINES TAB ======================== */}
-          {activeTab === 'providers' && providerActions && (
-            <div className="space-y-4">
-              <div>
-                <h2 className="text-lg font-semibold" style={{ color: t.textPrimary }}>
-                  Providers
-                </h2>
-                <p className="text-xs mt-1" style={{ color: t.textSecondary }}>
-                  Enable or register AI providers, verify CLI &amp; auth status, and fetch available models or agents on demand.
-                </p>
-              </div>
-              <ProvidersManager
-                mode="settings"
-                providers={providers}
-                defaultLead={defaultLead}
-                onOpenOnboarding={onOpenOnboarding}
-                {...providerActions}
-                t={t}
-              />
-            </div>
-          )}
-
           {activeTab === 'machines' && (
             <div className="space-y-6 max-w-2xl">
               <section className="space-y-2.5">
@@ -1048,117 +999,6 @@ export function SettingsView({
                   {worktreeByDefault ? 'Worktree: ON' : 'Worktree: OFF'}
                 </button>
               </div>
-            </div>
-          )}
-
-          {/* ======================== MCP TAB ======================== */}
-          {activeTab === 'mcp' && (
-            <div className="space-y-5 max-w-2xl">
-              <div>
-                <h2 className="text-[15px] font-semibold" style={{ color: t.textPrimary }}>
-                  MCP Connections ({mcpServers.filter((m) => m.enabled).length}/{mcpServers.length} enabled)
-                </h2>
-                <div className="text-[11px] mt-0.5" style={{ color: t.textMuted }}>
-                  Enable or disable MCP servers available to agents. Personal MCPs remain blocked in WORK sessions.
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                {mcpServers.map((mcp) => (
-                  <div
-                    key={mcp.id}
-                    className="rounded-xl p-3.5 flex items-center justify-between gap-3 text-xs"
-                    style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.borderSubtle}` }}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-semibold" style={{ color: mcp.enabled ? t.cyan : t.textMuted }}>
-                          {mcp.name}
-                        </span>
-                        <span className="text-[10px]" style={{ color: mcp.workAllowed ? t.green : t.yellow }}>
-                          [{mcp.workAllowed ? 'WORK ok' : 'no-WORK'}]
-                        </span>
-                      </div>
-                      <div className="text-[11px] mt-0.5" style={{ color: t.textSecondary }}>
-                        {mcp.description}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={mcp.enabled}
-                      aria-label={`Toggle ${mcp.name}`}
-                      onClick={() => void onToggleMcp?.(mcp.id, !mcp.enabled)}
-                      className="w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center"
-                      style={{
-                        backgroundColor: mcp.enabled ? t.green : t.bgElevated,
-                        justifyContent: mcp.enabled ? 'flex-end' : 'flex-start',
-                      }}
-                    >
-                      <span className="w-4 h-4 rounded-full bg-white shadow-sm block" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!newMcpName.trim() || !newMcpCmd.trim() || mcpBusy) return;
-                  setMcpBusy(true);
-                  setSettingsError(null);
-                  try {
-                    const res = await hubFetch<{ servers: McpServerConfig[] }>('/api/mcps', {
-                      method: 'POST',
-                      body: JSON.stringify({
-                        id: `mcp-${Date.now().toString().slice(-4)}`,
-                        name: newMcpName.trim(),
-                        transport: /^https?:\/\//i.test(newMcpCmd) ? 'http' : 'stdio',
-                        scope: 'user',
-                        command: newMcpCmd.trim(),
-                        workAllowed: false,
-                        enabled: true,
-                        description: 'Custom MCP server',
-                      }),
-                    });
-                    onMcpServersChange(res.servers);
-                    setNewMcpName('');
-                    setNewMcpCmd('');
-                    onNotify('Added MCP server');
-                  } catch (err: unknown) {
-                    setSettingsError(err instanceof Error ? err.message : String(err));
-                  } finally {
-                    setMcpBusy(false);
-                  }
-                }}
-                className="rounded-xl p-3 flex items-center gap-2 flex-wrap text-xs"
-                style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.borderSubtle}` }}
-              >
-                <input
-                  aria-label="MCP server name"
-                  value={newMcpName}
-                  onChange={(e) => setNewMcpName(e.target.value)}
-                  placeholder="mcp name"
-                  className="rounded-lg px-2.5 py-1.5 w-36 outline-none niu-composer-textarea"
-                  style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
-                />
-                <input
-                  aria-label="MCP command or URL"
-                  value={newMcpCmd}
-                  onChange={(e) => setNewMcpCmd(e.target.value)}
-                  placeholder="npx -y ... or https://..."
-                  className="rounded-lg px-2.5 py-1.5 flex-1 outline-none niu-composer-textarea"
-                  style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
-                />
-                <button
-                  type="submit"
-                  disabled={mcpBusy}
-                  className="px-3 py-1.5 rounded-lg font-semibold disabled:opacity-50"
-                  style={{ backgroundColor: t.blue, color: '#fff' }}
-                >
-                  {mcpBusy ? 'Adding...' : '+ Add MCP'}
-                </button>
-              </form>
             </div>
           )}
 

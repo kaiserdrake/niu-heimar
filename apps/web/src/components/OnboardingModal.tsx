@@ -522,7 +522,7 @@ export function OnboardingModal({
 
               <p className="text-[11.5px]" style={{ color: t.textSecondary }}>
                 You can update providers, fetch newly installed models, or customize role routing anytime in{' '}
-                <strong style={{ color: t.textPrimary }}>Settings → Providers</strong> and the{' '}
+                <strong style={{ color: t.textPrimary }}>the Providers page</strong> and the{' '}
                 <strong style={{ color: t.textPrimary }}>Routing</strong> tab.
               </p>
             </div>

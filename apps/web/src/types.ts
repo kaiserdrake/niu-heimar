@@ -2,11 +2,11 @@ import type { RunActivityDiff } from './HerdrChat';
 
 // Types matching apps/hub/src/types.ts
 
-export type ProviderId = 'claude' | 'gemini' | 'gemini-neon' | 'codex' | 'opencode' | 'ollama';
+export type ProviderId = 'claude' | 'gemini-neon' | 'codex' | 'opencode' | 'ollama';
 export type DomainName = 'WORK' | 'PERSONAL' | 'EXTRAS';
 export type VcsType = 'github' | 'gitlab' | 'other';
 export type ProposalStatus = 'draft' | 'review' | 'approved' | 'changes_requested' | 'rejected' | 'evergreen';
-export type NavId = 'workspace' | 'notes' | 'skills' | 'research' | 'routing' | 'usage' | 'notifications' | 'settings';
+export type NavId = 'workspace' | 'notes' | 'skills' | 'research' | 'routing' | 'usage' | 'notifications' | 'providers' | 'settings';
 export type ViewId = 'chat' | 'tui' | 'diff' | 'preview' | 'git' | 'tmux';
 export type TuiLayoutId = 'single' | 'split-h' | 'split-v' | 'lead-stack' | 'grid-2x2';
 
@@ -171,6 +171,8 @@ export interface ProviderConfig {
   allowInWorkDomain: boolean;
   defaultModel: string;
   cachedModels: ProviderModelOption[];
+  /** Model values hidden from the model pickers. Newly discovered models start enabled. */
+  disabledModels?: string[];
   modelsFetchedAt: string | null;
   modelsSource: 'live' | 'preset';
 }

@@ -54,7 +54,7 @@ export function DiffView({
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col overflow-hidden" style={{ backgroundColor: t.bgPty }}>
+    <div className="flex-1 min-h-0 flex flex-col overflow-hidden" style={{ backgroundColor: t.bgMain }}>
       {/* Top Diff Summary Bar */}
       <div
         className="px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap shrink-0 font-mono text-xs"
@@ -92,7 +92,7 @@ export function DiffView({
             disabled={loading}
             onClick={() => void onRefresh()}
             className="px-2.5 py-1 rounded-md flex items-center gap-1.5 text-[11px] niu-hover-surface disabled:opacity-50"
-            style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.cyan }}
+            style={{ backgroundColor: t.bgElevated, border: `1px solid ${t.border}`, color: t.cyan }}
           >
             <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
             {loading ? 'Refreshing...' : 'Refresh Diff'}
@@ -211,7 +211,7 @@ export function DiffView({
                 </button>
 
                 {!isCollapsed && (
-                  <div className="overflow-x-auto py-1" style={{ backgroundColor: t.bgPty }}>
+                  <div className="overflow-x-auto py-1" style={{ backgroundColor: t.bgMain }}>
                     {file.lines.map((line, i) => {
                       const isAdd = line.kind === 'add';
                       const isDel = line.kind === 'del';

@@ -11,13 +11,17 @@ import {
   X,
 } from 'lucide-react';
 import type { ThemeTokens } from '../theme';
-import type { ProjectConfig, RoutingConfig } from '../types';
+import { resolveLeadTargets } from '../lib/providers';
+import type { ProjectConfig, ProviderEntry, RouteTarget, RoutingConfig } from '../types';
+import { LeadModelSelector } from './LeadModelSelector';
 import { Modal } from './Modal';
 
 export interface NewSessionPayload {
   projectId: string;
   description: string;
   worktree: boolean;
+  /** Omitted when the user keeps the default Lead. */
+  lead?: RouteTarget;
 }
 
 export interface NewSessionModalProps {
@@ -25,6 +29,7 @@ export interface NewSessionModalProps {
   initialProjectId: string;
   worktreeByDefault: boolean;
   routing: RoutingConfig | null;
+  providers: ProviderEntry[];
   busy?: boolean;
   error?: string | null;
   onCancel: () => void;
@@ -37,6 +42,7 @@ export function NewSessionModal({
   initialProjectId,
   worktreeByDefault,
   routing,
+  providers,
   busy = false,
   error = null,
   onCancel,
@@ -52,6 +58,8 @@ export function NewSessionModal({
   const [description, setDescription] = useState('');
   const [worktree, setWorktree] = useState(worktreeByDefault);
 
+  const [lead, setLead] = useState<RouteTarget | null>(null);
+
   useEffect(() => {
     setWorktree(worktreeByDefault);
   }, [worktreeByDefault]);
@@ -66,7 +74,12 @@ export function NewSessionModal({
         ? t.purple
         : t.cyan;
 
-  const defaultOrch = routing?.defaultOrchestrator;
+  // Mirrors the hub's branch naming; the session id is only assigned on create.
+  const worktreeName = `wt/sess-…-${(selectedProject?.name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')}`;
+  const { primaryLead, secondaryLead } = resolveLeadTargets(routing);
+  const selectedLead = lead || primaryLead;
 
   const submit = () => {
     if (busy || !selectedProject) return;
@@ -74,6 +87,7 @@ export function NewSessionModal({
       projectId: selectedProject.id,
       description: description.trim(),
       worktree,
+      lead: lead || undefined,
     });
   };
 
@@ -170,7 +184,7 @@ export function NewSessionModal({
               Session Details
             </div>
 
-            <div className="grid grid-cols-[110px_1fr] gap-y-1.5 gap-x-2 items-start">
+            <div className="grid grid-cols-[110px_1fr] gap-y-1.5 gap-x-2 items-center">
               <span className="flex items-center gap-1.5" style={{ color: t.textMuted }}>
                 <FolderGit2 className="w-3 h-3 shrink-0" />
                 Workspace
@@ -194,25 +208,34 @@ export function NewSessionModal({
 
               <span className="flex items-center gap-1.5" style={{ color: t.textMuted }}>
                 <GitBranch className="w-3 h-3 shrink-0" />
-                Isolation
+                Worktree
               </span>
               <div className="flex items-center justify-between gap-2">
-                <span style={{ color: worktree ? t.green : t.textSecondary }}>
-                  {worktree ? 'Isolated git worktree (wt/sess-…)' : 'Direct project directory'}
+                <span
+                  className="truncate"
+                  style={{ color: worktree ? t.green : t.textSecondary }}
+                >
+                  {worktree ? worktreeName : 'Direct project directory'}
                 </span>
                 <button
                   type="button"
+                  role="switch"
+                  aria-checked={worktree}
+                  aria-label="Worktree"
                   disabled={busy}
-                  aria-pressed={worktree}
                   onClick={() => setWorktree((w) => !w)}
-                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 transition-colors disabled:opacity-40"
-                  style={{
-                    backgroundColor: worktree ? `${t.green}22` : t.bgElevated,
-                    color: worktree ? t.green : t.textMuted,
-                    border: `1px solid ${worktree ? `${t.green}55` : t.borderSubtle}`,
-                  }}
+                  className={`w-12 h-5 rounded-full p-0.5 flex items-center shrink-0 transition-colors disabled:opacity-40 ${
+                    worktree ? 'flex-row-reverse' : ''
+                  }`}
+                  style={{ backgroundColor: worktree ? t.green : t.bgElevated }}
                 >
-                  {worktree ? 'Worktree: ON' : 'Worktree: OFF'}
+                  <span className="w-4 h-4 rounded-full bg-white shadow-sm shrink-0" />
+                  <span
+                    className="flex-1 text-center text-[9px] font-bold leading-none"
+                    style={{ color: worktree ? t.bgMain : t.textSecondary }}
+                  >
+                    {worktree ? 'ON' : 'OFF'}
+                  </span>
                 </button>
               </div>
 
@@ -220,11 +243,22 @@ export function NewSessionModal({
                 <Bot className="w-3 h-3 shrink-0" />
                 Main Lead
               </span>
-              <span className="truncate" style={{ color: t.textPrimary }}>
-                {defaultOrch
-                  ? `${defaultOrch.provider} / ${defaultOrch.model}`
-                  : 'Default orchestrator'}
-              </span>
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <span className="truncate" style={{ color: t.textPrimary }}>
+                  {selectedLead.provider}
+                </span>
+                <LeadModelSelector
+                  currentProvider={selectedLead.provider}
+                  currentModel={selectedLead.model}
+                  primaryLead={primaryLead}
+                  secondaryLead={secondaryLead}
+                  providers={providers}
+                  onSelect={(provider, model) => setLead({ provider, model })}
+                  placement="bottom"
+                  disabled={busy}
+                  t={t}
+                />
+              </div>
 
               <span className="flex items-center gap-1.5" style={{ color: t.textMuted }}>
                 <Shield className="w-3 h-3 shrink-0" />
