@@ -14,6 +14,7 @@ import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
 import { INTERNAL_PROMPT_MARKER, readRichAgentTranscript } from './transcriptTailer.js';
 import { CouchVaultSync } from './couchdb.js';
 import { HubDatabase, expandHome } from './db.js';
+import { getMergeRequestStatus, submitMergeRequest } from './mergeRequest.js';
 import { DependencyManager } from './deps.js';
 import {
   HerdrCoreBridge,
@@ -2925,6 +2926,65 @@ app.post<{ Params: { id: string }; Body: { action: 'commit' | 'push' | 'merge'; 
       req.body.message,
       sess.worktree_path || undefined
     );
+  }
+);
+
+app.get<{ Params: { id: string } }>(
+  '/api/sessions/:id/vcs/merge-request',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const project = projectsById.get(sess.project_id);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    if (!sess.worktree_branch || !sess.worktree_path) return { status: null };
+    return {
+      status: await getMergeRequestStatus(workspace, project, sess.worktree_branch, sess.worktree_path),
+    };
+  }
+);
+
+app.post<{ Params: { id: string }; Body: { title?: string; body?: string } }>(
+  '/api/sessions/:id/vcs/merge-request',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const project = projectsById.get(sess.project_id);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    const title = req.body.title?.trim();
+    if (!title) return reply.code(400).send({ error: 'A title is required' });
+    if (!sess.worktree_branch || !sess.worktree_path) {
+      return reply.code(400).send({ error: 'This session has no worktree branch' });
+    }
+    try {
+      const status = await getMergeRequestStatus(workspace, project, sess.worktree_branch, sess.worktree_path);
+      if (!status) return reply.code(409).send({ error: 'Nothing to merge' });
+      if (status.blocker) return reply.code(409).send({ error: status.blocker });
+      if (status.existing) return reply.code(409).send({ error: `Already open: ${status.existing.url}` });
+      return await submitMergeRequest(workspace, project, status, title, req.body.body || '', sess.worktree_path);
+    } catch (err) {
+      return reply.code(502).send({ error: (err as Error).message });
+    }
+  }
+);
+
+app.post<{ Params: { id: string }; Body: { paths?: unknown } }>(
+  '/api/sessions/:id/vcs/stage',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const project = projectsById.get(sess.project_id);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    const paths = req.body.paths;
+    if (!Array.isArray(paths) || !paths.length || !paths.every((p) => typeof p === 'string' && p && !p.includes('\0'))) {
+      return reply.code(400).send({ error: 'No files to stage' });
+    }
+    try {
+      const res = await workspace.stageFiles(project, paths as string[], sess.worktree_path || undefined);
+      if (res.exitCode !== 0) return reply.code(502).send({ error: res.stderr.trim() || 'git add failed' });
+      return { staged: paths.length };
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
   }
 );
 

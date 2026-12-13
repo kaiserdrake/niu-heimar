@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Layers, Loader2, Play, Save, ShieldCheck, Wrench } from 'lucide-react';
+import { AlertCircle, ArrowLeftRight, CheckCircle2, Layers, Loader2, Play, ShieldCheck, Wrench } from 'lucide-react';
 import { hubFetch } from '../api';
 import { displayModelName, getLeadProviderPreset, mergeProviderModels } from '../lib/providers';
 import { getProviderColor, type ThemeTokens } from '../theme';
@@ -21,8 +21,8 @@ type ModelsByProvider = Partial<Record<ProviderId, ModelOption[]>>;
 export interface RoutingViewProps {
   routing: RoutingConfig;
   providers?: ProviderEntry[];
-  onChange: (next: RoutingConfig) => void;
-  onSave: () => void | Promise<void>;
+  /** Applies and saves the change; rejects if saving fails. */
+  onChange: (next: RoutingConfig) => Promise<void>;
   t: ThemeTokens;
 }
 
@@ -110,7 +110,22 @@ function TargetSelector({
   );
 }
 
-export function RoutingView({ routing, providers, onChange, onSave, t }: RoutingViewProps) {
+function SwapButton({ label, onClick, t }: { label: string; onClick: () => void; t: ThemeTokens }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="p-1.5 rounded-md niu-hover-surface shrink-0"
+      style={{ color: t.textSecondary, border: `1px solid ${t.borderSubtle}` }}
+      title="Swap primary and fallback"
+      aria-label={`Swap ${label} primary and fallback`}
+    >
+      <ArrowLeftRight className="w-3.5 h-3.5" />
+    </button>
+  );
+}
+
+export function RoutingView({ routing, providers, onChange, t }: RoutingViewProps) {
   const [activeSection, setActiveSection] = useState<'workflow' | 'tasks'>(() =>
     localStorage.getItem('niu:routingSection') === 'tasks' ? 'tasks' : 'workflow'
   );
@@ -159,12 +174,12 @@ export function RoutingView({ routing, providers, onChange, onSave, t }: Routing
     }
   }
 
-  const handleSave = async () => {
+  const save = async (next: RoutingConfig) => {
     setSaving(true);
     setSaveError(null);
     setSavedOk(false);
     try {
-      await onSave();
+      await onChange(next);
       setSavedOk(true);
       window.setTimeout(() => setSavedOk(false), 2000);
     } catch (err: unknown) {
@@ -172,6 +187,11 @@ export function RoutingView({ routing, providers, onChange, onSave, t }: Routing
     } finally {
       setSaving(false);
     }
+  };
+
+  const leadFallback: RouteTarget = routing.defaultOrchestratorFallback || {
+    provider: 'gemini-neon',
+    model: 'gemini-4-neon-high',
   };
 
   const handleTestRoute = async () => {
@@ -191,14 +211,14 @@ export function RoutingView({ routing, providers, onChange, onSave, t }: Routing
   };
 
   const updateWorkflowRule = (key: string, nextRule: RoleRoutingRule) => {
-    onChange({
+    void save({
       ...routing,
       roles: { ...routing.roles, [key]: nextRule },
     });
   };
 
   const updateTaskRule = (key: string, nextRule: RoleRoutingRule) => {
-    onChange({
+    void save({
       ...routing,
       taskRoutes: { ...(routing.taskRoutes || {}), [key]: nextRule },
     });
@@ -216,23 +236,17 @@ export function RoutingView({ routing, providers, onChange, onSave, t }: Routing
           <h1 className="text-lg font-semibold" style={{ color: t.textPrimary }}>
             Agent Routing &amp; Delegation Policy
           </h1>
-          <div className="flex items-center gap-2">
-            {savedOk && (
-              <span className="text-xs inline-flex items-center gap-1" style={{ color: t.green }}>
+          <span role="status" className="text-xs inline-flex items-center gap-1" style={{ color: saving ? t.textMuted : t.green }}>
+            {saving ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" /> Saving…
+              </>
+            ) : savedOk ? (
+              <>
                 <CheckCircle2 className="w-3.5 h-3.5" /> Saved
-              </span>
-            )}
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => void handleSave()}
-              className="px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-              style={{ backgroundColor: t.blue, color: '#fff' }}
-            >
-              {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-              {saving ? 'Saving…' : 'Save Routing'}
-            </button>
-          </div>
+              </>
+            ) : null}
+          </span>
         </div>
 
         {saveError && (
@@ -261,7 +275,7 @@ export function RoutingView({ routing, providers, onChange, onSave, t }: Routing
                 <input
                   type="checkbox"
                   checked={routing.autoFallbackOnQuota !== false}
-                  onChange={(e) => onChange({ ...routing, autoFallbackOnQuota: e.target.checked })}
+                  onChange={(e) => void save({ ...routing, autoFallbackOnQuota: e.target.checked })}
                 />
                 <span>Auto-fallback when quota ≥ 95%</span>
               </label>
@@ -269,14 +283,14 @@ export function RoutingView({ routing, providers, onChange, onSave, t }: Routing
                 <input
                   type="checkbox"
                   checked={routing.allowAgentOverride}
-                  onChange={(e) => onChange({ ...routing, allowAgentOverride: e.target.checked })}
+                  onChange={(e) => void save({ ...routing, allowAgentOverride: e.target.checked })}
                 />
                 <span>Allow explicit overrides</span>
               </label>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
+          <div className="grid grid-cols-1 lg:grid-cols-[1fr_auto_1fr] items-end gap-3 pt-1">
             <div className="space-y-1">
               <div className="text-[10px] uppercase tracking-wider" style={{ color: t.textMuted }}>
                 Primary
@@ -286,20 +300,31 @@ export function RoutingView({ routing, providers, onChange, onSave, t }: Routing
                 target={routing.defaultOrchestrator}
                 liveModels={mergedLiveModels}
                 providers={providers}
-                onChange={(next) => onChange({ ...routing, defaultOrchestrator: next })}
+                onChange={(next) => void save({ ...routing, defaultOrchestrator: next })}
                 t={t}
               />
             </div>
+            <SwapButton
+              label="Default orchestrator"
+              onClick={() =>
+                void save({
+                  ...routing,
+                  defaultOrchestrator: leadFallback,
+                  defaultOrchestratorFallback: routing.defaultOrchestrator,
+                })
+              }
+              t={t}
+            />
             <div className="space-y-1">
               <div className="text-[10px] uppercase tracking-wider" style={{ color: t.textMuted }}>
                 Fallback
               </div>
               <TargetSelector
                 ariaPrefix="Default orchestrator fallback"
-                target={routing.defaultOrchestratorFallback || { provider: 'gemini-neon', model: 'gemini-4-neon-high' }}
+                target={leadFallback}
                 liveModels={mergedLiveModels}
                 providers={providers}
-                onChange={(next) => onChange({ ...routing, defaultOrchestratorFallback: next })}
+                onChange={(next) => void save({ ...routing, defaultOrchestratorFallback: next })}
                 t={t}
               />
             </div>
@@ -405,6 +430,7 @@ export function RoutingView({ routing, providers, onChange, onSave, t }: Routing
                     {activeSection === 'workflow' ? 'Workflow Stage' : 'Task Type'}
                   </th>
                   <th className="px-4 py-2.5 font-semibold w-[36%]">Primary Tool &amp; Model</th>
+                  <th className="py-2.5 w-px" />
                   <th className="px-4 py-2.5 font-semibold w-[36%]">Fallback / Secondary</th>
                 </tr>
               </thead>
@@ -435,6 +461,13 @@ export function RoutingView({ routing, providers, onChange, onSave, t }: Routing
                           liveModels={mergedLiveModels}
                           providers={providers}
                           onChange={(next) => onUpdate(key, { ...rule, default: next })}
+                          t={t}
+                        />
+                      </td>
+                      <td className="py-3 align-middle">
+                        <SwapButton
+                          label={key}
+                          onClick={() => onUpdate(key, { ...rule, default: fallback, fallback: rule.default })}
                           t={t}
                         />
                       </td>

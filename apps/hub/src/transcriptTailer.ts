@@ -179,6 +179,8 @@ function normalizeToolActivity(
     id,
     kind: 'tool',
     headArg,
+    // Agent rows already headline their description.
+    description: toolVerb === 'Agent' ? undefined : str('description') || str('toolSummary') || undefined,
     label: target ? `${toolVerb} ${target}` : toolVerb,
     toolVerb,
     command: cmd ? cmd.slice(0, 4000) : undefined,

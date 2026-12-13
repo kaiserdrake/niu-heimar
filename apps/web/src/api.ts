@@ -32,7 +32,12 @@ export async function hubFetch<T>(url: string, init?: RequestInit): Promise<T> {
 function extractErrorText(body: string): string {
   try {
     const parsed = JSON.parse(body) as { error?: unknown; message?: unknown; output?: unknown };
-    for (const v of [parsed.error, parsed.message, parsed.output]) {
+    // Fastify's own error bodies put only the status text in `error`; the reason is in `message`.
+    const fields =
+      'statusCode' in parsed
+        ? [parsed.message, parsed.error, parsed.output]
+        : [parsed.error, parsed.message, parsed.output];
+    for (const v of fields) {
       if (typeof v === 'string' && v.trim()) return v.trim();
     }
   } catch {

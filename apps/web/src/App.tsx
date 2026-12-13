@@ -2160,6 +2160,28 @@ export default function App() {
     }
   };
 
+  /** Git view shortcut: send /git-stage to the Main Lead and follow it in ADE. */
+  const runGitStage = async () => {
+    const herdrId = leadAgent?.herdr_id;
+    if (!activeSessionId || !herdrId) {
+      notifyError('No Main Lead agent in this session to run /git-stage');
+      return;
+    }
+    if (!skills.some((sk) => sk.slug === '/git-stage' && sk.enabled !== 0)) {
+      notifyError('The /git-stage skill is disabled — enable it in Skills');
+      return;
+    }
+    setActiveNav('workspace');
+    setActiveView('chat');
+    setActiveHerdrId(herdrId);
+    setSelectedNodeId(herdrId);
+    if (activeRunsByKey[`${activeSessionId}:${herdrId}`] || leadAgent.status === 'working') {
+      flashPill('Lead is busy — run /git-stage once it finishes');
+      return;
+    }
+    await handleSteerAgent(herdrId, '/git-stage');
+  };
+
   const handleToggleMcp = async (mcpId: string, enabled: boolean) => {
     setMcpToggleBusyId(mcpId);
     try {
@@ -2185,19 +2207,31 @@ export default function App() {
     }
   };
 
+  // Saves run one at a time so a slow request can't overwrite a newer choice.
+  const routingSaveQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const routingSaveSeq = useRef(0);
+  const saveRouting = (next: RoutingConfig): Promise<void> => {
+    setRouting(next);
+    const seq = ++routingSaveSeq.current;
+    const saved = routingSaveQueue.current.then(async () => {
+      const res = await hubFetch<{ routing: RoutingConfig }>('/api/routing', {
+        method: 'PUT',
+        body: JSON.stringify(next),
+      });
+      if (seq === routingSaveSeq.current) setRouting(res.routing);
+    });
+    routingSaveQueue.current = saved.catch(() => {});
+    return saved;
+  };
+
   const handleDefaultOrchestratorChange = async (provider: ProviderId, model: string) => {
     if (!routing) return;
     const nextRouting: RoutingConfig = {
       ...routing,
       defaultOrchestrator: { provider, model },
     };
-    setRouting(nextRouting);
     try {
-      const res = await hubFetch<{ routing: RoutingConfig }>('/api/routing', {
-        method: 'PUT',
-        body: JSON.stringify(nextRouting),
-      });
-      setRouting(res.routing);
+      await saveRouting(nextRouting);
       const preset = getLeadProviderPreset(provider);
       flashPill(`Default Lead: ${preset?.label || provider}${model && model !== 'default' ? ` · ${model}` : ''}`);
     } catch (err: unknown) {
@@ -2700,19 +2734,7 @@ export default function App() {
         <RoutingView
           routing={routing}
           providers={providers}
-          onChange={setRouting}
-          onSave={async () => {
-            try {
-              const res = await hubFetch<{ routing: RoutingConfig }>('/api/routing', {
-                method: 'PUT',
-                body: JSON.stringify(routing),
-              });
-              setRouting(res.routing);
-              flashPill('Saved config/routing.json');
-            } catch (err) {
-              notifyError(`Save routing failed: ${errorMessage(err)}`);
-            }
-          }}
+          onChange={saveRouting}
           t={t}
         />
       )}
@@ -3669,6 +3691,7 @@ export default function App() {
                 branch={activeSession?.worktree_branch || 'main'}
                 onNotify={flashPill}
                 onVcsChanged={() => void refreshVcsBadges()}
+                onGitStage={() => void runGitStage()}
                 t={t}
               />
             )}

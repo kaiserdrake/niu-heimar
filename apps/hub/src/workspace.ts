@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -18,7 +18,7 @@ import {
   resolveSpacePath,
   validateName,
 } from './filemgr.js';
-import { checkCommandGuard, redactSecrets } from './guard.js';
+import { checkCommandGuard, checkFilePathGuard, redactSecrets } from './guard.js';
 import type { FileEntry, FileStatusEntry, ProjectConfig } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -120,6 +120,13 @@ export interface WrittenFile {
   path: string;
   size: number;
   replaced: boolean;
+}
+
+/** A command that exits without reading its input raises EPIPE, which would crash the Hub if unhandled. */
+function feedStdin(child: ChildProcess, input: string | undefined) {
+  if (input === undefined) return;
+  child.stdin?.on('error', () => {});
+  child.stdin?.end(input);
 }
 
 export function isValidSshTarget(target: string): boolean {
@@ -237,8 +244,11 @@ export class WorkspaceService {
     project: ProjectConfig,
     command: string,
     cwdOverride?: string,
-    /** `rawStdout` skips redaction for NUL-delimited file listings, which it would corrupt. */
-    opts: { rawStdout?: boolean; maxBuffer?: number } = {}
+    /**
+     * `rawStdout` skips redaction for NUL-delimited file listings, which it would corrupt.
+     * `input` is fed to stdin: it is data, not shell text, so the command guard does not scan it.
+     */
+    opts: { rawStdout?: boolean; maxBuffer?: number; input?: string } = {}
   ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
     const clean = opts.rawStdout ? (s: string) => s : redactSecrets;
     const maxBuffer = opts.maxBuffer ?? 8 * 1024 * 1024;
@@ -253,20 +263,24 @@ export class WorkspaceService {
         if (!fsSync.existsSync(cwd)) {
           return { stdout: '', stderr: `Project directory not found: ${cwd}`, exitCode: 1 };
         }
-        const { stdout, stderr } = await execFileAsync('zsh', ['-lc', command], {
+        const run = execFileAsync('zsh', ['-lc', command], {
           cwd,
           maxBuffer,
         });
+        feedStdin(run.child, opts.input);
+        const { stdout, stderr } = await run;
         return { stdout: clean(stdout), stderr: redactSecrets(stderr), exitCode: 0 };
       }
 
       const targetDir = cwdOverride || project.path;
       const remoteCmd = `cd ${shellQuotePath(targetDir)} && zsh -lc ${shellQuote(command)}`;
-      const { stdout, stderr } = await execFileAsync(
+      const run = execFileAsync(
         'ssh',
         [...buildSshArgs(project.sshAlias || project.host), remoteCmd],
         { maxBuffer }
       );
+      feedStdin(run.child, opts.input);
+      const { stdout, stderr } = await run;
       return { stdout: clean(stdout), stderr: redactSecrets(stderr), exitCode: 0 };
     } catch (err: unknown) {
       const e = err as { stdout?: string; stderr?: string; code?: number; message?: string };
@@ -433,6 +447,7 @@ export class WorkspaceService {
     defaultBranchPublished: boolean;
     currentBranchPublished: boolean;
     stagedFiles: Array<{ status: string; path: string }>;
+    unstagedFiles: Array<{ status: string; path: string; blocked?: string }>;
     unstagedCount: number;
     unpushedCommits: Array<{ hash: string; subject: string }>;
     pushProposals: Array<{
@@ -452,7 +467,7 @@ export class WorkspaceService {
         cwdOverride
       ),
       this.runCommand(project, 'git diff --cached --name-status 2>/dev/null || true', cwdOverride),
-      this.runCommand(project, 'git status --porcelain 2>/dev/null || true', cwdOverride),
+      this.runCommand(project, 'git status --porcelain -z --untracked-files=all 2>/dev/null || true', cwdOverride),
     ]);
 
     const rawRemoteUrl = remoteRes.stdout.trim() || null;
@@ -488,12 +503,24 @@ export class WorkspaceService {
       if (m) stagedFiles.push({ status: m[1], path: m[2].trim() });
     }
 
-    let unstagedCount = 0;
-    for (const line of statusRes.stdout.split('\n')) {
-      if (!line.trim()) continue;
-      const xy = line.slice(0, 2);
-      if (xy === '??' || (xy[1] && xy[1] !== ' ')) unstagedCount += 1;
+    const unstagedFiles: Array<{ status: string; path: string; blocked?: string }> = [];
+    const records = statusRes.stdout.split('\0');
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      if (record.length < 4) continue;
+      const [x, y] = record;
+      // Renames and copies carry their source path as the next record.
+      if ('RC'.includes(x) || 'RC'.includes(y)) i++;
+      if (y === ' ') continue;
+      const file = record.slice(3);
+      const guard = checkFilePathGuard(file);
+      unstagedFiles.push({
+        status: x === '?' ? '??' : y,
+        path: file,
+        ...(guard.allowed ? {} : { blocked: guard.reason }),
+      });
     }
+    const unstagedCount = unstagedFiles.length;
 
     // Determine unpushed commits on currentBranch
     let logRange = '';
@@ -561,10 +588,27 @@ export class WorkspaceService {
       defaultBranchPublished,
       currentBranchPublished,
       stagedFiles,
+      unstagedFiles,
       unstagedCount,
       unpushedCommits,
       pushProposals,
     };
+  }
+
+  /** Stages exactly the given repo-relative paths. */
+  async stageFiles(
+    project: ProjectConfig,
+    paths: string[],
+    cwdOverride?: string
+  ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+    for (const file of paths) {
+      const guard = checkFilePathGuard(file);
+      if (!guard.allowed) throw new Error(guard.reason);
+    }
+    // Paths go over stdin, taken literally from the repo root.
+    return this.runCommand(project, 'git add --pathspec-from-file=- --pathspec-file-nul', cwdOverride, {
+      input: paths.map((file) => `:(top,literal)${file}`).join('\0'),
+    });
   }
 
   async runVcsAction(
@@ -578,8 +622,9 @@ export class WorkspaceService {
       // Respect curated staged files (e.g. from /git-stage); only stage all if index is empty
       return this.runCommand(
         project,
-        `if git diff --cached --quiet; then git add -A; fi && git commit -m ${shellQuote(message || 'chore: update')}`,
-        cwdOverride
+        'if git diff --cached --quiet; then git add -A; fi && git commit -F -',
+        cwdOverride,
+        { input: message || 'chore: update' }
       );
     }
     if (action === 'push') {

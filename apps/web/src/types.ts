@@ -280,6 +280,8 @@ export interface RunActivityItem {
   diff?: RunActivityDiff;
   /** Headline argument, e.g. the command, relative path or search pattern. */
   headArg?: string;
+  /** Plain-language note from the agent on what the call does. */
+  description?: string;
   /** One-line outcome shown in place of raw output. */
   resultSummary?: string;
   /** Files a shell command edited. */

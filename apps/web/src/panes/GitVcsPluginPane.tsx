@@ -10,10 +10,13 @@ import {
   Sparkles,
   Upload,
   X,
+  ShieldCheck,
 } from 'lucide-react';
 import { hubFetch } from '../api';
 import type { ThemeTokens } from '../theme';
 import type { ProjectConfig } from '../types';
+import { StageFilesModal, type UnstagedFile } from './StageFilesModal';
+import { SubmitMrSection } from './SubmitMrSection';
 
 // ============================================================================
 // Center View: GitHub / GitLab Plugin (Live Hub /api/sessions/:id/vcs)
@@ -36,6 +39,7 @@ interface VcsOverview {
   currentBranchPublished: boolean;
   stagedFiles: Array<{ status: string; path: string }>;
   unstagedCount: number;
+  unstagedFiles?: UnstagedFile[];
   unpushedCommits: Array<{ hash: string; subject: string }>;
   pushProposals: Array<{
     id: string;
@@ -78,6 +82,7 @@ export function GitVcsPluginPane({
   branch,
   onNotify,
   onVcsChanged,
+  onGitStage,
   t,
 }: {
   sessionId: string;
@@ -85,6 +90,7 @@ export function GitVcsPluginPane({
   branch: string;
   onNotify: (msg: string) => void;
   onVcsChanged?: () => void;
+  onGitStage: () => void;
   t: ThemeTokens;
 }) {
   const draft = useSyncExternalStore(subscribeDrafts, () => drafts.get(sessionId) || EMPTY_DRAFT);
@@ -93,6 +99,8 @@ export function GitVcsPluginPane({
   const setGeneratedBy = (value: string | null) => updateDraft(sessionId, () => ({ generatedBy: value }));
   const [busy, setBusy] = useState(false);
   const [statusLoading, setStatusLoading] = useState(false);
+  const [staging, setStaging] = useState(false);
+  const closeStaging = useCallback(() => setStaging(false), []);
   const [overview, setOverview] = useState<VcsOverview | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{
     action: 'push' | 'merge';
@@ -152,6 +160,26 @@ export function GitVcsPluginPane({
       onNotify(msg);
     } finally {
       updateDraft(sessionId, () => ({ generating: false }));
+    }
+  };
+
+  const stageFiles = async (paths: string[]) => {
+    setBusy(true);
+    try {
+      await hubFetch(`/api/sessions/${encodeURIComponent(sessionId)}/vcs/stage`, {
+        method: 'POST',
+        body: JSON.stringify({ paths }),
+      });
+      setLog((prev) => [...prev, `$ git add (${paths.length} file${paths.length === 1 ? '' : 's'})`, paths.join('\n')]);
+      setStaging(false);
+      await loadStatus();
+      onVcsChanged?.();
+    } catch (err) {
+      const msg = (err as Error).message;
+      setLog((prev) => [...prev, `Error: ${msg}`]);
+      onNotify(msg);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -323,7 +351,16 @@ export function GitVcsPluginPane({
               <div className="flex items-center justify-between text-[10.5px]" style={{ color: t.textMuted }}>
                 <span>Staged Files ({overview.stagedFiles.length})</span>
                 {overview.unstagedCount > 0 && (
-                  <span style={{ color: t.yellow }}>{overview.unstagedCount} unstaged</span>
+                  <button
+                    type="button"
+                    disabled={busy || generating}
+                    onClick={() => setStaging(true)}
+                    className="underline disabled:opacity-50"
+                    style={{ color: t.yellow }}
+                    title="Choose files to stage"
+                  >
+                    {overview.unstagedCount} unstaged
+                  </button>
                 )}
               </div>
               {overview.stagedFiles.length === 0 ? (
@@ -389,6 +426,16 @@ export function GitVcsPluginPane({
           <button
             type="button"
             disabled={busy || generating}
+            onClick={onGitStage}
+            className="ml-auto px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-50 niu-hover-surface"
+            style={{ backgroundColor: `${t.purple}1f`, color: t.purple, border: `1px solid ${t.purple}44` }}
+            title="Run /git-stage in ADE: security audit, then stage safe files"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" /> Git Stage
+          </button>
+          <button
+            type="button"
+            disabled={busy || generating}
             onClick={() => void generateCommitMessage()}
             className="px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-50 niu-hover-surface"
             style={{ backgroundColor: `${t.cyan}1f`, color: t.cyan, border: `1px solid ${t.cyan}44` }}
@@ -421,6 +468,20 @@ export function GitVcsPluginPane({
         )}
       </div>
 
+      <SubmitMrSection
+        key={sessionId}
+        sessionId={sessionId}
+        isGitLab={isGitLab}
+        refreshKey={overview}
+        disabled={busy || generating}
+        onSubmitted={(line) => {
+          setLog((prev) => [...prev, line]);
+          void loadStatus();
+        }}
+        onNotify={onNotify}
+        t={t}
+      />
+
       <div className="rounded-xl p-3.5 space-y-1.5" style={{ backgroundColor: t.bgPty, border: `1px solid ${t.borderSubtle}` }}>
         <div className="text-[10px] uppercase" style={{ color: t.textMuted }}>VCS Output</div>
         {log.map((l, idx) => (
@@ -429,6 +490,16 @@ export function GitVcsPluginPane({
           </pre>
         ))}
       </div>
+
+      {staging && overview && (
+        <StageFilesModal
+          files={overview.unstagedFiles || []}
+          busy={busy}
+          onStage={(paths) => void stageFiles(paths)}
+          onClose={closeStaging}
+          t={t}
+        />
+      )}
 
       {pendingConfirm && (
         <div

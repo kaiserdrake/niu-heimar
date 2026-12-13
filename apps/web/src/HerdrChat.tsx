@@ -2,16 +2,26 @@ import React, { createContext, useContext, useEffect, useMemo, useRef, useState 
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Copy,
+  FileCode2,
   FileDiff,
+  FilePenLine,
+  FilePlus2,
+  Info,
+  Lightbulb,
+  ListChecks,
+  MessageSquare,
   RefreshCw,
+  Search,
   ShieldAlert,
   Terminal,
+  Wrench,
   X,
   XCircle,
 } from 'lucide-react';
@@ -54,6 +64,8 @@ export interface HerdrActivityItem {
   diff?: RunActivityDiff;
   /** Headline argument, e.g. the command, relative path or search pattern. */
   headArg?: string;
+  /** Plain-language note from the agent on what the call does. */
+  description?: string;
   /** One-line outcome shown in place of raw output. */
   resultSummary?: string;
   /** Files a shell command edited. */
@@ -550,12 +562,12 @@ export function InlineDiffBlock({
 
   return (
     <div
-      className={`overflow-hidden font-mono text-[11.5px] leading-[1.45] ${plain ? '' : 'rounded-md'}`}
+      className={`overflow-hidden font-mono text-[length:var(--niu-font-size)] leading-[1.45] ${plain ? '' : 'rounded-md'}`}
       style={plain ? undefined : { border: `1px solid ${t.borderSubtle}`, backgroundColor: t.bgMain }}
     >
       {showHeader && (
         <div
-          className="px-2.5 py-1 flex items-center justify-between gap-2 text-[11px]"
+          className="px-2.5 py-1 flex items-center justify-between gap-2 text-[length:calc(var(--niu-font-size)*0.9)]"
           style={{ backgroundColor: t.bgChrome, borderBottom: `1px solid ${t.borderSubtle}` }}
         >
           <div className="flex items-center gap-2 min-w-0">
@@ -617,7 +629,7 @@ export function InlineDiffBlock({
               }}
             >
               <span
-                className="w-8 shrink-0 text-right pr-2 select-none text-[10.5px]"
+                className="w-8 shrink-0 text-right pr-2 select-none text-[length:calc(var(--niu-font-size)*0.9)]"
                 style={{ color: t.textMuted }}
               >
                 {isHunk ? '' : lineNum ?? ''}
@@ -638,7 +650,7 @@ export function InlineDiffBlock({
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="w-full px-3 py-1 text-left text-[10.5px] hover:opacity-90 transition-opacity"
+          className="w-full px-3 py-1 text-left text-[length:calc(var(--niu-font-size)*0.9)] hover:opacity-90 transition-opacity"
           style={
             plain
               ? { color: t.textMuted }
@@ -886,7 +898,7 @@ function AgentMessageCard({
   return (
     <div className="flex justify-start">
       <div
-        className="max-w-[82%] rounded-xl px-4 py-3 text-[13.5px] leading-relaxed break-words space-y-2"
+        className="max-w-[82%] rounded-xl px-4 py-3 text-[length:var(--niu-font-size)] leading-relaxed break-words space-y-2"
         style={{
           backgroundColor: light ? `${t.yellow}10` : `${t.yellow}14`,
           border: `1px solid ${light ? `${t.yellow}44` : `${t.yellow}38`}`,
@@ -897,17 +909,17 @@ function AgentMessageCard({
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-1.5 min-w-0">
             <ArrowDownLeft className="w-3.5 h-3.5 shrink-0" style={{ color: t.yellow }} />
-            <span className="text-[11px] font-mono" style={{ color: t.textMuted }}>
+            <span className="text-[length:calc(var(--niu-font-size)*0.9)] font-mono" style={{ color: t.textMuted }}>
               from
             </span>
             <span
-              className="px-1.5 py-0.5 rounded font-mono text-[10.5px] font-semibold shrink-0"
+              className="px-1.5 py-0.5 rounded font-mono text-[length:calc(var(--niu-font-size)*0.9)] font-semibold shrink-0"
               style={{ backgroundColor: `${t.yellow}20`, color: t.yellow }}
             >
               {from}
             </span>
             {agentLabel && agentLabel !== from && (
-              <span className="text-[11.5px] font-medium truncate" style={{ color: t.textPrimary }}>
+              <span className="text-[length:var(--niu-font-size)] font-medium truncate" style={{ color: t.textPrimary }}>
                 {agentLabel}
               </span>
             )}
@@ -916,7 +928,7 @@ function AgentMessageCard({
             <button
               type="button"
               onClick={() => onJumpToAgent(from)}
-              className="text-[10.5px] font-mono inline-flex items-center gap-0.5 shrink-0 transition-colors hover:underline"
+              className="text-[length:calc(var(--niu-font-size)*0.9)] font-mono inline-flex items-center gap-0.5 shrink-0 transition-colors hover:underline"
               style={{ color: t.textMuted }}
               title={`Open ${from} in TUI`}
             >
@@ -1003,7 +1015,7 @@ function BlockedNoticeCard({
   return (
     <div className="flex justify-start">
       <div
-        className="max-w-[82%] rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-[12.5px]"
+        className="max-w-[82%] rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-[length:var(--niu-font-size)]"
         style={{
           backgroundColor: cardBg,
           border: `1px solid ${cardBorder}`,
@@ -1020,7 +1032,7 @@ function BlockedNoticeCard({
             <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: isApproved ? t.green : t.textMuted }} />
           )}
           <span
-            className="px-1.5 py-0.5 rounded font-mono text-[10.5px] font-semibold shrink-0"
+            className="px-1.5 py-0.5 rounded font-mono text-[length:calc(var(--niu-font-size)*0.9)] font-semibold shrink-0"
             style={{ backgroundColor: `${accentColor}22`, color: isWaiting || isApproved || isRejected ? accentColor : t.textPrimary }}
           >
             {notice.targetHerdrId}
@@ -1035,7 +1047,7 @@ function BlockedNoticeCard({
 
         <div className="flex items-center gap-2 shrink-0">
           <span
-            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-mono font-semibold"
+            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[length:calc(var(--niu-font-size)*0.9)] font-mono font-semibold"
             style={{ backgroundColor: pillBg, color: pillColor }}
             title={resolution.detail || resolution.label}
           >
@@ -1051,7 +1063,7 @@ function BlockedNoticeCard({
             <button
               type="button"
               onClick={() => onJumpToAgent(notice.targetHerdrId)}
-              className="px-2 py-0.5 rounded-md font-mono text-[10.5px] inline-flex items-center gap-0.5 transition-colors hover:brightness-110"
+              className="px-2 py-0.5 rounded-md font-mono text-[length:calc(var(--niu-font-size)*0.9)] inline-flex items-center gap-0.5 transition-colors hover:brightness-110"
               style={{
                 backgroundColor: t.bgMain,
                 border: `1px solid ${t.borderSubtle}`,
@@ -1073,7 +1085,7 @@ function SystemNoticeCard({ body, t }: { body: string; t: HerdrThemeTokens }) {
   return (
     <div className="flex justify-start">
       <div
-        className="max-w-[82%] rounded-xl px-4 py-2.5 text-[13px] leading-relaxed break-words space-y-1.5"
+        className="max-w-[82%] rounded-xl px-4 py-2.5 text-[length:var(--niu-font-size)] leading-relaxed break-words space-y-1.5"
         style={{
           backgroundColor: t.bgChrome,
           border: `1px solid ${t.borderSubtle}`,
@@ -1081,7 +1093,7 @@ function SystemNoticeCard({ body, t }: { body: string; t: HerdrThemeTokens }) {
           color: t.textPrimary,
         }}
       >
-        <div className="text-[10.5px] font-mono font-semibold uppercase tracking-wide" style={{ color: t.cyan }}>
+        <div className="text-[length:calc(var(--niu-font-size)*0.9)] font-mono font-semibold uppercase tracking-wide" style={{ color: t.cyan }}>
           Agent notice
         </div>
         <div className="min-w-0">
@@ -1273,11 +1285,11 @@ function CopyableCodeBlock({ lang, code, t }: { lang: string; code: string; t: H
   const highlighted = useMemo(() => highlightCode(code, lang, t), [code, lang, t]);
   return (
     <div
-      className="rounded-md overflow-hidden font-mono text-[11.5px]"
+      className="rounded-md overflow-hidden font-mono text-[length:var(--niu-font-size)]"
       style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}` }}
     >
       <div
-        className="px-2.5 py-1 flex items-center justify-between text-[10.5px]"
+        className="px-2.5 py-1 flex items-center justify-between text-[length:calc(var(--niu-font-size)*0.9)]"
         style={{ backgroundColor: t.bgChrome, borderBottom: `1px solid ${t.borderSubtle}`, color: t.textMuted }}
       >
         <span>{lang || 'output'}</span>
@@ -1381,7 +1393,7 @@ function renderPlainWithSyntax(text: string, t: HerdrThemeTokens, keyPrefix: str
       out.push(
         <span
           key={key}
-          className="px-1 rounded text-[0.94em]"
+          className="px-1 rounded text-[1em]"
           style={{ backgroundColor: `${t.cyan}14`, color: t.cyan }}
         >
           {tok}
@@ -1416,7 +1428,7 @@ function renderPlainWithSyntax(text: string, t: HerdrThemeTokens, keyPrefix: str
       out.push(
         <span
           key={key}
-          className="px-1.5 py-0.5 rounded font-mono text-[0.92em] font-semibold"
+          className="px-1.5 py-0.5 rounded font-mono text-[1em] font-semibold"
           style={{ backgroundColor: `${t.purple}24`, color: t.purple }}
         >
           {tok}
@@ -1451,7 +1463,7 @@ function renderInlineMarkdown(text: string, t: HerdrThemeTokens, keyPrefix: stri
       nodes.push(
         <code
           key={key}
-          className="px-1 rounded text-[0.92em]"
+          className="px-1 rounded text-[1em]"
           style={{
             backgroundColor: t.bgElevated,
             color: isVal ? t.yellow : isPath ? t.blue : t.cyan,
@@ -1598,10 +1610,10 @@ function MarkdownText({ text, t }: { text: string; t: HerdrThemeTokens }) {
     return out;
   }, [text]);
 
-  const headingSize = ['text-[15px]', 'text-[14px]', 'text-[13px]', 'text-[12.5px]', 'text-[12.5px]', 'text-[12.5px]'];
+  const headingSize = ['text-[length:calc(var(--niu-font-size)*1.2)]', 'text-[length:calc(var(--niu-font-size)*1.1)]', 'text-[length:var(--niu-font-size)]', 'text-[length:var(--niu-font-size)]', 'text-[length:var(--niu-font-size)]', 'text-[length:var(--niu-font-size)]'];
 
   return (
-    <div className="space-y-2 text-[13.5px] leading-[1.6]" style={{ color: t.textPrimary }}>
+    <div className="space-y-2 text-[length:var(--niu-font-size)] leading-[1.6]" style={{ color: t.textPrimary }}>
       {blocks.map((b, bi) => {
         const k = `b${bi}`;
         if (b.kind === 'heading') {
@@ -1634,7 +1646,7 @@ function MarkdownText({ text, t }: { text: string; t: HerdrThemeTokens }) {
         if (b.kind === 'table') {
           return (
             <div key={k} className="overflow-x-auto rounded" style={{ border: `1px solid ${t.borderSubtle}` }}>
-              <table className="w-full text-[11.5px] border-collapse">
+              <table className="w-full text-[length:var(--niu-font-size)] border-collapse">
                 <thead>
                   <tr style={{ backgroundColor: t.bgChrome }}>
                     {b.header.map((h, hi) => (
@@ -1738,6 +1750,47 @@ function formatClockTime(ts?: number): string {
 const OUTPUT_PREVIEW_LINES = 3;
 const HEADLINE_CHARS = 160;
 
+/** One text line tall, so the icon sits level with the first line beside it. */
+function Glyph({ children, color }: { children: React.ReactNode; color: string }) {
+  return (
+    <span aria-hidden className="shrink-0 w-4 h-[1.5em] flex items-center justify-center" style={{ color }}>
+      {children}
+    </span>
+  );
+}
+
+/** Icon for a tool call, by what it does. */
+function toolIcon(verb: string): typeof Terminal {
+  if (verb === 'Bash') return Terminal;
+  if (verb === 'Read') return FileCode2;
+  if (verb === 'Write') return FilePlus2;
+  if (verb === 'Update') return FilePenLine;
+  if (verb === 'Search') return Search;
+  if (verb === 'Agent') return Bot;
+  if (verb.startsWith('Task')) return ListChecks;
+  return Wrench;
+}
+
+/** What the call does (primary line) and the command or path behind it (secondary line). */
+function describeCall(act: HerdrActivityItem, verb: string): { primary: string; secondary: string; isCommand?: boolean } {
+  const arg = act.headArg ?? act.command ?? act.target ?? '';
+  if (act.description) return { primary: act.description, secondary: arg };
+  // No description: show the command itself rather than invent prose for it.
+  if (verb === 'Bash') return { primary: arg.split('\n')[0].slice(0, HEADLINE_CHARS), secondary: '', isCommand: true };
+  if (verb === 'Read' || verb === 'Write' || verb === 'Update') {
+    const name = arg.split('/').pop() || arg;
+    return { primary: `${verb} ${name}`, secondary: name === arg ? '' : arg };
+  }
+  if (verb === 'Search') {
+    const m = /^pattern: "([\s\S]*?)"(?:, path: "([\s\S]*)")?$/.exec(arg);
+    return m ? { primary: `Search for “${m[1]}”`, secondary: m[2] || '' } : { primary: verb, secondary: arg };
+  }
+  if (verb === 'Agent') return { primary: arg || verb, secondary: '' };
+  if (verb === 'Tasks') return { primary: arg ? `Tasks: ${arg}` : verb, secondary: '' };
+  if (verb.startsWith('Task')) return { primary: arg || verb, secondary: '' };
+  return { primary: verb, secondary: arg === verb ? '' : arg };
+}
+
 function HerdrActivityRow({
   act,
   t,
@@ -1746,17 +1799,10 @@ function HerdrActivityRow({
   t: HerdrThemeTokens;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const dotColor = act.status === 'error' ? t.red : act.status === 'running' ? t.textMuted : t.green;
-  const marker = (glyph: string, color: string, extra = '') => (
-    <span className={`shrink-0 w-4 flex justify-center font-mono ${extra}`} style={{ color }}>
-      {glyph}
-    </span>
-  );
-
   if (act.kind === 'text') {
     return (
       <div className="flex gap-2 py-1">
-        {marker('●', t.textPrimary)}
+        <Glyph color={t.textPrimary}><MessageSquare className="w-3.5 h-3.5" /></Glyph>
         <div className="min-w-0 flex-1">
           <RichTerminalText text={act.detail || ''} t={t} />
         </div>
@@ -1767,8 +1813,8 @@ function HerdrActivityRow({
   if (act.kind === 'thinking') {
     return (
       <button type="button" onClick={() => setExpanded((v) => !v)} className="w-full flex gap-2 text-left italic">
-        {marker('✻', t.textMuted)}
-        <span className="min-w-0 flex-1 whitespace-pre-wrap break-words" style={{ color: t.textMuted }}>
+        <Glyph color={t.textSecondary}><Lightbulb className="w-3.5 h-3.5" /></Glyph>
+        <span className="min-w-0 flex-1 whitespace-pre-wrap break-words" style={{ color: t.textSecondary }}>
           {expanded ? act.detail : `Thinking… ${act.label}`}
         </span>
       </button>
@@ -1778,48 +1824,70 @@ function HerdrActivityRow({
   if (act.kind === 'status') {
     return (
       <div className="flex gap-2">
-        {marker('●', dotColor)}
-        <span style={{ color: t.textMuted }}>{act.label}</span>
+        <Glyph color={act.status === 'error' ? t.red : t.textSecondary}><Info className="w-3.5 h-3.5" /></Glyph>
+        <span className="text-[length:var(--niu-font-size)]" style={{ color: t.textSecondary }}>{act.label}</span>
       </div>
     );
   }
 
   const verb = act.toolVerb || act.label || 'Run';
-  const fullArg = act.headArg ?? act.command ?? act.target ?? '';
-  // Like the TUI: at most two source lines of a command in the headline.
-  const firstLines = fullArg.split('\n').slice(0, 2).join('\n').slice(0, HEADLINE_CHARS);
-  const arg = expanded || firstLines === fullArg ? fullArg : `${firstLines}…`;
+  const { primary, secondary, isCommand } = describeCall(act, verb);
+  const Icon = toolIcon(verb);
   const failed = act.status === 'error';
+  const running = act.status === 'running';
   const isChecklist = verb === 'Tasks';
   const raw = act.outputFull || act.outputPreview || '';
   const output = raw ? raw.split('\n') : [];
-  const summary = failed ? undefined : act.resultSummary;
+  const diffs = act.diffs || (act.diff ? [act.diff] : []);
+  // With +N −N in the headline, "Updated x with…" would only repeat it.
+  const summary = failed || act.diff ? undefined : act.resultSummary;
   // A summary line stands in for the output until the row is expanded.
   const limit = expanded ? output.length : summary ? 0 : isChecklist ? output.length : OUTPUT_PREVIEW_LINES;
   const shown = output.slice(0, limit);
   const hidden = summary ? 0 : Math.max(act.outputLineCount || 0, output.length) - shown.length;
-  const diffs = act.diffs || (act.diff ? [act.diff] : []);
+  const additions = diffs.reduce((n, d) => n + d.additions, 0);
+  const removals = diffs.reduce((n, d) => n + d.removals, 0);
   const toggle = () => {
     // Don't collapse while the user is selecting text.
     if (!window.getSelection()?.toString()) setExpanded((v) => !v);
   };
+  const line = expanded ? 'whitespace-pre-wrap break-words' : 'truncate';
 
   return (
     <div>
-      <div className="flex items-start gap-2 cursor-pointer" onClick={toggle}>
-        {marker('●', dotColor, act.status === 'running' ? 'animate-pulse' : '')}
-        <div className="min-w-0 flex-1 font-mono break-words whitespace-pre-wrap">
-          <span className="font-semibold" style={{ color: t.textPrimary }}>
-            {verb}
+      <button type="button" aria-expanded={expanded} title={verb} onClick={toggle} className="w-full flex items-start gap-2 text-left">
+        <Glyph color={failed ? t.red : running ? t.blue : t.textSecondary}>
+          {running ? <HerdrRingSpinner size={12} color={t.blue} strokeWidth={1.8} /> : <Icon className="w-3.5 h-3.5" />}
+        </Glyph>
+        <span className="block min-w-0 flex-1">
+          <span className="flex items-baseline gap-2">
+            <span
+              className={`min-w-0 flex-1 ${isCommand ? `font-mono text-[length:var(--niu-font-size)] ${line}` : 'break-words'}`}
+              style={{ color: t.textPrimary }}
+            >
+              {isCommand && expanded ? act.headArg ?? act.command : primary}
+              {failed && <span style={{ color: t.red }}> · failed</span>}
+            </span>
+            {diffs.length > 0 && (
+              <span className="shrink-0 font-mono text-[length:var(--niu-font-size)]">
+                <span style={{ color: t.green }}>+{additions}</span> <span style={{ color: t.red }}>−{removals}</span>
+              </span>
+            )}
           </span>
-          {arg && <span style={{ color: t.textSecondary }}>({arg})</span>}
-        </div>
-      </div>
+          {secondary && (
+            <span className={`block font-mono italic text-[length:var(--niu-font-size)] ${line}`} style={{ color: t.textSecondary }}>
+              {secondary}
+            </span>
+          )}
+        </span>
+      </button>
 
       {(summary || shown.length > 0 || hidden > 0) && (
-        <div className="pl-6 flex gap-2 font-mono cursor-pointer" onClick={toggle}>
-          <span className="shrink-0" style={{ color: t.textMuted }}>⎿</span>
-          <div className="min-w-0 flex-1" style={{ color: failed ? t.red : t.textMuted }}>
+        <div className="flex gap-2 font-mono text-[length:var(--niu-font-size)] cursor-pointer" onClick={toggle}>
+          <span className="w-4 shrink-0 flex justify-center">
+            <span className="w-0.5 self-stretch" style={{ backgroundColor: failed ? t.red : t.borderSubtle }} />
+          </span>
+          <div className="min-w-0 flex-1" style={{ color: failed ? t.red : t.textSecondary }}>
             {summary && <div>{summary}</div>}
             {shown.length > 0 && (
               <pre className="font-mono whitespace-pre-wrap break-words">
@@ -1834,8 +1902,9 @@ function HerdrActivityRow({
       {diffs.map((d, i) => (
         <div key={`${d.filePath}-${i}`} className="pl-6">
           {act.diffs && (
-            <div className="font-mono" style={{ color: t.textMuted }}>
-              ⎿ Updated {d.filePath} +{d.additions} -{d.removals}
+            <div className="font-mono text-[length:var(--niu-font-size)]" style={{ color: t.textSecondary }}>
+              {d.filePath} <span style={{ color: t.green }}>+{d.additions}</span>{' '}
+              <span style={{ color: t.red }}>−{d.removals}</span>
             </div>
           )}
           <InlineDiffBlock diff={d} t={t} compact plain />
@@ -1853,7 +1922,7 @@ const COLLAPSED_GROUP_VERBS: Record<string, [string, string, string]> = {
 
 /** Finished calls that only looked or ran; edits, agents and task lists stay visible. */
 function isFoldable(a: HerdrActivityItem): boolean {
-  if (a.kind !== 'tool' || a.status === 'running' || a.diff || a.diffs) return false;
+  if (a.kind !== 'tool' || a.status === 'running' || a.status === 'error' || a.diff || a.diffs) return false;
   return a.toolVerb !== 'Agent' && a.toolVerb !== 'Tasks' && a.toolVerb !== 'Update' && a.toolVerb !== 'Write';
 }
 
@@ -1897,20 +1966,19 @@ function HerdrToolGroup({
       return `${i ? action.toLowerCase() : action} ${n} ${n === 1 ? one : many}`;
     })
     .join(', ');
-  const failures = items.filter((a) => a.status === 'error').length;
   const expanded = open || showAll;
 
   return (
     <div className="space-y-2">
       <button
         type="button"
+        aria-expanded={expanded}
         onClick={() => setOpen((v) => !v)}
-        className="pl-6 flex items-center gap-1.5 text-left hover:opacity-80"
-        style={{ color: t.textMuted }}
+        className="flex items-start gap-2 text-left text-[length:var(--niu-font-size)] hover:opacity-80"
+        style={{ color: t.textSecondary }}
       >
+        <Glyph color={t.textSecondary}>{expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}</Glyph>
         <span>{summary}</span>
-        {failures > 0 && <span style={{ color: t.red }}>· {failures} failed</span>}
-        {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
       </button>
       {expanded && items.map((a) => <HerdrActivityRow key={a.id} act={a} t={t} />)}
     </div>
@@ -1977,7 +2045,7 @@ export function NiuWorkerCard({
       }}
     >
       <div
-        className={`px-3.5 py-2.5 flex items-center justify-between gap-2 text-[13px] ${
+        className={`px-3.5 py-2.5 flex items-center justify-between gap-2 text-[length:var(--niu-font-size)] ${
           canExpand ? 'cursor-pointer select-none' : ''
         }`}
         onClick={() => canExpand && setExpanded((v) => !v)}
@@ -2007,7 +2075,7 @@ export function NiuWorkerCard({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0 text-[11.5px]" style={{ color: t.textMuted }}>
+        <div className="flex items-center gap-1.5 shrink-0 text-[length:var(--niu-font-size)]" style={{ color: t.textMuted }}>
           {timeStr && <span>{timeStr}</span>}
           {canExpand && (expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />)}
         </div>
@@ -2015,7 +2083,7 @@ export function NiuWorkerCard({
 
       {expanded && body && (
         <div
-          className="px-3.5 pb-3 pt-1 text-[13px] leading-relaxed"
+          className="px-3.5 pb-3 pt-1 text-[length:var(--niu-font-size)] leading-relaxed"
           style={{ color: t.textPrimary, borderTop: `1px solid ${t.borderSubtle}` }}
         >
           <RichTerminalText text={body} t={t} />
@@ -2073,15 +2141,16 @@ export function HerdrRunBlock({
   const doneAt = formatClockTime(finishedAt);
 
   return (
-    <div className="space-y-3 text-[13px] leading-[1.5]">
+    <div className="space-y-3 text-[length:var(--niu-font-size)] leading-[1.5]">
       {/* Commentary, thinking and tool calls in order; calls fold once the turn has its result */}
       {rows.length > 0 && (
         <div className="space-y-3">
+          {/* A lone call stays a row, so its description isn't hidden behind "Ran 1 shell command". */}
           {(isRunning ? rows.map((a) => [a]) : groupActivities(rows)).map((group) =>
-            !isRunning && group.some(isFoldable) ? (
+            !isRunning && group.filter(isFoldable).length >= 2 ? (
               <HerdrToolGroup key={group[0].id} items={group} showAll={showAll} t={t} />
             ) : (
-              <HerdrActivityRow key={group[0].id} act={group[0]} t={t} />
+              group.map((a) => <HerdrActivityRow key={a.id} act={a} t={t} />)
             )
           )}
         </div>
@@ -2108,7 +2177,7 @@ export function HerdrRunBlock({
       {/* Response of runs without ordered commentary */}
       {text && !toolActivities.some((a) => a.kind === 'text') && (
         <div className="flex gap-2">
-          <span className="shrink-0 w-4 flex justify-center font-mono" style={{ color: t.textPrimary }}>●</span>
+          <Glyph color={t.textPrimary}><MessageSquare className="w-3.5 h-3.5" /></Glyph>
           <div className="min-w-0 flex-1">
             <RichTerminalText text={text} t={t} />
           </div>
@@ -2123,8 +2192,8 @@ export function HerdrRunBlock({
             <button
               type="button"
               onClick={() => setShowAll((v) => !v)}
-              className="flex items-center gap-2 font-mono hover:opacity-80"
-              style={{ color: status === 'error' ? t.red : t.textMuted }}
+              className="flex items-center gap-2 text-[length:var(--niu-font-size)] hover:opacity-80"
+              style={{ color: status === 'error' ? t.red : t.textSecondary }}
               title={showAll ? 'Fold tool calls' : 'Show all tool calls'}
             >
               <span className="w-4 flex justify-center">✻</span>
@@ -2369,10 +2438,10 @@ export function NiuTranscriptStream({
 
       {blocks.length === 0 && !isWorker && (
         <div className="h-full flex flex-col items-center justify-center text-center py-12 space-y-2">
-          <div className="text-[13px] font-medium" style={{ color: t.textSecondary }}>
+          <div className="text-[length:var(--niu-font-size)] font-medium" style={{ color: t.textSecondary }}>
             Ready for instructions
           </div>
-          <div className="text-[12px] max-w-sm" style={{ color: t.textMuted }}>
+          <div className="text-[length:var(--niu-font-size)] max-w-sm" style={{ color: t.textMuted }}>
             Ask anything below, type <span className="font-mono">/</span> for skills, or open{' '}
             <span className="font-mono">TUI</span> in the tab bar to view live agent terminals.
           </div>
@@ -2380,7 +2449,7 @@ export function NiuTranscriptStream({
       )}
 
       {blocks.length === 0 && isWorker && agentStatus === 'working' && (
-        <div className="flex items-center gap-2 text-[13px]" style={{ color: t.blue }}>
+        <div className="flex items-center gap-2 text-[length:var(--niu-font-size)]" style={{ color: t.blue }}>
           <HerdrRingSpinner size={13} color={t.blue} strokeWidth={1.8} />
           <span>Working...</span>
         </div>
@@ -2397,7 +2466,7 @@ export function NiuTranscriptStream({
                   return (
                     <div key={idx} className="flex justify-end">
                       <div
-                        className="max-w-[82%] rounded-xl px-4 py-3 text-[13.5px] leading-relaxed break-words"
+                        className="max-w-[82%] rounded-xl px-4 py-3 text-[length:var(--niu-font-size)] leading-relaxed break-words"
                         style={{
                           backgroundColor: t.bgElevated,
                           border: `1px solid ${t.borderSubtle}`,
@@ -2469,7 +2538,7 @@ export function NiuTranscriptStream({
           return (
             <div
               key={b.id}
-              className="rounded-xl p-3.5 flex items-center justify-between gap-3 text-[12.5px]"
+              className="rounded-xl p-3.5 flex items-center justify-between gap-3 text-[length:var(--niu-font-size)]"
               style={{
                 backgroundColor: 'rgba(229, 169, 60, 0.08)',
                 border: `1px solid ${t.yellow}44`,
@@ -2477,7 +2546,7 @@ export function NiuTranscriptStream({
             >
               <span style={{ color: t.textPrimary }}>{b.text || 'Permission required'}</span>
               {b.resolved ? (
-                <span className="font-mono text-[11px]" style={{ color: b.resolved === 'approved' ? t.green : t.red }}>
+                <span className="font-mono text-[length:calc(var(--niu-font-size)*0.9)]" style={{ color: b.resolved === 'approved' ? t.green : t.red }}>
                   {b.resolved}
                 </span>
               ) : (
@@ -2486,7 +2555,7 @@ export function NiuTranscriptStream({
                     <button
                       type="button"
                       onClick={() => onApproveBlock(b, 'approved')}
-                      className="px-2.5 py-1 rounded-md text-[11.5px] font-medium"
+                      className="px-2.5 py-1 rounded-md text-[length:var(--niu-font-size)] font-medium"
                       style={{ backgroundColor: `${t.green}22`, color: t.green, border: `1px solid ${t.green}55` }}
                     >
                       Approve
@@ -2494,7 +2563,7 @@ export function NiuTranscriptStream({
                     <button
                       type="button"
                       onClick={() => onApproveBlock(b, 'denied')}
-                      className="px-2.5 py-1 rounded-md text-[11.5px]"
+                      className="px-2.5 py-1 rounded-md text-[length:var(--niu-font-size)]"
                       style={{ backgroundColor: `${t.red}1a`, color: t.red, border: `1px solid ${t.red}44` }}
                     >
                       Deny
@@ -2520,7 +2589,7 @@ export function NiuTranscriptStream({
                 }}
               >
                 <div
-                  className="px-3.5 py-2 flex items-center justify-between gap-2 text-[11.5px]"
+                  className="px-3.5 py-2 flex items-center justify-between gap-2 text-[length:var(--niu-font-size)]"
                   style={{
                     backgroundColor: t.bgElevated,
                     borderBottom: `1px solid ${t.borderSubtle}`,
@@ -2532,20 +2601,20 @@ export function NiuTranscriptStream({
                       {b.workerName || b.workerHerdrId}
                     </span>
                     <span
-                      className="text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0"
+                      className="text-[length:calc(var(--niu-font-size)*0.9)] font-mono px-1.5 py-0.5 rounded shrink-0"
                       style={{ backgroundColor: t.bgMain, color: t.cyan }}
                     >
                       {b.workerHerdrId}
                     </span>
                     {b.workerProvider && (
-                      <span className="text-[10.5px] font-mono truncate" style={{ color: wMeta.accent }}>
+                      <span className="text-[length:calc(var(--niu-font-size)*0.9)] font-mono truncate" style={{ color: wMeta.accent }}>
                         {b.workerProvider}{b.workerModel ? `/${b.workerModel}` : ''}
                       </span>
                     )}
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <span
-                      className="text-[10px] font-mono px-1.5 py-0.5 rounded"
+                      className="text-[length:calc(var(--niu-font-size)*0.9)] font-mono px-1.5 py-0.5 rounded"
                       style={{
                         backgroundColor: isRunning ? `${t.blue}22` : b.status === 'error' ? `${t.red}22` : `${t.green}22`,
                         color: isRunning ? t.blue : b.status === 'error' ? t.red : t.green,
@@ -2557,7 +2626,7 @@ export function NiuTranscriptStream({
                       <button
                         type="button"
                         onClick={() => onJumpToAgent(b.workerHerdrId!)}
-                        className="px-1.5 py-0.5 rounded font-mono text-[10px] hover:opacity-85"
+                        className="px-1.5 py-0.5 rounded font-mono text-[length:calc(var(--niu-font-size)*0.9)] hover:opacity-85"
                         style={{ backgroundColor: t.bgMain, color: t.cyan, border: `1px solid ${t.borderSubtle}` }}
                         title={`Open ${b.workerHerdrId} in PTY View 1`}
                       >
@@ -2620,7 +2689,7 @@ export function NiuTranscriptStream({
             el.scrollTop = el.scrollHeight;
             setAtBottom(true);
           }}
-          className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] shadow-lg hover:opacity-90"
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[length:var(--niu-font-size)] shadow-lg hover:opacity-90"
           style={{ backgroundColor: t.bgElevated, border: `1px solid ${t.border}`, color: t.textPrimary }}
         >
           <ChevronDown className="w-3.5 h-3.5" />
@@ -2657,7 +2726,7 @@ export function LiveSessionDiffDrawer({
 
   return (
     <div
-      className="shrink-0 max-h-[42%] flex flex-col font-mono text-xs"
+      className="shrink-0 max-h-[42%] flex flex-col font-mono text-[length:var(--niu-font-size)]"
       style={{
         backgroundColor: t.bgChrome,
         borderBottom: `1px solid ${t.border}`,
@@ -2669,7 +2738,7 @@ export function LiveSessionDiffDrawer({
       >
         <div className="flex items-center gap-2 min-w-0 overflow-x-auto">
           <FileDiff className="w-3.5 h-3.5 shrink-0" style={{ color: t.cyan }} />
-          <span className="text-[11px] font-semibold shrink-0" style={{ color: t.textPrimary }}>
+          <span className="text-[length:calc(var(--niu-font-size)*0.9)] font-semibold shrink-0" style={{ color: t.textPrimary }}>
             Working Tree Diff ({files.length} {files.length === 1 ? 'file' : 'files'})
           </span>
           {files.length > 1 && (
@@ -2677,7 +2746,7 @@ export function LiveSessionDiffDrawer({
               <button
                 type="button"
                 onClick={() => setSelectedFile(null)}
-                className="px-1.5 py-0.5 rounded text-[10px] shrink-0"
+                className="px-1.5 py-0.5 rounded text-[length:calc(var(--niu-font-size)*0.9)] shrink-0"
                 style={{
                   backgroundColor: !selectedFile ? `${t.cyan}22` : 'transparent',
                   color: !selectedFile ? t.cyan : t.textMuted,
@@ -2693,7 +2762,7 @@ export function LiveSessionDiffDrawer({
                     key={f.filePath}
                     type="button"
                     onClick={() => setSelectedFile(active ? null : f.filePath)}
-                    className="px-1.5 py-0.5 rounded text-[10px] shrink-0 flex items-center gap-1"
+                    className="px-1.5 py-0.5 rounded text-[length:calc(var(--niu-font-size)*0.9)] shrink-0 flex items-center gap-1"
                     style={{
                       backgroundColor: active ? `${t.blue}22` : t.bgElevated,
                       color: active ? t.textPrimary : t.textSecondary,
@@ -2714,7 +2783,7 @@ export function LiveSessionDiffDrawer({
           <button
             type="button"
             onClick={onRefresh}
-            className="px-2 py-0.5 rounded text-[10.5px] flex items-center gap-1 hover:opacity-80"
+            className="px-2 py-0.5 rounded text-[length:calc(var(--niu-font-size)*0.9)] flex items-center gap-1 hover:opacity-80"
             style={{ backgroundColor: t.bgElevated, color: t.cyan }}
           >
             <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
@@ -2723,7 +2792,7 @@ export function LiveSessionDiffDrawer({
           <button
             type="button"
             onClick={onOpenFullDiff}
-            className="px-2 py-0.5 rounded text-[10.5px] hover:opacity-80"
+            className="px-2 py-0.5 rounded text-[length:calc(var(--niu-font-size)*0.9)] hover:opacity-80"
             style={{ backgroundColor: t.bgElevated, color: t.textSecondary }}
           >
             Full View
@@ -2743,12 +2812,12 @@ export function LiveSessionDiffDrawer({
 
       <div className="flex-1 overflow-y-auto p-3 space-y-2.5" style={{ backgroundColor: t.bgPty }}>
         {loading && files.length === 0 ? (
-          <div className="flex items-center gap-2 text-[11.5px]" style={{ color: t.textMuted }}>
+          <div className="flex items-center gap-2 text-[length:var(--niu-font-size)]" style={{ color: t.textMuted }}>
             <HerdrRingSpinner size={12} color={t.cyan} />
             <span>Loading git diff…</span>
           </div>
         ) : visibleFiles.length === 0 ? (
-          <div className="text-[11.5px]" style={{ color: t.textMuted }}>
+          <div className="text-[length:var(--niu-font-size)]" style={{ color: t.textMuted }}>
             (working tree clean — no uncommitted changes)
           </div>
         ) : (
