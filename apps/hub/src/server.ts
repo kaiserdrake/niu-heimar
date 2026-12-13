@@ -36,7 +36,6 @@ import type {
   ProviderId,
   RouteTarget,
   RoutingConfigFile,
-  SessionRecord,
   TaskComplexity,
   UiPluginConfig,
   WorkspaceConfigFile,
@@ -284,6 +283,11 @@ function classifyServerPromptResolution(
 }
 const lastTranscriptMtime = new Map<string, number>();
 
+/** SQLite `datetime('now')` is UTC without a zone suffix. */
+function sessionStartMs(sess?: { created_at: string }): number {
+  return sess ? Date.parse(`${sess.created_at.replace(' ', 'T')}Z`) || 0 : 0;
+}
+
 // Keep Lead Stream transcripts continuously synced even when the user works directly in PTY mode.
 const leadPtyStreamPoller = setInterval(() => {
   if (eventClients.size === 0) return;
@@ -345,7 +349,7 @@ const leadPtyStreamPoller = setInterval(() => {
           const sess = db.getSession(lead.session_id);
           const proj = sess ? projectsById.get(sess.project_id) : undefined;
           const cwd = sess?.worktree_path || proj?.path;
-          const rich = readRichAgentTranscript(lead.provider, cwd, 24);
+          const rich = readRichAgentTranscript(lead.provider, cwd, 24, sessionStartMs(sess));
           if (rich.filePath && rich.blocks.length > 0) {
             if (lastTranscriptMtime.get(key) !== rich.mtimeMs) {
               lastTranscriptMtime.set(key, rich.mtimeMs);
@@ -1558,19 +1562,6 @@ app.patch<{ Params: { id: string }; Body: { description?: string } }>(
   }
 );
 
-app.post<{ Params: { id: string } }>(
-  '/api/sessions/:id/summary/refresh',
-  async (req, reply) => {
-    const sess = db.getSession(req.params.id);
-    if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const result = await summarizeSessionFromLead(sess.id, true);
-    if (!result.ok) {
-      return reply.code(400).send({ error: result.error || 'Could not summarize session.' });
-    }
-    return { session: result.session, summary: result.summary };
-  }
-);
-
 app.delete<{
   Params: { id: string };
   Querystring: { removeWorktree?: string };
@@ -2283,16 +2274,6 @@ app.post<{
     const { nodes } = db.listSessionAgents(sess.id);
     const agent = nodes.find((n) => n.herdr_id === req.params.herdrId) || nodes[0];
 
-    // Seed an initial auto-summary from the first user prompt if empty (unlocked so background summarizer refines it)
-    if (agent?.role === 'orchestrator' && !(sess.description || '').trim() && !sess.description_locked) {
-      const rawPrompt = (req.body.message || '').trim();
-      if (rawPrompt && !rawPrompt.startsWith('[Lead Handoff')) {
-        const compact = rawPrompt.replace(/\s+/g, ' ').slice(0, 160);
-        const updatedSess = db.updateSessionDescription(sess.id, compact, false);
-        if (updatedSess) emitEvent('session:updated', updatedSess);
-      }
-    }
-
     const rawAttached = Array.isArray(req.body.attachments) ? req.body.attachments : [];
     const attached: ChatAttachment[] = [];
     for (const att of rawAttached) {
@@ -2477,9 +2458,6 @@ app.post<{
             deliveredVia: 'hc-pty',
           });
           emitEvent('agent:steered', { sessionId: sess.id, herdrId: targetHerdrId, output: finalOutput });
-          if (agent?.role === 'orchestrator') {
-            void summarizeSessionFromLead(sess.id, false).catch(() => {});
-          }
         } catch (err) {
           activeComposerRuns.delete(composerKey);
           emitEvent('agent:run:done', {
@@ -2556,7 +2534,7 @@ app.get<{ Params: { id: string; herdrId: string } }>(
     const ag = nodes.find((n) => n.herdr_id === req.params.herdrId);
     if (!ag) return { blocks: [] };
     const cwd = sess.worktree_path || proj?.path;
-    const rich = readRichAgentTranscript(ag.provider, cwd, 24);
+    const rich = readRichAgentTranscript(ag.provider, cwd, 24, sessionStartMs(sess));
     return { blocks: rich.blocks, mtimeMs: rich.mtimeMs };
   }
 );
@@ -2673,129 +2651,6 @@ function sanitizeCommitMessage(raw: string): string {
     .trim();
 }
 
-const summaryInFlight = new Set<string>();
-const lastAutoSummaryAt = new Map<string, number>();
-
-async function summarizeSessionFromLead(
-  sessionId: string,
-  force = false
-): Promise<{ ok: true; session: SessionRecord; summary: string } | { ok: false; error: string }> {
-  const sess = db.getSession(sessionId);
-  if (!sess) return { ok: false, error: 'Session not found.' };
-  if (!force && sess.description_locked) {
-    return { ok: false, error: 'Summary is manually locked.' };
-  }
-  if (summaryInFlight.has(sessionId)) {
-    return { ok: false, error: 'Summary refresh already in progress.' };
-  }
-  const now = Date.now();
-  const prevTs = lastAutoSummaryAt.get(sessionId) || 0;
-  if (!force && (sess.description || '').trim() && now - prevTs < 90_000) {
-    return { ok: false, error: 'Throttled.' };
-  }
-
-  summaryInFlight.add(sessionId);
-  try {
-    const project = projectsById.get(sess.project_id);
-    const cwd = sess.worktree_path || project?.path || ROOT_DIR;
-    const { nodes } = db.listSessionAgents(sess.id);
-    const lead = nodes.find((n) => n.role === 'orchestrator') || nodes[0];
-    if (!lead) return { ok: false, error: 'No Lead orchestrator found for this session.' };
-
-    const transcriptLines: string[] = [];
-    const userPrompts: string[] = [];
-    const rich = readRichAgentTranscript(lead.provider, cwd, 16);
-    if (rich && rich.blocks.length > 0) {
-      for (const b of rich.blocks) {
-        const text = (b.text || '').trim();
-        if (!text || text.startsWith('[Lead Handoff')) continue;
-        if (b.kind === 'prompt') {
-          userPrompts.push(text.replace(/\s+/g, ' ').slice(0, 220));
-          transcriptLines.push(`User: ${text.replace(/\s+/g, ' ').slice(0, 280)}`);
-        } else if (b.kind === 'run' || b.kind === 'text') {
-          transcriptLines.push(`Lead: ${text.replace(/\s+/g, ' ').slice(0, 280)}`);
-        }
-      }
-    }
-
-    if (transcriptLines.length === 0) {
-      try {
-        const rawOut = await herdr.readTerminalText(lead.herdr_id, 120);
-        const cleaned = (rawOut || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
-        if (cleaned) {
-          transcriptLines.push(cleaned.slice(-2400));
-        }
-      } catch {
-        // ignore if PTY not running
-      }
-    }
-
-    if (transcriptLines.length === 0) {
-      return { ok: false, error: 'No Lead conversation history available yet.' };
-    }
-
-    const excerpt = transcriptLines.slice(-14).join('\n').slice(0, 3200);
-    const prompt = [
-      'Summarize what this software/work session is about in 1 to 2 concise sentences (max 180 characters).',
-      'Focus on the overall goal and main features/issues being worked on — NOT transient status messages.',
-      'Strict rules: Output ONLY plain summary text. No quotes, no markdown, no bullet points, no preamble.',
-      '',
-      '=== Session Conversation Excerpt ===',
-      excerpt,
-    ].join('\n');
-
-    let summaryText = '';
-    try {
-      const exhaustedProviders = await getExhaustedProviders();
-      const resolved = router.resolveRoute({
-        role: 'doc-writer',
-        taskType: 'doc-writer',
-        complexity: 'low',
-        exhaustedProviders,
-      });
-      try {
-        const raw = await runOneShotAgentPrompt(resolved.provider, resolved.model, prompt, cwd);
-        summaryText = raw
-          .replace(/```[\s\S]*?```/g, '')
-          .replace(/^["'`]+|["'`]+$/g, '')
-          .replace(/\s+/g, ' ')
-          .trim();
-      } catch {
-        if (resolved.fallback) {
-          const raw = await runOneShotAgentPrompt(resolved.fallback.provider, resolved.fallback.model, prompt, cwd);
-          summaryText = raw
-            .replace(/```[\s\S]*?```/g, '')
-            .replace(/^["'`]+|["'`]+$/g, '')
-            .replace(/\s+/g, ' ')
-            .trim();
-        }
-      }
-    } catch {
-      // Fall back to prompt-based topic extraction below
-    }
-
-    if (!summaryText && userPrompts.length > 0) {
-      summaryText =
-        userPrompts.length === 1
-          ? userPrompts[0].slice(0, 180)
-          : `${userPrompts[0].slice(0, 85)} · ${userPrompts[userPrompts.length - 1].slice(0, 85)}`;
-    }
-
-    if (!summaryText) {
-      return { ok: false, error: 'Could not generate a summary from the Lead transcript.' };
-    }
-
-    const finalSummary = summaryText.slice(0, 220);
-    const updated = db.updateSessionDescription(sess.id, finalSummary, false);
-    if (!updated) return { ok: false, error: 'Session no longer exists.' };
-    lastAutoSummaryAt.set(sessionId, Date.now());
-    emitEvent('session:updated', updated);
-    return { ok: true, session: updated, summary: finalSummary };
-  } finally {
-    summaryInFlight.delete(sessionId);
-  }
-}
-
 async function runOneShotAgentPrompt(
   provider: ProviderId,
   model: string,
@@ -2857,13 +2712,26 @@ async function runOneShotAgentPrompt(
     }
   }
 
-  const { stdout } = await execAsync(cmd, args, {
+  const timeoutMs = 180_000;
+  const run = execAsync(cmd, args, {
     cwd: fs.existsSync(cwd) ? cwd : undefined,
-    timeout: 60_000,
+    timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
     env,
   });
-  return stdout;
+  // `opencode run` waits for stdin to close before it starts; an open pipe hangs it until the timeout.
+  run.child.stdin?.end();
+  try {
+    return (await run).stdout;
+  } catch (err) {
+    // execFile's default message repeats the whole prompt; report only what went wrong.
+    const { killed, code, stderr } = err as { killed?: boolean; code?: number | string; stderr?: string };
+    const detail = killed
+      ? `timed out after ${timeoutMs / 1000}s`
+      : // eslint-disable-next-line no-control-regex
+        (stderr || '').replace(/\x1b\[[0-9;]*m/g, '').trim().slice(-500) || `exit ${code}`;
+    throw new Error(`${cmd} failed: ${detail}`);
+  }
 }
 
 app.post<{ Params: { id: string } }>(

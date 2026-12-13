@@ -19,6 +19,40 @@ import { CustomPluginPane } from '../panes/CustomPluginPane';
 // Right Sidepanel: Sub-Agents | Graph | Custom UI Plugins
 // ============================================================================
 
+/** How long a finished agent keeps its green outline before fading to the idle color. */
+const DONE_HIGHLIGHT_MS = 4000;
+const DONE_FADE = 'border-color 2s ease';
+// Module-level so reopening the panel doesn't light up long-finished agents again.
+const doneSeenAt = new Map<string, number>();
+
+function useAgentBorderColor(agents: AgentNode[], t: ThemeTokens) {
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    const now = Date.now();
+    let wait = Infinity;
+    for (const ag of agents) {
+      if (ag.status !== 'done') {
+        doneSeenAt.delete(ag.id);
+        continue;
+      }
+      const since = doneSeenAt.get(ag.id) ?? now;
+      doneSeenAt.set(ag.id, since);
+      const left = since + DONE_HIGHLIGHT_MS - now;
+      if (left > 0) wait = Math.min(wait, left);
+    }
+    if (wait === Infinity) return;
+    const timer = window.setTimeout(() => setTick((n) => n + 1), wait);
+    return () => window.clearTimeout(timer);
+  }, [agents, tick]);
+
+  return (ag: AgentNode) => {
+    const since = doneSeenAt.get(ag.id);
+    const faded = ag.status === 'done' && since !== undefined && Date.now() - since >= DONE_HIGHLIGHT_MS;
+    return getAgentStatusColor(faded ? 'idle' : ag.status, t);
+  };
+}
+
 export function SubAgentsContextPanel({
   ptySlots,
   resolvedSlotIds,
@@ -58,6 +92,7 @@ export function SubAgentsContextPanel({
   onClose: () => void;
   t: ThemeTokens;
 }) {
+  const borderColor = useAgentBorderColor(agents, t);
   const [mode, setMode] = useState<string>('agents');
   const [agentsView, setAgentsView] = useState<'list' | 'graph'>(() =>
     localStorage.getItem('niu:agentsPanelView') === 'graph' ? 'graph' : 'list'
@@ -269,10 +304,11 @@ export function SubAgentsContextPanel({
                   key={ag.id}
                   data-hc-sidebar-agent={ag.herdr_id}
                   onClick={() => onSelectNode(ag.herdr_id)}
-                  className="rounded-xl overflow-hidden cursor-pointer transition-all"
+                  className="rounded-xl overflow-hidden cursor-pointer"
                   style={{
                     backgroundColor: isFocused || selectedNodeId === ag.herdr_id ? t.bgElevated : t.bgChrome,
-                    border: `1px solid ${getAgentStatusColor(ag.status, t)}`,
+                    border: `1px solid ${borderColor(ag)}`,
+                    transition: `background-color 0.15s, ${DONE_FADE}`,
                   }}
                 >
                   <div
@@ -429,7 +465,8 @@ export function SubAgentsContextPanel({
                     top: ag.y,
                     width: 158,
                     backgroundColor: selectedNodeId === ag.herdr_id ? t.bgElevated : t.bgChrome,
-                    border: `1.5px solid ${getAgentStatusColor(ag.status, t)}`,
+                    border: `1.5px solid ${borderColor(ag)}`,
+                    transition: DONE_FADE,
                   }}
                   className="absolute rounded-xl p-2.5 cursor-pointer"
                 >

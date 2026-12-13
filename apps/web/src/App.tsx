@@ -423,7 +423,11 @@ export default function App() {
       // Persist trimmed transcripts so Stream history survives Vite HMR reloads and browser refreshes.
       const trimmed: Record<string, TranscriptBlock[]> = {};
       for (const [k, blocks] of Object.entries(transcriptsByKey)) {
-        if (blocks.length > 0) trimmed[k] = blocks.slice(-MAX_TRANSCRIPT_BLOCKS);
+        if (blocks.length === 0) continue;
+        // Full tool output is re-fetched from the hub; keeping it here would blow the storage quota.
+        trimmed[k] = blocks.slice(-MAX_TRANSCRIPT_BLOCKS).map((b) =>
+          b.activities ? { ...b, activities: b.activities.map((a) => ({ ...a, outputFull: undefined, diffs: undefined })) } : b
+        );
       }
       localStorage.setItem(TRANSCRIPTS_STORAGE_KEY, JSON.stringify(trimmed));
     } catch {
@@ -440,9 +444,6 @@ export default function App() {
   const [newSessionModalProjectId, setNewSessionModalProjectId] = useState<string | null>(null);
   const [newSessionBusy, setNewSessionBusy] = useState(false);
   const [newSessionError, setNewSessionError] = useState<string | null>(null);
-  const [editSummaryTarget, setEditSummaryTarget] = useState<SessionRecord | null>(null);
-  const [editSummaryDraft, setEditSummaryDraft] = useState('');
-  const [summaryBusy, setSummaryBusy] = useState(false);
   const [providers, setProviders] = useState<ProviderEntry[]>([]);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [providersChecking, setProvidersChecking] = useState(false);
@@ -493,6 +494,9 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('niu:sessionsCollapsed', sessionsCollapsed ? '1' : '0');
   }, [sessionsCollapsed]);
+  const [editSummaryTarget, setEditSummaryTarget] = useState<SessionRecord | null>(null);
+  const [editSummaryDraft, setEditSummaryDraft] = useState('');
+  const [summaryBusy, setSummaryBusy] = useState(false);
   const [sessionMenu, setSessionMenu] = useState<{ sessionId: string; top: number; left: number } | null>(null);
   const [collapsedMachines, setCollapsedMachines] = useState<Record<string, boolean>>({});
   const [settingsOpenAddMachine, setSettingsOpenAddMachine] = useState(false);
@@ -1439,7 +1443,8 @@ export default function App() {
   };
 
   const getSessionBrief = (s: SessionRecord): string => {
-    return (s.description || '').trim();
+    // Only text typed at creation (locked); older auto-generated summaries are ignored.
+    return s.description_locked ? (s.description || '').trim() : '';
   };
 
   const handleSaveSessionSummary = async () => {
@@ -1455,27 +1460,9 @@ export default function App() {
       );
       setSessions((prev) => prev.map((x) => (x.id === res.session.id ? res.session : x)));
       setEditSummaryTarget(null);
-      flashPill(editSummaryDraft.trim() ? 'Saved session summary' : 'Cleared summary (auto-summary enabled)');
+      flashPill(editSummaryDraft.trim() ? 'Saved session summary' : 'Cleared summary');
     } catch (err) {
       notifyError(`Save summary failed: ${errorMessage(err)}`);
-    } finally {
-      setSummaryBusy(false);
-    }
-  };
-
-  const handleRefreshSessionSummary = async (sess: SessionRecord) => {
-    if (summaryBusy) return;
-    setSummaryBusy(true);
-    flashPill(`Summarizing ${sess.id}…`);
-    try {
-      const res = await hubFetch<{ session: SessionRecord; summary: string }>(
-        `/api/sessions/${encodeURIComponent(sess.id)}/summary/refresh`,
-        { method: 'POST', body: JSON.stringify({}) }
-      );
-      setSessions((prev) => prev.map((x) => (x.id === res.session.id ? res.session : x)));
-      flashPill(`Updated summary for ${sess.id}`);
-    } catch (err) {
-      notifyError(`Summarize failed: ${errorMessage(err)}`);
     } finally {
       setSummaryBusy(false);
     }
@@ -1488,7 +1475,7 @@ export default function App() {
     const vw = window.innerWidth / zoom;
     const vh = window.innerHeight / zoom;
     const menuWidth = 192;
-    const menuHeight = 175;
+    const menuHeight = 135;
     const left = Math.max(8, Math.min(e.clientX / zoom, vw - menuWidth - 8));
     const top = Math.max(8, Math.min(e.clientY / zoom, vh - menuHeight - 8));
     setSessionMenu({ sessionId, top, left });
@@ -3288,20 +3275,6 @@ export default function App() {
                     <Pencil className="w-3.5 h-3.5 shrink-0" style={{ color: t.cyan }} />
                     <span>Edit summary</span>
                   </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={busy || summaryBusy}
-                    onClick={() => {
-                      setSessionMenu(null);
-                      void handleRefreshSessionSummary(target);
-                    }}
-                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 niu-hover-surface disabled:opacity-40"
-                    style={{ color: t.textPrimary }}
-                  >
-                    <Sparkles className="w-3.5 h-3.5 shrink-0" style={{ color: t.purple }} />
-                    <span>Refresh summary</span>
-                  </button>
                   <div className="my-1" style={{ borderTop: `1px solid ${t.borderSubtle}` }} />
                   <button
                     type="button"
@@ -3465,6 +3438,8 @@ export default function App() {
                                   let n = (b.text || '').length;
                                   if (b.activities) {
                                     for (const a of b.activities) {
+                                      // Commentary is already counted through b.text.
+                                      if (a.kind === 'text') continue;
                                       n += (a.label?.length || 0) + (a.target?.length || 0) + (a.detail?.length || 0);
                                     }
                                   }
@@ -3824,7 +3799,7 @@ export default function App() {
                 Session Summary · {editSummaryTarget.id}
               </h2>
               <span className="text-[10.5px] font-mono" style={{ color: t.textMuted }}>
-                {editSummaryTarget.description_locked ? 'Manual' : 'Auto-maintained'}
+                Shown on hover
               </span>
             </div>
 
@@ -3840,7 +3815,7 @@ export default function App() {
                   void handleSaveSessionSummary();
                 }
               }}
-              placeholder="Brief summary of what this session is about (leave blank to let auto-summary maintain it)..."
+              placeholder="Brief summary of what this session is about..."
               className="w-full rounded-lg px-3 py-2.5 text-sm leading-relaxed font-sans outline-none resize-y disabled:opacity-50 niu-composer-textarea"
               style={{
                 backgroundColor: t.bgMain,
@@ -3849,26 +3824,7 @@ export default function App() {
               }}
             />
 
-            <div className="flex items-center justify-between gap-2 pt-1 text-xs">
-              <button
-                type="button"
-                disabled={summaryBusy}
-                onClick={() => {
-                  const target = editSummaryTarget;
-                  setEditSummaryTarget(null);
-                  void handleRefreshSessionSummary(target);
-                }}
-                className="px-2.5 py-1.5 rounded-lg inline-flex items-center gap-1.5 font-mono disabled:opacity-40"
-                style={{
-                  backgroundColor: `${t.purple}1c`,
-                  color: t.purple,
-                  border: `1px solid ${t.purple}44`,
-                }}
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                Auto-summarize
-              </button>
-
+            <div className="flex items-center justify-end gap-2 pt-1 text-xs">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -4079,6 +4035,7 @@ export default function App() {
       <ModernTooltip />
       </div>
       <UsageLimitBar
+        disabledProviders={providers.filter((p) => !p.enabled).map((p) => p.id)}
         onOpenUsage={() => {
           setSettingsOpen(false);
           setMcpMenuOpen(false);

@@ -159,7 +159,6 @@ export interface SessionRecord {
   title: string;
   description: string;
   description_locked?: number;
-  lead_summary?: string | null;
   lead_provider?: ProviderId | null;
   lead_model?: string | null;
   project_id: string;
@@ -283,7 +282,7 @@ export interface RunActivityDiff {
 
 export interface RunActivityItem {
   id: string;
-  kind: 'tool' | 'worker' | 'thinking' | 'status';
+  kind: 'tool' | 'worker' | 'thinking' | 'status' | 'text';
   label: string;
   toolVerb?: string;
   command?: string;
@@ -293,6 +292,12 @@ export interface RunActivityItem {
   outputFull?: string;
   outputLineCount?: number;
   diff?: RunActivityDiff;
+  /** Headline argument, e.g. the command, relative path or search pattern. */
+  headArg?: string;
+  /** One-line outcome shown in place of raw output. */
+  resultSummary?: string;
+  /** Files a shell command edited. */
+  diffs?: RunActivityDiff[];
   status: 'running' | 'done' | 'error';
   startedAt: number;
   finishedAt?: number;

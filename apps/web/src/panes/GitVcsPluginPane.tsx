@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -46,6 +46,32 @@ interface VcsOverview {
   }>;
 }
 
+interface CommitDraft {
+  commitMsg: string;
+  generatedBy: string | null;
+  generating: boolean;
+  log: string[] | null;
+}
+
+const EMPTY_DRAFT: CommitDraft = { commitMsg: '', generatedBy: null, generating: false, log: null };
+
+// Kept outside the component so a draft, its log and a running generation survive view switches.
+const drafts = new Map<string, CommitDraft>();
+const draftListeners = new Set<() => void>();
+
+function updateDraft(sessionId: string, update: (prev: CommitDraft) => Partial<CommitDraft>) {
+  const prev = drafts.get(sessionId) || EMPTY_DRAFT;
+  drafts.set(sessionId, { ...prev, ...update(prev) });
+  draftListeners.forEach((notify) => notify());
+}
+
+function subscribeDrafts(listener: () => void) {
+  draftListeners.add(listener);
+  return () => {
+    draftListeners.delete(listener);
+  };
+}
+
 export function GitVcsPluginPane({
   sessionId,
   project,
@@ -61,9 +87,10 @@ export function GitVcsPluginPane({
   onVcsChanged?: () => void;
   t: ThemeTokens;
 }) {
-  const [commitMsg, setCommitMsg] = useState<string>('');
-  const [generatedBy, setGeneratedBy] = useState<string | null>(null);
-  const [generating, setGenerating] = useState(false);
+  const draft = useSyncExternalStore(subscribeDrafts, () => drafts.get(sessionId) || EMPTY_DRAFT);
+  const { commitMsg, generatedBy, generating } = draft;
+  const setCommitMsg = (value: string) => updateDraft(sessionId, () => ({ commitMsg: value }));
+  const setGeneratedBy = (value: string | null) => updateDraft(sessionId, () => ({ generatedBy: value }));
   const [busy, setBusy] = useState(false);
   const [statusLoading, setStatusLoading] = useState(false);
   const [overview, setOverview] = useState<VcsOverview | null>(null);
@@ -72,9 +99,10 @@ export function GitVcsPluginPane({
     targetBranch?: string;
     effectiveBranch: string;
   } | null>(null);
-  const [log, setLog] = useState<string[]>([
-    `Ready · ${project?.vcs === 'gitlab' ? 'GitLab (glab)' : 'GitHub (gh)'} · branch ${branch}`,
-  ]);
+  const readyLine = `Ready · ${project?.vcs === 'gitlab' ? 'GitLab (glab)' : 'GitHub (gh)'} · branch ${branch}`;
+  const log = draft.log || [readyLine];
+  const setLog = (update: (prev: string[]) => string[]) =>
+    updateDraft(sessionId, (prev) => ({ log: update(prev.log || [readyLine]) }));
 
   const isGitLab = project?.vcs === 'gitlab';
 
@@ -97,7 +125,7 @@ export function GitVcsPluginPane({
   }, [loadStatus]);
 
   const generateCommitMessage = async () => {
-    setGenerating(true);
+    updateDraft(sessionId, () => ({ generating: true }));
     try {
       const res = await hubFetch<{
         message: string;
@@ -123,7 +151,7 @@ export function GitVcsPluginPane({
       setLog((prev) => [...prev, `Error: ${msg}`]);
       onNotify(msg);
     } finally {
-      setGenerating(false);
+      updateDraft(sessionId, () => ({ generating: false }));
     }
   };
 
@@ -380,7 +408,7 @@ export function GitVcsPluginPane({
           style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
         />
 
-        <div className="flex items-center gap-2 flex-wrap">
+        {commitMsg.trim() && (
           <button
             type="button"
             disabled={busy || generating}
@@ -390,25 +418,7 @@ export function GitVcsPluginPane({
           >
             <GitCommit className="w-3.5 h-3.5" /> Commit
           </button>
-          <button
-            type="button"
-            disabled={busy || generating}
-            onClick={() => void trigger('push')}
-            className="px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 disabled:opacity-50"
-            style={{ backgroundColor: `${t.blue}24`, color: t.blue, border: `1px solid ${t.blue}55` }}
-          >
-            <Upload className="w-3.5 h-3.5" /> Push
-          </button>
-          <button
-            type="button"
-            disabled={busy || generating}
-            onClick={() => void trigger('merge')}
-            className="px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 disabled:opacity-50"
-            style={{ backgroundColor: `${t.purple}24`, color: t.purple, border: `1px solid ${t.purple}55` }}
-          >
-            <GitMerge className="w-3.5 h-3.5" /> {isGitLab ? 'Merge MR (glab)' : 'Merge PR (gh)'}
-          </button>
-        </div>
+        )}
       </div>
 
       <div className="rounded-xl p-3.5 space-y-1.5" style={{ backgroundColor: t.bgPty, border: `1px solid ${t.borderSubtle}` }}>

@@ -8,10 +8,7 @@ import {
   ChevronRight,
   ChevronUp,
   Copy,
-  FileCode2,
   FileDiff,
-  FilePenLine,
-  FilePlus2,
   RefreshCw,
   ShieldAlert,
   Terminal,
@@ -45,7 +42,7 @@ export interface RunActivityDiff {
 
 export interface HerdrActivityItem {
   id: string;
-  kind: 'tool' | 'worker' | 'thinking' | 'status';
+  kind: 'tool' | 'worker' | 'thinking' | 'status' | 'text';
   label: string;
   toolVerb?: string;
   command?: string;
@@ -55,6 +52,12 @@ export interface HerdrActivityItem {
   outputFull?: string;
   outputLineCount?: number;
   diff?: RunActivityDiff;
+  /** Headline argument, e.g. the command, relative path or search pattern. */
+  headArg?: string;
+  /** One-line outcome shown in place of raw output. */
+  resultSummary?: string;
+  /** Files a shell command edited. */
+  diffs?: RunActivityDiff[];
   status: 'running' | 'done' | 'error';
   startedAt: number;
   finishedAt?: number;
@@ -194,15 +197,19 @@ export function ProviderIcon({
   model,
   role,
   size = 15,
+  color,
   t,
 }: {
   provider?: string;
   model?: string;
   role?: string;
   size?: number;
+  /** Replaces the provider's accent colour. */
+  color?: string;
   t: HerdrThemeTokens;
 }) {
-  const meta = getProviderMeta(provider, t, model, role);
+  const base = getProviderMeta(provider, t, model, role);
+  const meta = color ? { ...base, accent: color } : base;
 
   if (meta.id === 'claude') {
     // Anthropic / Claude warm-coral starburst glyph
@@ -517,11 +524,14 @@ export function InlineDiffBlock({
   t,
   compact = false,
   showHeader = false,
+  plain = false,
 }: {
   diff: RunActivityDiff;
   t: HerdrThemeTokens;
   compact?: boolean;
   showHeader?: boolean;
+  /** TUI look: no frame, hunks separated by dots. */
+  plain?: boolean;
 }) {
   const [expanded, setExpanded] = useState(!compact || diff.lines.length <= 14);
   const [copied, setCopied] = useState(false);
@@ -540,11 +550,8 @@ export function InlineDiffBlock({
 
   return (
     <div
-      className="rounded-md overflow-hidden font-mono text-[11.5px] leading-[1.45]"
-      style={{
-        border: `1px solid ${t.borderSubtle}`,
-        backgroundColor: t.bgMain,
-      }}
+      className={`overflow-hidden font-mono text-[11.5px] leading-[1.45] ${plain ? '' : 'rounded-md'}`}
+      style={plain ? undefined : { border: `1px solid ${t.borderSubtle}`, backgroundColor: t.bgMain }}
     >
       {showHeader && (
         <div
@@ -587,6 +594,13 @@ export function InlineDiffBlock({
           const isDel = line.kind === 'del';
           const isHunk = line.kind === 'hunk';
           const lineNum = isAdd ? line.newLine : isDel ? line.oldLine : line.newLine ?? line.oldLine;
+          if (plain && isHunk) {
+            return idx === 0 ? null : (
+              <div key={idx} className="px-2 select-none" style={{ color: t.textMuted }}>
+                ...
+              </div>
+            );
+          }
           return (
             <div
               key={idx}
@@ -625,11 +639,11 @@ export function InlineDiffBlock({
           type="button"
           onClick={() => setExpanded((v) => !v)}
           className="w-full px-3 py-1 text-left text-[10.5px] hover:opacity-90 transition-opacity"
-          style={{
-            backgroundColor: t.bgChrome,
-            borderTop: `1px solid ${t.borderSubtle}`,
-            color: t.textMuted,
-          }}
+          style={
+            plain
+              ? { color: t.textMuted }
+              : { backgroundColor: t.bgChrome, borderTop: `1px solid ${t.borderSubtle}`, color: t.textMuted }
+          }
         >
           {expanded
             ? 'Hide diff lines'
@@ -1325,7 +1339,7 @@ function renderPlainWithSyntax(text: string, t: HerdrThemeTokens, keyPrefix: str
       // 3: Standalone filenames with common code extensions (App.tsx:12, server.ts, package.json)
       `(\\b[\\w-]+\\.(?:tsx?|jsx?|css|scss|html|json|md|yml|yaml|toml|sh|rs|py|go|sql|env)(?::\\d+(?:-\\d+)?)?\\b)`,
       // 4: Quoted strings/values ("..." or '...')
-      `("(?:\\\\.|[^"\\\\\\n]){1,120}"|'(?:\\\\.|[^'\\\\\\n]){1,120}')`,
+      `("(?:\\\\.|[^"\\\\\\n]){1,120}"|(?<!\\w)'(?:\\\\.|[^'\\\\\\n]){1,120}'(?!\\w))`,
       // 5: CLI flags (--flag, --foo-bar)
       `((?<=^|[\\s(])--[a-zA-Z][\\w-]*)`,
       // 6: Numbers with units, percentages, hex, HTTP status, or exit codes
@@ -1718,8 +1732,11 @@ function formatClockTime(ts?: number): string {
 }
 
 // ============================================================================
-// Single Niu-Style Tool Activity Row (Read / Edited / Created / Running)
+// Transcript rows, laid out like the Claude Code TUI: commentary, thinking, tools
 // ============================================================================
+
+const OUTPUT_PREVIEW_LINES = 3;
+const HEADLINE_CHARS = 160;
 
 function HerdrActivityRow({
   act,
@@ -1729,87 +1746,195 @@ function HerdrActivityRow({
   t: HerdrThemeTokens;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const dotColor = act.status === 'error' ? t.red : act.status === 'running' ? t.textMuted : t.green;
+  const marker = (glyph: string, color: string, extra = '') => (
+    <span className={`shrink-0 w-4 flex justify-center font-mono ${extra}`} style={{ color }}>
+      {glyph}
+    </span>
+  );
+
+  if (act.kind === 'text') {
+    return (
+      <div className="flex gap-2 py-1">
+        {marker('●', t.textPrimary)}
+        <div className="min-w-0 flex-1">
+          <RichTerminalText text={act.detail || ''} t={t} />
+        </div>
+      </div>
+    );
+  }
+
+  if (act.kind === 'thinking') {
+    return (
+      <button type="button" onClick={() => setExpanded((v) => !v)} className="w-full flex gap-2 text-left italic">
+        {marker('✻', t.textMuted)}
+        <span className="min-w-0 flex-1 whitespace-pre-wrap break-words" style={{ color: t.textMuted }}>
+          {expanded ? act.detail : `Thinking… ${act.label}`}
+        </span>
+      </button>
+    );
+  }
+
+  if (act.kind === 'status') {
+    return (
+      <div className="flex gap-2">
+        {marker('●', dotColor)}
+        <span style={{ color: t.textMuted }}>{act.label}</span>
+      </div>
+    );
+  }
 
   const verb = act.toolVerb || act.label || 'Run';
-  const arg = act.command || act.target || '';
-  const verbLower = verb.toLowerCase();
-  const isRead = verbLower.includes('read') || verbLower.includes('view') || verbLower.includes('search');
-  const isEdit = verbLower.includes('edit') || verbLower.includes('update') || verbLower.includes('patch');
-  const isCreate = verbLower.includes('create') || verbLower.includes('write');
-  const hasDetails = Boolean(act.outputPreview || act.outputFull || act.diff);
+  const fullArg = act.headArg ?? act.command ?? act.target ?? '';
+  // Like the TUI: at most two source lines of a command in the headline.
+  const firstLines = fullArg.split('\n').slice(0, 2).join('\n').slice(0, HEADLINE_CHARS);
+  const arg = expanded || firstLines === fullArg ? fullArg : `${firstLines}…`;
+  const failed = act.status === 'error';
+  const isChecklist = verb === 'Tasks';
+  const raw = act.outputFull || act.outputPreview || '';
+  const output = raw ? raw.split('\n') : [];
+  const summary = failed ? undefined : act.resultSummary;
+  // A summary line stands in for the output until the row is expanded.
+  const limit = expanded ? output.length : summary ? 0 : isChecklist ? output.length : OUTPUT_PREVIEW_LINES;
+  const shown = output.slice(0, limit);
+  const hidden = summary ? 0 : Math.max(act.outputLineCount || 0, output.length) - shown.length;
+  const diffs = act.diffs || (act.diff ? [act.diff] : []);
+  const toggle = () => {
+    // Don't collapse while the user is selecting text.
+    if (!window.getSelection()?.toString()) setExpanded((v) => !v);
+  };
 
   return (
-    <div className="text-[13px] space-y-1.5">
-      <button
-        type="button"
-        onClick={() => hasDetails && setExpanded((v) => !v)}
-        className={`w-full flex items-center justify-between gap-2 text-left py-0.5 rounded transition-opacity ${
-          hasDetails ? 'hover:opacity-90 cursor-pointer' : 'cursor-default'
-        }`}
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="shrink-0 flex items-center justify-center w-4 h-4" style={{ color: t.textMuted }}>
-            {act.status === 'running' ? (
-              <HerdrRingSpinner size={12} color={t.textSecondary} strokeWidth={1.8} />
-            ) : isCreate ? (
-              <FilePlus2 className="w-3.5 h-3.5" />
-            ) : isEdit ? (
-              <FilePenLine className="w-3.5 h-3.5" />
-            ) : isRead ? (
-              <FileCode2 className="w-3.5 h-3.5" />
-            ) : (
-              <Terminal className="w-3.5 h-3.5" />
-            )}
-          </span>
-
-          <span
-            className={arg ? 'shrink-0' : 'truncate'}
-            style={{ color: t.textSecondary }}
-            title={!arg ? act.detail || verb : undefined}
-          >
+    <div>
+      <div className="flex items-start gap-2 cursor-pointer" onClick={toggle}>
+        {marker('●', dotColor, act.status === 'running' ? 'animate-pulse' : '')}
+        <div className="min-w-0 flex-1 font-mono break-words whitespace-pre-wrap">
+          <span className="font-semibold" style={{ color: t.textPrimary }}>
             {verb}
           </span>
-          {arg && (
-            <span
-              className="font-mono text-[12.5px] truncate"
-              style={{ color: act.status === 'running' ? t.textPrimary : t.textPrimary }}
-              title={act.detail || arg}
-            >
-              {arg}
-            </span>
-          )}
+          {arg && <span style={{ color: t.textSecondary }}>({arg})</span>}
         </div>
+      </div>
 
-        <div className="flex items-center gap-2 shrink-0 font-mono text-[11.5px]">
-          {act.diff && act.diff.additions > 0 && (
-            <span style={{ color: t.green }}>+{act.diff.additions}</span>
-          )}
-          {act.diff && act.diff.removals > 0 && (
-            <span style={{ color: t.red }}>-{act.diff.removals}</span>
-          )}
-          {!act.diff && act.durationMs !== undefined && act.status !== 'running' && (
-            <span style={{ color: t.textMuted }}>{(act.durationMs / 1000).toFixed(1)}s</span>
-          )}
-        </div>
-      </button>
-
-      {expanded && hasDetails && (
-        <div className="pl-6 space-y-1.5">
-          {act.outputPreview && (
-            <pre
-              className="whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed p-2.5 rounded-lg overflow-x-auto"
-              style={{
-                backgroundColor: t.bgElevated,
-                border: `1px solid ${t.borderSubtle}`,
-                color: t.textSecondary,
-              }}
-            >
-              {act.outputFull || act.outputPreview}
-            </pre>
-          )}
-          {act.diff && <InlineDiffBlock diff={act.diff} t={t} compact />}
+      {(summary || shown.length > 0 || hidden > 0) && (
+        <div className="pl-6 flex gap-2 font-mono cursor-pointer" onClick={toggle}>
+          <span className="shrink-0" style={{ color: t.textMuted }}>⎿</span>
+          <div className="min-w-0 flex-1" style={{ color: failed ? t.red : t.textMuted }}>
+            {summary && <div>{summary}</div>}
+            {shown.length > 0 && (
+              <pre className="font-mono whitespace-pre-wrap break-words">
+                {(failed ? 'Error: ' : '') + shown.join('\n')}
+              </pre>
+            )}
+            {hidden > 0 && <div>… +{hidden} lines</div>}
+          </div>
         </div>
       )}
+
+      {diffs.map((d, i) => (
+        <div key={`${d.filePath}-${i}`} className="pl-6">
+          {act.diffs && (
+            <div className="font-mono" style={{ color: t.textMuted }}>
+              ⎿ Updated {d.filePath} +{d.additions} -{d.removals}
+            </div>
+          )}
+          <InlineDiffBlock diff={d} t={t} compact plain />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const COLLAPSED_GROUP_VERBS: Record<string, [string, string, string]> = {
+  Bash: ['Ran', 'shell command', 'shell commands'],
+  Read: ['Read', 'file', 'files'],
+  Search: ['Searched for', 'pattern', 'patterns'],
+};
+
+/** Finished calls that only looked or ran; edits, agents and task lists stay visible. */
+function isFoldable(a: HerdrActivityItem): boolean {
+  if (a.kind !== 'tool' || a.status === 'running' || a.diff || a.diffs) return false;
+  return a.toolVerb !== 'Agent' && a.toolVerb !== 'Tasks' && a.toolVerb !== 'Update' && a.toolVerb !== 'Write';
+}
+
+/** Splits a turn into single rows and folded stretches of calls (with any thinking between them). */
+function groupActivities(acts: HerdrActivityItem[]): HerdrActivityItem[][] {
+  const groups: HerdrActivityItem[][] = [];
+  let open: HerdrActivityItem[] | null = null;
+  for (const a of acts) {
+    if (isFoldable(a)) {
+      if (!open) groups.push((open = []));
+      open.push(a);
+    } else if (a.kind === 'thinking' && open) {
+      open.push(a);
+    } else {
+      open = null;
+      groups.push([a]);
+    }
+  }
+  return groups;
+}
+
+function HerdrToolGroup({
+  items,
+  showAll,
+  t,
+}: {
+  items: HerdrActivityItem[];
+  showAll: boolean;
+  t: HerdrThemeTokens;
+}) {
+  const [open, setOpen] = useState(false);
+  const counts = new Map<string, number>();
+  for (const a of items) {
+    if (a.kind !== 'tool') continue;
+    const verb = a.toolVerb && COLLAPSED_GROUP_VERBS[a.toolVerb] ? a.toolVerb : '';
+    counts.set(verb, (counts.get(verb) || 0) + 1);
+  }
+  const summary = [...counts]
+    .map(([verb, n], i) => {
+      const [action, one, many] = COLLAPSED_GROUP_VERBS[verb] || ['Used', 'tool', 'tools'];
+      return `${i ? action.toLowerCase() : action} ${n} ${n === 1 ? one : many}`;
+    })
+    .join(', ');
+  const failures = items.filter((a) => a.status === 'error').length;
+  const expanded = open || showAll;
+
+  return (
+    <div className="space-y-2">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="pl-6 flex items-center gap-1.5 text-left hover:opacity-80"
+        style={{ color: t.textMuted }}
+      >
+        <span>{summary}</span>
+        {failures > 0 && <span style={{ color: t.red }}>· {failures} failed</span>}
+        {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+      </button>
+      {expanded && items.map((a) => <HerdrActivityRow key={a.id} act={a} t={t} />)}
+    </div>
+  );
+}
+
+const SPINNER_GLYPHS = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢'];
+
+/** The TUI's live status line. */
+function HerdrSpinnerLine({ startedAt, tokens, t }: { startedAt?: number; tokens?: number; t: HerdrThemeTokens }) {
+  const [frame, setFrame] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setFrame((n) => n + 1), 150);
+    return () => window.clearInterval(timer);
+  }, []);
+  const elapsed = startedAt ? formatDurationShort(Math.max(0, Date.now() - startedAt)) : '';
+  const count = tokens ? `↓ ${tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}k` : tokens} tokens` : '';
+  const meta = [elapsed, count].filter(Boolean).join(' · ');
+
+  return (
+    <div className="flex items-center gap-2 font-mono" style={{ color: t.blue }}>
+      <span className="w-4 flex justify-center shrink-0">{SPINNER_GLYPHS[frame % SPINNER_GLYPHS.length]}</span>
+      <span>Working...</span>
+      {meta && <span style={{ color: t.textMuted }}>({meta})</span>}
     </div>
   );
 }
@@ -1911,8 +2036,10 @@ export function HerdrRunBlock({
   durationMs,
   activities = [],
   text,
+  outputTokens,
   nowTick,
-  waitingForSubagent = false,
+  waitingFor,
+  agentState,
   onJumpToWorker,
   t,
 }: {
@@ -1922,8 +2049,12 @@ export function HerdrRunBlock({
   durationMs?: number;
   activities?: HerdrActivityItem[];
   text?: string;
+  outputTokens?: number;
   nowTick: number;
-  waitingForSubagent?: boolean;
+  /** What the latest turn is still waiting on, e.g. a sub-agent. */
+  waitingFor?: string;
+  /** Set on the latest turn only: the live agent's state, which can be ahead of the transcript. */
+  agentState?: string;
   onJumpToWorker?: (herdrId: string) => void;
   t: HerdrThemeTokens;
 }) {
@@ -1931,45 +2062,28 @@ export function HerdrRunBlock({
   const toolActivities = activities.filter((a) => a.kind !== 'worker');
   const workerActivities = activities.filter((a) => a.kind === 'worker');
 
-  const [stepsExpanded, setStepsExpanded] = useState(true);
+  const [showAll, setShowAll] = useState(false);
 
   const elapsedMs = isRunning
     ? Math.max(0, nowTick - (startedAt || nowTick))
     : durationMs ?? Math.max(0, (finishedAt || startedAt || 0) - (startedAt || 0));
+  const rows = toolActivities.map((a) =>
+    !isRunning && a.status === 'running' ? { ...a, status: status === 'error' ? ('error' as const) : ('done' as const) } : a
+  );
+  const doneAt = formatClockTime(finishedAt);
 
   return (
-    <div className="space-y-3">
-      {/* Worked for Xs > / Working for Xs header */}
-      {(elapsedMs > 0 || isRunning || toolActivities.length > 0) && (
-        <button
-          type="button"
-          onClick={() => setStepsExpanded((v) => !v)}
-          className="flex items-center gap-1 text-[12.5px] hover:opacity-80 transition-opacity"
-          style={{ color: t.textMuted }}
-        >
-          <span>
-            {isRunning ? `Working for ${formatDurationShort(elapsedMs)}` : `Worked for ${formatDurationShort(elapsedMs)}`}
-          </span>
-          {!isRunning && (
-            stepsExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />
+    <div className="space-y-3 text-[13px] leading-[1.5]">
+      {/* Commentary, thinking and tool calls in order; calls fold once the turn has its result */}
+      {rows.length > 0 && (
+        <div className="space-y-3">
+          {(isRunning ? rows.map((a) => [a]) : groupActivities(rows)).map((group) =>
+            !isRunning && group.some(isFoldable) ? (
+              <HerdrToolGroup key={group[0].id} items={group} showAll={showAll} t={t} />
+            ) : (
+              <HerdrActivityRow key={group[0].id} act={group[0]} t={t} />
+            )
           )}
-        </button>
-      )}
-
-      {/* Tool execution rows */}
-      {toolActivities.length > 0 && (stepsExpanded || isRunning) && (
-        <div className="space-y-1">
-          {toolActivities.map((act) => (
-            <HerdrActivityRow
-              key={act.id}
-              act={
-                !isRunning && act.status === 'running'
-                  ? { ...act, status: status === 'error' ? 'error' : 'done' }
-                  : act
-              }
-              t={t}
-            />
-          ))}
         </div>
       )}
 
@@ -1991,30 +2105,55 @@ export function HerdrRunBlock({
         </div>
       )}
 
-      {/* Assistant prose response (shown after activity steps, right before Done.) */}
-      {text && (
-        <div className="min-w-0">
-          <RichTerminalText text={text} t={t} />
+      {/* Response of runs without ordered commentary */}
+      {text && !toolActivities.some((a) => a.kind === 'text') && (
+        <div className="flex gap-2">
+          <span className="shrink-0 w-4 flex justify-center font-mono" style={{ color: t.textPrimary }}>●</span>
+          <div className="min-w-0 flex-1">
+            <RichTerminalText text={text} t={t} />
+          </div>
         </div>
       )}
 
-      {/* Live Working... / Waiting sub-agent... / Done. footer */}
-      {isRunning ? (
-        <div className="flex items-center gap-2 text-[13px] pt-0.5" style={{ color: t.blue }}>
-          <HerdrRingSpinner size={13} color={t.blue} strokeWidth={1.8} />
-          <span>Working...</span>
-        </div>
-      ) : status === 'done' && waitingForSubagent ? (
-        <div className="flex items-center gap-2 text-[12.5px] font-medium pt-0.5" style={{ color: t.yellow }}>
-          <HerdrRingSpinner size={13} color={t.yellow} strokeWidth={1.8} />
-          <span>Waiting sub-agent...</span>
-        </div>
-      ) : status === 'done' ? (
-        <div className="flex items-center gap-1.5 text-[12.5px] font-medium pt-0.5" style={{ color: t.green }}>
-          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-          <span>Done.</span>
-        </div>
-      ) : null}
+      {isRunning && agentState !== 'blocked' ? (
+        <HerdrSpinnerLine startedAt={startedAt} tokens={outputTokens} t={t} />
+      ) : (
+        <>
+          {elapsedMs > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowAll((v) => !v)}
+              className="flex items-center gap-2 font-mono hover:opacity-80"
+              style={{ color: status === 'error' ? t.red : t.textMuted }}
+              title={showAll ? 'Fold tool calls' : 'Show all tool calls'}
+            >
+              <span className="w-4 flex justify-center">✻</span>
+              <span>
+                {status === 'error' ? 'Failed after' : 'Worked for'} {formatDurationShort(elapsedMs)}
+                {doneAt && ` · done ${doneAt}`}
+              </span>
+            </button>
+          )}
+          {agentState === 'blocked' ? (
+            <div className="flex items-center gap-2 font-medium" style={{ color: t.yellow }}>
+              <HerdrRingSpinner size={13} color={t.yellow} strokeWidth={1.8} />
+              <span>Waiting for your input...</span>
+            </div>
+          ) : waitingFor ? (
+            <div className="flex items-center gap-2 font-medium" style={{ color: t.yellow }}>
+              <HerdrRingSpinner size={13} color={t.yellow} strokeWidth={1.8} />
+              <span className="truncate">Waiting for {waitingFor}...</span>
+            </div>
+          ) : agentState === 'working' ? (
+            <HerdrSpinnerLine t={t} />
+          ) : agentState && status === 'done' ? (
+            <div className="flex items-center gap-2 font-medium" style={{ color: t.green }}>
+              <CheckCircle2 className="w-4 h-3.5 shrink-0" />
+              <span>Done.</span>
+            </div>
+          ) : null}
+        </>
+      )}
     </div>
   );
 }
@@ -2042,6 +2181,8 @@ export interface NiuTranscriptBlock {
   resolved?: 'approved' | 'denied';
   from?: string;
   text?: string;
+  outputTokens?: number;
+  pendingTasks?: string[];
 }
 
 export function NiuTranscriptStream({
@@ -2086,15 +2227,28 @@ export function NiuTranscriptStream({
     }
     return map;
   }, [agents]);
-  const lastLeadRunId = useMemo(() => {
+  // "Done." and "Waiting for" belong to the latest turn only; a newer prompt supersedes it.
+  const latestRunId = useMemo(() => {
     for (let i = blocks.length - 1; i >= 0; i--) {
+      if (blocks[i].kind === 'prompt') return null;
       if (blocks[i].kind === 'run' && !blocks[i].workerHerdrId) return blocks[i].id;
     }
     return null;
   }, [blocks]);
+  const waitingLabel = (b: NiuTranscriptBlock): string | undefined => {
+    if (b.id !== latestRunId) return undefined;
+    if (waitingForSubagent && !isWorker) {
+      const names = (agents || [])
+        .filter((a) => (a.status === 'working' || a.status === 'blocked') && a.role !== 'orchestrator')
+        .map((a) => a.name || a.herdr_id);
+      return names.join(', ') || 'sub-agent';
+    }
+    return b.pendingTasks?.join(', ') || undefined;
+  };
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const [atBottom, setAtBottom] = useState(true);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -2122,6 +2276,7 @@ export function NiuTranscriptStream({
     };
 
     const onScroll = () => {
+      setAtBottom(isAtBottom());
       if (isAtBottom()) {
         stickToBottomRef.current = true;
       } else if (isUserScrollActive()) {
@@ -2160,7 +2315,11 @@ export function NiuTranscriptStream({
     window.addEventListener('pointerup', onWindowPointerUp, { passive: true });
     window.addEventListener('pointercancel', onWindowPointerUp, { passive: true });
 
-    const ro = new ResizeObserver(() => scrollToBottom());
+    const ro = new ResizeObserver(() => {
+      scrollToBottom();
+      // Content can grow or fold without a scroll event.
+      if (!stickToBottomRef.current) setAtBottom(isAtBottom());
+    });
     ro.observe(content);
     ro.observe(el);
 
@@ -2193,6 +2352,7 @@ export function NiuTranscriptStream({
   }, [blocks]);
 
   return (
+    <div className="relative flex-1 min-h-0 flex flex-col">
     <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-5 py-4">
       <div ref={contentRef} className="space-y-4">
       {isWorker && coordinatorTitle && (
@@ -2414,6 +2574,7 @@ export function NiuTranscriptStream({
                     durationMs={b.durationMs}
                     activities={b.activities}
                     text={b.text}
+                    outputTokens={b.outputTokens}
                     nowTick={nowTick}
                     onJumpToWorker={onJumpToAgent}
                     t={t}
@@ -2431,8 +2592,10 @@ export function NiuTranscriptStream({
               durationMs={b.durationMs}
               activities={b.activities}
               text={b.text}
+              outputTokens={b.outputTokens}
               nowTick={nowTick}
-              waitingForSubagent={Boolean(waitingForSubagent && !isWorker && b.id === lastLeadRunId)}
+              waitingFor={waitingLabel(b)}
+              agentState={b.id === latestRunId ? agentStatus || 'idle' : undefined}
               onJumpToWorker={onJumpToAgent}
               t={t}
             />
@@ -2446,6 +2609,24 @@ export function NiuTranscriptStream({
         return null;
       })}
       </div>
+    </div>
+      {!atBottom && (
+        <button
+          type="button"
+          onClick={() => {
+            const el = scrollRef.current;
+            if (!el) return;
+            stickToBottomRef.current = true;
+            el.scrollTop = el.scrollHeight;
+            setAtBottom(true);
+          }}
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] shadow-lg hover:opacity-90"
+          style={{ backgroundColor: t.bgElevated, border: `1px solid ${t.border}`, color: t.textPrimary }}
+        >
+          <ChevronDown className="w-3.5 h-3.5" />
+          Jump to bottom
+        </button>
+      )}
     </div>
   );
 }

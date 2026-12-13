@@ -259,9 +259,6 @@ export class HubDatabase {
     return this.db
       .prepare(
         `SELECT s.*,
-          (SELECT a.summary FROM agent_runs a
-           WHERE a.session_id = s.id AND a.role = 'orchestrator' AND TRIM(a.summary) != ''
-           ORDER BY a.updated_at DESC LIMIT 1) AS lead_summary,
           (SELECT a.provider FROM agent_runs a
            WHERE a.session_id = s.id AND a.role = 'orchestrator'
            ORDER BY a.updated_at DESC LIMIT 1) AS lead_provider,
@@ -279,9 +276,6 @@ export class HubDatabase {
     return this.db
       .prepare(
         `SELECT s.*,
-          (SELECT a.summary FROM agent_runs a
-           WHERE a.session_id = s.id AND a.role = 'orchestrator' AND TRIM(a.summary) != ''
-           ORDER BY a.updated_at DESC LIMIT 1) AS lead_summary,
           (SELECT a.provider FROM agent_runs a
            WHERE a.session_id = s.id AND a.role = 'orchestrator'
            ORDER BY a.updated_at DESC LIMIT 1) AS lead_provider,

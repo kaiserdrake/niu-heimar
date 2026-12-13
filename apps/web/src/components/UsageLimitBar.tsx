@@ -32,6 +32,8 @@ interface CompactUsagePill {
   pct5h?: number;
   pctWk?: number;
   textLabel?: string;
+  /** Tells apart two quota pools of the same provider. */
+  altColor?: boolean;
   barPct: number;
   severity: 'normal' | 'warning' | 'critical';
 }
@@ -79,6 +81,31 @@ function readCached(): QuotaSnapshot[] {
   }
 }
 
+/** e.g. "resets in 2h 13m (23:40)"; empty when the provider reports no reset time. */
+function formatReset(resetsAt: string | null): string {
+  const at = resetsAt ? new Date(resetsAt) : null;
+  if (!at || Number.isNaN(at.getTime())) return '';
+  const mins = Math.round((at.getTime() - Date.now()) / 60_000);
+  if (mins <= 0) return 'reset due';
+  const d = Math.floor(mins / 1440);
+  const h = Math.floor((mins % 1440) / 60);
+  const left = d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${mins % 60}m` : `${mins}m`;
+  const clock = at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  const when = d > 0 ? `${at.toLocaleDateString(undefined, { weekday: 'short' })} ${clock}` : clock;
+  return `resets in ${left} (${when})`;
+}
+
+/** One tooltip line per quota window. */
+function limitLines(...limits: Array<QuotaLimitItem | undefined>): string {
+  return limits
+    .filter((l) => l !== undefined)
+    .map((l) => {
+      const name = l.window === '5h' ? '5h' : 'Weekly';
+      return [`\n${name}: ${Math.round(l.usedPct)}% used`, formatReset(l.resetsAt)].filter(Boolean).join(' · ');
+    })
+    .join('');
+}
+
 function toCompactPills(snapshots: QuotaSnapshot[]): CompactUsagePill[] {
   const pills: CompactUsagePill[] = [];
 
@@ -108,9 +135,9 @@ function toCompactPills(snapshots: QuotaSnapshot[]): CompactUsagePill[] {
 
     if (snap.provider === 'gemini-neon') {
       // Split Antigravity's Gemini Models and Claude/GPT Models into separate compact pills
-      const groups: Array<{ id: string; match: RegExp; provider: ProviderId; title: string }> = [
-        { id: 'agy-gemini', match: /gemini/i, provider: 'gemini-neon', title: 'Antigravity · Gemini Models' },
-        { id: 'agy-claude', match: /claude|gpt/i, provider: 'codex', title: 'Antigravity · Claude & GPT Models' },
+      const groups: Array<{ id: string; match: RegExp; title: string; altColor?: boolean }> = [
+        { id: 'agy-gemini', match: /gemini/i, title: 'Antigravity · Gemini Models' },
+        { id: 'agy-claude', match: /claude|gpt/i, title: 'Antigravity · Claude & GPT Models', altColor: true },
       ];
       for (const g of groups) {
         const subset = snap.limits.filter((l) => g.match.test(l.label));
@@ -123,8 +150,9 @@ function toCompactPills(snapshots: QuotaSnapshot[]): CompactUsagePill[] {
         const severity = barPct >= 90 ? 'critical' : barPct >= 75 ? 'warning' : 'normal';
         pills.push({
           id: g.id,
-          provider: g.provider,
-          title: `${g.title}${p5 != null ? ` · 5h: ${p5}%` : ''}${pw != null ? ` · Weekly: ${pw}%` : ''}`,
+          provider: 'gemini-neon',
+          altColor: g.altColor,
+          title: `${g.title}${limitLines(l5, lw)}`,
           pct5h: p5,
           pctWk: pw,
           barPct,
@@ -144,7 +172,7 @@ function toCompactPills(snapshots: QuotaSnapshot[]): CompactUsagePill[] {
     pills.push({
       id: snap.provider,
       provider: snap.provider,
-      title: `${snap.planLabel || snap.displayName}${p5 != null ? ` · 5h: ${p5}%` : ''}${pw != null ? ` · Weekly: ${pw}%` : ''}`,
+      title: `${snap.planLabel || snap.displayName}${limitLines(l5, lw)}`,
       pct5h: p5,
       pctWk: pw,
       barPct,
@@ -159,8 +187,11 @@ export function UsageLimitBar({
   onOpenUsage,
   leftSlot,
   rightSlot,
+  disabledProviders = [],
   t,
 }: {
+  /** Providers switched off in the Providers view; their quotas are not shown. */
+  disabledProviders?: string[];
   onOpenUsage: () => void;
   leftSlot?: React.ReactNode;
   rightSlot?: React.ReactNode;
@@ -215,7 +246,7 @@ export function UsageLimitBar({
     return () => window.clearInterval(id);
   }, [loadLimits]);
 
-  const hiddenSet = new Set(hiddenProviders);
+  const hiddenSet = new Set([...hiddenProviders, ...disabledProviders]);
   const pills = toCompactPills(snapshots.filter((s) => !hiddenSet.has(s.provider)));
 
   return (
@@ -238,11 +269,14 @@ export function UsageLimitBar({
               key={pill.id}
               type="button"
               onClick={onOpenUsage}
-              title={`${pill.title} · Click to open Usage`}
+              title={`${pill.title}\nClick to open Usage`}
               className="flex items-center gap-2 shrink-0 hover:opacity-85 transition-opacity"
               style={{ color: t.textSecondary }}
             >
-              <ProviderIcon provider={pill.provider} size={13} t={t} />
+              {/* No pointer events: the icon's own title would hide the quota tooltip. */}
+              <span className="flex pointer-events-none">
+                <ProviderIcon provider={pill.provider} size={13} color={pill.altColor ? t.purple : undefined} t={t} />
+              </span>
               {pill.textLabel ? (
                 <span className="whitespace-nowrap" style={{ color: t.textMuted }}>
                   {pill.textLabel}
