@@ -343,3 +343,23 @@ export interface UsageEventRecord {
   source: 'exact' | 'estimated';
   created_at: string;
 }
+
+export interface FileEntry {
+  name: string;
+  type: 'file' | 'dir' | 'symlink';
+  size?: number;
+  mtimeMs?: number;
+  ignored: boolean;
+  /** `.git` and protected paths: no expansion or destructive actions. */
+  locked?: boolean;
+}
+
+export type FileStatusKind = 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflict';
+
+export interface FileStatusEntry {
+  path: string;
+  x: string;
+  y: string;
+  kind: FileStatusKind;
+  origPath?: string;
+}

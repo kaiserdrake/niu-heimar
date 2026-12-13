@@ -17,6 +17,7 @@ import {
   Globe,
   LayoutGrid,
   Loader2,
+  Lock,
   MessageSquare,
   Monitor,
   PanelLeft,
@@ -67,6 +68,7 @@ import { LeadModelSelector } from './components/LeadModelSelector';
 import { Modal } from './components/Modal';
 import { ModernTooltip } from './components/ModernTooltip';
 import { NewSessionModal, type NewSessionPayload } from './components/NewSessionModal';
+import { lockNow } from './lib/pinLock';
 import { OnboardingModal } from './components/OnboardingModal';
 import { PluginSpecModal } from './components/PluginSpecModal';
 import { QuakeTerminalDrawer, type QuakeConnState } from './components/QuakeTerminalDrawer';
@@ -158,7 +160,7 @@ const VALID_NAV_IDS: ReadonlySet<NavId> = new Set([
   'settings',
 ]);
 const VALID_VIEW_IDS: ReadonlySet<ViewId> = new Set(['chat', 'tui', 'diff', 'preview', 'git', 'tmux']);
-type SettingsTabId = 'look' | 'machines' | 'plugins' | 'alerts' | 'updates' | 'privacy';
+type SettingsTabId = 'look' | 'machines' | 'plugins' | 'alerts' | 'updates' | 'privacy' | 'security';
 const VALID_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set([
   'look',
   'machines',
@@ -166,6 +168,7 @@ const VALID_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set([
   'alerts',
   'updates',
   'privacy',
+  'security',
 ]);
 
 function isEditableEventTarget(target: EventTarget | null): boolean {
@@ -439,6 +442,8 @@ export default function App() {
   activeSessionIdRef.current = activeSessionId;
   const [bootState, setBootState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [bootError, setBootError] = useState<string | null>(null);
+  /** Bumped on agent activity in the active session; the Files tab refreshes (debounced) on change. */
+  const [filesDirtySeq, setFilesDirtySeq] = useState(0);
   const [spawnBusy, setSpawnBusy] = useState(false);
   const [spawnError, setSpawnError] = useState<string | null>(null);
   const [newSessionModalProjectId, setNewSessionModalProjectId] = useState<string | null>(null);
@@ -865,6 +870,12 @@ export default function App() {
   // Live agent execution details from the Hub (/ws/events). Reconnects with backoff and resyncs on reconnect.
   const hubStatus = useHubEvents(
     (event, p) => {
+      if (
+        (event === 'agent:run:activity' || event === 'agent:run:done') &&
+        p.sessionId === activeSessionIdRef.current
+      ) {
+        setFilesDirtySeq((n) => n + 1);
+      }
       if (event === 'agent:run:start') {
         const sid = String(p.sessionId || '');
         const hid = String(p.herdrId || '');
@@ -1096,6 +1107,7 @@ export default function App() {
     },
     () => {
       // Events were missed while disconnected: refetch sessions and the active session's agents.
+      setFilesDirtySeq((n) => n + 1);
       void hubFetch<{ sessions: SessionRecord[] }>('/api/sessions')
         .then((r) => setSessions(r.sessions))
         .catch(() => undefined);
@@ -2507,6 +2519,17 @@ export default function App() {
           })}
         </div>
 
+        <div className="flex flex-col items-center gap-1.5">
+        <button
+          type="button"
+          onClick={lockNow}
+          title="Lock now (Ctrl/Cmd+Shift+L)"
+          aria-label="Lock now"
+          className="w-9 h-9 rounded-lg flex items-center justify-center niu-hover-surface transition-colors"
+          style={{ color: t.textSecondary }}
+        >
+          <Lock className="w-4 h-4" />
+        </button>
         <button
           type="button"
           onClick={() => {
@@ -2539,6 +2562,7 @@ export default function App() {
             />
           )}
         </button>
+        </div>
       </aside>
 
       {/* Quick MCP Enable/Disable Popover (anchored beside MCP icon in Activity Bar) */}
@@ -3698,6 +3722,9 @@ export default function App() {
                   onClearTitleAlert={() => setTitleAlert(null)}
                   onOpenPluginSpec={() => setPluginSpecOpen(true)}
                   onClose={() => setRightOpen(false)}
+                  sessionId={activeSessionId}
+                  notify={notify}
+                  filesDirtySeq={filesDirtySeq}
                   t={t}
                 />
               </aside>

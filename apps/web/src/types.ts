@@ -317,3 +317,21 @@ export interface TranscriptBlock {
   noteId?: string;
   attachments?: ChatAttachment[];
 }
+
+export interface FileEntry {
+  name: string;
+  type: 'file' | 'dir' | 'symlink';
+  size?: number;
+  mtimeMs?: number;
+  ignored: boolean;
+  /** `.git` and protected paths: no destructive actions. */
+  locked?: boolean;
+}
+
+export interface FileStatusEntry {
+  path: string;
+  x: string;
+  y: string;
+  kind: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflict';
+  origPath?: string;
+}

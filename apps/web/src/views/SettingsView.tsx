@@ -5,6 +5,7 @@ import {
   Check,
   Download,
   ExternalLink,
+  Lock,
   Minus,
   Monitor,
   Palette,
@@ -16,6 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { SecuritySettings } from '../components/SecuritySettings';
 import { HealthcheckPanel, type HealthcheckReport } from '../HealthcheckPanel';
 import { hubFetch } from '../api';
 import {
@@ -39,7 +41,7 @@ export interface HealthcheckFixOptions {
   includeOptional: boolean;
 }
 
-export type SettingsTabId = 'look' | 'machines' | 'plugins' | 'alerts' | 'updates' | 'privacy';
+export type SettingsTabId = 'look' | 'machines' | 'plugins' | 'alerts' | 'updates' | 'privacy' | 'security';
 
 export interface SettingsViewProps {
   initialTab?: SettingsTabId;
@@ -79,6 +81,7 @@ const SETTINGS_NAV: Array<{ id: SettingsTabId; label: string; icon: typeof Palet
   { id: 'alerts', label: 'Alerts', icon: Bell },
   { id: 'updates', label: 'Updates', icon: RefreshCw },
   { id: 'privacy', label: 'Privacy', icon: Shield },
+  { id: 'security', label: 'Security', icon: Lock },
 ];
 
 export function SettingsView({
@@ -1300,6 +1303,8 @@ export function SettingsView({
               </div>
             </div>
           )}
+
+          {activeTab === 'security' && <SecuritySettings t={t} />}
 
           {/* ======================== PRIVACY TAB ======================== */}
           {activeTab === 'privacy' && (
