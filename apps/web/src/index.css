@@ -138,3 +138,29 @@
     transition: none !important;
   }
 }
+
+/* Files tree: the row menu button shows on hover/focus, and always on touch devices. */
+.niu-file-row {
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+
+.niu-file-row:focus-visible {
+  outline: 2px solid var(--niu-focus-ring);
+  outline-offset: -2px;
+}
+
+.niu-file-more {
+  opacity: 0;
+}
+
+.niu-file-row:hover .niu-file-more,
+.niu-file-row:focus-within .niu-file-more {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .niu-file-more {
+    opacity: 1;
+  }
+}

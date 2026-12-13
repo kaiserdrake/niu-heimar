@@ -8,6 +8,8 @@ import dotenv from 'dotenv';
 import Fastify from 'fastify';
 import type { WebSocket } from 'ws';
 import { AttachmentStore, formatPromptWithAttachments } from './attachments.js';
+import { registerAuthRoutes } from './auth.js';
+import { registerFileRoutes } from './fileRoutes.js';
 import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
 import { INTERNAL_PROMPT_MARKER, readRichAgentTranscript } from './transcriptTailer.js';
 import { CouchVaultSync } from './couchdb.js';
@@ -795,6 +797,7 @@ await app.register(cors, {
   },
 });
 await app.register(websocket);
+registerAuthRoutes(app);
 
 app.get('/api/deps/status', async () => depsManager.checkAll());
 app.post<{ Body: { id?: string; upgrade?: boolean; includeOptional?: boolean } }>(
@@ -2622,6 +2625,12 @@ app.get<{ Params: { id: string } }>('/api/sessions/:id/git-status', async (req, 
   const project = projectsById.get(sess.project_id)!;
   const summary = await workspace.getGitStatusSummary(project, sess.worktree_path || undefined);
   return { status: summary };
+});
+
+registerFileRoutes(app, {
+  getSession: (id) => db.getSession(id),
+  getProject: (id) => projectsById.get(id),
+  workspace,
 });
 
 function sanitizeCommitMessage(raw: string): string {

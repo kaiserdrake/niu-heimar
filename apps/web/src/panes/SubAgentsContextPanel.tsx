@@ -14,6 +14,8 @@ import {
 import { getAgentStatusColor, getProviderColor, type ThemeTokens } from '../theme';
 import type { AgentEdge, AgentNode, UiPluginConfig } from '../types';
 import { CustomPluginPane } from '../panes/CustomPluginPane';
+import { FileManagerPane } from './FileManagerPane';
+import type { ToastItem } from '../components/Toast';
 
 // ============================================================================
 // Right Sidepanel: Sub-Agents | Graph | Custom UI Plugins
@@ -71,6 +73,9 @@ export function SubAgentsContextPanel({
   onClearTitleAlert,
   onOpenPluginSpec,
   onClose,
+  sessionId,
+  notify,
+  filesDirtySeq,
   t,
 }: {
   ptySlots: [string | null, string | null];
@@ -90,6 +95,9 @@ export function SubAgentsContextPanel({
   onClearTitleAlert: () => void;
   onOpenPluginSpec: () => void;
   onClose: () => void;
+  sessionId: string;
+  notify: (message: string, kind?: ToastItem['kind']) => void;
+  filesDirtySeq: number;
   t: ThemeTokens;
 }) {
   const borderColor = useAgentBorderColor(agents, t);
@@ -178,6 +186,17 @@ export function SubAgentsContextPanel({
           >
             Agents ({rosterAgents.length})
           </button>
+          <button
+            type="button"
+            onClick={() => setMode('files')}
+            className="px-2 py-0.5 rounded-md font-medium shrink-0"
+            style={{
+              backgroundColor: mode === 'files' ? t.bgElevated : 'transparent',
+              color: mode === 'files' ? t.textPrimary : t.textSecondary,
+            }}
+          >
+            Files
+          </button>
           {plugins.map((pl) => {
             const tabKey = `plugin:${pl.id}`;
             const isAct = mode === tabKey;
@@ -232,7 +251,15 @@ export function SubAgentsContextPanel({
         </div>
       </div>
 
-      {activePlugin ? (
+      {mode === 'files' ? (
+        <FileManagerPane
+          key={sessionId}
+          sessionId={sessionId}
+          dirtySeq={filesDirtySeq}
+          notify={notify}
+          t={t}
+        />
+      ) : activePlugin ? (
         <CustomPluginPane
           plugin={activePlugin}
           titleAlert={titleAlert}

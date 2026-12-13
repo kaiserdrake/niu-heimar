@@ -17,7 +17,7 @@
   },
   "roles": {
     "lead-orchestrator": {
-      "label": "Lead Orchestrator & Planning",
+      "label": "Development Planner",
       "description": "Spec breakdown, architecture planning, and cross-agent orchestration",
       "default": {
         "provider": "claude",

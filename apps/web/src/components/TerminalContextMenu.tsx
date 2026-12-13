@@ -22,6 +22,7 @@ export interface TerminalContextMenuProps {
   y: number;
   groups: TerminalContextMenuGroup[];
   onClose: () => void;
+  ariaLabel?: string;
   bgElevated?: string;
   border?: string;
   borderSubtle?: string;
@@ -41,6 +42,7 @@ export function TerminalContextMenu({
   y,
   groups,
   onClose,
+  ariaLabel = 'Terminal context menu',
   bgElevated = 'var(--niu-bg-elevated, #2c313a)',
   border = 'var(--niu-border, #3e4451)',
   borderSubtle = 'var(--niu-border-subtle, #2b303b)',
@@ -140,7 +142,7 @@ export function TerminalContextMenu({
     <div
       ref={menuRef}
       role="menu"
-      aria-label="Terminal context menu"
+      aria-label={ariaLabel}
       onContextMenu={(e) => e.preventDefault()}
       className="fixed z-[60] min-w-[228px] max-w-[280px] py-1.5 rounded-lg shadow-2xl select-none font-mono text-[11.5px]"
       style={{
