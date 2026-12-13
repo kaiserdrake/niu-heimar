@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Lock, ShieldCheck } from 'lucide-react';
+import { ShieldCheck } from 'lucide-react';
 import { PIN_LENGTH, PinPad, applyPinKey } from './PinPad';
 import {
   pinProblem,
@@ -155,7 +155,7 @@ function UnlockForm({ lock }: { lock: LockSnapshot }) {
 
   return (
     <>
-      <Lock className="w-8 h-8" style={{ color: 'var(--niu-focus-ring)' }} />
+      <img src="/icon-96x96.png" alt="Niu-Heimar" className="w-12 h-12" />
       <h1 className="text-base font-semibold">Screen locked</h1>
       <p className="text-xs" style={hint}>
         Enter your PIN. Agents and terminals keep running.

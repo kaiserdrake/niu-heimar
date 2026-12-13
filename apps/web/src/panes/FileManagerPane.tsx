@@ -19,6 +19,7 @@ import {
   FolderPlus,
   Loader2,
   Lock,
+  MessageSquarePlus,
   MoreHorizontal,
   RefreshCw,
   Trash2,
@@ -51,6 +52,10 @@ export interface FileManagerPaneProps {
   notify: (message: string, kind?: ToastItem['kind']) => void;
   /** Changes when agent activity may have touched files. */
   dirtySeq: number;
+  /** Puts a file or folder reference into the chat prompt. */
+  onInsertPath: (path: string) => void;
+  /** A file row was clicked. */
+  onOpenFile: (path: string) => void;
 }
 
 interface Listing {
@@ -156,7 +161,7 @@ export function FileManagerPane(props: FileManagerPaneProps) {
   return <FileTree {...props} />;
 }
 
-function FileTree({ sessionId, t, notify, dirtySeq }: FileManagerPaneProps) {
+function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: FileManagerPaneProps) {
   const [dirs, setDirs] = useState<Record<string, Listing>>({});
   const [status, setStatus] = useState<{ isRepo: boolean; entries: FileStatusEntry[] } | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(
@@ -480,18 +485,22 @@ function FileTree({ sessionId, t, notify, dirtySeq }: FileManagerPaneProps) {
     if (!row) return [group('root', mkdir(''), up(''), reload)];
     if (row.locked || row.ghost) return [group('locked', reload)];
     const del = item('delete', 'Delete…', Trash2, () => void askDelete(row), t.red);
+    const insert = item('insert', 'Insert into chat', MessageSquarePlus, () => insertPath(row));
     if (row.type === 'dir') {
-      return [group('create', mkdir(row.path), up(row.path)), group('view', reload), group('delete', del)];
+      return [group('create', insert, mkdir(row.path), up(row.path)), group('view', reload), group('delete', del)];
     }
     return [
       group(
         'file',
+        insert,
         up(parentOf(row.path), 'Upload file(s) here…'),
         item('copy', 'Copy relative path', Copy, () => void copyPath(row.path))
       ),
       group('delete', del),
     ];
   };
+
+  const insertPath = (row: Row) => onInsertPath(row.type === 'dir' ? `${row.path}/` : row.path);
 
   const openMenuAt = (el: Element, row: Row | null) => {
     const rect = el.getBoundingClientRect();
@@ -512,7 +521,10 @@ function FileTree({ sessionId, t, notify, dirtySeq }: FileManagerPaneProps) {
     } else if (e.key === 'ArrowLeft') {
       if (open) collapse(row.path);
       else if (parentOf(row.path)) focusRow(parentOf(row.path));
-    } else if (e.key === 'Enter') toggle(row);
+    } else if (e.key === 'Enter') {
+      toggle(row);
+      if (row.type !== 'dir') onOpenFile(row.path);
+    }
     else if (e.key === 'Delete') void askDelete(row);
     else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) openMenuAt(e.currentTarget, row);
     else return;
@@ -618,7 +630,10 @@ function FileTree({ sessionId, t, notify, dirtySeq }: FileManagerPaneProps) {
           }
           focusRow(row.path);
           toggle(row);
+          if (row.type !== 'dir') onOpenFile(row.path);
         }}
+        // The two clicks before this toggle a folder twice, leaving it as it was.
+        onDoubleClick={() => insertPath(row)}
         onKeyDown={(e) => onRowKeyDown(e, row)}
         onContextMenu={(e) => {
           e.preventDefault();

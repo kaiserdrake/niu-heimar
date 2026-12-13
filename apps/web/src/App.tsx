@@ -321,6 +321,7 @@ export default function App() {
   };
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(true);
+  const [panelMode, setPanelMode] = useState('agents');
 
   const [machines, setMachines] = useState<WorkspaceMachine[]>([]);
   const [machineStatus, setMachineStatus] = useState<
@@ -458,6 +459,8 @@ export default function App() {
   const [providerInstallingById, setProviderInstallingById] = useState<Record<string, boolean>>({});
   const [fullDiffLoading, setFullDiffLoading] = useState(false);
   const [fullDiffError, setFullDiffError] = useState<string | null>(null);
+  const [diffReveal, setDiffReveal] = useState<string | null>(null);
+  const clearDiffReveal = useCallback(() => setDiffReveal(null), []);
   const [permissionMode, setPermissionMode] = useState<'ask' | 'accept-edits' | 'plan' | 'auto'>(() => {
     try {
       const saved = localStorage.getItem('niu:permissionMode');
@@ -1261,10 +1264,9 @@ export default function App() {
   }, [chatDiffOpen, activeSessionId]);
 
   useEffect(() => {
-    const base = `${activeProject?.name || 'niu-heimar'} — niu-heimar`;
     const prefix = titleAlert ? `[!] ${titleAlert} — ` : isSessionRunning ? '◌ ' : '';
-    document.title = titleAlert ? `${prefix}niu-heimar` : `${prefix}${base}`;
-  }, [titleAlert, activeProject?.name, isSessionRunning]);
+    document.title = `${prefix}Niu-Heimar`;
+  }, [titleAlert, isSessionRunning]);
 
   const appendBlock = (key: string, ...blocks: TranscriptBlock[]) => {
     setTranscriptsByKey((prev) => ({ ...prev, [key]: [...(prev[key] || []), ...blocks].slice(-MAX_TRANSCRIPT_BLOCKS) }));
@@ -2239,6 +2241,21 @@ export default function App() {
     }
   };
 
+  // The Diff view borrows the sidepanel for Files, and hands it back as it was on leaving.
+  const inDiffView = activeNav === 'workspace' && activeView === 'diff';
+  const panelRef = useRef({ mode: panelMode, open: rightOpen });
+  panelRef.current = { mode: panelMode, open: rightOpen };
+  useEffect(() => {
+    if (!inDiffView) return;
+    const before = panelRef.current;
+    setPanelMode('files');
+    setRightOpen(true);
+    return () => {
+      setPanelMode(before.mode);
+      setRightOpen(before.open);
+    };
+  }, [inDiffView]);
+
   const switchView = async (next: ViewId) => {
     setActiveNav('workspace');
     setActiveView(next);
@@ -2440,6 +2457,7 @@ export default function App() {
         style={{ backgroundColor: t.bgChrome, borderRight: `1px solid ${t.border}` }}
       >
         <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
+          <img src="/icon-96x96.png" alt="Niu-Heimar" title="Niu-Heimar" className="w-7 h-7 mb-1" />
           {[
             { id: 'workspace' as const, icon: Code2, label: 'Workspace' },
             { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
@@ -3371,7 +3389,7 @@ export default function App() {
                   style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.red}55` }}
                 >
                   <div className="flex items-center gap-2 font-semibold" style={{ color: t.red }}>
-                    <AlertTriangle className="w-4 h-4" /> Could not reach the niu-heimar Hub
+                    <AlertTriangle className="w-4 h-4" /> Could not reach the Niu-Heimar Hub
                   </div>
                   <p className="text-xs font-mono break-words" style={{ color: t.textSecondary }}>{bootError}</p>
                   <p className="text-xs" style={{ color: t.textMuted }}>
@@ -3664,6 +3682,8 @@ export default function App() {
                 hasWorktree={Boolean(
                   activeSession?.worktree_path && activeSession.worktree_path !== activeProject?.path
                 )}
+                revealPath={diffReveal}
+                onRevealed={clearDiffReveal}
                 t={t}
               />
             )}
@@ -3748,6 +3768,18 @@ export default function App() {
                   sessionId={activeSessionId}
                   notify={notify}
                   filesDirtySeq={filesDirtySeq}
+                  mode={panelMode}
+                  onModeChange={setPanelMode}
+                  onOpenFile={(path) => {
+                    if (activeNav === 'workspace' && activeView === 'diff') setDiffReveal(path);
+                  }}
+                  onInsertPath={(path) => {
+                    // "@./" marks a file reference, and keeps it distinct from an "@model" mention.
+                    const ref = /\s/.test(path) ? `@"./${path}"` : `@./${path}`;
+                    setPromptValue((prev) => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${ref} `);
+                    setActiveNav('workspace');
+                    setActiveView('chat');
+                  }}
                   t={t}
                 />
               </aside>

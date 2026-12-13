@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ChevronDown,
@@ -18,6 +18,10 @@ export interface DiffViewProps {
   loading?: boolean;
   error?: string | null;
   hasWorktree?: boolean;
+  /** A file to reveal, relative to the session root. */
+  revealPath?: string | null;
+  /** Called once the request has been handled, found or not. */
+  onRevealed?: () => void;
   t: ThemeTokens;
 }
 
@@ -27,11 +31,26 @@ export function DiffView({
   loading = false,
   error = null,
   hasWorktree = false,
+  revealPath = null,
+  onRevealed,
   t,
 }: DiffViewProps) {
   const files = useMemo(() => parseUnifiedDiffFiles(diffText), [diffText]);
   const isClean = !diffText.trim() || diffText.trim() === '(working tree clean)';
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const sections = useRef(new Map<string, HTMLElement>());
+
+  useEffect(() => {
+    if (!revealPath || loading) return;
+    // Diff paths are relative to the repo root, which may sit above the session root.
+    const target =
+      files.find((f) => f.filePath === revealPath) ?? files.find((f) => f.filePath.endsWith(`/${revealPath}`));
+    if (target) {
+      setCollapsed((prev) => ({ ...prev, [target.filePath]: false }));
+      sections.current.get(target.filePath)?.scrollIntoView({ block: 'start' });
+    }
+    onRevealed?.();
+  }, [revealPath, loading, files, onRevealed]);
 
   const totals = useMemo(
     () => ({
@@ -175,6 +194,10 @@ export function DiffView({
             return (
               <section
                 key={file.filePath}
+                ref={(el) => {
+                  if (el) sections.current.set(file.filePath, el);
+                  else sections.current.delete(file.filePath);
+                }}
                 className="rounded-xl overflow-hidden"
                 style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
               >

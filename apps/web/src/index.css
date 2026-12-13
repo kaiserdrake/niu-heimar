@@ -164,3 +164,30 @@
     opacity: 1;
   }
 }
+
+/* Lead activity animation: steps a masked strip of 30 frames; see ActivitySprite. */
+.niu-activity-sprite {
+  display: inline-block;
+  width: 52px;
+  height: 18px;
+  -webkit-mask-size: 1560px 18px;
+  mask-size: 1560px 18px;
+  animation: niu-activity-sprite 3s steps(30) infinite;
+}
+
+@keyframes niu-activity-sprite {
+  from {
+    -webkit-mask-position: 0 0;
+    mask-position: 0 0;
+  }
+  to {
+    -webkit-mask-position: -1560px 0;
+    mask-position: -1560px 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .niu-activity-sprite {
+    animation: none;
+  }
+}

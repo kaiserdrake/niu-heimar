@@ -350,22 +350,35 @@ export function GitVcsPluginPane({
             >
               <div className="flex items-center justify-between text-[10.5px]" style={{ color: t.textMuted }}>
                 <span>Staged Files ({overview.stagedFiles.length})</span>
-                {overview.unstagedCount > 0 && (
+                <span className="flex items-center gap-2">
+                  {overview.unstagedCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={busy || generating}
+                      onClick={() => setStaging(true)}
+                      className="underline disabled:opacity-50"
+                      style={{ color: t.yellow }}
+                      title="Choose files to stage"
+                    >
+                      {overview.unstagedCount} unstaged
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={busy || generating}
-                    onClick={() => setStaging(true)}
-                    className="underline disabled:opacity-50"
-                    style={{ color: t.yellow }}
-                    title="Choose files to stage"
+                    onClick={onGitStage}
+                    className="p-1 rounded-md disabled:opacity-50 niu-hover-surface"
+                    style={{ backgroundColor: `${t.purple}1f`, color: t.purple, border: `1px solid ${t.purple}44` }}
+                    title="Git Stage: run /git-stage in ADE (security audit, then stage safe files)"
+                    aria-label="Git Stage"
                   >
-                    {overview.unstagedCount} unstaged
+                    <ShieldCheck className="w-3.5 h-3.5" />
                   </button>
-                )}
+                </span>
               </div>
               {overview.stagedFiles.length === 0 ? (
                 <div className="text-[10.5px]" style={{ color: t.textMuted }}>
-                  No staged files (run /git-stage to review &amp; stage).
+                  No staged files yet.
                 </div>
               ) : (
                 <div className="max-h-28 overflow-y-auto space-y-0.5 text-[10.5px]">
@@ -423,16 +436,6 @@ export function GitVcsPluginPane({
               </span>
             )}
           </div>
-          <button
-            type="button"
-            disabled={busy || generating}
-            onClick={onGitStage}
-            className="ml-auto px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-50 niu-hover-surface"
-            style={{ backgroundColor: `${t.purple}1f`, color: t.purple, border: `1px solid ${t.purple}44` }}
-            title="Run /git-stage in ADE: security audit, then stage safe files"
-          >
-            <ShieldCheck className="w-3.5 h-3.5" /> Git Stage
-          </button>
           <button
             type="button"
             disabled={busy || generating}

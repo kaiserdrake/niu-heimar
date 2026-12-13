@@ -1,14 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  GitBranch,
-  Loader2,
-  RefreshCw,
-  Rocket,
-  Sparkles,
-} from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, GitBranch, Loader2, RefreshCw, Rocket } from 'lucide-react';
 import { mergeProviderModels } from '../lib/providers';
 import type { ThemeTokens } from '../theme';
 import type {
@@ -188,8 +179,8 @@ export function OnboardingModal({
                 className="text-base font-semibold flex items-center gap-2"
                 style={{ color: t.textPrimary }}
               >
-                <Sparkles className="w-4 h-4" style={{ color: t.blue }} />
-                Welcome to niu-heimar
+                <img src="/icon-96x96.png" alt="" className="w-5 h-5" />
+                Welcome to Niu-Heimar
               </h2>
               <p className="text-xs" style={{ color: t.textSecondary }}>
                 Enable your AI providers, fetch available models/agents, and choose your default Main Lead orchestrator.

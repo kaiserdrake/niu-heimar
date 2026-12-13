@@ -8,7 +8,9 @@ import { hubFetch, readFileAsBase64 } from '../api';
 import { ProviderIcon } from '../HerdrChat';
 import type { ThemeTokens } from '../theme';
 import type { ChatAttachment, RoutingConfig, SkillRecord } from '../types';
+import { ActivitySprite } from './ActivitySprite';
 import { AttachmentList } from '../components/AttachmentList';
+import { INLINE_MENTION, INLINE_SLASH, isCompletedSlash, matchesQuery, modelMentions } from '../lib/suggest';
 
 export interface PromptSlashCommand {
   id: string;
@@ -20,7 +22,8 @@ export interface PromptSlashCommand {
 type SlashSuggestion =
   | { kind: 'command'; id: string; label: string; desc: string; badge: string; run: () => void }
   | { kind: 'route'; id: string; label: string; desc: string; badge: string; insert: string }
-  | { kind: 'skill'; id: string; label: string; desc: string; badge: string; skill: SkillRecord };
+  | { kind: 'skill'; id: string; label: string; desc: string; badge: string; skill: SkillRecord }
+  | { kind: 'model'; id: string; label: string; desc: string; badge: string; insert: string };
 
 // ============================================================================
 // Multi-Line Herdr-Style Terminal Prompt Bar (Shift+Enter + /skills Picker)
@@ -41,6 +44,7 @@ export function HerdrTerminalPromptBar({
   leftHint,
   rightHint,
   working = false,
+  leadAgent = false,
   workingLabel,
   workingProvider,
   workingModel,
@@ -62,6 +66,8 @@ export function HerdrTerminalPromptBar({
   leftHint?: React.ReactNode;
   rightHint?: React.ReactNode;
   working?: boolean;
+  /** The Main Lead's prompt shows the activity animation instead of the provider spinner. */
+  leadAgent?: boolean;
   workingLabel?: string;
   workingProvider?: string;
   workingModel?: string;
@@ -103,13 +109,22 @@ export function HerdrTerminalPromptBar({
     endIdx: number;
     query: string;
     queryNoSlash: string;
+    /** Set for "@" model suggestions instead of "/" ones. */
+    mention?: boolean;
   } | null>(() => {
     if (slashDismissed || !value) return null;
     const pos = Math.max(0, Math.min(caretPos, value.length));
     const beforeCaret = value.slice(0, pos);
 
+    const mention = INLINE_MENTION.exec(beforeCaret);
+    if (mention) {
+      const q = mention[2].toLowerCase();
+      return { isStart: false, startIdx: pos - mention[2].length - 1, endIdx: pos, query: `@${q}`, queryNoSlash: q, mention: true };
+    }
+
     // Leading "/" on a single-line prompt -> full command + route + skill suggestions
     if (value.startsWith('/') && !value.includes('\n')) {
+      if (isCompletedSlash(value, routing, skills)) return null;
       const q = value.trim().toLowerCase();
       return {
         isStart: true,
@@ -121,7 +136,7 @@ export function HerdrTerminalPromptBar({
     }
 
     // Mid-sentence "/" (preceded by whitespace or "(" so file paths & URLs don't trigger)
-    const inlineMatch = /(^|[\s(])(\/[a-zA-Z0-9_-]*)$/.exec(beforeCaret);
+    const inlineMatch = INLINE_SLASH.exec(beforeCaret);
     if (!inlineMatch) return null;
     const token = inlineMatch[2];
     const startIdx = pos - token.length;
@@ -133,18 +148,33 @@ export function HerdrTerminalPromptBar({
       query: q,
       queryNoSlash: q.slice(1),
     };
-  }, [slashDismissed, value, caretPos]);
+  }, [slashDismissed, value, caretPos, routing, skills]);
 
   const slashSuggestions = useMemo<SlashSuggestion[]>(() => {
     if (!slashContext) return [];
     const { isStart, query: q, queryNoSlash: qNoSlash } = slashContext;
     const items: SlashSuggestion[] = [];
 
+    if (slashContext.mention) {
+      for (const m of modelMentions(routing)) {
+        if (!matchesQuery(`${m.name} ${m.provider} ${m.roles.join(' ')}`, qNoSlash)) continue;
+        items.push({
+          kind: 'model',
+          id: `model:${m.name}`,
+          label: `@${m.name}`,
+          desc: `${m.provider} · ${m.roles.join(', ')}`,
+          badge: 'MODEL',
+          insert: `@${m.name} `,
+        });
+      }
+      return items.slice(0, 14);
+    }
+
     // CMD suggestions only when "/" is at the start of the prompt
     if (isStart) {
       for (const cmd of slashCommands) {
         const hay = `${cmd.label} ${cmd.desc}`.toLowerCase();
-        if (!qNoSlash || hay.includes(qNoSlash) || cmd.label.toLowerCase().startsWith(q)) {
+        if (matchesQuery(hay, qNoSlash) || cmd.label.toLowerCase().startsWith(q)) {
           items.push({
             kind: 'command',
             id: `cmd:${cmd.id}`,
@@ -163,16 +193,16 @@ export function HerdrTerminalPromptBar({
         ...Object.entries(routing.taskRoutes || {}),
       ];
       for (const [rk, rule] of routeEntries) {
-        const slashLabel = `/route ${rk}`;
-        const hay = `${slashLabel} ${rule.label} ${rule.default.provider} ${rule.default.model}`.toLowerCase();
-        if (!qNoSlash || hay.includes(qNoSlash)) {
+        const slashLabel = `/delegate ${rk}`;
+        const hay = `${slashLabel} /route ${rk} ${rule.label} ${rule.default.provider} ${rule.default.model}`;
+        if (matchesQuery(hay, qNoSlash)) {
           items.push({
             kind: 'route',
             id: `route:${rk}`,
             label: slashLabel,
             desc: `${rule.label} → ${rule.default.provider}/${rule.default.model}`,
             badge: 'ROUTE',
-            insert: `/delegate ${rk} `,
+            insert: `${slashLabel} `,
           });
         }
       }
@@ -181,7 +211,7 @@ export function HerdrTerminalPromptBar({
     for (const sk of skills) {
       if (!sk.enabled) continue;
       const hay = `${sk.slug} ${sk.name} ${sk.role}`.toLowerCase();
-      if (!qNoSlash || hay.includes(qNoSlash) || sk.slug.toLowerCase().startsWith(q)) {
+      if (matchesQuery(hay, qNoSlash) || sk.slug.toLowerCase().startsWith(q)) {
         items.push({
           kind: 'skill',
           id: `skill:${sk.id}`,
@@ -193,7 +223,9 @@ export function HerdrTerminalPromptBar({
       }
     }
 
-    return items.slice(0, 14);
+    // Entries that start with what was typed come first, so Enter picks them.
+    const startsWithQuery = (item: SlashSuggestion) => Number(item.label.toLowerCase().startsWith(q));
+    return items.sort((a, b) => startsWithQuery(b) - startsWithQuery(a)).slice(0, 14);
   }, [slashContext, slashCommands, routing, skills]);
 
   const applySuggestion = (item: SlashSuggestion) => {
@@ -203,8 +235,8 @@ export function HerdrTerminalPromptBar({
       return;
     }
 
-    const insertText = item.kind === 'route' ? item.insert : `${item.skill.slug} `;
-    if (slashContext && !slashContext.isStart) {
+    const insertText = item.kind === 'skill' ? `${item.skill.slug} ` : item.insert;
+    if (slashContext && (!slashContext.isStart || item.kind === 'model')) {
       const nextVal = `${value.slice(0, slashContext.startIdx)}${insertText}${value.slice(slashContext.endIdx)}`;
       const nextCaret = slashContext.startIdx + insertText.length;
       onChange(nextVal);
@@ -360,7 +392,9 @@ export function HerdrTerminalPromptBar({
             style={{ backgroundColor: t.bgMain, color: t.textMuted, borderBottom: `1px solid ${t.borderSubtle}` }}
           >
             <span>
-              {slashContext?.isStart
+              {slashContext?.mention
+                ? 'Models'
+                : slashContext?.isStart
                 ? 'Slash Suggestions · Commands · Routes · Skills'
                 : 'Inline Suggestions · Routes · Skills'}
             </span>
@@ -370,7 +404,7 @@ export function HerdrTerminalPromptBar({
             {slashSuggestions.map((item, idx) => {
               const active = idx === selectedSuggestIdx;
               const badgeColor =
-                item.kind === 'command' ? t.cyan : item.kind === 'route' ? t.blue : t.purple;
+                item.kind === 'command' ? t.cyan : item.kind === 'route' ? t.blue : item.kind === 'model' ? t.green : t.purple;
               return (
                 <button
                   key={item.id}
@@ -424,7 +458,12 @@ export function HerdrTerminalPromptBar({
             className="flex items-center justify-between gap-2 px-1 text-[11px]"
           >
             <div className="flex items-center gap-2 min-w-0">
-              {workingProvider ? (
+              {leadAgent ? (
+                <ActivitySprite
+                  color={accentColor || t.blue}
+                  label={`Processing with ${workingProvider || 'the lead'}${workingModel ? ` (${workingModel})` : ''}`}
+                />
+              ) : workingProvider ? (
                 <span
                   className="relative inline-flex items-center justify-center w-5 h-5 shrink-0"
                   title={`Processing with ${workingProvider}${workingModel ? ` (${workingModel})` : ''}`}

@@ -524,6 +524,7 @@ function NiuAgentPane({
                 agent.status === 'working' ||
                 transcript.some((b) => b.kind === 'run' && b.status === 'running')
               }
+              leadAgent={isLead}
               workingProvider={agent.provider}
               workingModel={agent.model}
               onStop={onInterrupt}

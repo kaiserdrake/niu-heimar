@@ -76,6 +76,10 @@ export function SubAgentsContextPanel({
   sessionId,
   notify,
   filesDirtySeq,
+  onInsertPath,
+  onOpenFile,
+  mode,
+  onModeChange: setMode,
   t,
 }: {
   ptySlots: [string | null, string | null];
@@ -98,10 +102,14 @@ export function SubAgentsContextPanel({
   sessionId: string;
   notify: (message: string, kind?: ToastItem['kind']) => void;
   filesDirtySeq: number;
+  onInsertPath: (path: string) => void;
+  onOpenFile: (path: string) => void;
+  /** Selected tab; owned by the host so it survives the panel being hidden. */
+  mode: string;
+  onModeChange: (mode: string) => void;
   t: ThemeTokens;
 }) {
   const borderColor = useAgentBorderColor(agents, t);
-  const [mode, setMode] = useState<string>('agents');
   const [agentsView, setAgentsView] = useState<'list' | 'graph'>(() =>
     localStorage.getItem('niu:agentsPanelView') === 'graph' ? 'graph' : 'list'
   );
@@ -256,6 +264,8 @@ export function SubAgentsContextPanel({
           key={sessionId}
           sessionId={sessionId}
           dirtySeq={filesDirtySeq}
+          onInsertPath={onInsertPath}
+          onOpenFile={onOpenFile}
           notify={notify}
           t={t}
         />
