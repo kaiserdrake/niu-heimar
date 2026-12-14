@@ -30,6 +30,7 @@ type SlashSuggestion =
 // ============================================================================
 
 export function HerdrTerminalPromptBar({
+  sessionId,
   promptLabel = '❯',
   accentColor,
   value,
@@ -52,6 +53,7 @@ export function HerdrTerminalPromptBar({
   fontSize,
   t,
 }: {
+  sessionId?: string;
   promptLabel?: string;
   accentColor?: string;
   value: string;
@@ -292,7 +294,7 @@ export function HerdrTerminalPromptBar({
       );
       const res = await hubFetch<{ attachments: ChatAttachment[] }>('/api/attachments', {
         method: 'POST',
-        body: JSON.stringify({ files: payload }),
+        body: JSON.stringify({ sessionId, files: payload }),
       });
       setAttachments((prev) => [...prev, ...res.attachments]);
     } catch (err: unknown) {

@@ -1,3 +1,5 @@
+import { ImageContext } from './components/notes/Markdown';
+import { traceImageUrl } from './lib/traceImages';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Loader2,
@@ -142,6 +144,7 @@ export function resolvePtySlotWorkers<T extends { herdr_id: string; status: stri
 }
 
 interface NiuPaneProps {
+  sessionId: string;
   agent: HerdrPtyAgent;
   isLead: boolean;
   isFocused: boolean;
@@ -196,6 +199,7 @@ interface NiuPaneProps {
 }
 
 function NiuAgentPane({
+  sessionId,
   agent,
   isLead,
   isFocused,
@@ -473,30 +477,32 @@ function NiuAgentPane({
 
         {paneMode === 'stream' && (
           <>
-            <NiuTranscriptStream
-              key={agent.herdr_id}
-              actionsRef={transcriptRef}
-              onSendSelectionToPrompt={(text) => {
-                const snippet = `\`\`\`\n${text}\n\`\`\``;
-                onPromptChange(promptValue.trim() ? `${promptValue.trimEnd()}\n\n${snippet}` : snippet);
-              }}
-              blocks={transcript}
-              isWorker={!isLead}
-              coordinatorTitle={coordinatorTitle}
-              coordinatorProvider={coordinatorAgent?.provider}
-              coordinatorModel={coordinatorAgent?.model}
-              coordinatorHerdrId={coordinatorAgent?.herdr_id}
-              agentSummary={agent.summary}
-              agentStatus={agent.status}
-              waitingForSubagent={isLead && waitingForSubagent}
-              agents={allAgents}
-              activeBlockedPrompts={blockedPrompts}
-              blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
-              nowTick={nowTick}
-              onJumpToAgent={onJumpToAgent}
-              onApproveBlock={onApproveBlock}
-              t={t}
-            />
+            <ImageContext.Provider value={{ thumbnail: true, resolveImage: src => traceImageUrl(sessionId, src) }}>
+              <NiuTranscriptStream
+                key={agent.herdr_id}
+                actionsRef={transcriptRef}
+                onSendSelectionToPrompt={(text) => {
+                  const snippet = `\`\`\`\n${text}\n\`\`\``;
+                  onPromptChange(promptValue.trim() ? `${promptValue.trimEnd()}\n\n${snippet}` : snippet);
+                }}
+                blocks={transcript}
+                isWorker={!isLead}
+                coordinatorTitle={coordinatorTitle}
+                coordinatorProvider={coordinatorAgent?.provider}
+                coordinatorModel={coordinatorAgent?.model}
+                coordinatorHerdrId={coordinatorAgent?.herdr_id}
+                agentSummary={agent.summary}
+                agentStatus={agent.status}
+                waitingForSubagent={isLead && waitingForSubagent}
+                agents={allAgents}
+                activeBlockedPrompts={blockedPrompts}
+                blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
+                nowTick={nowTick}
+                onJumpToAgent={onJumpToAgent}
+                onApproveBlock={onApproveBlock}
+                t={t}
+              />
+            </ImageContext.Provider>
             {isLead && blockedPrompts && blockedPrompts.length > 0 && onSelectBlockedOption && (
               <StreamPromptCard
                 prompts={blockedPrompts}
@@ -539,6 +545,7 @@ function NiuAgentPane({
               </div>
             )}
             <HerdrTerminalPromptBar
+              sessionId={sessionId}
               accentColor={meta.accent}
               value={promptValue}
               onChange={onPromptChange}
@@ -694,6 +701,7 @@ export function HerdrPtyGrid({
           style={isLead ? leadFrameStyle : undefined}
         >
         <NiuAgentPane
+          sessionId={sessionId}
           agent={zoomedAgent}
           isLead={isLead}
           isFocused={activeHerdrId === zoomedAgent.herdr_id}
@@ -770,6 +778,7 @@ export function HerdrPtyGrid({
           style={leadFrameStyle}
         >
         <NiuAgentPane
+          sessionId={sessionId}
           agent={lead}
           isLead={true}
           isFocused={activeHerdrId === lead.herdr_id}
@@ -841,6 +850,7 @@ export function HerdrPtyGrid({
         style={leadFrameStyle}
       >
         <NiuAgentPane
+          sessionId={sessionId}
           agent={lead}
           isLead={true}
           isFocused={activeHerdrId === lead.herdr_id}
@@ -906,6 +916,7 @@ export function HerdrPtyGrid({
               style={{ backgroundColor: t.bgMain }}
             >
               <NiuAgentPane
+                sessionId={sessionId}
                 agent={worker}
                 isLead={false}
                 isFocused={activeHerdrId === worker.herdr_id}

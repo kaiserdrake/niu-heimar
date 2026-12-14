@@ -1,3 +1,5 @@
+import { tracePaths } from './lib/traceImages';
+import type { ChatAttachment } from './types';
 import React, { createContext, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
@@ -1220,7 +1222,15 @@ export function RichTerminalText({
           }
           return <CopyableCodeBlock key={i} lang={seg.lang} code={seg.code} t={t} />;
         }
-        return <MarkdownText key={i} text={seg.text} t={t} />;
+        const paths = tracePaths(seg.text);
+        return (
+          <React.Fragment key={i}>
+            <MarkdownText text={seg.text} t={t} />
+            {paths.map(path => (
+              <MarkdownText key={path} text={'![Image](' + path.replace(/\)/g, '%29') + ')'} t={t} />
+            ))}
+          </React.Fragment>
+        );
       })}
     </div>
   );
@@ -1750,6 +1760,7 @@ export function HerdrRunBlock({
 // ============================================================================
 
 export interface NiuTranscriptBlock {
+  attachments?: ChatAttachment[];
   id: string;
   kind: 'prompt' | 'tool' | 'hc-report' | 'text' | 'approval' | 'run';
   runId?: string;
@@ -2137,7 +2148,8 @@ export function NiuTranscriptStream({
 
       {blocks.map((b, blockIndex) => {
         if (b.kind === 'prompt') {
-          const items = splitPromptTurnItems(b.text || '');
+          const uploads = b.attachments?.filter(a => a.isImage).map(a => `![${a.name}](upload:${a.id}/${a.name})`) || [];
+          const items = splitPromptTurnItems([b.text, ...uploads].filter(Boolean).join('\n\n'));
           if (items.length === 0) return null;
           return (
             <div key={b.id} className="space-y-2">

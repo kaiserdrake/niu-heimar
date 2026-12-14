@@ -1,3 +1,4 @@
+import { messageText, imageMarkdown, compactImages, toolImages, type SaveImage } from './traceImages.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -307,14 +308,14 @@ function createBlockBuilder(prefix: string) {
   };
 }
 
-function readJsonl(filePath: string): Array<Record<string, unknown> | null> {
+function readJsonl(filePath: string, save?: SaveImage): Array<Record<string, unknown> | null> {
   return fs
     .readFileSync(filePath, 'utf8')
     .split('\n')
     .filter((l) => l.trim().length > 0)
     .map((l) => {
       try {
-        return JSON.parse(l) as Record<string, unknown>;
+        return JSON.parse(compactImages(l, save)) as Record<string, unknown>;
       } catch {
         return null;
       }
@@ -334,21 +335,23 @@ export function readClaudePermissionMode(filePath: string): string | undefined {
   return undefined;
 }
 
-function parseAgyJsonl(filePath: string, maxBlocks: number): StructuredStreamBlock[] {
+function parseAgyJsonl(filePath: string, maxBlocks: number, save?: SaveImage): StructuredStreamBlock[] {
   const out = createBlockBuilder('agy');
   // Antigravity writes one GENERIC result per tool call, in call order.
   let pending: Array<{ act: RunActivityItem; args: Record<string, unknown> }> = [];
   const background = new Map<string, string>();
 
-  readJsonl(filePath).forEach((rec, i) => {
+  readJsonl(filePath, save).forEach((rec, i) => {
     if (!rec) return;
     const type = String(rec.type || '');
     const key = typeof rec.step_index === 'number' ? rec.step_index : i;
     const ts = parseIsoMs(rec.created_at, Date.now());
-    const content = typeof rec.content === 'string' ? rec.content.trim() : '';
+    const images = imageMarkdown(rec.images ?? rec.attachments, save);
+    const bodyText = messageText(rec.content ?? rec.parts, save).trim();
+    const content = [bodyText, images].filter(Boolean).join('\n');
 
     if (type === 'USER_INPUT') {
-      const text = stripUserRequestTags(content);
+      const text = [stripUserRequestTags(bodyText), images].filter(Boolean).join('\n');
       if (!text) return;
       pending = [];
       out.prompt(key, ts, text);
@@ -371,6 +374,11 @@ function parseAgyJsonl(filePath: string, maxBlocks: number): StructuredStreamBlo
       if (done) background.delete(done[1] || done[2]);
     } else if (type === 'GENERIC') {
       const call = pending[0];
+      const media = [toolImages(rec.content ?? rec.parts, save), images].filter(Boolean).join('\n');
+      if (media) out.say(key, ts, media);
+      else if (call?.act.toolVerb === 'Read' && call.act.target && /\.(png|jpe?g|gif|webp)$/i.test(call.act.target)) {
+        out.say(key, ts, imageMarkdown({ type: 'image', path: call.act.target }));
+      }
       if (!call) return;
       const { act, args } = call;
       const body = content.replace(/^Created At:.*\n(Completed At:.*\n?)?/i, '').trim();
@@ -480,7 +488,7 @@ function claudeToolResult(act: RunActivityItem, item: Record<string, unknown>, r
   }
 }
 
-function parseClaudeJsonl(filePath: string, maxBlocks: number): StructuredStreamBlock[] {
+function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage): StructuredStreamBlock[] {
   const out = createBlockBuilder('cc');
   const toolById = new Map<string, RunActivityItem>();
   const countedMessages = new Set<string>();
@@ -507,7 +515,7 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number): StructuredStream
     }
   };
 
-  readJsonl(filePath).forEach((rec, i) => {
+  readJsonl(filePath, save).forEach((rec, i) => {
     if (!rec || rec.isSidechain || rec.isMeta) return;
     const type = String(rec.type || '');
     const ts = parseIsoMs(rec.timestamp, Date.now());
@@ -519,8 +527,8 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number): StructuredStream
 
     // Messages typed (or sent by sub-agents) while Claude was busy are stored as attachments.
     const queued = rec.attachment as { type?: string; prompt?: unknown; commandMode?: string } | undefined;
-    if (queued?.type === 'queued_command' && typeof queued.prompt === 'string') {
-      userText(i, ts, queued.prompt);
+    if (queued?.type === 'queued_command' && queued.prompt != null) {
+      userText(i, ts, messageText(queued.prompt, save));
       return;
     }
 
@@ -533,10 +541,14 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number): StructuredStream
       if (rec.isCompactSummary) {
         out.note(i, ts, 'Conversation compacted');
       } else if (typeof content === 'string') {
-        userText(i, ts, content);
+        userText(i, ts, messageText(content, save));
       } else {
-        for (const item of items) {
+        const prompt = messageText(items.filter(item => item.type !== 'tool_result'), save);
+        if (prompt) userText(i, ts, prompt);
+        for (const [index, item] of items.entries()) {
           if (item.type === 'tool_result' && typeof item.tool_use_id === 'string') {
+            const media = toolImages(item.content, save) || imageMarkdown(rec.toolUseResult, save);
+            if (media) out.say(`${i}-${index}`, ts, media);
             const act = toolById.get(item.tool_use_id);
             if (!act) continue;
             claudeToolResult(act, item, rec.toolUseResult, cwd);
@@ -548,8 +560,6 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number): StructuredStream
               background.set(started, truncateWithEllipsis(what.split('\n')[0], 60));
             }
             if (typeof res.task_id === 'string' && /stop/i.test(act.label)) background.delete(res.task_id);
-          } else if (item.type === 'text' && typeof item.text === 'string') {
-            userText(i, ts, item.text);
           }
         }
       }
@@ -561,6 +571,7 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number): StructuredStream
         countedMessages.add(id);
         out.tokens(i, ts, used);
       }
+      if (typeof content === 'string') out.say(i, ts, messageText(content, save));
       items.forEach((item, idx) => {
         const key = `${i}-${idx}`;
         if (item.type === 'thinking' && typeof item.thinking === 'string' && item.thinking.trim()) {
@@ -571,12 +582,14 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number): StructuredStream
           const act = normalizeToolActivity(tid, String(item.name || 'tool'), input, ts, false, cwd);
           out.add(key, ts, act);
           toolById.set(tid, act);
-        } else if (item.type === 'text' && typeof item.text === 'string' && item.text.trim()) {
-          out.say(key, ts, item.text.trim());
+        } else {
+          const text = messageText(item, save).trim();
+          if (text) out.say(key, ts, text);
         }
       });
       // Each content block is its own record, so only the stop reason tells that the turn is over.
-      if (msg.stop_reason === 'end_turn' && items.some((c) => c.type === 'text')) out.finish(ts);
+      // A thinking-only record can carry the stop reason ahead of the reply itself.
+      if (msg.stop_reason === 'end_turn' && (typeof content === 'string' || items.some((c) => c.type === 'text' || c.type === 'image'))) out.finish(ts);
     }
   });
 
@@ -590,15 +603,16 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number): StructuredStream
 export function readRichAgentTranscript(
   provider: ProviderId,
   filePath: string | null,
-  maxBlocks = 40
+  maxBlocks = 40,
+  save?: SaveImage
 ): { filePath: string | null; mtimeMs: number; blocks: StructuredStreamBlock[] } {
   if (!filePath) return { filePath: null, mtimeMs: 0, blocks: [] };
   try {
     const st = fs.statSync(filePath);
     const blocks =
       provider === 'claude'
-        ? parseClaudeJsonl(filePath, maxBlocks)
-        : parseAgyJsonl(filePath, maxBlocks);
+        ? parseClaudeJsonl(filePath, maxBlocks, save)
+        : parseAgyJsonl(filePath, maxBlocks, save);
     return { filePath, mtimeMs: st.mtimeMs, blocks };
   } catch {
     return { filePath, mtimeMs: 0, blocks: [] };

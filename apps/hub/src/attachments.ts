@@ -54,7 +54,7 @@ export function formatPromptWithAttachments(message: string, attachments?: ChatA
 
   const lines = attachments.map((att) => {
     const kind = att.isImage ? 'image' : 'file';
-    return `- ${kind}: ${att.name} (${att.mimeType}, ${formatBytes(att.size)}) -> ${att.path}`;
+    return `- ${kind}${att.isImage ? ` [${att.id}]` : ''}: ${att.name} (${att.mimeType}, ${formatBytes(att.size)}) -> ${att.path}`;
   });
 
   const header = trimmed || 'Please inspect the attached file(s).';
@@ -70,7 +70,7 @@ export class AttachmentStore {
     fs.mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
   }
 
-  saveBase64File(input: { name: string; mimeType?: string; dataBase64: string }): ChatAttachment {
+  saveBase64File(input: { name: string; mimeType?: string; dataBase64: string }, scope?: string): ChatAttachment {
     const rawB64 = (input.dataBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
     const buf = Buffer.from(rawB64, 'base64');
     if (buf.length > MAX_FILE_BYTES) {
@@ -83,8 +83,9 @@ export class AttachmentStore {
     const dir = path.join(this.rootDir, id);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 
+    if (scope) fs.writeFileSync(path.join(dir, '.trace-owner'), scope, { mode: 0o600, flag: 'wx' });
     const filePath = path.join(dir, safeName);
-    fs.writeFileSync(filePath, buf, { mode: 0o600 });
+    fs.writeFileSync(filePath, buf, { mode: 0o600, flag: 'wx' });
 
     return {
       id,
@@ -97,12 +98,14 @@ export class AttachmentStore {
     };
   }
 
-  resolveFile(id: string, name: string): { filePath: string; mimeType: string } | null {
+  resolveFile(id: string, name: string, scope?: string): { filePath: string; mimeType: string } | null {
     if (!/^att-[a-f0-9-]+$/i.test(id)) return null;
     const safeName = sanitizeFilename(name);
     const resolved = path.resolve(this.rootDir, id, safeName);
-    if (!resolved.startsWith(this.rootDir + path.sep)) return null;
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return null;
+    const owner = path.join(this.rootDir, id, '.trace-owner');
+    if (scope && fs.existsSync(owner) && (fs.realpathSync.native(owner) !== owner || fs.readFileSync(owner, 'utf8') !== scope)) return null;
+    if (safeName === '.trace-owner' || !resolved.startsWith(this.rootDir + path.sep)) return null;
+    if (!fs.existsSync(resolved) || fs.realpathSync.native(resolved) !== resolved || !fs.statSync(resolved).isFile()) return null;
     return {
       filePath: resolved,
       mimeType: guessMimeType(safeName),

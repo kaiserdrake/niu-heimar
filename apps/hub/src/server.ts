@@ -7,6 +7,7 @@ import websocket from '@fastify/websocket';
 import dotenv from 'dotenv';
 import Fastify from 'fastify';
 import type { WebSocket } from 'ws';
+import { TraceImages, registerTraceImages, compactImages } from './traceImages.js';
 import { AttachmentStore, formatPromptWithAttachments } from './attachments.js';
 import { registerAuthRoutes } from './auth.js';
 import { registerFileRoutes } from './fileRoutes.js';
@@ -149,6 +150,9 @@ resolveWorkspaces();
 
 const db = new HubDatabase();
 const attachments = new AttachmentStore();
+const traceImages = new TraceImages();
+const imageScope = (id: string, domain: string) => JSON.stringify([domain, id]);
+const saveImage = (id: string, domain: string) => (data: string) => traceImages.store(imageScope(id, domain), data);
 const router = new AgentRouter(ROOT_DIR);
 const usageLimits = new UsageLimitsMonitor();
 usageLimits.startBackgroundPolling();
@@ -304,14 +308,14 @@ const transcriptResolver = new TranscriptResolver({
  * remote machine, so there is none to read here.
  */
 async function readAgentTranscript(
-  sess: { project_id: string } | undefined,
+  sess: { id: string; project_id: string } | undefined,
   provider: ProviderId,
   herdrId: string
 ): Promise<ReturnType<typeof readRichAgentTranscript>> {
   const project = sess ? projectsById.get(sess.project_id) : undefined;
-  if (!project || project.type !== 'local') return { filePath: null, mtimeMs: 0, blocks: [] };
+  if (!sess || !project || project.type !== 'local') return { filePath: null, mtimeMs: 0, blocks: [] };
   const found = await transcriptResolver.resolve(herdrId, provider);
-  return readRichAgentTranscript(provider, found?.file ?? null, 24);
+  return readRichAgentTranscript(provider, found?.file ?? null, 24, saveImage(sess.id, project.domain));
 }
 
 /** SQLite `datetime('now')` is UTC without a zone suffix. */
@@ -457,6 +461,9 @@ const leadPtyStreamPoller = setInterval(() => {
           } catch {
             // ignore
           }
+          const session = db.getSession(lead.session_id);
+          const project = session && projectsById.get(session.project_id);
+          tail = compactImages(tail, project && saveImage(lead.session_id, project.domain));
           emitEvent('agent:run:done', {
             sessionId: lead.session_id,
             herdrId: lead.herdr_id,
@@ -2062,7 +2069,9 @@ function watchSpawnedSubagentForStream(params: {
               .filter((l) => l.trim().length > 0 && !/^[─━═╭╰│\s]+$/.test(l))
               .slice(-18)
               .join('\n');
-            tail = cleaned;
+            const session = db.getSession(sessionId);
+            const project = session && projectsById.get(session.project_id);
+            tail = compactImages(cleaned, project && saveImage(sessionId, project.domain));
           } catch {
             // ignore
           }
@@ -2356,8 +2365,20 @@ app.delete<{ Params: { id: string; herdrId: string } }>(
   }
 );
 
+registerTraceImages(app, traceImages, attachments.rootDir, id => {
+  const sess = db.getSession(id);
+  const project = sess && projectsById.get(sess.project_id);
+  if (!sess || !project) return;
+  return {
+    scope: imageScope(sess.id, project.domain),
+    vaultDirs: sessionVaultDirs(sess.id),
+    root: project.type === 'local' ? expandHome(sess.worktree_path || project.path) : undefined,
+  };
+});
+
 app.post<{
   Body: {
+    sessionId?: string;
     files?: Array<{ name: string; mimeType?: string; dataBase64: string }>;
     name?: string;
     mimeType?: string;
@@ -2373,7 +2394,11 @@ app.post<{
     if (list.length === 0) {
       return reply.code(400).send({ error: 'No files provided' });
     }
-    const saved = list.map((f) => attachments.saveBase64File(f));
+    const sess = req.body.sessionId && db.getSession(req.body.sessionId);
+    const project = sess && projectsById.get(sess.project_id);
+    if (req.body.sessionId && !project) return reply.code(404).send();
+    const scope = sess && project ? imageScope(sess.id, project.domain) : undefined;
+    const saved = list.map((f) => attachments.saveBase64File(f, scope));
     return reply.code(201).send({ attachments: saved });
   } catch (err) {
     return reply.code(400).send({ error: (err as Error).message });
@@ -2435,7 +2460,7 @@ app.post<{
     const attached: ChatAttachment[] = [];
     for (const att of rawAttached) {
       if (!att || typeof att.id !== 'string' || typeof att.name !== 'string') continue;
-      const resolved = attachments.resolveFile(att.id, att.name);
+      const resolved = attachments.resolveFile(att.id, att.name, imageScope(sess.id, project.domain));
       if (!resolved) continue;
       // Stage file beside the target PTY via `hc put` (supports remote SSH machines & sandboxed CLIs)
       const staged = await herdr.putFile(req.params.herdrId, resolved.filePath);
@@ -2520,6 +2545,7 @@ app.post<{
     const res = await herdr.sendMessage(req.params.herdrId, promptText, {
       provider: resolvedProvider,
       model: resolvedModel,
+      saveImage: saveImage(sess.id, project.domain),
       cwd: sess.worktree_path || project.path,
       allowPermissions: Boolean(req.body.approveOnce),
       addDirs: attached.length > 0 ? [attachments.rootDir] : [],
@@ -2563,7 +2589,7 @@ app.post<{
           await new Promise((r) => setTimeout(r, 200));
           const afterPtyText = await herdr.readTerminalText(targetHerdrId, 160);
           const termInfo = await herdr.getTerminal(targetHerdrId);
-          const extracted = extractPtyTurnOutput(beforePtyText, afterPtyText, promptText);
+          const extracted = compactImages(extractPtyTurnOutput(beforePtyText, afterPtyText, promptText), saveImage(sess.id, project.domain));
           const finalStatus = termInfo ? mapHcTerminalStatus(termInfo) : 'idle';
           const finalOutput =
             finalStatus === 'blocked'

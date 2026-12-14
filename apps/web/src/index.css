@@ -165,14 +165,15 @@
   }
 }
 
-/* Lead activity animation: steps a masked strip of 30 frames; see ActivitySprite. */
+/* Lead activity animation: steps a masked strip at 100 ms per frame; see ActivitySprite. */
 .niu-activity-sprite {
   display: inline-block;
+  --strip-width: calc(52px * var(--activity-frames));
   width: 52px;
   height: 18px;
-  -webkit-mask-size: 1560px 18px;
-  mask-size: 1560px 18px;
-  animation: niu-activity-sprite 3s steps(30) infinite;
+  -webkit-mask-size: var(--strip-width) 18px;
+  mask-size: var(--strip-width) 18px;
+  animation: niu-activity-sprite calc(100ms * var(--activity-frames)) steps(var(--activity-frames)) infinite;
 }
 
 @keyframes niu-activity-sprite {
@@ -181,8 +182,8 @@
     mask-position: 0 0;
   }
   to {
-    -webkit-mask-position: -1560px 0;
-    mask-position: -1560px 0;
+    -webkit-mask-position: calc(-1 * var(--strip-width)) 0;
+    mask-position: calc(-1 * var(--strip-width)) 0;
   }
 }
 
