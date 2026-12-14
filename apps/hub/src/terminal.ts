@@ -34,7 +34,7 @@ export class TerminalManager {
 
     try {
       const nodePty = await import('node-pty');
-      const ptyProc = nodePty.spawn(this.hcBin, ['attach', '--history', '500', herdrId], {
+      const ptyProc = nodePty.spawn(this.hcBin, ['attach', '--history', '5000', herdrId], {
         name: 'xterm-256color',
         cols: 120,
         rows: 34,

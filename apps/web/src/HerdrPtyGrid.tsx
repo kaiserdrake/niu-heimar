@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Loader2,
   Maximize2,
@@ -7,6 +7,7 @@ import {
   PanelRight,
   Plus,
   RotateCw,
+  Search,
   TriangleAlert,
   X,
 } from 'lucide-react';
@@ -17,13 +18,14 @@ import {
   getProviderMeta,
   type BlockedResolutionRecord,
   type HerdrAgentSummary,
+  type NiuTranscriptActions,
   type NiuTranscriptBlock,
 } from './HerdrChat';
 import { HerdrTerminalPromptBar, type PromptSlashCommand } from './components/HerdrTerminalPromptBar';
 import { StreamPromptCard, type ActiveBlockedPrompt } from './components/StreamPromptCard';
 import { getXtermTheme, type ThemeTokens } from './theme';
 import type { ChatAttachment, RoutingConfig, SkillRecord } from './types';
-import { XtermPane } from './XtermPane';
+import { XtermPane, type XtermPaneActions } from './XtermPane';
 import { displayModelName, isAdeSupportedLead } from './lib/providers';
 
 export interface HerdrPtyAgent extends HerdrAgentSummary {
@@ -242,6 +244,8 @@ function NiuAgentPane({
   t,
 }: NiuPaneProps) {
   const paneMode: 'pty' | 'stream' = isLead ? controlledMode || 'pty' : 'pty';
+  const actionsRef = useRef<XtermPaneActions | null>(null);
+  const transcriptRef = useRef<NiuTranscriptActions | null>(null);
 
   const meta = getProviderMeta(agent.provider, t, agent.model, agent.role);
   const isFinished = agent.hc_state === 'finished';
@@ -382,6 +386,21 @@ function NiuAgentPane({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
+              onFocus();
+              (paneMode === 'pty' ? actionsRef : transcriptRef).current?.openSearch();
+            }}
+            className="p-1.5 rounded-md hover:bg-white/5 transition-colors"
+            style={{ color: t.textMuted }}
+            title={`Find in ${paneMode === 'pty' ? 'terminal' : 'transcript'} (Alt+/)`}
+            aria-label={`Find in ${paneMode === 'pty' ? 'terminal' : 'transcript'}`}
+          >
+            <Search className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
               onRestart();
             }}
             className="p-1.5 rounded-md hover:bg-white/5 transition-colors"
@@ -446,12 +465,21 @@ function NiuAgentPane({
             autoFocus={isLead && isFocused}
             focusSeq={forcePtySeq}
             onFocus={onFocus}
+            active={isFocused && paneMode === 'pty'}
+            actionsRef={actionsRef}
+            searchButton={false}
           />
         </div>
 
         {paneMode === 'stream' && (
           <>
             <NiuTranscriptStream
+              key={agent.herdr_id}
+              actionsRef={transcriptRef}
+              onSendSelectionToPrompt={(text) => {
+                const snippet = `\`\`\`\n${text}\n\`\`\``;
+                onPromptChange(promptValue.trim() ? `${promptValue.trimEnd()}\n\n${snippet}` : snippet);
+              }}
               blocks={transcript}
               isWorker={!isLead}
               coordinatorTitle={coordinatorTitle}

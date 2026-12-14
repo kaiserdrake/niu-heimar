@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronUp, Eraser, Pin, PinOff, RotateCw, Terminal } from 'lucide-react';
+import { ChevronUp, Eraser, Pin, PinOff, RotateCw, Search, Terminal } from 'lucide-react';
 import { XtermPane, type XtermPaneActions } from '../XtermPane';
 import { getXtermTheme, type ThemeTokens } from '../theme';
 
@@ -278,6 +278,17 @@ export function QuakeTerminalDrawer({
 
             <button
               type="button"
+              onClick={() => actionsRef.current?.openSearch()}
+              className="p-1 rounded niu-hover-surface transition-colors"
+              style={{ color: t.textSecondary }}
+              title="Find in terminal (Alt+/)"
+              aria-label="Find in terminal"
+            >
+              <Search className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => actionsRef.current?.clear()}
               className="p-1 rounded niu-hover-surface transition-colors"
               style={{ color: t.textSecondary }}
@@ -350,6 +361,7 @@ export function QuakeTerminalDrawer({
               fontFamily={fontFamily}
               theme={getXtermTheme(t, { cursor: t.cyan })}
               actionsRef={actionsRef}
+              searchButton={false}
               onSendSelectionToChat={onSendSelectionToChat}
               onOpenInTmux={onOpenInTmux}
               onNotify={onNotify}

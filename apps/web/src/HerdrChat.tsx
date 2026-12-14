@@ -1,6 +1,7 @@
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
+  ArrowDownToLine,
   ArrowUpRight,
   Bot,
   Check,
@@ -15,18 +16,26 @@ import {
   FilePlus2,
   Info,
   Lightbulb,
+  Link2,
   ListChecks,
   MessageSquare,
+  MessageSquarePlus,
   RefreshCw,
   Search,
   ShieldAlert,
   Terminal,
+  TextSelect,
   Wrench,
   X,
   XCircle,
 } from 'lucide-react';
 
+import { TerminalContextMenu, type TerminalContextMenuGroup } from './components/TerminalContextMenu';
+import { TerminalSearchBar } from './components/TerminalSearchBar';
+import { TRANSCRIPT_SEARCH_LIMIT, transcriptHighlightCss, useTranscriptSearch } from './hooks/useTranscriptSearch';
+import { SearchRevealContext } from './lib/transcriptSearch';
 import { isLightTheme, type ThemePalette } from './theme';
+import { copyTextToClipboard, isSearchHotkey } from './XtermPane';
 
 // ============================================================================
 // Shared Types (subset matching App.tsx & apps/hub/src/types.ts)
@@ -545,8 +554,10 @@ export function InlineDiffBlock({
   /** TUI look: no frame, hunks separated by dots. */
   plain?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(!compact || diff.lines.length <= 14);
+  const [userExpanded, setExpanded] = useState(!compact || diff.lines.length <= 14);
   const [copied, setCopied] = useState(false);
+  const reveal = useContext(SearchRevealContext);
+  const expanded = userExpanded || Boolean(reveal?.(...diff.lines.slice(10).map((l) => l.text)));
 
   const visibleLines = expanded ? diff.lines : diff.lines.slice(0, 10);
   const hiddenCount = Math.max(0, diff.lines.length - visibleLines.length);
@@ -629,12 +640,14 @@ export function InlineDiffBlock({
               }}
             >
               <span
+                data-search-skip
                 className="w-8 shrink-0 text-right pr-2 select-none text-[length:calc(var(--niu-font-size)*0.9)]"
                 style={{ color: t.textMuted }}
               >
                 {isHunk ? '' : lineNum ?? ''}
               </span>
               <span
+                data-search-skip
                 className="w-4 shrink-0 select-none font-bold"
                 style={{ color: isAdd ? t.green : isDel ? t.red : t.textMuted }}
               >
@@ -1293,7 +1306,7 @@ function CopyableCodeBlock({ lang, code, t }: { lang: string; code: string; t: H
         style={{ backgroundColor: t.bgChrome, borderBottom: `1px solid ${t.borderSubtle}`, color: t.textMuted }}
       >
         <span>{lang || 'output'}</span>
-        <div className="flex items-center gap-2.5">
+        <div data-search-skip className="flex items-center gap-2.5">
           {sendToTerminal && (
             <button
               type="button"
@@ -1747,7 +1760,6 @@ function formatClockTime(ts?: number): string {
 // Transcript rows, laid out like the Claude Code TUI: commentary, thinking, tools
 // ============================================================================
 
-const OUTPUT_PREVIEW_LINES = 3;
 const HEADLINE_CHARS = 160;
 
 /** One text line tall, so the icon sits level with the first line beside it. */
@@ -1798,7 +1810,22 @@ function HerdrActivityRow({
   act: HerdrActivityItem;
   t: HerdrThemeTokens;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [userExpanded, setExpanded] = useState(false);
+  const reveal = useContext(SearchRevealContext);
+  const expanded =
+    userExpanded ||
+    Boolean(
+      act.kind === 'thinking'
+        ? reveal?.(act.detail)
+        : act.kind === 'tool' &&
+            reveal?.(
+              act.headArg,
+              act.command,
+              act.resultSummary,
+              act.outputFull || act.outputPreview,
+              ...(act.diffs || (act.diff ? [act.diff] : [])).flatMap((d) => d.lines.map((l) => l.text))
+            )
+    );
   if (act.kind === 'text') {
     return (
       <div className="flex gap-2 py-1">
@@ -1841,10 +1868,9 @@ function HerdrActivityRow({
   const diffs = act.diffs || (act.diff ? [act.diff] : []);
   // With +N −N in the headline, "Updated x with…" would only repeat it.
   const summary = failed || act.diff ? undefined : act.resultSummary;
-  // A summary line stands in for the output until the row is expanded.
-  const limit = expanded ? output.length : summary ? 0 : isChecklist ? output.length : OUTPUT_PREVIEW_LINES;
-  const shown = output.slice(0, limit);
-  const hidden = summary ? 0 : Math.max(act.outputLineCount || 0, output.length) - shown.length;
+  // Results (summary, output, diffs) stay hidden until the row is clicked. A task list is the content itself.
+  const shown = expanded || isChecklist ? output : [];
+  const hidden = expanded ? Math.max(act.outputLineCount || 0, output.length) - shown.length : 0;
   const additions = diffs.reduce((n, d) => n + d.additions, 0);
   const removals = diffs.reduce((n, d) => n + d.removals, 0);
   const toggle = () => {
@@ -1855,7 +1881,7 @@ function HerdrActivityRow({
 
   return (
     <div>
-      <button type="button" aria-expanded={expanded} title={verb} onClick={toggle} className="w-full flex items-start gap-2 text-left">
+      <button type="button" aria-expanded={expanded} title={verb} onClick={toggle} className="w-full flex items-start gap-2 text-left cursor-pointer">
         <Glyph color={failed ? t.red : running ? t.blue : t.textSecondary}>
           {running ? <HerdrRingSpinner size={12} color={t.blue} strokeWidth={1.8} /> : <Icon className="w-3.5 h-3.5" />}
         </Glyph>
@@ -1882,13 +1908,13 @@ function HerdrActivityRow({
         </span>
       </button>
 
-      {(summary || shown.length > 0 || hidden > 0) && (
+      {((expanded && summary) || shown.length > 0 || hidden > 0) && (
         <div className="flex gap-2 font-mono text-[length:var(--niu-font-size)] cursor-pointer" onClick={toggle}>
           <span className="w-4 shrink-0 flex justify-center">
             <span className="w-0.5 self-stretch" style={{ backgroundColor: failed ? t.red : t.borderSubtle }} />
           </span>
           <div className="min-w-0 flex-1" style={{ color: failed ? t.red : t.textSecondary }}>
-            {summary && <div>{summary}</div>}
+            {expanded && summary && <div>{summary}</div>}
             {shown.length > 0 && (
               <pre className="font-mono whitespace-pre-wrap break-words">
                 {(failed ? 'Error: ' : '') + shown.join('\n')}
@@ -1899,7 +1925,7 @@ function HerdrActivityRow({
         </div>
       )}
 
-      {diffs.map((d, i) => (
+      {expanded && diffs.map((d, i) => (
         <div key={`${d.filePath}-${i}`} className="pl-6">
           {act.diffs && (
             <div className="font-mono text-[length:var(--niu-font-size)]" style={{ color: t.textSecondary }}>
@@ -1954,6 +1980,7 @@ function HerdrToolGroup({
   t: HerdrThemeTokens;
 }) {
   const [open, setOpen] = useState(false);
+  const reveal = useContext(SearchRevealContext);
   const counts = new Map<string, number>();
   for (const a of items) {
     if (a.kind !== 'tool') continue;
@@ -1966,7 +1993,17 @@ function HerdrToolGroup({
       return `${i ? action.toLowerCase() : action} ${n} ${n === 1 ? one : many}`;
     })
     .join(', ');
-  const expanded = open || showAll;
+  const expanded =
+    open ||
+    showAll ||
+    Boolean(
+      reveal &&
+        items.some((a) =>
+          a.kind === 'thinking'
+            ? reveal(a.detail)
+            : reveal(a.headArg, a.command, a.target, a.label, a.resultSummary, a.outputFull || a.outputPreview)
+        )
+    );
 
   return (
     <div className="space-y-2">
@@ -1999,7 +2036,7 @@ function HerdrSpinnerLine({ startedAt, tokens, t }: { startedAt?: number; tokens
   const meta = [elapsed, count].filter(Boolean).join(' · ');
 
   return (
-    <div className="flex items-center gap-2 font-mono" style={{ color: t.blue }}>
+    <div data-search-skip className="flex items-center gap-2 font-mono" style={{ color: t.blue }}>
       <span className="w-4 flex justify-center shrink-0">{SPINNER_GLYPHS[frame % SPINNER_GLYPHS.length]}</span>
       <span>Working...</span>
       {meta && <span style={{ color: t.textMuted }}>({meta})</span>}
@@ -2032,7 +2069,9 @@ export function NiuWorkerCard({
   onJump?: () => void;
   t: HerdrThemeTokens;
 }) {
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [userExpanded, setExpanded] = useState(defaultExpanded);
+  const reveal = useContext(SearchRevealContext);
+  const expanded = userExpanded || Boolean(reveal?.(body));
   const canExpand = Boolean(body && body.trim());
   const timeStr = formatClockTime(timestamp);
 
@@ -2254,7 +2293,13 @@ export interface NiuTranscriptBlock {
   pendingTasks?: string[];
 }
 
+export interface NiuTranscriptActions {
+  openSearch: () => void;
+}
+
 export function NiuTranscriptStream({
+  actionsRef,
+  onSendSelectionToPrompt,
   blocks,
   isWorker,
   coordinatorTitle,
@@ -2272,6 +2317,9 @@ export function NiuTranscriptStream({
   onApproveBlock,
   t,
 }: {
+  /** Lets the pane title bar open the search. */
+  actionsRef?: React.Ref<NiuTranscriptActions>;
+  onSendSelectionToPrompt?: (text: string) => void;
   blocks: NiuTranscriptBlock[];
   isWorker: boolean;
   coordinatorTitle?: string;
@@ -2318,6 +2366,147 @@ export function NiuTranscriptStream({
   const contentRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const [atBottom, setAtBottom] = useState(true);
+  // A search match is on screen: landing near the bottom must not resume following new messages.
+  const holdMatchRef = useRef(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; selected: string } | null>(null);
+
+  const search = useTranscriptSearch(scrollRef, contentRef, () => {
+    holdMatchRef.current = true;
+    stickToBottomRef.current = false;
+  });
+
+  const selectedText = (): string => {
+    const selection = window.getSelection();
+    const content = contentRef.current;
+    if (!selection || selection.isCollapsed || !content) return '';
+    const inside = content.contains(selection.anchorNode) || content.contains(selection.focusNode);
+    return inside ? selection.toString().trim() : '';
+  };
+
+  const openSearch = () => {
+    const selected = selectedText();
+    search.openWith(selected.includes('\n') ? '' : selected);
+    // Deferred so the context menu and pane activation settle first.
+    window.setTimeout(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    }, 60);
+  };
+  useImperativeHandle(actionsRef, () => ({ openSearch }));
+
+  const closeSearch = () => {
+    search.close();
+    holdMatchRef.current = false;
+    // Measured after unfolded content has collapsed again.
+    window.requestAnimationFrame(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const bottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+      stickToBottomRef.current = bottom;
+      setAtBottom(bottom);
+    });
+  };
+
+  const jumpToBottom = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    holdMatchRef.current = false;
+    stickToBottomRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    setAtBottom(true);
+  };
+
+  // Alt+/ from anywhere but a terminal or another text field (the message prompt counts as ours).
+  const keysRef = useRef({ open: search.open, openSearch, closeSearch });
+  keysRef.current = { open: search.open, openSearch, closeSearch };
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !scrollRef.current?.offsetHeight) return;
+      const target = e.target as HTMLElement | null;
+      if (e.key === 'Escape' && keysRef.current.open && target === document.body) {
+        keysRef.current.closeSearch();
+        return;
+      }
+      if (!isSearchHotkey(e)) return;
+      const field = target?.closest('input, textarea, select, [contenteditable="true"], .xterm');
+      if (field && !field.matches('[data-hc-prompt="true"]')) return;
+      e.preventDefault();
+      keysRef.current.openSearch();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const contextMenuGroups = (): TerminalContextMenuGroup[] => {
+    const selected = ctxMenu?.selected ?? '';
+    const url = /https?:\/\/[^\s'"`<>)]+/i.exec(selected)?.[0];
+    const path = url ? undefined : /(?:\.{0,2}\/|~\/)[\w./-]+(?::\d+(?::\d+)?)?/.exec(selected)?.[0];
+    const icon = 'w-3.5 h-3.5';
+    return [
+      {
+        id: 'clipboard',
+        items: [
+          {
+            id: 'copy',
+            label: 'Copy',
+            icon: <Copy className={icon} />,
+            shortcut: 'Ctrl+C',
+            disabled: !selected,
+            onSelect: () => copyTextToClipboard(selected),
+          },
+          ...(url || path
+            ? [
+                {
+                  id: 'copy-extracted',
+                  label: url ? 'Copy URL' : 'Copy Path',
+                  icon: url ? <Link2 className={icon} /> : <FileCode2 className={icon} />,
+                  onSelect: () => copyTextToClipboard((url || path)!),
+                },
+              ]
+            : []),
+          { id: 'find', label: 'Find…', icon: <Search className={icon} />, shortcut: 'Alt+/', onSelect: openSearch },
+          {
+            id: 'select-all',
+            label: 'Select All',
+            icon: <TextSelect className={icon} />,
+            onSelect: () => {
+              if (contentRef.current) window.getSelection()?.selectAllChildren(contentRef.current);
+            },
+          },
+        ],
+      },
+      {
+        id: 'transcript',
+        items: [
+          ...(selected && onSendSelectionToPrompt
+            ? [
+                {
+                  id: 'send-to-prompt',
+                  label: 'Send Selection to Prompt',
+                  icon: <MessageSquarePlus className={icon} />,
+                  accentColor: 'var(--niu-cyan, #56b6c2)',
+                  onSelect: () => onSendSelectionToPrompt(selected),
+                },
+              ]
+            : []),
+          {
+            id: 'scroll-bottom',
+            label: 'Scroll to Bottom',
+            icon: <ArrowDownToLine className={icon} />,
+            dot: !atBottom,
+            onSelect: jumpToBottom,
+          },
+          {
+            id: 'copy-transcript',
+            label: 'Copy Transcript',
+            icon: <Copy className={icon} />,
+            onSelect: () => copyTextToClipboard(contentRef.current?.innerText.trim() ?? ''),
+          },
+        ],
+      },
+    ];
+  };
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -2346,9 +2535,10 @@ export function NiuTranscriptStream({
 
     const onScroll = () => {
       setAtBottom(isAtBottom());
-      if (isAtBottom()) {
+      if (isAtBottom() && (!holdMatchRef.current || isUserScrollActive())) {
+        holdMatchRef.current = false;
         stickToBottomRef.current = true;
-      } else if (isUserScrollActive()) {
+      } else if (!isAtBottom() && isUserScrollActive()) {
         stickToBottomRef.current = false;
       }
     };
@@ -2422,7 +2612,18 @@ export function NiuTranscriptStream({
 
   return (
     <div className="relative flex-1 min-h-0 flex flex-col">
-    <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-5 py-4">
+    <div
+      ref={scrollRef}
+      className="flex-1 min-h-0 overflow-y-auto px-5 py-4"
+      onContextMenu={(e) => {
+        // Links and text fields keep the browser's menu, as does Shift+Right-Click.
+        if (e.shiftKey || (e.target as HTMLElement).closest('a[href], input, textarea, [contenteditable="true"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setCtxMenu({ x: e.clientX, y: e.clientY, selected: selectedText() });
+      }}
+    >
+      <SearchRevealContext.Provider value={search.reveal}>
       <div ref={contentRef} className="space-y-4">
       {isWorker && coordinatorTitle && (
         <NiuWorkerCard
@@ -2678,17 +2879,45 @@ export function NiuTranscriptStream({
         return null;
       })}
       </div>
+      </SearchRevealContext.Provider>
     </div>
+      {search.open && (
+        <>
+          <style>{transcriptHighlightCss(isLightTheme(t))}</style>
+          <TerminalSearchBar
+            inputRef={searchInputRef}
+            label="Find in transcript"
+            query={search.query}
+            results={search.results}
+            caseSensitive={search.caseSensitive}
+            screenOnly={false}
+            limit={TRANSCRIPT_SEARCH_LIMIT}
+            background={t.bgPty}
+            foreground={t.textPrimary}
+            onQueryChange={search.setQuery}
+            onToggleCase={() => {
+              search.toggleCase();
+              searchInputRef.current?.focus();
+            }}
+            onOlder={search.older}
+            onNewer={search.newer}
+            onClose={closeSearch}
+          />
+        </>
+      )}
+      {ctxMenu && (
+        <TerminalContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          ariaLabel="Transcript context menu"
+          groups={contextMenuGroups()}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
       {!atBottom && (
         <button
           type="button"
-          onClick={() => {
-            const el = scrollRef.current;
-            if (!el) return;
-            stickToBottomRef.current = true;
-            el.scrollTop = el.scrollHeight;
-            setAtBottom(true);
-          }}
+          onClick={jumpToBottom}
           className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[length:var(--niu-font-size)] shadow-lg hover:opacity-90"
           style={{ backgroundColor: t.bgElevated, border: `1px solid ${t.border}`, color: t.textPrimary }}
         >

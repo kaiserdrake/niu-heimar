@@ -6,12 +6,13 @@ import {
   Pin,
   PinOff,
   RotateCw,
+  Search,
   Trash2,
   X,
 } from 'lucide-react';
 import { NiuStatusGlyph, ProviderIcon, getProviderMeta } from '../HerdrChat';
 import { displayModelName } from '../lib/providers';
-import { XtermPane } from '../XtermPane';
+import { XtermPane, type XtermPaneActions } from '../XtermPane';
 import { getXtermTheme, type ThemeTokens } from '../theme';
 import type { AgentNode } from '../types';
 
@@ -62,6 +63,7 @@ export function TuiPane({
 }: TuiPaneProps) {
   const [swapOpen, setSwapOpen] = useState(false);
   const swapRef = useRef<HTMLDivElement | null>(null);
+  const actionsRef = useRef<XtermPaneActions | null>(null);
 
   useEffect(() => {
     if (!swapOpen) return;
@@ -219,6 +221,21 @@ export function TuiPane({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
+              onFocus();
+              actionsRef.current?.openSearch();
+            }}
+            className="p-1 rounded-md niu-hover-surface transition-colors"
+            style={{ color: t.textMuted }}
+            title="Find in terminal (Alt+/)"
+            aria-label="Find in terminal"
+          >
+            <Search className="w-3 h-3" />
+          </button>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
               onTogglePin();
             }}
             className="p-1 rounded-md niu-hover-surface transition-colors"
@@ -304,6 +321,9 @@ export function TuiPane({
           focusSeq={focusSeq}
           onFocus={onFocus}
           passthroughAltShortcuts
+          active={isFocused}
+          actionsRef={actionsRef}
+          searchButton={false}
         />
       </div>
     </div>

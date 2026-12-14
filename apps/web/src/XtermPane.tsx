@@ -13,16 +13,40 @@ import {
   OctagonX,
   RefreshCw,
   RotateCcw,
+  Search,
   Square,
   TextSelect,
 } from 'lucide-react';
 import { FitAddon } from '@xterm/addon-fit';
+import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import { hubFetch, readFileAsBase64 } from './api';
 import {
   TerminalContextMenu,
   type TerminalContextMenuGroup,
 } from './components/TerminalContextMenu';
+import { TerminalSearchBar, type TerminalSearchResults } from './components/TerminalSearchBar';
+
+const SEARCH_HIGHLIGHT_LIMIT = 2000;
+
+/** Match highlight colors (#RRGGBB only) that stay readable against the terminal background. */
+function searchDecorations(background: string): NonNullable<ISearchOptions['decorations']> {
+  const rgb = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(background);
+  const light = rgb ? rgb.slice(1).reduce((sum, hex) => sum + parseInt(hex, 16), 0) > 382 : false;
+  const match = light ? '#fde68a' : '#5c4d1a';
+  const active = light ? '#fb923c' : '#a85a00';
+  return {
+    matchBackground: match,
+    matchOverviewRuler: match,
+    activeMatchBackground: active,
+    activeMatchColorOverviewRuler: active,
+  };
+}
+
+/** Alt+/ opens terminal search (Ctrl+F belongs to the shell, Ctrl+Shift+F to Focus mode). */
+export function isSearchHotkey(e: KeyboardEvent): boolean {
+  return e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'Slash';
+}
 
 /** Quote a path for the shell-like prompt line unless it is already safe. */
 function quotePathForPrompt(p: string): string {
@@ -39,7 +63,7 @@ function getViewScaleFactor(): number {
 }
 
 /** Copy text reliably on both HTTPS/localhost and non-HTTPS LAN/Tailscale HTTP origins. */
-function copyTextToClipboard(text: string): void {
+export function copyTextToClipboard(text: string): void {
   if (!text) return;
   const fallbackCopy = () => {
     try {
@@ -74,6 +98,7 @@ export interface XtermPaneActions {
   copySelection: () => boolean;
   pasteFromClipboard: () => Promise<void>;
   refit: () => void;
+  openSearch: () => void;
 }
 
 interface Props {
@@ -112,6 +137,10 @@ interface Props {
   onConnChange?: (conn: 'connecting' | 'open' | 'reconnecting' | 'exited') => void;
   /** Optional: called when Esc is pressed in normal screen buffer (or Shift+Esc). */
   onEscapeNormalBuffer?: () => void;
+  /** The parent's currently selected pane: Alt+/ searches it even when no input has focus. */
+  active?: boolean;
+  /** Floating magnifier over the terminal. Turn off when the parent's title bar has its own. */
+  searchButton?: boolean;
   /** Optional imperative actions handle for parent header buttons. */
   actionsRef?: React.MutableRefObject<XtermPaneActions | null>;
 }
@@ -162,6 +191,8 @@ export function XtermPane({
   onNotify,
   onConnChange,
   onEscapeNormalBuffer,
+  active = false,
+  searchButton = true,
   actionsRef,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -171,6 +202,10 @@ export function XtermPane({
   const sendResizeRef = useRef<(() => void) | null>(null);
   const scrollToBottomRef = useRef<(() => void) | null>(null);
   const reconnectRef = useRef<(() => void) | null>(null);
+  const searchRef = useRef<SearchAddon | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchOpenRef = useRef(false);
+  const openSearchRef = useRef<(() => void) | null>(null);
   const sendRawInputRef = useRef<((data: string) => boolean) | null>(null);
   const onFocusRef = useRef(onFocus);
   const onExitRef = useRef(onExit);
@@ -194,6 +229,12 @@ export function XtermPane({
   const [conn, setConn] = useState<'connecting' | 'open' | 'reconnecting' | 'exited'>('connecting');
   const [capturing, setCapturing] = useState(false);
   const captureStartLineRef = useRef<number | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchCase, setSearchCase] = useState(false);
+  const [searchResults, setSearchResults] = useState<TerminalSearchResults>({ index: -1, count: 0 });
+  const [altScreen, setAltScreen] = useState(false);
+  searchOpenRef.current = searchOpen;
   const [ctxMenu, setCtxMenu] = useState<{
     x: number;
     y: number;
@@ -229,13 +270,22 @@ export function XtermPane({
       scrollback: 5000,
       fontFamily: fontFamilyRef.current,
       theme: themeRef.current,
+      // Required by the search addon to draw match highlights.
+      allowProposedApi: true,
     });
     termRef.current = term;
 
     const fit = new FitAddon();
     fitRef.current = fit;
     term.loadAddon(fit);
+    const search = new SearchAddon({ highlightLimit: SEARCH_HIGHLIGHT_LIMIT });
+    searchRef.current = search;
+    term.loadAddon(search);
     term.open(el);
+    const resultsDisp = search.onDidChangeResults(({ resultIndex, resultCount }) =>
+      setSearchResults({ index: resultIndex, count: resultCount })
+    );
+    const bufferDisp = term.buffer.onBufferChange((buf) => setAltScreen(buf.type === 'alternate'));
 
     let disposed = false;
     let ws: WebSocket | null = null;
@@ -378,8 +428,11 @@ export function XtermPane({
 
     const disp = term.onData((data) => {
       if (!readOnlyRef.current && ws && ws.readyState === WebSocket.OPEN) {
-        stickToBottomRef.current = true;
-        scrollToBottomIfStuck();
+        // Focus in/out reports are not typing: they must not pull the view off a search match.
+        if (data !== '\x1b[I' && data !== '\x1b[O') {
+          stickToBottomRef.current = true;
+          scrollToBottomIfStuck();
+        }
         ws.send(JSON.stringify({ type: 'input', data }));
       }
     });
@@ -387,7 +440,8 @@ export function XtermPane({
     const handleScroll = () => {
       if (disposed || el.offsetHeight === 0) return;
       if (isAtBottom()) {
-        stickToBottomRef.current = true;
+        // While searching, a match near the bottom must not re-arm the stick.
+        if (!searchOpenRef.current) stickToBottomRef.current = true;
       } else if (isUserScrollActive()) {
         stickToBottomRef.current = false;
       }
@@ -443,6 +497,10 @@ export function XtermPane({
       if (ev.ctrlKey && !ev.altKey && !ev.metaKey && isYenKey) {
         return false;
       }
+      // Alt+> is the app's "Switch to ADE" shortcut: never emit ESC > into the PTY.
+      if (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ev.code === 'Period') {
+        return false;
+      }
       // Single hide shortcut: Esc on normal screen buffer (passes through to Vim/less/htop in alternate buffer)
       if (ev.key === 'Escape' && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey && onEscapeNormalBufferRef.current) {
         if (term.buffer.active.type !== 'alternate') {
@@ -451,6 +509,11 @@ export function XtermPane({
           return false;
         }
         return true;
+      }
+      if (isSearchHotkey(ev)) {
+        ev.preventDefault();
+        openSearchRef.current?.();
+        return false;
       }
       if (
         passthroughAltRef.current &&
@@ -582,6 +645,11 @@ export function XtermPane({
       el.removeEventListener('drop', onDrop, true);
       scrollDisp.dispose();
       disp.dispose();
+      resultsDisp.dispose();
+      bufferDisp.dispose();
+      searchRef.current = null;
+      setSearchOpen(false);
+      setAltScreen(false);
       ws?.close();
       term.dispose();
       termRef.current = null;
@@ -638,6 +706,73 @@ export function XtermPane({
     });
     return () => window.cancelAnimationFrame(raf);
   }, [focusSeq, visible]);
+
+  // Terminal search over xterm's buffer (screen plus scrollback).
+  const runSearch = (query: string, direction: 'older' | 'newer', matchCase = searchCase) => {
+    const term = termRef.current;
+    const search = searchRef.current;
+    if (!term || !search) return;
+    if (!query) {
+      search.clearDecorations();
+      term.clearSelection();
+      setSearchResults({ index: -1, count: 0 });
+      return;
+    }
+    const options: ISearchOptions = {
+      caseSensitive: matchCase,
+      decorations: searchDecorations(fullTheme.background ?? ''),
+    };
+    const found = direction === 'older' ? search.findPrevious(query, options) : search.findNext(query, options);
+    // Hold the view on the match while output keeps arriving.
+    if (found) stickToBottomRef.current = false;
+  };
+
+  const focusSearchInput = () => {
+    // Deferred: context menu close and pane activation both move focus to the terminal first.
+    window.setTimeout(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    }, 60);
+  };
+
+  const openSearch = () => {
+    const selected = termRef.current?.getSelection().trim() ?? '';
+    const query = selected && !selected.includes('\n') ? selected : searchQuery;
+    searchOpenRef.current = true;
+    setSearchOpen(true);
+    setSearchQuery(query);
+    setAltScreen(termRef.current?.buffer.active.type === 'alternate');
+    runSearch(query, 'older');
+    focusSearchInput();
+  };
+  openSearchRef.current = openSearch;
+
+  const closeSearch = () => {
+    searchOpenRef.current = false;
+    setSearchOpen(false);
+    searchRef.current?.clearDecorations();
+    const term = termRef.current;
+    if (!term) return;
+    // A leftover selection would turn the next Ctrl+C into a copy instead of an interrupt.
+    term.clearSelection();
+    const buf = term.buffer.active;
+    stickToBottomRef.current = buf.viewportY >= buf.baseY - 1;
+    term.focus();
+  };
+
+  // Alt+/ for the selected pane when focus is outside any terminal or text field.
+  useEffect(() => {
+    if (!active || !visible) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isSearchHotkey(e) || e.defaultPrevented || !containerRef.current?.offsetHeight) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"], .xterm')) return;
+      e.preventDefault();
+      openSearchRef.current?.();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [active, visible]);
 
   // Imperative actions handle for parent controls (Quake header bar, etc.)
   const copySelectionAction = () => {
@@ -779,6 +914,7 @@ export function XtermPane({
       copySelection: copySelectionAction,
       pasteFromClipboard: pasteFromClipboardAction,
       refit: () => sendResizeRef.current?.(),
+      openSearch: () => openSearchRef.current?.(),
     };
     return () => {
       if (actionsRef.current) actionsRef.current = null;
@@ -834,6 +970,13 @@ export function XtermPane({
           onSelect: () => {
             void pasteFromClipboardAction();
           },
+        },
+        {
+          id: 'find',
+          label: 'Find…',
+          icon: <Search className="w-3.5 h-3.5" />,
+          shortcut: 'Alt+/',
+          onSelect: () => openSearchRef.current?.(),
         },
         {
           id: 'select-all',
@@ -979,7 +1122,7 @@ export function XtermPane({
   }, [ctxMenu, readOnly, conn, capturing, onSendSelectionToChat, onOpenInTmux]);
 
   return (
-    <div className="relative h-full w-full">
+    <div className="group/term relative h-full w-full">
       <div
         ref={containerRef}
         onMouseDown={(e) => {
@@ -1006,6 +1149,49 @@ export function XtermPane({
           zoom: 'calc(1 / var(--niu-view-scale, 1))',
         }}
       />
+      {searchOpen ? (
+        <TerminalSearchBar
+          inputRef={searchInputRef}
+          query={searchQuery}
+          results={searchResults}
+          caseSensitive={searchCase}
+          screenOnly={altScreen}
+          limit={SEARCH_HIGHLIGHT_LIMIT}
+          background={fullTheme.background ?? '#1e2227'}
+          foreground={fullTheme.foreground ?? '#abb2bf'}
+          onQueryChange={(query) => {
+            setSearchQuery(query);
+            runSearch(query, 'older');
+          }}
+          onToggleCase={() => {
+            setSearchCase(!searchCase);
+            runSearch(searchQuery, 'older', !searchCase);
+            searchInputRef.current?.focus();
+          }}
+          onOlder={() => runSearch(searchQuery, 'older')}
+          onNewer={() => runSearch(searchQuery, 'newer')}
+          onClose={closeSearch}
+        />
+      ) : (
+        searchButton &&
+        !capturing &&
+        conn === 'open' && (
+          <button
+            type="button"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={() => {
+              onFocusRef.current?.();
+              openSearch();
+            }}
+            title="Find in terminal (Alt+/)"
+            aria-label="Find in terminal"
+            className="absolute top-1 right-3 p-1 rounded-md z-10 cursor-pointer opacity-35 group-hover/term:opacity-80 hover:!opacity-100"
+            style={{ backgroundColor: fullTheme.background, color: fullTheme.foreground }}
+          >
+            <Search className="w-3.5 h-3.5" />
+          </button>
+        )
+      )}
       {ctxMenu && (
         <TerminalContextMenu
           x={ctxMenu.x}

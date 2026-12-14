@@ -69,6 +69,8 @@ export interface SettingsViewProps {
   onViewScaleChange: (scale: number) => void;
   paneGaps: boolean;
   onPaneGapsChange: (value: boolean) => void;
+  adeSuggestions: boolean;
+  onAdeSuggestionsChange: (value: boolean) => void;
   layout: IdeLayout;
   onLayoutChange: (layout: IdeLayout) => void;
   onNotify: (message: string) => void;
@@ -166,6 +168,8 @@ export function SettingsView({
   onViewScaleChange,
   paneGaps,
   onPaneGapsChange,
+  adeSuggestions,
+  onAdeSuggestionsChange,
   layout,
   onLayoutChange,
   onNotify,
@@ -403,6 +407,30 @@ export function SettingsView({
                         style={{
                           backgroundColor: paneGaps ? t.blue : t.bgElevated,
                           justifyContent: paneGaps ? 'flex-end' : 'flex-start',
+                        }}
+                      >
+                        <span className="w-4 h-4 rounded-full bg-white shadow-sm block" />
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <div>
+                        <div className="text-xs font-semibold" style={{ color: t.textPrimary }}>
+                          Suggest switching to ADE
+                        </div>
+                        <div className="text-[11px]" style={{ color: t.textMuted }}>
+                          Offer ADE (Alt+&gt;) when returning to Workspace or changing sessions in another view
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={adeSuggestions}
+                        aria-label="Suggest switching to ADE"
+                        onClick={() => onAdeSuggestionsChange(!adeSuggestions)}
+                        className="w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center"
+                        style={{
+                          backgroundColor: adeSuggestions ? t.blue : t.bgElevated,
+                          justifyContent: adeSuggestions ? 'flex-end' : 'flex-start',
                         }}
                       >
                         <span className="w-4 h-4 rounded-full bg-white shadow-sm block" />

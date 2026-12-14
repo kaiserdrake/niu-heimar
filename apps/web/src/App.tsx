@@ -34,7 +34,9 @@ import {
   SquareTerminal,
   Terminal,
   Trash2,
+  Command,
 } from 'lucide-react';
+import { setTabStatus, type TabStatus } from './lib/tabStatus';
 import type { HealthcheckReport } from './HealthcheckPanel';
 import { LiveSessionDiffDrawer, ProviderIcon, TerminalSendContext, parseUnifiedDiffFiles } from './HerdrChat';
 import { HerdrPtyGrid, resolvePtySlotWorkers } from './HerdrPtyGrid';
@@ -74,6 +76,16 @@ import { PluginSpecModal } from './components/PluginSpecModal';
 import { QuakeTerminalDrawer, type QuakeConnState } from './components/QuakeTerminalDrawer';
 import { SpawnModal } from './components/SpawnModal';
 import { ToastStack, type ToastItem } from './components/Toast';
+import { AdeSuggestionPill } from './components/AdeSuggestionPill';
+import {
+  canOfferAdeMute,
+  claimSwitchSuggestion,
+  loadAdeMuted,
+  recordAdeAccept,
+  recordAdeDismissal,
+  recordAdeIgnore,
+  saveAdeMuted,
+} from './lib/adeSuggest';
 import { LAYOUT_CAPACITY } from './components/TuiLayoutIcons';
 import { SubAgentsContextPanel } from './panes/SubAgentsContextPanel';
 import { TuiView } from './views/TuiView';
@@ -94,7 +106,7 @@ const SkillsView = lazy(() => import('./views/SkillsView').then((m) => ({ defaul
 const UsageView = lazy(() => import('./views/UsageView').then((m) => ({ default: m.UsageView })));
 
 const VIEW_TABS: Array<{ id: ViewId; label: string; title?: string; icon: typeof Code2 }> = [
-  { id: 'chat', label: 'ADE', title: 'ADE — Agentic Development Environment', icon: Code2 },
+  { id: 'chat', label: 'ADE', title: 'ADE — Agentic Development Environment (Alt+>)', icon: Code2 },
   { id: 'tui', label: 'TUI', title: 'TUI — Multi-pane live agent terminals', icon: SquareTerminal },
   { id: 'diff', label: 'Diff', icon: FileDiff },
   { id: 'git', label: 'Git', icon: GitBranch },
@@ -579,6 +591,26 @@ export default function App() {
   const flashPill = (msg: string) => notify(msg);
   const notifyError = (msg: string) => notify(msg, 'error');
 
+  // "Switch to ADE?" suggestion (docs/ADE_VIEW_SUGGESTION.md). `source` 'nav' = returned to Workspace
+  // from another page (shown every time); 'switch' = changed Space/session (cooldown + backoff).
+  const [adeSuggestion, setAdeSuggestion] = useState<{ view: ViewId; source: 'nav' | 'switch'; seq: number } | null>(
+    null
+  );
+  const adeSeqRef = useRef(0);
+  const [adeMuted, setAdeMuted] = useState(loadAdeMuted);
+  const changeAdeMuted = (muted: boolean) => {
+    saveAdeMuted(muted);
+    setAdeMuted(muted);
+    if (muted) setAdeSuggestion(null);
+  };
+  const showAdeSuggestion = (source: 'nav' | 'switch') =>
+    setAdeSuggestion({ view: activeView, source, seq: ++adeSeqRef.current });
+  const closeAdeSuggestion = (manual: boolean) => {
+    if (adeSuggestion?.source === 'switch') recordAdeIgnore();
+    if (manual) recordAdeDismissal();
+    setAdeSuggestion(null);
+  };
+
   const [loadingLead, setLoadingLead] = useState(false);
 
   const syncBlockedAgentNode = (sid: string, node: AgentNode) => {
@@ -667,7 +699,7 @@ export default function App() {
   };
 
   /** Switch the active session: clear the previous session's agents right away, then load the new ones. */
-  const selectSession = (sid: string) => {
+  const selectSession = (sid: string, opts?: { source: 'user' }) => {
     if (!sid) return;
     if (sid === activeSessionId && sid === activeSessionIdRef.current && agents.length > 0) {
       return;
@@ -678,6 +710,19 @@ export default function App() {
       setAgents([]);
       setEdges([]);
       setDiffText('');
+      setAdeSuggestion(null);
+      if (
+        opts?.source === 'user' &&
+        !adeMuted &&
+        activeNav === 'workspace' &&
+        activeView !== 'chat' &&
+        bootState === 'ready' &&
+        !quakeOpen &&
+        !quakeModalBlockedRef.current &&
+        claimSwitchSuggestion(`${sid}:${activeView}`)
+      ) {
+        showAdeSuggestion('switch');
+      }
     }
     void loadSessionAgents(sid);
   };
@@ -769,6 +814,27 @@ export default function App() {
     }
   };
 
+  const [refreshingSpaces, setRefreshingSpaces] = useState(false);
+  /** Reload the Spaces sidebar in place (machines, projects, sessions, link status) without a boot reload. */
+  const refreshSpaces = async () => {
+    setRefreshingSpaces(true);
+    try {
+      const [ws, sess] = await Promise.all([
+        hubFetch<{ machines: WorkspaceMachine[]; projects: ProjectConfig[] }>('/api/workspaces'),
+        hubFetch<{ sessions: SessionRecord[] }>('/api/sessions'),
+        refreshMachineStatus(true),
+      ]);
+      setMachines(ws.machines);
+      setProjects(ws.projects);
+      setSessions(sess.sessions);
+      void loadAttentionAgents();
+    } catch (err) {
+      notifyError(`Could not refresh spaces: ${errorMessage(err)}`);
+    } finally {
+      setRefreshingSpaces(false);
+    }
+  };
+
   useEffect(() => {
     if (machines.length === 0) return;
     void refreshMachineStatus(false);
@@ -804,6 +870,25 @@ export default function App() {
   const adePromptFocusAllowedRef = useRef(false);
   adePromptFocusAllowedRef.current =
     activeNav === 'workspace' && activeView === 'chat' && !quakeOpen && !quakeModalBlockedRef.current;
+
+  /** Switch to ADE (suggestion pill button or Alt+>). */
+  const acceptAdeSuggestion = () => {
+    recordAdeAccept();
+    setAdeSuggestion(null);
+    setQuakeOpen(false);
+    void switchView('chat');
+  };
+  const adeHotkeyRef = useRef({ accept: acceptAdeSuggestion, inWorkspace: false });
+  adeHotkeyRef.current = { accept: acceptAdeSuggestion, inWorkspace: activeNav === 'workspace' };
+
+  // Drop the suggestion as soon as it no longer applies.
+  const adeModalBlocked = quakeModalBlockedRef.current;
+  useEffect(() => {
+    if (!adeSuggestion) return;
+    if (activeNav !== 'workspace' || activeView !== adeSuggestion.view || quakeOpen || adeModalBlocked) {
+      setAdeSuggestion(null);
+    }
+  }, [adeSuggestion, activeNav, activeView, quakeOpen, adeModalBlocked]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -853,6 +938,17 @@ export default function App() {
         e.stopPropagation();
         if (e.repeat) return;
         toggleQuakeTerminal();
+        return;
+      }
+      // Alt+> switches to ADE, including from a focused terminal. Other text fields keep the key
+      // (Option+A types 'å' on macOS).
+      if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === 'Period') {
+        const inXterm = e.target instanceof HTMLElement && e.target.closest('.xterm') !== null;
+        if (!adeHotkeyRef.current.inWorkspace || quakeModalBlockedRef.current) return;
+        if (!inXterm && isEditableEventTarget(e.target)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) adeHotkeyRef.current.accept();
         return;
       }
       if (e.key === 'Escape') {
@@ -1274,10 +1370,30 @@ export default function App() {
     }
   }, [chatDiffOpen, activeSessionId]);
 
+  // Tab icon: a colored dot for the most urgent state, so it reads from another tab.
+  const anyRunning = isSessionRunning || Object.keys(activeRunsByKey).length > 0;
+  // Turns typed straight into a terminal emit no run:done, so also note working -> idle within a session.
+  const [sawFinish, setSawFinish] = useState(false);
+  const prevRunRef = useRef({ sessionId: activeSessionId, running: false });
   useEffect(() => {
-    const prefix = titleAlert ? `[!] ${titleAlert} — ` : isSessionRunning ? '◌ ' : '';
-    document.title = `${prefix}Niu-Heimar`;
-  }, [titleAlert, isSessionRunning]);
+    const prev = prevRunRef.current;
+    if (prev.running && !anyRunning && prev.sessionId === activeSessionId) setSawFinish(true);
+    prevRunRef.current = { sessionId: activeSessionId, running: anyRunning };
+  }, [anyRunning, activeSessionId]);
+  const tabStatus: TabStatus =
+    needsYouItems.length > 0 || titleAlert
+      ? 'attention'
+      : bootState === 'error' || agents.some((a) => a.status === 'error')
+        ? 'error'
+        : anyRunning
+          ? 'working'
+          : sawFinish || Object.keys(recentDoneBySession).length > 0
+            ? 'done'
+            : 'idle';
+  useEffect(() => setTabStatus(tabStatus), [tabStatus]);
+  useEffect(() => {
+    document.title = `${titleAlert ? `${titleAlert} — ` : ''}Niu-Heimar`;
+  }, [titleAlert]);
 
   const appendBlock = (key: string, ...blocks: TranscriptBlock[]) => {
     setTranscriptsByKey((prev) => ({ ...prev, [key]: [...(prev[key] || []), ...blocks].slice(-MAX_TRANSCRIPT_BLOCKS) }));
@@ -1584,7 +1700,7 @@ export default function App() {
         }
         flashPill(`Archived "${sess.title}"`);
       } else {
-        selectSession(updated.id);
+        selectSession(updated.id, { source: 'user' });
         flashPill(`Restored "${sess.title}"`);
       }
     } catch (err) {
@@ -2374,7 +2490,7 @@ export default function App() {
     {
       id: 'v-ade',
       label: '/view ade',
-      desc: 'ADE (Agentic Development Environment) — Main Lead conversation & workspace',
+      desc: 'ADE (Agentic Development Environment) — Main Lead conversation & workspace (Alt+>)',
       run: () => {
         setPtyFocusRequest(null);
         void switchView('chat');
@@ -2503,6 +2619,16 @@ export default function App() {
                 onClick={() => {
                   setSettingsOpen(false);
                   setMcpMenuOpen(false);
+                  // Coming back to Workspace in a non-ADE view: offer ADE (every time, unless muted).
+                  if (
+                    item.id === 'workspace' &&
+                    activeNav !== 'workspace' &&
+                    activeView !== 'chat' &&
+                    bootState === 'ready' &&
+                    !adeMuted
+                  ) {
+                    showAdeSuggestion('nav');
+                  }
                   setActiveNav(item.id);
                 }}
                 title={item.label}
@@ -2821,19 +2947,17 @@ export default function App() {
                     setPaletteOpen(true);
                     setPaletteQuery('');
                   }}
-                  className="flex-1 min-w-0 h-8 px-2.5 rounded-lg flex items-center justify-between gap-2 text-xs transition-colors niu-hover-surface"
+                  className="flex-1 min-w-0 h-8 px-2.5 rounded-lg flex items-center gap-2 text-xs transition-colors niu-hover-surface"
                   style={{
                     backgroundColor: t.bgElevated,
                     border: `1px solid ${t.borderSubtle}`,
                     color: t.textSecondary,
                   }}
-                  title="Search or run command (Ctrl+Space)"
+                  title="Command palette (Ctrl+Space)"
+                  aria-label="Command palette (Ctrl+Space)"
                 >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <Search className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />
-                    <span className="truncate">Search or run</span>
-                  </span>
-                  <span className="text-[10px] shrink-0" style={{ color: t.textMuted }}>
+                  <Command className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />
+                  <span className="text-[11px] shrink-0" style={{ color: t.textMuted }}>
                     Ctrl+Space
                   </span>
                 </button>
@@ -2863,6 +2987,18 @@ export default function App() {
                       {spacesCollapsed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
                       <span>Spaces</span>
                     </button>
+                    <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => void refreshSpaces()}
+                      disabled={refreshingSpaces}
+                      className="p-1 rounded niu-hover-surface transition-colors disabled:opacity-60"
+                      style={{ color: t.textMuted }}
+                      title="Refresh spaces"
+                      aria-label="Refresh spaces"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${refreshingSpaces ? 'animate-spin' : ''}`} />
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -2877,6 +3013,7 @@ export default function App() {
                     >
                       <Plus className="w-3.5 h-3.5" />
                     </button>
+                    </div>
                   </div>
                   {!spacesCollapsed && (
                   <div className="space-y-1.5">
@@ -2977,7 +3114,7 @@ export default function App() {
                                       onClick={() => {
                                         const s = activeSessions.find((x) => x.project_id === p.id);
                                         if (s) {
-                                          selectSession(s.id);
+                                          selectSession(s.id, { source: 'user' });
                                         } else {
                                           openNewSessionModal(p.id);
                                         }
@@ -3186,11 +3323,11 @@ export default function App() {
                               key={s.id}
                               role="button"
                               tabIndex={0}
-                              onClick={() => selectSession(s.id)}
+                              onClick={() => selectSession(s.id, { source: 'user' })}
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter' || e.key === ' ') {
                                   e.preventDefault();
-                                  selectSession(s.id);
+                                  selectSession(s.id, { source: 'user' });
                                 }
                               }}
                               onContextMenu={(e) => openSessionContextMenu(e, s.id)}
@@ -3292,7 +3429,7 @@ export default function App() {
                               >
                                 <button
                                   type="button"
-                                  onClick={() => selectSession(s.id)}
+                                  onClick={() => selectSession(s.id, { source: 'user' })}
                                   className="flex-1 min-w-0 text-left flex items-center gap-1.5"
                                   title={getSessionBrief(s) || s.title}
                                 >
@@ -3754,6 +3891,18 @@ export default function App() {
               }
               t={t}
             />
+            {adeSuggestion && (
+              <AdeSuggestionPill
+                key={adeSuggestion.seq}
+                viewLabel={VIEW_TABS.find((v) => v.id === adeSuggestion.view)?.label ?? adeSuggestion.view}
+                showMuteAction={canOfferAdeMute()}
+                onAccept={acceptAdeSuggestion}
+                onDismiss={() => closeAdeSuggestion(true)}
+                onExpire={() => closeAdeSuggestion(false)}
+                onMute={() => changeAdeMuted(true)}
+                t={t}
+              />
+            )}
           </main>
 
           {rightOpen && activeView !== 'tmux' && (() => {
@@ -4094,6 +4243,8 @@ export default function App() {
                 onViewScaleChange={setViewScale}
                 paneGaps={paneGaps}
                 onPaneGapsChange={setPaneGaps}
+                adeSuggestions={!adeMuted}
+                onAdeSuggestionsChange={(on) => changeAdeMuted(!on)}
                 layout={layout}
                 onLayoutChange={setLayout}
                 onNotify={flashPill}
@@ -4180,6 +4331,7 @@ export default function App() {
                         type="button"
                         onClick={() => void switchView(id)}
                         aria-pressed={active}
+                        aria-keyshortcuts={id === 'chat' ? 'Alt+>' : undefined}
                         title={title || label}
                         className="px-2 py-0.5 rounded flex items-center gap-1 text-[11px] font-mono transition-colors niu-hover-surface whitespace-nowrap"
                         style={{
