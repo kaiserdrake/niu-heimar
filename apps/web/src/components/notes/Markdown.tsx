@@ -311,15 +311,16 @@ function renderPlainWithSyntax(text: string, t: ThemePalette, keyPrefix: string)
 }
 
 interface ImageOptions {
+  thumbnail?: boolean;
   resolveImage?: (src: string) => string | null;
   allowExternalImages?: boolean;
 }
 
-const ImageContext = createContext<ImageOptions>({});
+export const ImageContext = createContext<ImageOptions>({});
 const loadedImages = new Set<string>();
 
 function MarkdownImage({ alt, src, block }: { alt: string; src: string; block: boolean }) {
-  const { resolveImage, allowExternalImages } = useContext(ImageContext);
+  const { resolveImage, allowExternalImages, thumbnail } = useContext(ImageContext);
   const [loaded, setLoaded] = useState(() => loadedImages.has(src));
   const [failed, setFailed] = useState(false);
   const box = 'rounded border px-2 py-1 text-sm ' + (block ? 'block w-fit' : 'inline-block');
@@ -350,8 +351,12 @@ function MarkdownImage({ alt, src, block }: { alt: string; src: string; block: b
   if (!url || /^data:/i.test(url)) return broken;
   return (
     <a href={url} target="_blank" rel="noreferrer" className={block ? 'block w-fit max-w-full' : 'inline'}>
-      <img src={url} alt={alt} referrerPolicy="no-referrer" onError={() => setFailed(true)}
-        style={{ maxWidth: '100%', display: block ? 'block' : 'inline' }} />
+      <img src={url} alt={alt} loading={thumbnail ? 'lazy' : undefined} referrerPolicy="no-referrer" onError={() => setFailed(true)}
+        style={{
+          maxWidth: thumbnail ? 'min(100%, 320px)' : '100%',
+          display: block ? 'block' : 'inline',
+          ...(thumbnail && { maxHeight: 220, objectFit: 'contain' }),
+        }} />
     </a>
   );
 }

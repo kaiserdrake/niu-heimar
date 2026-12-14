@@ -1,3 +1,4 @@
+import { compactImages, imageMarkdown, toolImages, type SaveImage } from './traceImages.js';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1034,6 +1035,7 @@ export class HerdrCoreBridge {
       cwd: string;
       allowPermissions?: boolean;
       addDirs?: string[];
+      saveImage?: SaveImage;
       onActivity?: (activity: RunActivityItem) => void;
     }
   ): Promise<{
@@ -1119,6 +1121,12 @@ export class HerdrCoreBridge {
         let plainStdout = '';
         let stderrAll = '';
         let finalResponseText = '';
+        const media = new Set<string>();
+        const collectImages = (value: unknown, tool = false) => {
+          const markdown = (tool ? toolImages : imageMarkdown)(value, fallback.saveImage);
+          if (markdown) media.add(markdown);
+          return markdown;
+        };
         let needsApproval = false;
         let settled = false;
 
@@ -1142,7 +1150,7 @@ export class HerdrCoreBridge {
 
           let parsed: Record<string, unknown>;
           try {
-            parsed = JSON.parse(line) as Record<string, unknown>;
+            parsed = JSON.parse(compactImages(line, fallback.saveImage)) as Record<string, unknown>;
           } catch {
             plainStdout += (plainStdout ? '\n' : '') + rawLine;
             if (/required the "[^"]+" permission|headless mode cannot prompt/i.test(line)) {
@@ -1180,7 +1188,8 @@ export class HerdrCoreBridge {
                     ? (toolInfo.error as Record<string, unknown>)
                     : null;
                 const rawResult = toolInfo.result ?? toolInfo.output ?? su.output;
-                const outInfo = rawResult !== undefined ? summarizeToolOutput(rawResult) : {};
+                const images = collectImages(rawResult, true);
+                const outInfo = rawResult !== undefined ? summarizeToolOutput(images || rawResult) : {};
                 const parsedDiff =
                   desc.diff ??
                   prev?.diff ??
@@ -1212,6 +1221,7 @@ export class HerdrCoreBridge {
               }
             } else if (ev === 'result' && parsed.result && typeof parsed.result === 'object') {
               const res = parsed.result as Record<string, unknown>;
+              collectImages(res.response);
               if (typeof res.response === 'string' && res.response.trim()) {
                 finalResponseText = res.response.trim();
               }
@@ -1231,6 +1241,7 @@ export class HerdrCoreBridge {
               for (const block of content) {
                 if (!block || typeof block !== 'object') continue;
                 const b = block as Record<string, unknown>;
+                collectImages(b);
                 if (b.type === 'tool_use') {
                   const id = String(b.id || `tool-${activities.length}`);
                   const name = String(b.name || 'tool');
@@ -1253,6 +1264,7 @@ export class HerdrCoreBridge {
                 if (!block || typeof block !== 'object') continue;
                 const b = block as Record<string, unknown>;
                 if (b.type === 'tool_result' && typeof b.tool_use_id === 'string') {
+                  collectImages(b.content, true);
                   const prev = activityMap.get(b.tool_use_id);
                   if (prev) {
                     const now = Date.now();
@@ -1336,7 +1348,8 @@ export class HerdrCoreBridge {
             return;
           }
 
-          const output = (finalResponseText || plainStdout || stderrAll || '(no output)').trim();
+          const response = compactImages(finalResponseText || plainStdout || stderrAll, fallback.saveImage);
+          const output = [response, ...media].filter(Boolean).join('\n\n').trim() || '(no output)';
           const permissionDenied =
             needsApproval || /required the "[^"]+" permission|headless mode cannot prompt/i.test(output);
 
