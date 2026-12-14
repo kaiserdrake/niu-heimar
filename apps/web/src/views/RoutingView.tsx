@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react';
 import { AlertCircle, ArrowLeftRight, CheckCircle2, Layers, Loader2, Play, ShieldCheck, Wrench } from 'lucide-react';
 import { hubFetch } from '../api';
 import { displayModelName, getLeadProviderPreset, mergeProviderModels } from '../lib/providers';
+import { syncActivePreset } from '../lib/routingPresets';
+import { RoutingPresetBar } from '../components/RoutingPresetBar';
+import { RoutingTableTools } from '../components/RoutingTableTools';
 import { getProviderColor, type ThemeTokens } from '../theme';
 import type { ProviderEntry, ProviderId, RoleRoutingRule, RouteTarget, RoutingConfig } from '../types';
 
@@ -179,7 +182,7 @@ export function RoutingView({ routing, providers, onChange, t }: RoutingViewProp
     setSaveError(null);
     setSavedOk(false);
     try {
-      await onChange(next);
+      await onChange(syncActivePreset(next));
       setSavedOk(true);
       window.setTimeout(() => setSavedOk(false), 2000);
     } catch (err: unknown) {
@@ -224,6 +227,7 @@ export function RoutingView({ routing, providers, onChange, t }: RoutingViewProp
     });
   };
 
+  const activePresetName = routing.presets?.find((p) => p.id === routing.activePresetId)?.name;
   const workflowEntries = Object.entries(routing.roles || {});
   const taskEntries = Object.entries(routing.taskRoutes || {});
   const visibleEntries = activeSection === 'workflow' ? workflowEntries : taskEntries;
@@ -383,6 +387,25 @@ export function RoutingView({ routing, providers, onChange, t }: RoutingViewProp
             </div>
           )}
         </div>
+
+        {/* Presets cover the two route tables below, not the lead orchestrator */}
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <RoutingPresetBar routing={routing} onChange={(next) => void save(next)} t={t} />
+          <RoutingTableTools
+            routing={routing}
+            providers={providers}
+            liveModels={mergedLiveModels}
+            onApply={(next) => void save(next)}
+            t={t}
+          />
+        </div>
+
+        {activePresetName && (
+          <p className="text-xs" style={{ color: t.textSecondary }}>
+            The tables below show the active preset, <strong style={{ color: t.green }}>{activePresetName}</strong>. It is
+            used for new delegations, and your edits are saved into it.
+          </p>
+        )}
 
         {/* Route Mode Tabs */}
         <div className="flex items-center gap-2">

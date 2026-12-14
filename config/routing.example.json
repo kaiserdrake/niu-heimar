@@ -16,9 +16,9 @@
     "autoDeleteDays": 7
   },
   "roles": {
-    "lead-orchestrator": {
+    "planner": {
       "label": "Development Planner",
-      "description": "Spec breakdown, architecture planning, and cross-agent orchestration",
+      "description": "Spec breakdown and architecture planning",
       "default": {
         "provider": "claude",
         "model": "sonnet"

@@ -16,9 +16,11 @@ import type { AgentEdge, AgentNode, UiPluginConfig } from '../types';
 import { CustomPluginPane } from '../panes/CustomPluginPane';
 import { FileManagerPane } from './FileManagerPane';
 import type { ToastItem } from '../components/Toast';
+import { NotesTree, useNoteTree } from '../components/notes/NotesTree';
+import type { DomainName } from '../types';
 
 // ============================================================================
-// Right Sidepanel: Sub-Agents | Graph | Custom UI Plugins
+// Right Sidepanel: Sub-Agents | Graph | Files | Notes | Custom UI Plugins
 // ============================================================================
 
 /** How long a finished agent keeps its green outline before fading to the idle color. */
@@ -80,6 +82,10 @@ export function SubAgentsContextPanel({
   onOpenFile,
   mode,
   onModeChange: setMode,
+  domain,
+  projectId,
+  onOpenInNotes,
+  onInsertReference,
   t,
 }: {
   ptySlots: [string | null, string | null];
@@ -107,12 +113,18 @@ export function SubAgentsContextPanel({
   /** Selected tab; owned by the host so it survives the panel being hidden. */
   mode: string;
   onModeChange: (mode: string) => void;
+  domain: DomainName;
+  projectId?: string;
+  onOpenInNotes: (noteId: string, compare?: boolean) => void;
+  onInsertReference: (text: string) => void;
   t: ThemeTokens;
 }) {
   const borderColor = useAgentBorderColor(agents, t);
   const [agentsView, setAgentsView] = useState<'list' | 'graph'>(() =>
     localStorage.getItem('niu:agentsPanelView') === 'graph' ? 'graph' : 'list'
   );
+  const noteTree = useNoteTree(domain, sessionId);
+  const [selectedNoteId, setSelectedNoteId] = useState('');
   const [steerMap, setSteerMap] = useState<Record<string, string>>({});
   const [zoom, setZoom] = useState(1);
   const [graphMenu, setGraphMenu] = useState<{
@@ -205,6 +217,24 @@ export function SubAgentsContextPanel({
           >
             Files
           </button>
+          <button
+            type="button"
+            onClick={() => setMode('notes')}
+            className="px-2 py-0.5 rounded-md font-medium shrink-0 flex items-center gap-1"
+            style={{
+              backgroundColor: mode === 'notes' ? t.bgElevated : 'transparent',
+              color: mode === 'notes' ? t.textPrimary : t.textSecondary,
+            }}
+          >
+            Notes
+            {noteTree.unseenIds.size > 0 && (
+              <span
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ backgroundColor: t.blue }}
+                aria-label="Unseen notes"
+              />
+            )}
+          </button>
           {plugins.map((pl) => {
             const tabKey = `plugin:${pl.id}`;
             const isAct = mode === tabKey;
@@ -259,7 +289,21 @@ export function SubAgentsContextPanel({
         </div>
       </div>
 
-      {mode === 'files' ? (
+      {mode === 'notes' ? (
+        <NotesTree
+          data={noteTree}
+          domain={domain}
+          sessionId={sessionId}
+          projectId={projectId}
+          selectedId={selectedNoteId}
+          onSelect={setSelectedNoteId}
+          onRead={onOpenInNotes}
+          onOpenInNotes={onOpenInNotes}
+          onInsertReference={onInsertReference}
+          notify={notify}
+          t={t}
+        />
+      ) : mode === 'files' ? (
         <FileManagerPane
           key={sessionId}
           sessionId={sessionId}

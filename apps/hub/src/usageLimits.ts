@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { codexRequest } from './codexRpc.js';
 import { buildHcEnv } from './herdr.js';
 import type { ProviderId, ProviderQuotaLimit, ProviderUsageLimitSnapshot } from './types.js';
 
@@ -272,6 +273,57 @@ async function fetchAgyUsageLimits(): Promise<ProviderUsageLimitSnapshot> {
   }
 }
 
+type CodexRateWindow = { usedPercent?: number; windowDurationMins?: number | null; resetsAt?: number | null } | null;
+
+type CodexRateLimits = {
+  rateLimits?: { primary?: CodexRateWindow; secondary?: CodexRateWindow; planType?: string | null };
+};
+
+function codexLimit(window: CodexRateWindow | undefined): ProviderQuotaLimit | null {
+  if (!window || typeof window.usedPercent !== 'number') return null;
+  const usedPct = Math.round(window.usedPercent * 10) / 10;
+  const mins = window.windowDurationMins;
+  const kind = mins === 300 ? '5h' : mins === 10080 ? 'weekly' : 'other';
+  return {
+    id: `codex-${mins ?? 'limit'}`,
+    label: kind === '5h' ? '5-Hour Limit' : kind === 'weekly' ? 'Weekly Limit (7-Day)' : 'Usage Limit',
+    window: kind,
+    usedPct,
+    remainingPct: Math.max(0, Math.round((100 - usedPct) * 10) / 10),
+    resetsAt: window.resetsAt ? new Date(window.resetsAt * 1000).toISOString() : null,
+    severity: severityFromUsedPct(usedPct),
+  };
+}
+
+async function fetchCodexUsageLimits(): Promise<ProviderUsageLimitSnapshot> {
+  const checkedAt = new Date().toISOString();
+  try {
+    const { rateLimits } = await codexRequest<CodexRateLimits>('account/rateLimits/read');
+    const limits = [codexLimit(rateLimits?.primary), codexLimit(rateLimits?.secondary)].filter(
+      (l): l is ProviderQuotaLimit => l !== null
+    );
+    const plan = rateLimits?.planType;
+    return {
+      provider: 'codex',
+      displayName: 'Codex CLI',
+      planLabel: plan ? `Codex ${plan.charAt(0).toUpperCase()}${plan.slice(1)}` : 'Codex CLI',
+      available: limits.length > 0,
+      limits,
+      error: limits.length > 0 ? undefined : 'Codex reported no rate limits',
+      checkedAt,
+    };
+  } catch (err: unknown) {
+    return {
+      provider: 'codex',
+      displayName: 'Codex CLI',
+      available: false,
+      limits: [],
+      error: err instanceof Error ? err.message : String(err),
+      checkedAt,
+    };
+  }
+}
+
 async function fetchOpenCodeSummary(): Promise<ProviderUsageLimitSnapshot> {
   const checkedAt = new Date().toISOString();
   try {
@@ -355,12 +407,12 @@ export class UsageLimitsMonitor {
     if (this.inflight) return this.inflight;
     this.inflight = (async () => {
       try {
-        const [claude, agy, opencode] = await Promise.all([
+        const snapshots: ProviderUsageLimitSnapshot[] = await Promise.all([
           fetchClaudeUsageLimits(),
           fetchAgyUsageLimits(),
           fetchOpenCodeSummary(),
+          fetchCodexUsageLimits(),
         ]);
-        const snapshots: ProviderUsageLimitSnapshot[] = [claude, agy, opencode];
         const entry = { fetchedAt: Date.now(), snapshots };
         this.cache = entry;
         this.saveDiskCache(entry);

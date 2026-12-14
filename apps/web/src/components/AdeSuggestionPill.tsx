@@ -4,7 +4,7 @@ import type { ThemeTokens } from '../theme';
 
 const SHOW_MS = 10_000;
 const RESUME_MS = 4000;
-const HOTKEY = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌥>' : 'Alt+>';
+const HOTKEY = 'Ctrl+Space >';
 
 export interface AdeSuggestionPillProps {
   viewLabel: string;
@@ -88,7 +88,6 @@ export function AdeSuggestionPill({
           type="button"
           onClick={onAccept}
           aria-label={`Switch to ADE view (${HOTKEY})`}
-          aria-keyshortcuts="Alt+>"
           className="shrink-0 h-8 px-3.5 rounded-full flex items-center gap-1.5 font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
           style={{ backgroundColor: t.yellow, color: t.bgChrome }}
         >

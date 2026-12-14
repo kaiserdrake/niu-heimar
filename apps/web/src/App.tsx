@@ -63,7 +63,7 @@ import {
   syncViewScale,
 } from './theme';
 import { classifyBlockedOptionResolution, type BlockedResolutionRecord, type NiuTranscriptBlock } from './HerdrChat';
-import type { AgentEdge, AgentNode, ChatAttachment, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchSessionRecord, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, UiPluginConfig, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
+import type { AgentEdge, AgentNode, ChatAttachment, DomainName, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchSessionRecord, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, UiPluginConfig, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
 import { ArcSpinner } from './components/ArcSpinner';
 import { CommandPalette, filterPaletteCommands, type PaletteCommand } from './components/CommandPalette';
 import { LeadModelSelector } from './components/LeadModelSelector';
@@ -76,6 +76,10 @@ import { PluginSpecModal } from './components/PluginSpecModal';
 import { QuakeTerminalDrawer, type QuakeConnState } from './components/QuakeTerminalDrawer';
 import { SpawnModal } from './components/SpawnModal';
 import { ToastStack, type ToastItem } from './components/Toast';
+import { NoteWindowLayer } from './components/notes/NoteWindowLayer';
+import { publishNoteEvent, useNoteWindows } from './lib/noteWindows';
+import { fetchNote } from './lib/vaultApi';
+import type { NotesTarget } from './views/NotesVaultView';
 import { AdeSuggestionPill } from './components/AdeSuggestionPill';
 import {
   canOfferAdeMute,
@@ -106,7 +110,7 @@ const SkillsView = lazy(() => import('./views/SkillsView').then((m) => ({ defaul
 const UsageView = lazy(() => import('./views/UsageView').then((m) => ({ default: m.UsageView })));
 
 const VIEW_TABS: Array<{ id: ViewId; label: string; title?: string; icon: typeof Code2 }> = [
-  { id: 'chat', label: 'ADE', title: 'ADE — Agentic Development Environment (Alt+>)', icon: Code2 },
+  { id: 'chat', label: 'ADE', title: 'ADE — Agentic Development Environment (Ctrl+Space, >)', icon: Code2 },
   { id: 'tui', label: 'TUI', title: 'TUI — Multi-pane live agent terminals', icon: SquareTerminal },
   { id: 'diff', label: 'Diff', icon: FileDiff },
   { id: 'git', label: 'Git', icon: GitBranch },
@@ -454,6 +458,7 @@ export default function App() {
     }
   }, [transcriptsByKey]);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const activeDomainRef = useRef<DomainName>('PERSONAL');
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
   const [bootState, setBootState] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -732,6 +737,55 @@ export default function App() {
     setVaultNotes(res.notes);
   };
 
+  /** Asks the Notes view to show a note or start a new one. */
+  const [notesTarget, setNotesTarget] = useState<NotesTarget | null>(null);
+  const notesTargetSeqRef = useRef(0);
+  const openNotesView = (request: Omit<NotesTarget, 'seq'> = {}) => {
+    setSettingsOpen(false);
+    setActiveNav('notes');
+    setNotesTarget({ ...request, seq: ++notesTargetSeqRef.current });
+  };
+
+  const insertIntoPrompt = (text: string) => {
+    setPromptValue((prev) => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${text} `);
+    setActiveNav('workspace');
+    setActiveView('chat');
+  };
+
+  // "New proposal" toast. It only offers to open the note; it never moves focus.
+  const [proposalToast, setProposalToast] = useState<{ id: string; title: string } | null>(null);
+  const [proposalToastHeld, setProposalToastHeld] = useState(false);
+  // A button click removes the toast without a mouseleave, so each new toast starts unheld.
+  useEffect(() => setProposalToastHeld(false), [proposalToast]);
+  useEffect(() => {
+    if (!proposalToast || proposalToastHeld) return;
+    const timer = window.setTimeout(() => setProposalToast(null), 8_000);
+    return () => window.clearTimeout(timer);
+  }, [proposalToast, proposalToastHeld]);
+  const noteWindows = useNoteWindows();
+  const noteWindowsRef = useRef(noteWindows);
+  noteWindowsRef.current = noteWindows;
+  /** Null until the first notes load, so existing notes are never announced. */
+  const knownNoteIdsRef = useRef<Set<string> | null>(null);
+  const vaultReloadTimerRef = useRef<number | undefined>(undefined);
+  const scheduleVaultReload = () => {
+    window.clearTimeout(vaultReloadTimerRef.current);
+    vaultReloadTimerRef.current = window.setTimeout(() => void loadVaultNotes().catch(() => undefined), 500);
+  };
+
+  const announceNewProposal = async (id: string, movedInArchive: boolean) => {
+    const known = knownNoteIdsRef.current;
+    if (!known || known.has(id)) return;
+    known.add(id);
+    // Archiving or restoring is not a new proposal.
+    if (movedInArchive) return;
+    const note = await fetchNote(id).catch(() => null);
+    if (!note?.isProposal || noteWindowsRef.current.some((w) => w.id === id)) return;
+    // Stay inside the domain on screen (WORK and PERSONAL never mix).
+    if (note.domain !== 'UNASSIGNED' && note.domain !== activeDomainRef.current) return;
+    setProposalToast({ id, title: note.title });
+  };
+
   const loadSkills = async () => {
     const res = await hubFetch<{ skills: SkillRecord[] }>('/api/skills');
     setSkills(res.skills);
@@ -769,7 +823,10 @@ export default function App() {
     if (mcps.status === 'fulfilled') setMcpServers(mcps.value.servers);
     if (pls.status === 'fulfilled') setPlugins(pls.value.plugins);
     if (wt.status === 'fulfilled') setWorktreeByDefault(wt.value.worktreeByDefault);
-    if (notes.status === 'fulfilled') setVaultNotes(notes.value.notes);
+    if (notes.status === 'fulfilled') {
+      setVaultNotes(notes.value.notes);
+      knownNoteIdsRef.current = new Set(notes.value.notes.map((n) => n.id));
+    }
     if (sk.status === 'fulfilled') setSkills(sk.value.skills);
     if (res.status === 'fulfilled') setResearchSessions(res.value.sessions);
     if (prov.status === 'fulfilled') {
@@ -871,15 +928,16 @@ export default function App() {
   adePromptFocusAllowedRef.current =
     activeNav === 'workspace' && activeView === 'chat' && !quakeOpen && !quakeModalBlockedRef.current;
 
-  /** Switch to ADE (suggestion pill button or Alt+>). */
+  /** Switch to ADE (suggestion pill button, or `>` in the command palette). */
   const acceptAdeSuggestion = () => {
     recordAdeAccept();
     setAdeSuggestion(null);
     setQuakeOpen(false);
+    // The palette opens over Settings, which would otherwise stay on top of ADE.
+    setSettingsOpen(false);
+    setSettingsOpenAddMachine(false);
     void switchView('chat');
   };
-  const adeHotkeyRef = useRef({ accept: acceptAdeSuggestion, inWorkspace: false });
-  adeHotkeyRef.current = { accept: acceptAdeSuggestion, inWorkspace: activeNav === 'workspace' };
 
   // Drop the suggestion as soon as it no longer applies.
   const adeModalBlocked = quakeModalBlockedRef.current;
@@ -940,18 +998,9 @@ export default function App() {
         toggleQuakeTerminal();
         return;
       }
-      // Alt+> switches to ADE, including from a focused terminal. Other text fields keep the key
-      // (Option+A types 'å' on macOS).
-      if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === 'Period') {
-        const inXterm = e.target instanceof HTMLElement && e.target.closest('.xterm') !== null;
-        if (!adeHotkeyRef.current.inWorkspace || quakeModalBlockedRef.current) return;
-        if (!inXterm && isEditableEventTarget(e.target)) return;
-        e.preventDefault();
-        e.stopPropagation();
-        if (!e.repeat) adeHotkeyRef.current.accept();
-        return;
-      }
       if (e.key === 'Escape') {
+        // Note editors handle their own Escape; it must not also close the Quake terminal.
+        if (e.target instanceof Element && e.target.closest('[data-note-window]')) return;
         if (quakeModalBlockedRef.current || mcpMenuOpen || sessionMenu) {
           setPaletteOpen(false);
           setSpawnModalOpen(false);
@@ -1129,6 +1178,14 @@ export default function App() {
         if (sid && sid === activeSessionIdRef.current && agentHerdrId && label) {
           triggerHcFlight(direction, agentHerdrId, label, direction === 'to-agent' ? 80 : 0);
         }
+      } else if (event === 'vault:updated' || event === 'vault:deleted') {
+        const id = String(p.id || '');
+        if (id) {
+          const version = typeof p.version === 'number' ? p.version : undefined;
+          publishNoteEvent({ type: event === 'vault:updated' ? 'updated' : 'deleted', id, version });
+          scheduleVaultReload();
+          if (event === 'vault:updated') void announceNewProposal(id, Boolean(p.archived || p.restored));
+        }
       } else if (event === 'agent:steered') {
         const sid = String(p.sessionId || '');
         const hid = String(p.herdrId || '');
@@ -1218,6 +1275,8 @@ export default function App() {
     () => {
       // Events were missed while disconnected: refetch sessions and the active session's agents.
       setFilesDirtySeq((n) => n + 1);
+      publishNoteEvent({ type: 'resync' });
+      scheduleVaultReload();
       void hubFetch<{ sessions: SessionRecord[] }>('/api/sessions')
         .then((r) => setSessions(r.sessions))
         .catch(() => undefined);
@@ -1300,6 +1359,8 @@ export default function App() {
   }, [agents, blockedAgentsByKey, transcriptsByKey]);
   const activeSession = sessions.find((s) => s.id === activeSessionId) || activeSessions[0] || sessions[0];
   const activeProject = projects.find((p) => p.id === activeSession?.project_id) || projects[0];
+  const activeDomain = activeProject?.domain || 'PERSONAL';
+  activeDomainRef.current = activeDomain;
   const currentAgent = agents.find((a) => a.herdr_id === activeHerdrId) || agents[0];
   const leadAgent = agents.find(isLeadNode) || agents[0];
   const transcriptKey = `${activeSessionId}:${currentAgent?.herdr_id || 't1'}`;
@@ -2490,7 +2551,7 @@ export default function App() {
     {
       id: 'v-ade',
       label: '/view ade',
-      desc: 'ADE (Agentic Development Environment) — Main Lead conversation & workspace (Alt+>)',
+      desc: 'ADE (Agentic Development Environment) — Main Lead conversation & workspace (Ctrl+Space, >)',
       run: () => {
         setPtyFocusRequest(null);
         void switchView('chat');
@@ -2558,6 +2619,8 @@ export default function App() {
     { id: 'v-git', label: '/view git', desc: 'GitHub / GitLab Commit, Push & Merge', run: () => switchView('git') },
     { id: 'v-tmux', label: '/view tmux', desc: 'Global persistent tmux terminal', run: () => switchView('tmux') },
     { id: 'v-notes', label: '/view proposals', desc: 'Obsidian-style Notes & Proposals Vault', run: () => setActiveNav('notes') },
+    { id: 'n-open', label: '/note open', desc: 'Open note… (Notes view)', run: () => openNotesView() },
+    { id: 'n-new', label: '/note new', desc: 'New note', run: () => openNotesView({ draft: { isProposal: false } }) },
     { id: 'v-skills', label: '/skills', desc: 'Skills, Wizard & Stats', run: () => setActiveNav('skills') },
     { id: 'v-research', label: '/research', desc: 'Projectless Research (Gemini Flash)', run: () => setActiveNav('research') },
     {
@@ -2856,23 +2919,13 @@ export default function App() {
       <Suspense fallback={<ViewLoading t={t} />}>
       {activeNav === 'notes' && (
         <NotesVaultView
-          notes={vaultNotes}
-          activeDomain={activeProject?.domain || 'PERSONAL'}
-          activeProjectId={activeProject?.id}
-          onReloadNotes={loadVaultNotes}
-          onProposalAction={async (id, status) => {
-            try {
-              await hubFetch(`/api/vault/notes/${encodeURIComponent(id)}/status`, {
-                method: 'PATCH',
-                body: JSON.stringify({ status }),
-              });
-            } catch (err) {
-              notifyError(`Proposal update failed: ${errorMessage(err)}`);
-              return;
-            }
-            await loadVaultNotes();
-            flashPill(`Proposal ${id}: ${status}`);
-          }}
+          activeDomain={activeDomain}
+          sessionId={activeSessionId}
+          projectId={activeProject?.id}
+          target={notesTarget}
+          onTargetHandled={() => setNotesTarget(null)}
+          onInsertReference={insertIntoPrompt}
+          notify={notify}
           t={t}
         />
       )}
@@ -2881,7 +2934,7 @@ export default function App() {
         <SkillsView
           skills={skills}
           mcpServers={mcpServers}
-          roleKeys={routing ? Object.keys(routing.roles) : ['lead-orchestrator', 'ui-design', 'implementer-complex', 'implementer-medium', 'implementer-low', 'reviewer', 'tester', 'doc-writer']}
+          roleKeys={routing ? Object.keys(routing.roles) : ['planner', 'ui-design', 'implementer-complex', 'implementer-medium', 'implementer-low', 'reviewer', 'tester', 'doc-writer']}
           onReloadSkills={loadSkills}
           onRunSkillInChat={(sk) => {
             setActiveNav('workspace');
@@ -3947,6 +4000,10 @@ export default function App() {
                   filesDirtySeq={filesDirtySeq}
                   mode={panelMode}
                   onModeChange={setPanelMode}
+                  domain={activeDomain}
+                  projectId={activeProject?.id}
+                  onOpenInNotes={(noteId, compare) => openNotesView({ noteId, compare })}
+                  onInsertReference={insertIntoPrompt}
                   onOpenFile={(path) => {
                     if (activeNav === 'workspace' && activeView === 'diff') setDiffReveal(path);
                   }}
@@ -3965,6 +4022,39 @@ export default function App() {
         </div>
       )}
 
+      <NoteWindowLayer t={t} fontSize={fontSize} fontFamily={activeFontStack} />
+      {proposalToast && (
+        <div
+          role="status"
+          onMouseEnter={() => setProposalToastHeld(true)}
+          onMouseLeave={() => setProposalToastHeld(false)}
+          // Bottom left, clear of the right sidebar (Notes tree) and the note window dock.
+          className="fixed bottom-14 left-4 z-50 max-w-sm rounded-xl px-3.5 py-2.5 shadow-2xl flex items-center gap-3 font-mono text-xs"
+          style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.purple}88`, color: t.textPrimary }}
+        >
+          <span className="min-w-0 break-words">New proposal: {proposalToast.title}</span>
+          <button
+            type="button"
+            onClick={() => {
+              openNotesView({ noteId: proposalToast.id });
+              setProposalToast(null);
+            }}
+            className="underline shrink-0"
+            style={{ color: t.purple }}
+          >
+            Open
+          </button>
+          <button
+            type="button"
+            onClick={() => setProposalToast(null)}
+            aria-label="Dismiss notification"
+            className="shrink-0"
+            style={{ color: t.textMuted }}
+          >
+            ×
+          </button>
+        </div>
+      )}
       <HcPillOverlay
         flights={hcFlights}
         onComplete={(id) => setHcFlights((prev) => prev.filter((f) => f.id !== id))}
@@ -3977,7 +4067,15 @@ export default function App() {
       {paletteOpen && (
         <CommandPalette
           query={paletteQuery}
-          onQueryChange={setPaletteQuery}
+          onQueryChange={(query) => {
+            // `>` typed into the empty palette is the "Switch to ADE" shortcut.
+            if (query === '>') {
+              setPaletteOpen(false);
+              acceptAdeSuggestion();
+              return;
+            }
+            setPaletteQuery(query);
+          }}
           commands={paletteCommands}
           onClose={() => setPaletteOpen(false)}
           t={t}
@@ -4331,7 +4429,6 @@ export default function App() {
                         type="button"
                         onClick={() => void switchView(id)}
                         aria-pressed={active}
-                        aria-keyshortcuts={id === 'chat' ? 'Alt+>' : undefined}
                         title={title || label}
                         className="px-2 py-0.5 rounded flex items-center gap-1 text-[11px] font-mono transition-colors niu-hover-surface whitespace-nowrap"
                         style={{

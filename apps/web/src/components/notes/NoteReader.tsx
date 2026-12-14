@@ -1,0 +1,461 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Check, ChevronDown, ChevronRight, Loader2, Pencil } from 'lucide-react';
+import type { ThemeTokens } from '../../theme';
+import type { DomainName, ProposalStatus } from '../../types';
+import { extractWikilinks } from '../../lib/format';
+import { openNoteEditor, subscribeNoteEvents, useNoteWindows } from '../../lib/noteWindows';
+import {
+  fetchNote,
+  NoteConflictError,
+  searchNotes,
+  setNoteStatus,
+  type NoteDetail,
+  type NoteSummary,
+} from '../../lib/vaultApi';
+import type { ToastItem } from '../Toast';
+import { Markdown } from './Markdown';
+import { archiveProposal, markNoteSeen, NoteStatusChip, restoreProposal } from './NotesTree';
+
+/** Cap on candidates fetched to confirm backlinks. */
+const MAX_BACKLINK_CANDIDATES = 30;
+
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** The note a `[[target]]` points at: by id, then title, then file name. */
+export function resolveWikilink(target: string, notes: NoteSummary[]): NoteSummary | undefined {
+  const lower = target.trim().replace(/\.md$/i, '').toLowerCase();
+  if (!lower) return undefined;
+  const bare = (n: NoteSummary) => n.relPath.replace(/\.md$/i, '').toLowerCase();
+  // A link written before the note was archived still names its old path.
+  const paths = (n: NoteSummary) => (n.archived ? [bare(n), bare(n).replace('/archive/', '/')] : [bare(n)]);
+  return (
+    notes.find((n) => n.id.toLowerCase() === lower) ||
+    notes.find((n) => n.title.toLowerCase() === lower) ||
+    notes.find((n) => paths(n).some((path) => path === lower || path.endsWith(`/${lower}`)))
+  );
+}
+
+const linkTargets = (markdown: string) =>
+  extractWikilinks(markdown)
+    .map((raw) => raw.split('|')[0].split('#')[0].trim())
+    .filter(Boolean);
+
+function useBacklinks(note: NoteDetail | null, domain: DomainName, notes: NoteSummary[]): NoteSummary[] {
+  const [ids, setIds] = useState<string[]>([]);
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
+  const hasNotes = notes.length > 0;
+
+  useEffect(() => {
+    setIds([]);
+    if (!note || !hasNotes) return;
+    let cancelled = false;
+    void (async () => {
+      const found = await Promise.all(
+        [note.id, note.title].map((key) => searchNotes(domain, `[[${key}`).catch(() => []))
+      );
+      const candidates = [...new Set(found.flat())].filter((id) => id !== note.id).slice(0, MAX_BACKLINK_CANDIDATES);
+      const confirmed = await Promise.all(
+        candidates.map((id) =>
+          fetchNote(id)
+            .then((other) =>
+              linkTargets(other.markdown).some((x) => resolveWikilink(x, notesRef.current)?.id === note.id) ? id : null
+            )
+            .catch(() => null)
+        )
+      );
+      if (!cancelled) setIds(confirmed.filter((id): id is string => id !== null));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [note?.id, note?.title, domain, hasNotes]);
+
+  return ids.map((id) => notes.find((n) => n.id === id)).filter((n): n is NoteSummary => Boolean(n));
+}
+
+export function NoteReader({
+  noteId,
+  domain,
+  sessionId,
+  notes,
+  onNavigate,
+  onBack,
+  onCompare,
+  onCreateNote,
+  onMissing,
+  notify,
+  t,
+}: {
+  noteId: string;
+  domain: DomainName;
+  /** The active session, linked on restore when the note's own sessions are gone. */
+  sessionId?: string;
+  /** Every note in the tree, archived ones last, for resolving links. */
+  notes: NoteSummary[];
+  onNavigate: (id: string) => void;
+  onBack?: () => void;
+  onCompare: () => void;
+  onCreateNote: (title: string) => void;
+  /** The note could not be loaded. */
+  onMissing?: () => void;
+  notify: (message: string, kind?: ToastItem['kind']) => void;
+  t: ThemeTokens;
+}) {
+  const [note, setNote] = useState<NoteDetail | null>(null);
+  /** A newer body that arrived while reading a proposal; it must be viewed before it can be approved. */
+  const [pending, setPending] = useState<NoteDetail | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [deleted, setDeleted] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [linksOpen, setLinksOpen] = useState(() => localStorage.getItem('niu:notes:linksOpen') === '1');
+  const noteRef = useRef(note);
+  noteRef.current = note;
+  const windows = useNoteWindows();
+
+  useEffect(() => {
+    let cancelled = false;
+    setNote(null);
+    setPending(null);
+    setLoadError(null);
+    setDeleted(false);
+    setBusy(false);
+
+    const load = () => {
+      fetchNote(noteId)
+        .then((next) => {
+          if (cancelled) return;
+          const cur = noteRef.current;
+          setLoadError(null);
+          setDeleted(false);
+          if (cur && cur.id === next.id && cur.isProposal && cur.markdown !== next.markdown) {
+            setPending(next);
+          } else {
+            noteRef.current = next;
+            setNote(next);
+            setPending(null);
+          }
+        })
+        .catch((err: unknown) => {
+          if (cancelled || noteRef.current) return;
+          setLoadError(errorText(err));
+          onMissing?.();
+        });
+    };
+    noteRef.current = null;
+    load();
+    const unsubscribe = subscribeNoteEvents((e) => {
+      if (e.type === 'resync') load();
+      else if (e.id !== noteId) return;
+      else if (e.type === 'deleted') setDeleted(true);
+      else load();
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [noteId]);
+
+  const current = note?.id === noteId ? note : null;
+
+  useEffect(() => {
+    if (current) markNoteSeen(current.id, current.version);
+  }, [current?.id, current?.version]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('niu:notes:linksOpen', linksOpen ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [linksOpen]);
+
+  const backlinks = useBacklinks(current, domain, notes);
+  const outgoing = useMemo(() => [...new Set(linkTargets(current?.markdown || ''))], [current?.markdown]);
+
+  const follow = (target: string) => {
+    const hit = resolveWikilink(target, notes);
+    if (hit) onNavigate(hit.id);
+    else onCreateNote(target);
+  };
+
+  if (!current) {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center gap-2 font-mono text-xs" style={{ color: t.textMuted }}>
+        {loadError ? (
+          <>
+            <span role="alert" style={{ color: t.red }}>
+              Could not open this note: {loadError}
+            </span>
+            {onBack && (
+              <button type="button" onClick={onBack} className="underline">
+                Back
+              </button>
+            )}
+          </>
+        ) : (
+          <Loader2 className="w-4 h-4 animate-spin" />
+        )}
+      </div>
+    );
+  }
+
+  const dirty = windows.some((w) => w.id === current.id && w.dirty);
+  const archived = current.archived;
+  const blocked = busy || dirty || deleted || Boolean(pending) || archived;
+  const blockedHint = archived
+    ? 'Archived: restore to edit or review'
+    : dirty
+    ? 'Save or discard your unsaved draft first'
+    : pending
+      ? 'View the new version first'
+      : deleted
+        ? 'This file was deleted'
+        : undefined;
+
+  const act = async (status: ProposalStatus) => {
+    setBusy(true);
+    try {
+      const next = await setNoteStatus(current.id, current.version, status);
+      noteRef.current = next;
+      setNote(next);
+      markNoteSeen(next.id, next.version);
+      notify(`${next.title}: ${status.replace('_', ' ')}`, 'success');
+    } catch (err) {
+      if (err instanceof NoteConflictError) setPending(err.current);
+      else notify(`Proposal update failed: ${errorText(err)}`, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleArchive = async () => {
+    setBusy(true);
+    const next = archived
+      ? await restoreProposal(current, sessionId, notify)
+      : await archiveProposal(current, notify);
+    setBusy(false);
+    // The reader may have moved on to another note while this was out.
+    if (!next || noteRef.current?.id !== next.id) return;
+    noteRef.current = next;
+    setNote(next);
+    setPending(null);
+  };
+
+  const viewPending = () => {
+    if (!pending) return;
+    noteRef.current = pending;
+    setNote(pending);
+    setPending(null);
+  };
+
+  const button = 'px-2.5 py-1 rounded text-xs flex items-center gap-1 disabled:opacity-40';
+  const meta = (
+    <div className="font-mono text-[11px]" style={{ color: t.textMuted }}>
+      {current.author} · v{current.version} · {new Date(current.updatedAt).toLocaleString()}
+    </div>
+  );
+  const startsWithHeading = /^\s*#\s/.test(current.markdown);
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0 min-w-0">
+      <div className="shrink-0" style={{ backgroundColor: t.bgChrome, borderBottom: `1px solid ${t.border}` }}>
+        <div className="px-4 pt-2 flex items-center gap-2 flex-wrap font-mono text-xs">
+          {onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="p-0.5 rounded niu-hover-surface"
+              style={{ color: t.textSecondary }}
+              title="Back (Alt+←)"
+              aria-label="Back"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <span className="min-w-0 truncate" style={{ color: t.textPrimary }}>
+            {current.relPath}
+          </span>
+          <span
+            className="text-[10px] px-1.5 py-0.5 rounded"
+            style={{
+              backgroundColor: current.domain === 'WORK' ? `${t.yellow}20` : `${t.cyan}20`,
+              color: current.domain === 'WORK' ? t.yellow : t.cyan,
+            }}
+          >
+            {current.domain === 'UNASSIGNED' ? 'UNSORTED' : current.domain}
+          </span>
+          {current.isProposal && <NoteStatusChip status={current.status} t={t} />}
+          {archived && (
+            <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ border: `1px solid ${t.border}`, color: t.textMuted }}>
+              ARCHIVED
+            </span>
+          )}
+          {current.conflict && (
+            <span className="flex items-center gap-1" style={{ color: t.yellow }}>
+              <AlertTriangle className="w-3 h-3" /> conflict
+            </span>
+          )}
+        </div>
+        <div className="px-4 py-2 flex items-center gap-2 flex-wrap">
+          <button type="button" className={button} style={{ backgroundColor: t.bgElevated, color: t.cyan }} aria-pressed>
+            Read
+          </button>
+          <button
+            type="button"
+            onClick={onCompare}
+            className={button}
+            style={{ color: t.textSecondary }}
+            disabled={current.version < 2}
+            title={current.version < 2 ? 'No earlier revision' : undefined}
+          >
+            Compare
+          </button>
+          <button
+            type="button"
+            onClick={() => openNoteEditor(current.id)}
+            className={button}
+            style={{ backgroundColor: t.bgElevated, color: t.textPrimary }}
+            disabled={archived}
+            title={archived ? 'Restore this note to edit it' : undefined}
+          >
+            <Pencil className="w-3 h-3" /> Edit
+          </button>
+          {(archived || (current.isProposal && current.domain !== 'UNASSIGNED')) && (
+            <button
+              type="button"
+              onClick={() => void toggleArchive()}
+              disabled={busy || deleted}
+              className={button}
+              style={{ color: archived ? t.cyan : t.textSecondary, border: `1px solid ${t.border}` }}
+            >
+              {archived ? <ArchiveRestore className="w-3 h-3" /> : <Archive className="w-3 h-3" />}
+              {archived ? 'Restore' : 'Archive'}
+            </button>
+          )}
+          {current.isProposal && (
+            <div className="ml-auto flex items-center gap-2 flex-wrap" title={blockedHint}>
+              {blockedHint && (
+                <span className="text-[10.5px] font-mono" style={{ color: t.textMuted }}>
+                  {blockedHint}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => void act('approved')}
+                disabled={blocked || current.status === 'approved'}
+                className={`${button} font-semibold`}
+                style={{ backgroundColor: t.green, color: '#1e2227' }}
+              >
+                <Check className="w-3.5 h-3.5" /> Approve v{current.version}
+              </button>
+              <button
+                type="button"
+                onClick={() => void act('changes_requested')}
+                disabled={blocked || current.status === 'changes_requested'}
+                className={button}
+                style={{ backgroundColor: `${t.yellow}20`, color: t.yellow }}
+              >
+                Request changes
+              </button>
+              <button
+                type="button"
+                onClick={() => void act('rejected')}
+                disabled={blocked || current.status === 'rejected'}
+                className={button}
+                style={{ backgroundColor: `${t.red}20`, color: t.red }}
+              >
+                Reject
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {(pending || deleted) && (
+        <div
+          role="status"
+          className="px-4 py-1.5 shrink-0 flex items-center gap-3 font-mono text-[11.5px]"
+          style={{ backgroundColor: `${t.yellow}18`, color: t.yellow, borderBottom: `1px solid ${t.yellow}55` }}
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          {deleted ? (
+            <span>This file was deleted on disk.</span>
+          ) : (
+            <>
+              <span>
+                Updated to v{pending!.version} by {pending!.author}.
+              </span>
+              <button type="button" onClick={viewPending} className="underline">
+                View v{pending!.version}
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      <div key={current.id} className="flex-1 overflow-y-auto px-5 py-4" style={{ backgroundColor: t.bgPty }}>
+        <article className="max-w-[76ch] mx-auto space-y-3">
+          {!startsWithHeading && (
+            <h1 className="text-lg font-bold" style={{ color: t.textPrimary }}>
+              {current.title}
+            </h1>
+          )}
+          {meta}
+          <Markdown
+            text={current.markdown}
+            t={t}
+            onWikilink={follow}
+            isMissingLink={(target) => notes.length > 0 && !resolveWikilink(target, notes)}
+          />
+        </article>
+      </div>
+
+      <div
+        className="shrink-0 font-mono text-[11px]"
+        style={{ backgroundColor: t.bgChrome, borderTop: `1px solid ${t.border}` }}
+      >
+        <button
+          type="button"
+          onClick={() => setLinksOpen((o) => !o)}
+          aria-expanded={linksOpen}
+          className="w-full px-4 py-1.5 flex items-center gap-1.5 text-left niu-hover-surface"
+          style={{ color: t.textMuted }}
+        >
+          {linksOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+          Links: {backlinks.length} backlink{backlinks.length === 1 ? '' : 's'} · {outgoing.length} outgoing
+        </button>
+        {linksOpen && (
+          <div className="px-4 pb-2 max-h-40 overflow-y-auto flex flex-wrap gap-x-3 gap-y-1">
+            {backlinks.map((b) => (
+              <button
+                key={b.id}
+                type="button"
+                onClick={() => onNavigate(b.id)}
+                className="hover:underline"
+                style={{ color: t.purple }}
+              >
+                ← {b.title}
+              </button>
+            ))}
+            {outgoing.map((target) => {
+              const hit = resolveWikilink(target, notes);
+              return (
+                <button
+                  key={target}
+                  type="button"
+                  onClick={() => follow(target)}
+                  className="hover:underline"
+                  style={{ color: hit ? t.cyan : t.textMuted }}
+                  title={hit ? undefined : 'Create note'}
+                >
+                  → {hit?.title ?? target}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

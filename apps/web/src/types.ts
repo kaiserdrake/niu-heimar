@@ -90,6 +90,13 @@ export interface RouteTarget {
   model: string;
 }
 
+export interface RoutingPreset {
+  id: string;
+  name: string;
+  roles: Record<string, RoleRoutingRule>;
+  taskRoutes?: Record<string, RoleRoutingRule>;
+}
+
 export interface RoleRoutingRule {
   label: string;
   description: string;
@@ -113,6 +120,9 @@ export interface RoutingConfig {
   };
   roles: Record<string, RoleRoutingRule>;
   taskRoutes?: Record<string, RoleRoutingRule>;
+  /** Saved copies of `roles` + `taskRoutes`; the active one mirrors the live tables above. */
+  presets?: RoutingPreset[];
+  activePresetId?: string;
 }
 
 export interface DepStatusItem {
@@ -185,6 +195,7 @@ export interface ProviderRuntimeStatus {
   endpointReachable?: boolean;
   authOk: boolean | null;
   authHint?: string;
+  canLogin: boolean;
   canInstall: boolean;
   canUpdate: boolean;
   ready: boolean;

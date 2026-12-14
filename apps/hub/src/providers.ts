@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { codexRequest } from './codexRpc.js';
 import type { DependencyManager, DependencyStatusItem } from './deps.js';
 import { buildHcEnv } from './herdr.js';
 import type {
@@ -43,6 +44,34 @@ const BUILTIN_PRESET_MODELS: Record<string, ProviderModelOption[]> = {
     { value: 'deepseek-r1:32b', label: 'deepseek-r1:32b', kind: 'model' },
   ],
 };
+
+/**
+ * Current models for the signed-in Codex account; `default` stays first so Codex may pick its own.
+ * Codex publishes no retirement date, so a model counts as on its way out when it names a
+ * replacement (`upgrade`) or describes itself as legacy.
+ */
+async function fetchCodexModels(): Promise<ProviderModelOption[]> {
+  type CodexModel = {
+    model?: string;
+    displayName?: string;
+    description?: string;
+    hidden?: boolean;
+    upgrade?: string | null;
+    upgradeInfo?: object | null;
+  };
+  type Page = { data?: CodexModel[]; nextCursor?: string | null };
+  const models: ProviderModelOption[] = [];
+  let cursor: string | null | undefined;
+  do {
+    const page: Page = await codexRequest<Page>('model/list', cursor ? { cursor } : {});
+    for (const m of page.data || []) {
+      const retiring = Boolean(m.upgrade || m.upgradeInfo) || /^legacy\b/i.test(m.description || '');
+      if (m.model && !m.hidden && !retiring) models.push({ value: m.model, label: m.displayName || m.model, kind: 'model' });
+    }
+    cursor = page.nextCursor;
+  } while (cursor);
+  return models.length > 0 ? [{ value: 'default', label: 'Default', kind: 'model' }, ...models] : [];
+}
 
 function splitSimpleCommand(cmd: string): [string, string[]] | null {
   const tokens = cmd
@@ -284,6 +313,7 @@ export class ProviderRegistry {
           endpointReachable,
           authOk,
           authHint,
+          canLogin: dep ? dep.canLogin : false,
           canInstall,
           canUpdate,
           ready,
@@ -426,6 +456,8 @@ export class ProviderRegistry {
             }
           }
         }
+      } else if (prov.id === 'codex') {
+        discovered = await fetchCodexModels();
       } else if (prov.id === 'opencode') {
         const parsedCmd = splitSimpleCommand(prov.modelsCmd || 'opencode models');
         if (parsedCmd) {

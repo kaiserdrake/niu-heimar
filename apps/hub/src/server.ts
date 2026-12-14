@@ -12,7 +12,12 @@ import { registerAuthRoutes } from './auth.js';
 import { registerFileRoutes } from './fileRoutes.js';
 import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
 import { INTERNAL_PROMPT_MARKER, readRichAgentTranscript } from './transcriptTailer.js';
+import { TranscriptResolver } from './transcriptResolver.js';
 import { CouchVaultSync } from './couchdb.js';
+import { buildVaultBrief } from './vault/brief.js';
+import { forwardVaultEvents, registerVaultRoutes } from './vault/routes.js';
+import { VaultService, type SessionInfo } from './vault/service.js';
+import { TranscriptLinker, type LinkableSession } from './vault/transcriptLinks.js';
 import { HubDatabase, expandHome } from './db.js';
 import { getMergeRequestStatus, submitMergeRequest } from './mergeRequest.js';
 import { DependencyManager } from './deps.js';
@@ -23,6 +28,7 @@ import {
   inferProviderFromArgv,
   mapHcTerminalStatus,
   type HcTerminalInfo,
+  isAutoModeArgv,
 } from './herdr.js';
 import { ProviderRegistry, type RegisterProviderInput } from './providers.js';
 import { AgentRouter } from './routing.js';
@@ -286,6 +292,27 @@ function classifyServerPromptResolution(
 }
 const lastTranscriptMtime = new Map<string, number>();
 
+const transcriptResolver = new TranscriptResolver({
+  getTerminal: (address) => herdr.getTerminal(address),
+  stateFile: path.join(expandHome(process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide'), 'transcript-owners.json'),
+});
+
+/**
+ * One agent's rich transcript, found through its own terminal's process: other sessions' leads and
+ * workers may write transcripts into the same folder. Agents of remote projects write theirs on the
+ * remote machine, so there is none to read here.
+ */
+async function readAgentTranscript(
+  sess: { project_id: string } | undefined,
+  provider: ProviderId,
+  herdrId: string
+): Promise<ReturnType<typeof readRichAgentTranscript>> {
+  const project = sess ? projectsById.get(sess.project_id) : undefined;
+  if (!project || project.type !== 'local') return { filePath: null, mtimeMs: 0, blocks: [] };
+  const found = await transcriptResolver.resolve(herdrId, provider);
+  return readRichAgentTranscript(provider, found?.file ?? null, 24);
+}
+
 /** SQLite `datetime('now')` is UTC without a zone suffix. */
 function sessionStartMs(sess?: { created_at: string }): number {
   return sess ? Date.parse(`${sess.created_at.replace(' ', 'T')}Z`) || 0 : 0;
@@ -349,10 +376,7 @@ const leadPtyStreamPoller = setInterval(() => {
 
         // 1. Rich structured JSONL transcript sync for Claude Code & Antigravity (thinking, tool calls, full prose)
         if (lead.provider === 'gemini-neon' || lead.provider === 'claude') {
-          const sess = db.getSession(lead.session_id);
-          const proj = sess ? projectsById.get(sess.project_id) : undefined;
-          const cwd = sess?.worktree_path || proj?.path;
-          const rich = readRichAgentTranscript(lead.provider, cwd, 24, sessionStartMs(sess));
+          const rich = await readAgentTranscript(db.getSession(lead.session_id), lead.provider, lead.herdr_id);
           if (rich.filePath && rich.blocks.length > 0) {
             if (lastTranscriptMtime.get(key) !== rich.mtimeMs) {
               lastTranscriptMtime.set(key, rich.mtimeMs);
@@ -456,9 +480,66 @@ function emitEvent(event: string, payload: unknown): void {
   }
 }
 
-const couchVault = new CouchVaultSync(db, {
-  onRemoteUpdate: (note) => emitEvent('vault:updated', note),
+function vaultSessionInfo(sessionId: string): SessionInfo | undefined {
+  const sess = db.getSession(sessionId);
+  const project = sess ? projectsById.get(sess.project_id) : undefined;
+  return sess && project ? { id: sess.id, domain: project.domain, projectId: project.id } : undefined;
+}
+
+const vault = new VaultService(db, { sessionInfo: vaultSessionInfo });
+const couchVault = new CouchVaultSync(db, vault);
+forwardVaultEvents(vault, emitEvent);
+vault.subscribe((e) => {
+  if (e.type === 'deleted') void couchVault.removeNote(e.id);
+  else if (e.source !== 'couch' && e.source !== 'link') void couchVault.pushNote(e.note.id);
 });
+
+function sessionVaultDirs(sessionId: string): string[] {
+  const info = vaultSessionInfo(sessionId);
+  return info ? [path.join(vault.store.getVaultDir(), info.domain)] : [];
+}
+
+function buildSessionVaultBrief(sessionId: string): string {
+  const info = vaultSessionInfo(sessionId);
+  if (!info) return '';
+  return buildVaultBrief({
+    vaultDir: vault.store.getVaultDir(),
+    domain: info.domain,
+    sessionId: info.id,
+    projectId: info.projectId,
+  });
+}
+
+const transcriptLinker = new TranscriptLinker(vault);
+let transcriptScanRunning = false;
+async function scanTranscriptsForNotes(): Promise<void> {
+  if (transcriptScanRunning) return;
+  transcriptScanRunning = true;
+  try {
+    const sessions: LinkableSession[] = [];
+    for (const sess of db.listSessions()) {
+      const project = projectsById.get(sess.project_id);
+      if (!project || project.type !== 'local' || sess.status !== 'active') continue;
+      // The session's terminals: hc's session label, plus the agents the hub recorded for it.
+      const addresses = new Set(db.listSessionAgents(sess.id).nodes.map((n) => n.herdr_id).filter(Boolean));
+      for (const t of (await herdr.listTerminalsByLabel({ session: sess.id })) ?? []) addresses.add(t.address);
+      const transcripts: string[] = [];
+      for (const address of addresses) {
+        const found = await transcriptResolver.resolve(address);
+        if (found) transcripts.push(found.file);
+      }
+      sessions.push({
+        id: sess.id,
+        cwd: path.resolve(expandHome(sess.worktree_path || project.path)),
+        startedAt: sessionStartMs(sess),
+        transcripts,
+      });
+    }
+    transcriptLinker.scan(sessions);
+  } finally {
+    transcriptScanRunning = false;
+  }
+}
 
 const ensureLeadInFlight = new Map<string, Promise<string | null>>();
 
@@ -501,6 +582,8 @@ function buildLeadDelegationBrief(sessionId: string): string {
     '- Always say which workers you spawned and summarize their results to the user.',
     '',
     router.renderDelegationPolicy(sessionId, hubUrl),
+    '',
+    buildSessionVaultBrief(sessionId),
     DELEGATION_BRIEF_CLOSE,
   ].join('\n');
 }
@@ -726,6 +809,7 @@ async function ensureSessionLeadTerminal(sessionId: string): Promise<string | nu
       role: 'orchestrator',
       name: lead?.name || 'Main Lead',
       bypassPermissions: false,
+      addDirs: sessionVaultDirs(sessionId),
     });
 
     if (lead && lead.herdr_id !== spawned.herdrId) {
@@ -783,7 +867,12 @@ if (db.listSessions().length === 0) {
   }
 }
 
-const app = Fastify({ logger: true, bodyLimit: 64 * 1024 * 1024 });
+const app = Fastify({
+  logger: true,
+  bodyLimit: 64 * 1024 * 1024,
+  // Vault note ids contain `/` and arrive URL-encoded in one segment.
+  routerOptions: { maxParamLength: 1024 },
+});
 await app.register(cors, {
   origin: (origin, cb) => {
     if (
@@ -1298,6 +1387,38 @@ app.patch<{ Params: { id: string }; Body: Partial<ProviderConfig> }>(
   }
 );
 
+/** Live sign-in terminal per provider id, so only terminals opened here can be closed here. */
+const loginTerminals = new Map<string, string>();
+
+async function closeLoginTerminal(providerId: string): Promise<void> {
+  const address = loginTerminals.get(providerId);
+  if (!address) return;
+  loginTerminals.delete(providerId);
+  await herdr.killTerminal(address);
+  await herdr.removeTerminal(address);
+}
+
+app.post<{ Params: { id: string } }>('/api/providers/:id/login', async (req, reply) => {
+  const provider = providerRegistry.getProvider(req.params.id);
+  if (!provider) return reply.code(404).send({ error: 'Provider not found' });
+  // The command comes from the dependency manifest only, never from the request or provider config.
+  const loginCmd = depsManager.loadManifest().dependencies.find((d) => d.id === provider.depId)?.loginCmd;
+  if (!loginCmd) return reply.code(400).send({ error: `${provider.name} has no sign-in command.` });
+  await closeLoginTerminal(provider.id);
+  try {
+    const herdrId = await herdr.runCommandTerminal(loginCmd);
+    loginTerminals.set(provider.id, herdrId);
+    return { herdrId, command: loginCmd };
+  } catch (err) {
+    return reply.code(500).send({ error: (err as Error).message });
+  }
+});
+
+app.delete<{ Params: { id: string } }>('/api/providers/:id/login', async (req) => {
+  await closeLoginTerminal(req.params.id);
+  return { ok: true };
+});
+
 app.delete<{ Params: { id: string } }>('/api/providers/:id', async (req, reply) => {
   const res = providerRegistry.deleteProvider(req.params.id);
   if (!res.ok) return reply.code(res.code).send({ error: res.error });
@@ -1658,6 +1779,7 @@ app.post<{
     model?: string;
     fromHerdrId?: string;
     bypassPermissions?: boolean;
+    permissionMode?: PermissionMode;
   };
 }>('/api/sessions/:id/spawn', async (req, reply) => {
   const sess = db.getSession(req.params.id);
@@ -1682,6 +1804,20 @@ app.post<{
     (req.body.fromHerdrId ? `${sess.id}:${req.body.fromHerdrId}` : lead?.id) ||
     (parentHerdrId ? `${sess.id}:${parentHerdrId}` : null);
 
+  // Workers get the vault rules directly, so it does not depend on the lead passing them on.
+  const workerTask =
+    req.body.task && !req.body.task.includes('<niu-vault>')
+      ? `${req.body.task}\n\n${buildSessionVaultBrief(sess.id)}`
+      : req.body.task;
+
+  // Codex workers follow a lead running in Auto (still sandboxed); other CLIs would skip every check,
+  // so they need the request to ask for it.
+  const requestedMode = req.body.permissionMode || (req.body.bypassPermissions ? 'auto' : undefined);
+  const leadTerm = lead ? await herdr.getTerminal(lead.herdr_id) : null;
+  const leadIsAuto = leadTerm?.labels?.session === sess.id && isAutoModeArgv(leadTerm.argv);
+  const workerMode = (provider: ProviderId) =>
+    requestedMode || (provider === 'codex' && leadIsAuto ? 'auto' : undefined);
+
   let spawned = await herdr.spawnInteractiveAgent({
     provider: resolved.provider,
     model: resolved.model,
@@ -1690,8 +1826,9 @@ app.post<{
     role: resolved.normalizedRole,
     name: resolved.normalizedRole,
     parentHerdrId,
-    task: req.body.task,
-    bypassPermissions: Boolean(req.body.bypassPermissions),
+    task: workerTask,
+    permissionMode: workerMode(resolved.provider),
+    addDirs: sessionVaultDirs(sess.id),
   });
 
   // Automatic runtime fallback if primary CLI failed to spawn.
@@ -1704,8 +1841,9 @@ app.post<{
       role: resolved.normalizedRole,
       name: resolved.normalizedRole,
       parentHerdrId,
-      task: req.body.task,
-      bypassPermissions: Boolean(req.body.bypassPermissions),
+      task: workerTask,
+      permissionMode: workerMode(resolved.fallback.provider),
+      addDirs: sessionVaultDirs(sess.id),
     });
     if (!retry.simulated) {
       spawned = retry;
@@ -1974,6 +2112,7 @@ app.post<{
     task: string;
     fromHerdrId?: string;
     bypassPermissions?: boolean;
+    permissionMode?: PermissionMode;
   };
 }>('/api/sessions/:id/delegate', async (req, reply) => {
   const res = await app.inject({
@@ -2117,6 +2256,7 @@ app.patch<{
       task: handoffTask ? `${buildLeadDelegationBrief(sess.id)}\n\n${handoffTask}` : handoffTask,
       bypassPermissions: Boolean(req.body.bypassPermissions),
       permissionMode: req.body.permissionMode,
+      addDirs: sessionVaultDirs(sess.id),
     });
     if (handoffTask && !spawned.simulated) briefedLeads.add(`${sess.id}:${spawned.herdrId}`);
 
@@ -2169,6 +2309,7 @@ app.post<{
       parentHerdrId: parentNode?.herdr_id,
       bypassPermissions: Boolean(req.body?.bypassPermissions),
       permissionMode: req.body?.permissionMode,
+      addDirs: sessionVaultDirs(sess.id),
     });
 
     const node = db.upsertAgentRun({
@@ -2533,12 +2674,10 @@ app.get<{ Params: { id: string; herdrId: string } }>(
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const proj = projectsById.get(sess.project_id);
     const { nodes } = db.listSessionAgents(sess.id);
     const ag = nodes.find((n) => n.herdr_id === req.params.herdrId);
     if (!ag) return { blocks: [] };
-    const cwd = sess.worktree_path || proj?.path;
-    const rich = readRichAgentTranscript(ag.provider, cwd, 24, sessionStartMs(sess));
+    const rich = await readAgentTranscript(sess, ag.provider, ag.herdr_id);
     return { blocks: rich.blocks, mtimeMs: rich.mtimeMs };
   }
 );
@@ -2988,55 +3127,7 @@ app.post<{ Params: { id: string }; Body: { paths?: unknown } }>(
   }
 );
 
-app.get('/api/vault/notes', async () => ({
-  notes: db.listVaultNotes(),
-  sync: couchVault.getStatus(),
-}));
-
-app.get('/api/vault/sync', async () => ({ status: couchVault.getStatus() }));
-
-app.post('/api/vault/sync', async () => {
-  const result = await couchVault.syncAll();
-  return { ...result, status: couchVault.getStatus(), notes: db.listVaultNotes() };
-});
-
-app.post<{
-  Body: {
-    id: string;
-    folder: string;
-    title: string;
-    isProposal?: boolean;
-    domain?: DomainName;
-    projectId?: string;
-    status?: ProposalStatus;
-    tags?: string[];
-    markdown: string;
-  };
-}>('/api/vault/notes', async (req) => {
-  const note = db.saveVaultNote({
-    id: req.body.id.replace(/[^a-zA-Z0-9_-]/g, '-'),
-    folder: req.body.folder || 'Learnings',
-    title: req.body.title,
-    isProposal: Boolean(req.body.isProposal),
-    domain: req.body.domain || 'PERSONAL',
-    projectId: req.body.projectId,
-    author: 'kaiserdrake',
-    status: req.body.status || (req.body.isProposal ? 'review' : 'evergreen'),
-    tags: req.body.tags || [],
-    markdown: req.body.markdown,
-  });
-  void couchVault.pushNote(note);
-  emitEvent('vault:updated', note);
-  return { note };
-});
-
-app.patch<{ Params: { id: string }; Body: { status: ProposalStatus } }>('/api/vault/notes/:id/status', async (req, reply) => {
-  const note = db.updateVaultNoteStatus(req.params.id, req.body.status);
-  if (!note) return reply.code(404).send({ error: 'Note not found' });
-  void couchVault.pushNote(note);
-  emitEvent('vault:updated', note);
-  return { note };
-});
+registerVaultRoutes(app, { db, vault, couch: couchVault, sessionInfo: vaultSessionInfo });
 
 app.get('/api/skills', async () => ({ skills: db.listSkills() }));
 
@@ -3237,11 +3328,29 @@ const stopHcEvents = herdr.startEventStream((ev) => {
   }
 });
 
+let transcriptLinkTimer: ReturnType<typeof setInterval>;
+
 app.addHook('onClose', async () => {
   stopHcEvents();
+  clearInterval(transcriptLinkTimer);
+  vault.stop();
   couchVault.stop();
 });
 
 await app.listen({ host: HUB_HOST, port: HUB_PORT });
+// After listen, so a second hub that fails to bind never migrates or writes the vault.
+// A failed init leaves the vault unwatched: ingesting before the import finished would drop approvals.
+try {
+  vault.init();
+  vault.start();
+  transcriptLinkTimer = setInterval(() => {
+    scanTranscriptsForNotes().catch((err: unknown) => {
+      app.log.warn(`vault transcript scan: ${(err as Error).message}`);
+    });
+  }, 3000);
+  transcriptLinkTimer.unref?.();
+} catch (err) {
+  app.log.error(`vault init failed: ${(err as Error).message}`);
+}
 couchVault.start();
 console.log(`==> niu-heimar Hub (herdr-core) listening on http://${HUB_HOST}:${HUB_PORT}`);

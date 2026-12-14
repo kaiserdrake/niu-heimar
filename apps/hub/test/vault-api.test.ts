@@ -1,0 +1,266 @@
+/** P4: revisions and the HTTP API. */
+import assert from 'node:assert/strict';
+import { test, type TestContext } from 'node:test';
+import Fastify from 'fastify';
+import { CouchVaultSync } from '../src/couchdb.js';
+import { forwardVaultEvents, registerVaultRoutes } from '../src/vault/routes.js';
+import { SESSIONS, doc, setup } from './vaultHelpers.js';
+
+async function env(t: TestContext) {
+  const e = setup();
+  const app = Fastify({ routerOptions: { maxParamLength: 1024 } });
+  const sent: Array<{ event: string; payload: Record<string, unknown> }> = [];
+  forwardVaultEvents(e.vault, (event, payload) => sent.push({ event, payload: payload as Record<string, unknown> }));
+  registerVaultRoutes(app, {
+    db: e.db,
+    vault: e.vault,
+    couch: new CouchVaultSync(e.db, e.vault, { url: '' }),
+    sessionInfo: (id) => SESSIONS[id],
+  });
+  t.after(async () => {
+    await app.close();
+    e.cleanup();
+  });
+  const call = async (method: 'GET' | 'POST' | 'PUT' | 'PATCH', url: string, payload?: object) => {
+    const res = await app.inject({ method, url: `/api/vault${url}`, payload });
+    return { status: res.statusCode, body: res.json() };
+  };
+  return { ...e, call, sent };
+}
+
+const one = (id: string) => `/notes/${encodeURIComponent(id)}`;
+
+test('every edit is a revision; a rapid stream of disk edits is one', async (t) => {
+  const e = await env(t);
+  const write = (body: string, gap: number) => {
+    e.clock.now += gap;
+    e.put('PERSONAL/Notes/r.md', doc({ id: 'r' }, body));
+    e.vault.reconcile();
+  };
+  write('v1', 0);
+  write('v2', 60_000);
+  write('v3', 60_000);
+  assert.equal(e.vault.revisions('r').length, 3);
+  write('v4', 2_000);
+  write('v5', 2_000);
+  assert.deepEqual(e.vault.revisions('r').map((r) => r.version), [5, 2, 1]);
+  assert.equal(e.vault.revision('r', 5).markdown, 'v5');
+});
+
+test('retention: all for 30 days, then daily, capped; approved proposals keep all', async (t) => {
+  const e = await env(t);
+  const make = (title: string) =>
+    e.vault.create({ title, folder: '', domain: 'PERSONAL', isProposal: true }).id;
+  const [a, b] = [make('a'), make('b')];
+  for (let v = 1; v <= 205; v++) {
+    e.clock.now += 1000;
+    e.vault.save(a, v, `a${v}`);
+    e.vault.save(b, v, `b${v}`);
+  }
+  e.vault.setStatus(b, 'approved');
+  const count = (id: string) =>
+    (e.db.db.prepare('SELECT COUNT(*) AS c FROM vault_note_revisions WHERE note_id = ?').get(id) as { c: number }).c;
+  e.vault.prune();
+  assert.deepEqual([count(a), count(b)], [200, 207]);
+  e.clock.now += 40 * 86_400_000;
+  e.vault.prune();
+  assert.equal(count(a), 1);
+  assert.equal(e.vault.revisions(a)[0].version, 206);
+});
+
+test('create, read, save, stale save, status, revisions', async (t) => {
+  const e = await env(t);
+  const created = await e.call('POST', '/notes', {
+    title: 'PIN lock!',
+    folder: 'Proposals',
+    domain: 'PERSONAL',
+    isProposal: true,
+    sessionId: 's1',
+  });
+  assert.equal(created.status, 200);
+  const note = created.body.note;
+  assert.deepEqual(
+    [note.id, note.relPath, note.status, note.version, note.projectId, note.sessionIds],
+    ['pin-lock', 'PERSONAL/Proposals/pin-lock.md', 'review', 1, 'p1', ['s1']]
+  );
+
+  const saved = await e.call('PUT', one(note.id), { baseVersion: 1, markdown: '# PIN lock!\n\nmore' });
+  assert.equal(saved.body.note.version, 2);
+  const stale = await e.call('PUT', one(note.id), { baseVersion: 1, markdown: 'clobber' });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.current.version, 2);
+  assert.equal(stale.body.current.markdown, '# PIN lock!\n\nmore');
+
+  const approved = await e.call('PATCH', `${one(note.id)}/status`, { baseVersion: 2, status: 'approved' });
+  assert.equal(approved.body.note.status, 'approved');
+  assert.match(e.read(note.relPath), /status: "approved"/);
+  assert.equal((await e.call('PATCH', `${one(note.id)}/status`, { baseVersion: 2, status: 'draft' })).status, 409);
+  assert.equal((await e.call('PATCH', `${one(note.id)}/status`, { status: 'bogus' })).status, 400);
+
+  const revisions = (await e.call('GET', `${one(note.id)}/revisions`)).body.revisions;
+  assert.deepEqual(revisions.map((r: { version: number; source: string }) => [r.version, r.source]), [
+    [2, 'ui'],
+    [1, 'ui'],
+  ]);
+  assert.equal((await e.call('GET', `${one(note.id)}/revisions/1`)).body.markdown, '# PIN lock!');
+  assert.equal((await e.call('GET', `${one(note.id)}/revisions/9`)).status, 404);
+  assert.equal((await e.call('GET', '/notes/none')).status, 404);
+  assert.equal((await e.call('GET', '/tree')).status, 400);
+  const cross = { title: 'x', folder: '', domain: 'WORK', isProposal: false, sessionId: 's1' };
+  assert.equal((await e.call('POST', '/notes', cross)).status, 400);
+
+  const event = e.sent.filter((m) => m.event === 'vault:updated').at(-1)!.payload;
+  assert.deepEqual(
+    [event.id, event.version, event.domain, event.sessionIds, event.markdown],
+    [note.id, 3, 'PERSONAL', ['s1'], undefined]
+  );
+});
+
+test('a disk change racing a save wins: 409 and nothing is lost', async (t) => {
+  const e = await env(t);
+  e.put('PERSONAL/Notes/r.md', doc({ id: 'r' }, 'base'));
+  e.vault.reconcile();
+  e.put('PERSONAL/Notes/r.md', doc({ id: 'r' }, 'agent wrote this'));
+  const res = await e.call('PUT', one('r'), { baseVersion: 1, markdown: 'mine' });
+  assert.equal(res.status, 409);
+  assert.equal(res.body.current.markdown, 'agent wrote this');
+  assert.match(e.read('PERSONAL/Notes/r.md'), /agent wrote this/);
+});
+
+test('an agent rewrite of an approved proposal goes back to review and cannot self-approve', async (t) => {
+  const e = await env(t);
+  const agent = (body: string, status: string) => {
+    e.clock.now += 60_000;
+    e.put('PERSONAL/Proposals/q.md', doc({ id: 'q', status }, body));
+    e.vault.reconcile();
+  };
+  agent('plan', 'review');
+  e.vault.setStatus('q', 'approved');
+  // A frontmatter-only touch keeps the approval.
+  e.put('PERSONAL/Proposals/q.md', e.read('PERSONAL/Proposals/q.md').replace('---\n\n', 'extra: 1\n---\n\n'));
+  e.vault.reconcile();
+  assert.equal(e.vault.detail('q').status, 'approved');
+
+  agent('a different plan', 'approved');
+  assert.equal(e.vault.detail('q').status, 'review');
+  assert.match(e.read('PERSONAL/Proposals/q.md'), /status: "review"/);
+  agent('yet another', 'approved');
+  assert.equal(e.vault.detail('q').status, 'review');
+  // The approved text is still there.
+  assert.ok(e.vault.revisions('q').some((r) => e.vault.revision('q', r.version).markdown === 'plan'));
+});
+
+test('ids with slashes, long ids, deleted-then-saved, search, contract, rescan', async (t) => {
+  const e = await env(t);
+  const long = `PERSONAL/Notes/${'n'.repeat(150)}`;
+  e.put(`${long}.md`, 'needle in body');
+  assert.equal((await e.call('POST', '/rescan')).status, 200);
+  assert.equal((await e.call('GET', one(long))).body.note.id, long);
+  assert.deepEqual((await e.call('GET', '/search?domain=PERSONAL&q=NEEDLE')).body.ids, [long]);
+  assert.equal((await e.call('GET', '/tree?domain=PERSONAL&sessionId=s1')).body.all.length, 1);
+
+  const fs = await import('node:fs');
+  fs.rmSync(`${e.vaultDir}/${long}.md`);
+  e.vault.reconcile();
+  assert.equal(e.sent.at(-1)!.event, 'vault:deleted');
+  assert.equal((await e.call('GET', one(long))).status, 404);
+  assert.equal((await e.call('PUT', one(long), { baseVersion: 1, markdown: 'back' })).status, 200);
+  assert.ok(e.has(`${long}.md`));
+
+  const contract = (await e.call('GET', '/contract?sessionId=w1')).body.contract;
+  assert.ok(contract.includes(`${e.vaultDir}/WORK/`));
+  assert.equal((await e.call('GET', '/contract?sessionId=zz')).status, 404);
+});
+
+test('the legacy body still creates and updates', async (t) => {
+  const e = await env(t);
+  const body = { id: 'old view', folder: 'Learnings', title: 'Old', markdown: 'one' };
+  const first = await e.call('POST', '/notes', body);
+  assert.deepEqual([first.body.note.id, first.body.note.markdown, first.body.note.is_proposal], ['old-view', 'one', 0]);
+  const second = await e.call('POST', '/notes', { ...body, markdown: 'two' });
+  assert.equal(second.body.note.version, 2);
+  assert.match(e.read('PERSONAL/Learnings/old-view.md'), /two/);
+  assert.equal((await e.call('PATCH', '/notes/old-view/status', { status: 'approved' })).status, 200);
+  assert.equal((await e.call('GET', '/notes')).body.notes.length, 1);
+});
+
+test('saving a deleted note never overwrites the note that took its path', async (t) => {
+  const e = await env(t);
+  e.put('PERSONAL/Notes/same.md', doc({ id: 'old' }, 'old'));
+  e.vault.reconcile();
+  const { renameSync, rmSync } = await import('node:fs');
+  rmSync(`${e.vaultDir}/PERSONAL/Notes/same.md`);
+  e.vault.reconcile();
+  e.put('PERSONAL/tmp.md', doc({ id: 'new' }, 'new'));
+  e.vault.reconcile();
+  renameSync(`${e.vaultDir}/PERSONAL/tmp.md`, `${e.vaultDir}/PERSONAL/Notes/same.md`);
+  e.vault.reconcile();
+  assert.equal(e.vault.detail('new').relPath, 'PERSONAL/Notes/same.md');
+  const back = await e.call('PUT', one('old'), { baseVersion: 1, markdown: 'back again' });
+  assert.equal(back.status, 200);
+  assert.equal(back.body.note.relPath, 'PERSONAL/Notes/same-2.md');
+  assert.match(e.read('PERSONAL/Notes/same.md'), /^new$/m);
+  assert.match(e.read('PERSONAL/Notes/same-2.md'), /^back again$/m);
+});
+
+test('PUT recreates a note deleted on disk, also from a stale base version', async (t) => {
+  const e = await env(t);
+  const { rmSync } = await import('node:fs');
+  e.put('PERSONAL/Notes/sub/gone.md', doc({ id: 'gone' }, 'one'));
+  e.vault.reconcile();
+  e.clock.now += 60_000;
+  e.put('PERSONAL/Notes/sub/gone.md', doc({ id: 'gone' }, 'two'));
+  e.vault.reconcile();
+  rmSync(`${e.vaultDir}/PERSONAL/Notes/sub`, { recursive: true });
+  e.vault.reconcile();
+  const res = await e.call('PUT', one('gone'), { baseVersion: 1, markdown: 'mine' });
+  assert.equal(res.status, 200);
+  assert.deepEqual([res.body.note.version, res.body.note.relPath], [3, 'PERSONAL/Notes/sub/gone.md']);
+  assert.match(e.read('PERSONAL/Notes/sub/gone.md'), /^mine$/m);
+  assert.equal(e.vault.revision('gone', 2).markdown, 'two');
+});
+
+test('a disk ingest never approves; only the PATCH does', async (t) => {
+  const e = await env(t);
+  const write = (rel: string, id: string, status: string, body: string) => {
+    e.clock.now += 60_000;
+    e.put(rel, doc({ id, status }, body));
+    e.vault.reconcile();
+  };
+  const check = (id: string, rel: string, status: string) => {
+    assert.equal(e.vault.detail(id).status, status, `${id} in the index`);
+    assert.match(e.read(rel), new RegExp(`^status: "${status}"$`, 'm'), `${id} in the file`);
+  };
+  // New files.
+  write('PERSONAL/Proposals/new.md', 'new', 'approved', 'x');
+  check('new', 'PERSONAL/Proposals/new.md', 'review');
+  write('PERSONAL/Notes/note.md', 'note', 'approved', 'x');
+  check('note', 'PERSONAL/Notes/note.md', 'review');
+  // Frontmatter-only and body edits of an existing note.
+  write('PERSONAL/Proposals/p.md', 'p', 'changes_requested', 'x');
+  write('PERSONAL/Proposals/p.md', 'p', 'approved', 'x');
+  check('p', 'PERSONAL/Proposals/p.md', 'changes_requested');
+  write('PERSONAL/Proposals/p.md', 'p', 'approved', 'y');
+  check('p', 'PERSONAL/Proposals/p.md', 'changes_requested');
+  // Once approved, frontmatter-only rewrites keep it and a body change drops it.
+  await e.call('PATCH', `${one('p')}/status`, { status: 'approved' });
+  write('PERSONAL/Proposals/p.md', 'p', 'draft', 'y');
+  check('p', 'PERSONAL/Proposals/p.md', 'approved');
+  write('PERSONAL/Proposals/p.md', 'p', 'approved', 'z');
+  check('p', 'PERSONAL/Proposals/p.md', 'review');
+  // The old POST body cannot approve either.
+  const legacy = { id: 'leg', folder: 'Proposals', title: 'L', isProposal: true, status: 'approved', markdown: 'm' };
+  assert.equal((await e.call('POST', '/notes', legacy)).body.note.status, 'review');
+  assert.equal((await e.call('POST', '/notes', legacy)).body.note.status, 'review');
+});
+
+test('search is a case-insensitive substring match, so wikilink prefixes work', async (t) => {
+  const e = await env(t);
+  e.put('PERSONAL/Notes/a.md', doc({ id: 'a' }, 'see [[some-id]] and [[Some Title|alias]]'));
+  e.put('PERSONAL/Notes/b.md', doc({ id: 'b' }, 'some-id without brackets'));
+  e.vault.reconcile();
+  const search = async (q: string) =>
+    (await e.call('GET', `/search?${new URLSearchParams({ domain: 'PERSONAL', q })}`)).body.ids;
+  for (const q of ['[[some-id', '[[SOME-ID', '[[Some Title', '[[some title']) assert.deepEqual(await search(q), ['a'], q);
+  assert.deepEqual(await search('[[nothing'), []);
+});

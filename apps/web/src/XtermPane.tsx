@@ -422,7 +422,8 @@ export function XtermPane({
     connect();
     if (autoFocus) {
       window.setTimeout(() => {
-        if (!disposed) term.focus();
+        // Mounting on its own must not pull the cursor out of a note editor.
+        if (!disposed && !document.activeElement?.closest('[data-note-window]')) term.focus();
       }, 60);
     }
 
@@ -497,8 +498,8 @@ export function XtermPane({
       if (ev.ctrlKey && !ev.altKey && !ev.metaKey && isYenKey) {
         return false;
       }
-      // Alt+> is the app's "Switch to ADE" shortcut: never emit ESC > into the PTY.
-      if (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ev.code === 'Period') {
+      // Alt+Shift+E toggles between a floating note editor and this terminal.
+      if (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ev.code === 'KeyE') {
         return false;
       }
       // Single hide shortcut: Esc on normal screen buffer (passes through to Vim/less/htop in alternate buffer)

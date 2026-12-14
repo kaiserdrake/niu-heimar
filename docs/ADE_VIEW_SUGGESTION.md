@@ -1,6 +1,6 @@
 # Design Plan: Non-Blocking ADE View Suggestion on Space/Session Switch
 
-> **Status:** Implemented. This is the original plan and differs from the code: the shortcut is `Alt+>` (Alt+Shift+Period, not Alt+A / `KeyA`), the pill is centred at 75% from the top with a yellow 1px border and lasts 10 s, and there is no per-session view memory. The code is authoritative.
+> **Status:** Implemented. This is the original plan and differs from the code: the shortcut is `Ctrl+Space`, then `>` in the command palette (not `Alt+A` or `Alt+>`), the pill is centred at 75% from the top with a yellow 1px border and lasts 10 s, and there is no per-session view memory. The code is authoritative.
 > **Scope:** `apps/web/src` (React web client for `niu-heimar`).
 
 > **Lead review note:** today `activeView` is one global value; `selectSession` does not change it, so the view simply carries over between Spaces/sessions. The per-session memory in §11 step 3 (`viewBySessionRef`) is therefore **new behaviour**, not existing behaviour. Recommended first cut: skip it and suggest ADE whenever `activeView !== 'chat'` after a user-initiated switch (cooldown keyed by session).

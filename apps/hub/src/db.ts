@@ -168,6 +168,41 @@ export class HubDatabase {
     if (!vaultCols.some((c) => c.name === 'couch_rev')) {
       this.db.exec('ALTER TABLE vault_notes ADD COLUMN couch_rev TEXT;');
     }
+    const vaultColNames = new Set(vaultCols.map((c) => c.name));
+    for (const [name, type] of [
+      ['rel_path', 'TEXT'],
+      ['disk_sha', 'TEXT'],
+      ['couch_sha', 'TEXT'],
+      ['file_status', 'TEXT'],
+      ['deleted_at', 'TEXT'],
+      ['conflict', 'INTEGER NOT NULL DEFAULT 0'],
+    ]) {
+      if (!vaultColNames.has(name)) this.db.exec(`ALTER TABLE vault_notes ADD COLUMN ${name} ${type};`);
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS vault_notes_rel_path ON vault_notes (rel_path);
+      CREATE TABLE IF NOT EXISTS vault_note_revisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        note_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        rel_path TEXT,
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        markdown TEXT NOT NULL DEFAULT '',
+        sha TEXT,
+        source TEXT NOT NULL,
+        author TEXT NOT NULL DEFAULT '',
+        session_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS vault_note_revisions_note ON vault_note_revisions (note_id, id);
+      CREATE TABLE IF NOT EXISTS vault_note_links (
+        note_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (note_id, session_id)
+      );
+    `);
 
     const usageCols = this.db
       .prepare('PRAGMA table_info(usage_events)')
@@ -191,6 +226,12 @@ export class HubDatabase {
   }
 
   private seedDefaults(): void {
+    // Skills seeded before the vault was split by domain point agents at the wrong folder.
+    this.db.exec(`
+      UPDATE skills SET prompt_template = REPLACE(prompt_template, 'Vault/Proposals/{{slug}}.md',
+        'Proposals/{{slug}}.md under the vault path given in the <niu-vault> brief')
+      WHERE prompt_template LIKE '%Vault/Proposals/{{slug}}.md%';
+    `);
     const skillCount = (
       this.db.prepare('SELECT COUNT(*) AS c FROM skills').get() as unknown as { c: number }
     ).c;
@@ -208,7 +249,7 @@ export class HubDatabase {
         'system-design',
         JSON.stringify(['WORK', 'PERSONAL', 'EXTRAS']),
         JSON.stringify(['herdr-core', 'obsidian-vault-mcp']),
-        'Spawn system-design (Claude Opus) to write a proposal note in Vault/Proposals/{{slug}}.md and await explicit approval before implementing.',
+        'Spawn system-design (Claude Opus) to write a proposal note in Proposals/{{slug}}.md under the vault path given in the <niu-vault> brief and await explicit approval before implementing.',
         '98/100',
         'Passed .env guard and WORK isolation checks.'
       );
@@ -473,126 +514,15 @@ export class HubDatabase {
   // ---- Vault Notes & Proposals ----
   listVaultNotes(): VaultNoteRecord[] {
     return this.db
-      .prepare('SELECT * FROM vault_notes ORDER BY updated_at DESC')
+      .prepare('SELECT * FROM vault_notes WHERE deleted_at IS NULL ORDER BY updated_at DESC')
       .all() as unknown as VaultNoteRecord[];
   }
 
+  /** Includes soft-deleted rows. All mutations go through `VaultService`. */
   getVaultNote(id: string): VaultNoteRecord | undefined {
     return this.db
       .prepare('SELECT * FROM vault_notes WHERE id = ?')
       .get(id) as unknown as VaultNoteRecord | undefined;
-  }
-
-  saveVaultNote(input: {
-    id: string;
-    folder: string;
-    title: string;
-    isProposal: boolean;
-    domain: DomainName;
-    projectId?: string | null;
-    author: string;
-    status: ProposalStatus;
-    tags: string[];
-    markdown: string;
-  }): VaultNoteRecord {
-    const existing = this.getVaultNote(input.id);
-    const nextVersion = existing ? existing.version + 1 : 1;
-    const nowIso = new Date().toISOString();
-
-    this.db
-      .prepare(
-        `INSERT INTO vault_notes (id, folder, title, is_proposal, domain, project_id, author, status, version, tags_json, markdown, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           folder = excluded.folder,
-           title = excluded.title,
-           is_proposal = excluded.is_proposal,
-           domain = excluded.domain,
-           project_id = excluded.project_id,
-           status = excluded.status,
-           version = excluded.version,
-           tags_json = excluded.tags_json,
-           markdown = excluded.markdown,
-           updated_at = excluded.updated_at`
-      )
-      .run(
-        input.id,
-        input.folder,
-        input.title,
-        input.isProposal ? 1 : 0,
-        input.domain,
-        input.projectId || null,
-        input.author,
-        input.status,
-        nextVersion,
-        JSON.stringify(input.tags),
-        input.markdown,
-        nowIso
-      );
-    return this.getVaultNote(input.id)!;
-  }
-
-  upsertVaultNoteFromRemote(input: {
-    id: string;
-    folder: string;
-    title: string;
-    isProposal: boolean;
-    domain: DomainName;
-    projectId: string | null;
-    author: string;
-    status: ProposalStatus;
-    version: number;
-    tags: string[];
-    markdown: string;
-    couchRev: string;
-    updatedAt: string;
-  }): VaultNoteRecord {
-    this.db
-      .prepare(
-        `INSERT INTO vault_notes (id, folder, title, is_proposal, domain, project_id, author, status, version, tags_json, markdown, couch_rev, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           folder = excluded.folder,
-           title = excluded.title,
-           is_proposal = excluded.is_proposal,
-           domain = excluded.domain,
-           project_id = excluded.project_id,
-           author = excluded.author,
-           status = excluded.status,
-           version = excluded.version,
-           tags_json = excluded.tags_json,
-           markdown = excluded.markdown,
-           couch_rev = excluded.couch_rev,
-           updated_at = excluded.updated_at`
-      )
-      .run(
-        input.id,
-        input.folder,
-        input.title,
-        input.isProposal ? 1 : 0,
-        input.domain,
-        input.projectId,
-        input.author,
-        input.status,
-        input.version,
-        JSON.stringify(input.tags),
-        input.markdown,
-        input.couchRev,
-        input.updatedAt
-      );
-    return this.getVaultNote(input.id)!;
-  }
-
-  setVaultNoteCouchRev(id: string, rev: string): void {
-    this.db.prepare('UPDATE vault_notes SET couch_rev = ? WHERE id = ?').run(rev, id);
-  }
-
-  updateVaultNoteStatus(id: string, status: ProposalStatus): VaultNoteRecord | undefined {
-    const nowIso = new Date().toISOString();
-    this.db
-      .prepare('UPDATE vault_notes SET status = ?, version = version + 1, updated_at = ? WHERE id = ?')
-      .run(status, nowIso, id);
-    return this.getVaultNote(id);
   }
 
   // ---- Installable Skills ----

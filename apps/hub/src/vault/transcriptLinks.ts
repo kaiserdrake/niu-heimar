@@ -1,0 +1,177 @@
+/**
+ * Fallback for agents that ignore the brief: watches the transcripts of local sessions for writes
+ * into the vault and links the note to the session. Only new transcript bytes are read.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { extractFileWrites, type TranscriptWrite } from '../transcriptTailer.js';
+import type { VaultService } from './service.js';
+
+export interface LinkableSession {
+  id: string;
+  /** Working directory of the session's agents (local projects only). */
+  cwd: string;
+  startedAt: number;
+  /**
+   * Transcripts written by the agents in this session's terminals, as TranscriptResolver ties them
+   * to their processes. Their subagent transcripts belong to the session too.
+   */
+  transcripts: string[];
+}
+
+const HEAD_BYTES = 64 * 1024;
+const PENDING_MS = 10 * 60_000;
+
+function readRange(file: string, from: number, length: number): string {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(length);
+    return buf.subarray(0, fs.readSync(fd, buf, 0, length, from)).toString('utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export class TranscriptLinker {
+  private readonly offsets = new Map<string, number>();
+  private pending: Array<TranscriptWrite & { sessionId: string; until: number }> = [];
+
+  constructor(
+    private readonly vault: VaultService,
+    private readonly homeDir: string = os.homedir()
+  ) {}
+
+  private transcripts(cwd: string): string[] {
+    const files: string[] = [];
+    const list = (dir: string): fs.Dirent[] => {
+      try {
+        return fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return [];
+      }
+    };
+    const projectDir = path.join(this.homeDir, '.claude', 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+    for (const entry of list(projectDir)) {
+      if (entry.isFile() && entry.name.endsWith('.jsonl')) files.push(path.join(projectDir, entry.name));
+      if (!entry.isDirectory()) continue;
+      const subagents = path.join(projectDir, entry.name, 'subagents');
+      for (const sub of list(subagents)) {
+        if (sub.name.endsWith('.jsonl')) files.push(path.join(subagents, sub.name));
+      }
+    }
+    const brain = path.join(this.homeDir, '.gemini', 'antigravity-cli', 'brain');
+    for (const entry of list(brain)) {
+      const file = path.join(brain, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+      if (fs.existsSync(file)) files.push(file);
+    }
+    return files;
+  }
+
+  /** Claude Code task subagents of a transcript: `<transcript>/subagents/*.jsonl`. */
+  private subagents(file: string): string[] {
+    if (!file.endsWith('.jsonl')) return [];
+    const dir = path.join(file.slice(0, -'.jsonl'.length), 'subagents');
+    try {
+      return fs
+        .readdirSync(dir)
+        .filter((f) => f.endsWith('.jsonl'))
+        .map((f) => path.join(dir, f));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Which session each transcript belongs to. A transcript owned by one session's terminal is that
+   * session's; one claimed by two sessions (null) is ambiguous and never linked. A transcript no
+   * terminal owns (an agent started outside the hub's labels) is linked only when its brief names
+   * exactly one session; sharing the folder with a session is never enough.
+   */
+  private owners(sessions: LinkableSession[]): Map<string, { session: LinkableSession | null; owned: boolean }> {
+    const owners = new Map<string, { session: LinkableSession | null; owned: boolean }>();
+    const claim = (file: string, s: LinkableSession) => {
+      const prev = owners.get(file);
+      owners.set(file, { session: !prev || prev.session?.id === s.id ? s : null, owned: true });
+    };
+    for (const s of sessions) {
+      for (const file of new Set(s.transcripts)) {
+        claim(file, s);
+        for (const sub of this.subagents(file)) claim(sub, s);
+      }
+    }
+
+    const byCwd = new Map<string, LinkableSession[]>();
+    for (const s of sessions) byCwd.set(s.cwd, [...(byCwd.get(s.cwd) ?? []), s]);
+    for (const [cwd, group] of byCwd) {
+      const since = Math.min(...group.map((s) => s.startedAt));
+      for (const file of this.transcripts(cwd)) {
+        if (owners.has(file)) continue;
+        try {
+          const st = fs.statSync(file);
+          if ((st.birthtimeMs || st.mtimeMs) < since) continue;
+        } catch {
+          continue;
+        }
+        // A subagent belongs to the transcript it was spawned from.
+        const parts = file.split(path.sep);
+        const sub = parts.lastIndexOf('subagents');
+        const source = sub > 0 ? `${parts.slice(0, sub).join(path.sep)}.jsonl` : file;
+        if (owners.has(source)) continue;
+        let head = '';
+        try {
+          head = readRange(source, 0, HEAD_BYTES);
+        } catch {
+          continue;
+        }
+        const named = group.filter(
+          (s) => head.includes(`/api/sessions/${s.id}/`) || head.includes(`session_id: \\"${s.id}\\"`)
+        );
+        if (named.length === 1) owners.set(file, { session: named[0], owned: false });
+      }
+    }
+    return owners;
+  }
+
+  public scan(sessions: LinkableSession[], now = Date.now()): void {
+    for (const [file, { session, owned }] of this.owners(sessions)) {
+      if (!session) continue;
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(file);
+      } catch {
+        continue;
+      }
+      const born = stat.birthtimeMs || stat.mtimeMs;
+      let from = this.offsets.get(file);
+      if (from === undefined) {
+        if (born < session.startedAt) {
+          // A resumed conversation: only what is written from now on belongs to this session.
+          if (!owned) continue;
+          this.offsets.set(file, stat.size);
+          continue;
+        }
+        from = 0;
+      }
+      if (stat.size <= from) continue;
+      const chunk = readRange(file, from, stat.size - from);
+      const complete = chunk.lastIndexOf('\n');
+      if (complete === -1) continue;
+      const used = chunk.slice(0, complete + 1);
+      this.offsets.set(file, from + Buffer.byteLength(used));
+      for (const write of extractFileWrites(used)) {
+        this.pending.push({ ...write, sessionId: session.id, until: now + PENDING_MS });
+      }
+    }
+
+    // The tool call is logged before the file exists, so unresolved writes are retried for a while.
+    this.pending = this.pending.filter((w) => {
+      if (!this.vault.store.relFromAbsolute(w.path)) return false;
+      try {
+        return !this.vault.recordAgentWrite(w.path, w.sessionId, w.tool) && now < w.until;
+      } catch {
+        return false;
+      }
+    });
+  }
+}

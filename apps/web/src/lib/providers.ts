@@ -121,15 +121,8 @@ export function resolveLeadTargets(routing: RoutingConfig | null): {
   secondaryLead: RouteTarget;
 } {
   return {
-    primaryLead:
-      routing?.defaultOrchestrator ||
-      routing?.roles?.['lead-orchestrator']?.default || { provider: 'claude', model: 'sonnet' },
-    secondaryLead:
-      routing?.defaultOrchestratorFallback ||
-      routing?.roles?.['lead-orchestrator']?.fallback || {
-        provider: 'gemini-neon',
-        model: 'gemini-4-neon-medium',
-      },
+    primaryLead: routing?.defaultOrchestrator || { provider: 'claude', model: 'sonnet' },
+    secondaryLead: routing?.defaultOrchestratorFallback || { provider: 'gemini-neon', model: 'gemini-4-neon-medium' },
   };
 }
 

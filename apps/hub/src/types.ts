@@ -12,6 +12,13 @@ export interface RouteTarget {
   model: string;
 }
 
+export interface RoutingPreset {
+  id: string;
+  name: string;
+  roles: Record<string, RoleRoutingRule>;
+  taskRoutes?: Record<string, RoleRoutingRule>;
+}
+
 export interface RoleRoutingRule {
   label: string;
   description: string;
@@ -35,6 +42,9 @@ export interface RoutingConfigFile {
   };
   roles: Record<string, RoleRoutingRule>;
   taskRoutes?: Record<string, RoleRoutingRule>;
+  /** Saved copies of `roles` + `taskRoutes`; the active one mirrors the live tables above. */
+  presets?: RoutingPreset[];
+  activePresetId?: string;
 }
 
 export interface ResolvedRoute {
@@ -136,6 +146,7 @@ export interface ProviderRuntimeStatus {
   endpointReachable?: boolean;
   authOk: boolean | null;
   authHint?: string;
+  canLogin: boolean;
   canInstall: boolean;
   canUpdate: boolean;
   ready: boolean;
@@ -198,12 +209,15 @@ export interface AgentEdgeRecord {
   created_at: string;
 }
 
+/** `UNASSIGNED`: a file outside the domain folders; never synced. */
+export type NoteDomain = DomainName | 'UNASSIGNED';
+
 export interface VaultNoteRecord {
   id: string;
   folder: string;
   title: string;
   is_proposal: number;
-  domain: DomainName;
+  domain: NoteDomain;
   project_id: string | null;
   author: string;
   status: ProposalStatus;
@@ -212,6 +226,15 @@ export interface VaultNoteRecord {
   markdown: string;
   couch_rev: string | null;
   updated_at: string;
+  /** Vault-relative path; null only for rows that predate files being canonical. */
+  rel_path: string | null;
+  disk_sha: string | null;
+  /** `disk_sha` at the last CouchDB push or pull. */
+  couch_sha: string | null;
+  /** Status last declared by the file's frontmatter. */
+  file_status: string | null;
+  deleted_at: string | null;
+  conflict: number;
 }
 
 export interface CouchVaultSyncStatus {

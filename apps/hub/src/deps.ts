@@ -14,6 +14,8 @@ export interface DependencySpec {
   minVersion?: string;
   checkCmd: string;
   authCheckCmd?: string;
+  /** Interactive sign-in command, run in a terminal from the Providers page. */
+  loginCmd?: string;
   authHint?: string;
   install?: Partial<Record<'linux' | 'darwin' | 'any', string>>;
   update?: Partial<Record<'linux' | 'darwin' | 'any', string>>;
@@ -35,6 +37,7 @@ export interface DependencyStatusItem {
   version: string;
   authOk: boolean | null;
   authHint?: string;
+  canLogin: boolean;
   canInstall: boolean;
   canUpdate: boolean;
 }
@@ -105,8 +108,9 @@ export class DependencyManager {
           try {
             await execFileAsync('bash', ['-lc', dep.authCheckCmd], { env, timeout: 5_000 });
             authOk = true;
-          } catch {
-            authOk = false;
+          } catch (err) {
+            // A check that timed out says nothing about sign-in state, so leave it unknown.
+            authOk = (err as { killed?: boolean }).killed ? null : false;
           }
         }
 
@@ -122,6 +126,7 @@ export class DependencyManager {
           version,
           authOk,
           authHint: dep.authHint,
+          canLogin: installed && Boolean(dep.loginCmd),
           canInstall,
           canUpdate,
         };

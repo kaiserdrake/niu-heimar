@@ -9,6 +9,7 @@ import {
   ListChecks,
   ListX,
   Loader2,
+  LogIn,
   RefreshCw,
   Search,
   Settings2,
@@ -31,6 +32,7 @@ export interface ProviderCardProps {
   onDelete?: () => Promise<void>;
   onFetchModels: () => Promise<void>;
   onInstallDep?: (depId: string) => Promise<void>;
+  onSignIn?: () => void;
   t: ThemeTokens;
 }
 
@@ -56,6 +58,7 @@ export function ProviderCard({
   onDelete,
   onFetchModels,
   onInstallDep,
+  onSignIn,
   t,
 }: ProviderCardProps) {
   const [modelsOpen, setModelsOpen] = useState(false);
@@ -215,7 +218,7 @@ export function ProviderCard({
                         border: `1px solid ${t.green}44`,
                       }}
                     >
-                      Authed
+                      Signed in
                     </span>
                   )}
                   {status.installed && status.authOk === false && (
@@ -230,7 +233,7 @@ export function ProviderCard({
                       }}
                       title={status.authHint || 'Authentication required — click for instructions'}
                     >
-                      Auth needed
+                      Not signed in
                     </button>
                   )}
                 </>
@@ -307,6 +310,22 @@ export function ProviderCard({
                 Configure
                 {configOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
               </button>
+
+              {status?.canLogin && onSignIn && (
+                <button
+                  type="button"
+                  onClick={onSignIn}
+                  className="px-2 py-1 rounded-md text-[11px] font-mono inline-flex items-center gap-1 niu-hover-surface"
+                  style={{
+                    backgroundColor: status.authOk === false ? `${t.yellow}20` : 'transparent',
+                    color: status.authOk === false ? t.yellow : t.textSecondary,
+                    border: `1px solid ${status.authOk === false ? `${t.yellow}44` : t.borderSubtle}`,
+                  }}
+                >
+                  <LogIn className="w-3 h-3" />
+                  {status.authOk === true ? 'Sign in again' : 'Sign in'}
+                </button>
+              )}
 
               {status && !status.installed && status.canInstall && provider.depId && onInstallDep && (
                 <button

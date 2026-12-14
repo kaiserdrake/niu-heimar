@@ -1,0 +1,62 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { HubDatabase } from '../src/db.js';
+import { VaultService, type SessionInfo, type VaultEvent } from '../src/vault/service.js';
+
+export const SESSIONS: Record<string, SessionInfo> = {
+  s1: { id: 's1', domain: 'PERSONAL', projectId: 'p1' },
+  s2: { id: 's2', domain: 'PERSONAL', projectId: 'p2' },
+  w1: { id: 'w1', domain: 'WORK', projectId: 'pw' },
+};
+
+/** A throwaway vault + state dir. Nothing here touches the real ones. */
+export function setup(options: { files?: Record<string, string>; init?: boolean } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'niu-vault-'));
+  const vaultDir = path.join(tmp, 'vault');
+  const stateDir = path.join(tmp, 'state');
+  process.env.NIU_VAULT_DIR = vaultDir;
+  process.env.NIU_STATE_DIR = stateDir;
+  delete process.env.COUCHDB_URL;
+  fs.mkdirSync(vaultDir, { recursive: true });
+  const clock = { now: Date.parse('2026-12-14T00:00:00Z') };
+  const events: VaultEvent[] = [];
+  const logs: string[] = [];
+  const put = (rel: string, content: string) => {
+    fs.mkdirSync(path.dirname(path.join(vaultDir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(vaultDir, rel), content);
+  };
+  for (const [rel, content] of Object.entries(options.files ?? {})) put(rel, content);
+  const db = new HubDatabase(stateDir);
+  const vault = new VaultService(db, {
+    vaultDir,
+    sessionInfo: (id) => SESSIONS[id],
+    now: () => clock.now,
+    log: (m) => logs.push(m),
+  });
+  vault.subscribe((e) => events.push(e));
+  if (options.init !== false) vault.init();
+  return {
+    tmp,
+    vaultDir,
+    db,
+    vault,
+    clock,
+    events,
+    logs,
+    put,
+    read: (rel: string) => fs.readFileSync(path.join(vaultDir, rel), 'utf8'),
+    has: (rel: string) => fs.existsSync(path.join(vaultDir, rel)),
+    rows: () => db.listVaultNotes(),
+    cleanup: () => {
+      vault.stop();
+      db.db.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    },
+  };
+}
+
+export function doc(meta: Record<string, unknown>, body: string): string {
+  const head = Object.entries(meta).map(([k, v]) => `${k}: ${JSON.stringify(v)}`);
+  return ['---', ...head, '---', '', body, ''].join('\n');
+}

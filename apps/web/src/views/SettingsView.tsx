@@ -418,7 +418,7 @@ export function SettingsView({
                           Suggest switching to ADE
                         </div>
                         <div className="text-[11px]" style={{ color: t.textMuted }}>
-                          Offer ADE (Alt+&gt;) when returning to Workspace or changing sessions in another view
+                          Offer ADE (Ctrl+Space, &gt;) when returning to Workspace or changing sessions in another view
                         </div>
                       </div>
                       <button

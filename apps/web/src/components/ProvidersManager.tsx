@@ -9,6 +9,7 @@ import {
 import type { ThemeTokens } from '../theme';
 import type { NewProviderInput, ProviderConfig, ProviderEntry, RouteTarget } from '../types';
 import { ProviderCard } from './ProviderCard';
+import { ProviderLoginDialog } from './ProviderLoginDialog';
 import { RegisterProviderForm } from './RegisterProviderForm';
 
 export interface ProvidersManagerProps {
@@ -53,6 +54,7 @@ export function ProvidersManager({
   t,
 }: ProvidersManagerProps) {
   const [showRegister, setShowRegister] = useState(false);
+  const [signInProvider, setSignInProvider] = useState<ProviderEntry | null>(null);
 
   const enabledCount = providers.filter((p) => p.enabled).length;
   const readyCount = providers.filter((p) => p.status?.ready).length;
@@ -217,10 +219,23 @@ export function ProvidersManager({
             onDelete={!p.builtIn ? () => onDeleteProvider(p.id) : undefined}
             onFetchModels={() => onFetchModels(p.id)}
             onInstallDep={onInstallDep}
+            // Onboarding is itself a modal that would trap focus and take Esc from the terminal.
+            onSignIn={mode === 'settings' ? () => setSignInProvider(p) : undefined}
             t={t}
           />
         ))}
       </div>
+
+      {signInProvider && (
+        <ProviderLoginDialog
+          provider={signInProvider}
+          onClose={() => {
+            setSignInProvider(null);
+            void onRecheckAll();
+          }}
+          t={t}
+        />
+      )}
     </div>
   );
 }

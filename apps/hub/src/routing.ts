@@ -5,15 +5,16 @@ import type { ProviderId, ResolvedRoute, RoleRoutingRule, RoutingConfigFile, Tas
 const VALID_PROVIDERS = new Set<ProviderId>(['claude', 'gemini-neon', 'codex', 'opencode', 'ollama']);
 
 const ROLE_ALIASES: Record<string, string> = {
-  lead: 'lead-orchestrator',
-  orchestrator: 'lead-orchestrator',
-  planner: 'lead-orchestrator',
-  planning: 'lead-orchestrator',
-  plan: 'lead-orchestrator',
-  system: 'lead-orchestrator',
-  'system-design': 'lead-orchestrator',
-  architect: 'lead-orchestrator',
-  architecture: 'lead-orchestrator',
+  // The planner is a delegated worker, not the lead session. Its key used to be `lead-orchestrator`.
+  'lead-orchestrator': 'planner',
+  lead: 'planner',
+  orchestrator: 'planner',
+  planning: 'planner',
+  plan: 'planner',
+  system: 'planner',
+  'system-design': 'planner',
+  architect: 'planner',
+  architecture: 'planner',
   ui: 'ui-design',
   'ui-designer': 'ui-design',
   frontend: 'ui-design',
@@ -54,6 +55,21 @@ function normalizeRole(raw?: string): string {
   return ROLE_ALIASES[cleaned] || cleaned;
 }
 
+const OLD_PLANNER_DESCRIPTION = 'Spec breakdown, architecture planning, and cross-agent orchestration';
+
+/** Renames the `lead-orchestrator` route to `planner`, keeping its position in the table. */
+function renamePlannerRoute(roles: Record<string, RoleRoutingRule>): Record<string, RoleRoutingRule> {
+  if (!roles['lead-orchestrator'] || roles.planner) return roles;
+  return Object.fromEntries(
+    Object.entries(roles).map(([key, rule]) => {
+      if (key !== 'lead-orchestrator') return [key, rule];
+      const description =
+        rule.description === OLD_PLANNER_DESCRIPTION ? 'Spec breakdown and architecture planning' : rule.description;
+      return ['planner', { ...rule, description }];
+    })
+  );
+}
+
 export class AgentRouter {
   private config: RoutingConfigFile;
   private readonly primaryPath: string;
@@ -69,6 +85,8 @@ export class AgentRouter {
       const retiredModel = /^(default|auto|gemini-2\.)/.test(value.model || 'default');
       return { ...value, provider: 'gemini-neon', model: retiredModel ? 'gemini-4-hydrogen-medium' : value.model };
     }) as RoutingConfigFile;
+    this.config.roles = renamePlannerRoute(this.config.roles);
+    for (const preset of this.config.presets ?? []) preset.roles = renamePlannerRoute(preset.roles);
   }
 
   getConfig(): RoutingConfigFile {

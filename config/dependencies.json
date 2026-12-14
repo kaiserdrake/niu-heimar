@@ -89,7 +89,9 @@
       "update": {
         "any": "curl -fsSL https://antigravity.google/cli/install.sh | bash"
       },
-      "authHint": "Run `agy` once interactively (prints SSH browser login URL + paste-back code)."
+      "authCheckCmd": "agy login --status",
+      "loginCmd": "agy login --no-browser",
+      "authHint": "Use Sign in on the Providers page, or run `agy login --no-browser`."
     },
     {
       "id": "claude",
@@ -103,7 +105,9 @@
       "update": {
         "any": "claude update || curl -fsSL https://claude.ai/install.sh | bash"
       },
-      "authHint": "Run `claude` once interactively to link your Claude Pro subscription."
+      "authCheckCmd": "claude auth status",
+      "loginCmd": "claude auth login",
+      "authHint": "Use Sign in on the Providers page, or run `claude auth login`."
     },
     {
       "id": "codex",
@@ -117,7 +121,9 @@
       "update": {
         "any": "npm install -g @openai/codex@latest"
       },
-      "authHint": "Run `codex` once interactively to sign in with ChatGPT or set OPENAI_API_KEY."
+      "authCheckCmd": "codex login status",
+      "loginCmd": "codex login --device-auth",
+      "authHint": "Use Sign in on the Providers page, run `codex login --device-auth`, or set OPENAI_API_KEY."
     },
     {
       "id": "opencode",
@@ -131,7 +137,8 @@
       "update": {
         "any": "curl -fsSL https://opencode.ai/install | bash || npm install -g opencode-ai@latest"
       },
-      "authHint": "Run `opencode` and use `/connect` to configure providers."
+      "loginCmd": "opencode auth login",
+      "authHint": "Use Sign in on the Providers page, or run `opencode auth login`."
     },
     {
       "id": "ollama",

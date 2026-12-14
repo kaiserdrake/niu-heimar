@@ -32,6 +32,9 @@ export interface HcTerminalInfo {
   created_ms?: number;
   finished_ms?: number | null;
   turn?: number;
+  /** Only in `hc get`: the terminal's root process and the one in the foreground. */
+  pid?: number | null;
+  foreground?: { pid?: number | null; name?: string | null; argv?: string[]; cwd?: string } | null;
 }
 
 export interface HcStreamEvent {
@@ -106,10 +109,22 @@ function resolveOpencodeBin(): string {
   return fs.existsSync(candidate) ? candidate : 'opencode';
 }
 
-function providerToCliBinary(
+/** Flags that start each CLI in its "Auto" mode; the last codex one is from earlier releases of the hub. */
+const AUTO_MODE_FLAGS = [
+  '--dangerously-skip-permissions',
+  '--approve-for-me',
+  '--auto',
+  '--dangerously-bypass-approvals-and-sandbox',
+];
+
+export function isAutoModeArgv(argv: string[] | undefined): boolean {
+  return Boolean(argv?.some((a) => AUTO_MODE_FLAGS.includes(a)));
+}
+
+export function providerToCliBinary(
   provider: ProviderId,
   model: string,
-  options?: { task?: string; bypassPermissions?: boolean; permissionMode?: PermissionMode }
+  options?: { task?: string; bypassPermissions?: boolean; permissionMode?: PermissionMode; addDirs?: string[] }
 ): string[] {
   const trimmed = (model || '').trim();
   const hasExplicitModel = Boolean(trimmed && trimmed !== 'default' && trimmed !== 'auto');
@@ -138,7 +153,11 @@ function providerToCliBinary(
     case 'codex': {
       const args = ['codex', '--no-daemon'];
       if (hasExplicitModel) args.push('--model', trimmed);
-      if (mode === 'auto') args.push('--dangerously-bypass-approvals-and-sandbox');
+      // Auto keeps the workspace-write sandbox and has approval requests reviewed automatically.
+      if (mode === 'auto') {
+        args.push('--approve-for-me');
+        for (const dir of options?.addDirs || []) args.push('--add-dir', dir);
+      }
       if (task) args.push(task);
       return args;
     }
@@ -661,6 +680,19 @@ export class HerdrCoreBridge {
     }
   }
 
+  /** Terminals (finished ones included) carrying all of these labels. Null when hc failed. */
+  async listTerminalsByLabel(labels: Record<string, string>): Promise<HcTerminalInfo[] | null> {
+    try {
+      const args = ['ls', '--all', '--json'];
+      for (const [k, v] of Object.entries(labels)) args.push('--label', `${k}=${v}`);
+      const { stdout } = await execFileAsync(this.bin, args, { timeout: 5_000, env: buildHcEnv() });
+      const parsed = JSON.parse(stdout) as { terminals?: HcTerminalInfo[] };
+      return Array.isArray(parsed.terminals) ? parsed.terminals : null;
+    } catch {
+      return null;
+    }
+  }
+
   async getTerminal(address: string): Promise<HcTerminalInfo | null> {
     try {
       const { stdout } = await execFileAsync(this.bin, ['get', address, '--json'], {
@@ -671,6 +703,18 @@ export class HerdrCoreBridge {
     } catch {
       return null;
     }
+  }
+
+  /** Starts a shell command in its own detached terminal, for the UI to attach to. */
+  async runCommandTerminal(command: string): Promise<string> {
+    const { stdout } = await execFileAsync(
+      this.bin,
+      ['run', '--bg', '--json', '--no-parent', '--cwd', os.homedir(), '--', 'bash', '-lc', command],
+      { timeout: 15_000, env: buildHcEnv() }
+    );
+    const address = /"(?:address|terminal)"\s*:\s*"([^"]+)"/.exec(stdout)?.[1];
+    if (!address) throw new Error(`Could not read terminal id from hc: ${stdout.slice(0, 200)}`);
+    return address;
   }
 
   async killTerminal(address: string): Promise<boolean> {
@@ -755,6 +799,8 @@ export class HerdrCoreBridge {
     task?: string;
     bypassPermissions?: boolean;
     permissionMode?: PermissionMode;
+    /** Folders outside cwd that a sandboxed agent may write to. */
+    addDirs?: string[];
   }): Promise<{ herdrId: string; simulated: boolean; output: string; terminal?: HcTerminalInfo | null }> {
     const resolvedCwd = expandHome(params.cwd);
     const cwd = fs.existsSync(resolvedCwd) ? resolvedCwd : os.homedir();
@@ -768,6 +814,7 @@ export class HerdrCoreBridge {
       task: fullTask,
       bypassPermissions: params.bypassPermissions,
       permissionMode: params.permissionMode,
+      addDirs: params.addDirs?.filter((dir) => fs.existsSync(dir)),
     });
 
     const args: string[] = [

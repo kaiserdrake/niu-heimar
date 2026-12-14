@@ -1,19 +1,12 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { HubDatabase } from './db.js';
-import type { DomainName, ProposalStatus, VaultNoteRecord } from './types.js';
+import type { DomainName, NoteDomain } from './types.js';
 
-const DEFAULT_FOLDERS = ['Proposals', 'Architecture', 'Learnings'] as const;
-const VALID_DOMAINS = new Set<DomainName>(['WORK', 'PERSONAL', 'EXTRAS']);
-const VALID_STATUSES = new Set<ProposalStatus>([
-  'draft',
-  'review',
-  'approved',
-  'changes_requested',
-  'rejected',
-  'evergreen',
-]);
+export const VAULT_DOMAINS: DomainName[] = ['PERSONAL', 'WORK', 'EXTRAS'];
+export const MAX_NOTE_BYTES = 1024 * 1024;
+export const MAX_NOTE_FILES = 5000;
 
 export function expandHome(inputPath: string): string {
   const trimmed = inputPath.trim();
@@ -22,85 +15,67 @@ export function expandHome(inputPath: string): string {
   return trimmed;
 }
 
-function sanitizeSegment(raw: string, fallback: string): string {
+export function sha256(text: string): string {
+  return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+export function isDomain(value: unknown): value is DomainName {
+  return typeof value === 'string' && (VAULT_DOMAINS as string[]).includes(value);
+}
+
+/** A hand-written domain: undefined when none is given, null when it is not one of ours. */
+export function looseDomain(value: unknown): DomainName | null | undefined {
+  if (value === undefined || value === null) return undefined;
+  const name = String(value).trim().toUpperCase();
+  if (!name) return undefined;
+  return isDomain(name) ? name : null;
+}
+
+/** The domain comes from the path only; frontmatter can never override it. */
+export function domainOfPath(rel: string): NoteDomain {
+  const parts = rel.split('/');
+  return parts.length > 1 && isDomain(parts[0]) ? parts[0] : 'UNASSIGNED';
+}
+
+export const ARCHIVE_FOLDER = 'Archive';
+
+/** Archived state is the path: `<DOMAIN>/Archive/<original folder>/x.md`. */
+export function isArchivedPath(rel: string | null | undefined): boolean {
+  const parts = (rel ?? '').split('/');
+  return parts.length > 2 && isDomain(parts[0]) && parts[1] === ARCHIVE_FOLDER;
+}
+
+export function archivedPath(rel: string): string {
+  const [domain, ...rest] = rel.split('/');
+  return [domain, ARCHIVE_FOLDER, ...rest].join('/');
+}
+
+export function restoredPath(rel: string): string {
+  const [domain, , ...rest] = rel.split('/');
+  return [domain, ...rest].join('/');
+}
+
+/** An archived note keeps the folder it came from. */
+export function folderOfPath(rel: string): string {
+  const parts = (isArchivedPath(rel) ? restoredPath(rel) : rel).split('/').slice(0, -1);
+  if (isDomain(parts[0])) return parts.slice(1).join('/') || 'Notes';
+  return parts.join('/') || 'Unsorted';
+}
+
+/** One path segment that is safe to create (no separators, no dot files). */
+export function safeSegment(raw: string, fallback: string): string {
   const cleaned = raw
     .trim()
-    .replace(/[/\\]+/g, '-')
+    .replace(/[^a-zA-Z0-9._ -]+/g, '-')
     .replace(/\.\.+/g, '-')
-    .replace(/[^a-zA-Z0-9._ -]/g, '-')
-    .replace(/^-+|-+$/g, '');
+    .replace(/^[-. ]+|[- .]+$/g, '')
+    .slice(0, 100);
   return cleaned || fallback;
 }
 
-function parseTimestampMs(ts: string | undefined): number {
-  if (!ts) return 0;
-  const normalized = ts.includes('T') ? ts : `${ts.replace(' ', 'T')}Z`;
-  const ms = Date.parse(normalized);
-  return Number.isNaN(ms) ? 0 : ms;
-}
+export class VaultPathError extends Error {}
 
-function parseTagsJson(tagsJson: string): string[] {
-  try {
-    const parsed = JSON.parse(tagsJson);
-    return Array.isArray(parsed) ? parsed.map(String) : [];
-  } catch {
-    return [];
-  }
-}
-
-function yamlScalar(value: string): string {
-  return JSON.stringify(value);
-}
-
-function parseFrontmatterValue(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (trimmed === '' || trimmed === 'null' || trimmed === '~') return null;
-  if (trimmed === 'true') return true;
-  if (trimmed === 'false') return false;
-  if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith('[') && trimmed.endsWith(']'))
-  ) {
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      return trimmed.slice(1, -1);
-    }
-  }
-  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
-}
-
-function extractFrontmatter(content: string): { meta: Record<string, unknown>; body: string } {
-  const normalized = content.replace(/\r\n/g, '\n');
-  if (!normalized.startsWith('---\n')) {
-    return { meta: {}, body: normalized };
-  }
-  const endIdx = normalized.indexOf('\n---\n', 4);
-  const endAtEof = endIdx === -1 && normalized.endsWith('\n---') ? normalized.length - 4 : endIdx;
-  if (endAtEof === -1) {
-    return { meta: {}, body: normalized };
-  }
-  const header = normalized.slice(4, endAtEof);
-  const bodyStart = endIdx === -1 ? normalized.length : endIdx + 5;
-  const body = normalized.slice(bodyStart).replace(/^\n+/, '');
-  const meta: Record<string, unknown> = {};
-  for (const line of header.split('\n')) {
-    const match = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(line);
-    if (!match) continue;
-    meta[match[1]] = parseFrontmatterValue(match[2]);
-  }
-  return { meta, body };
-}
-
-function extractHeadingTitle(markdown: string, fallback: string): string {
-  const match = /^#\s+(.+)$/m.exec(markdown);
-  return match ? match[1].trim() : fallback;
-}
-
+/** All file access below the vault root. */
 export class VaultFileStore {
   private readonly vaultDir: string;
 
@@ -114,166 +89,154 @@ export class VaultFileStore {
   }
 
   public ensureStructure(): void {
-    fs.mkdirSync(this.vaultDir, { recursive: true });
-    for (const folder of DEFAULT_FOLDERS) {
-      fs.mkdirSync(path.join(this.vaultDir, folder), { recursive: true });
+    for (const domain of VAULT_DOMAINS) {
+      fs.mkdirSync(path.join(this.vaultDir, domain), { recursive: true });
     }
   }
 
-  public getNotePath(note: Pick<VaultNoteRecord, 'id' | 'folder'>): string {
-    const folder = sanitizeSegment(note.folder || 'Learnings', 'Learnings');
-    const id = sanitizeSegment(note.id, 'note');
-    return path.join(this.vaultDir, folder, `${id}.md`);
+  /** Vault-relative `/` path of an absolute path inside the vault, else null. */
+  public relFromAbsolute(abs: string): string | null {
+    const rel = path.relative(this.vaultDir, path.resolve(expandHome(abs)));
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    return rel.split(path.sep).join('/');
   }
 
-  public serializeNote(note: VaultNoteRecord): string {
-    const tags = parseTagsJson(note.tags_json);
-    const lines = [
-      '---',
-      `id: ${yamlScalar(note.id)}`,
-      `title: ${yamlScalar(note.title)}`,
-      `folder: ${yamlScalar(note.folder || 'Learnings')}`,
-      `is_proposal: ${Boolean(note.is_proposal)}`,
-      `domain: ${yamlScalar(note.domain)}`,
-      `project_id: ${note.project_id ? yamlScalar(note.project_id) : 'null'}`,
-      `author: ${yamlScalar(note.author)}`,
-      `status: ${yamlScalar(note.status)}`,
-      `version: ${note.version}`,
-      `tags: ${JSON.stringify(tags)}`,
-      `updated_at: ${yamlScalar(note.updated_at)}`,
-      '---',
-      '',
-      note.markdown.replace(/\r\n/g, '\n'),
-    ];
-    return `${lines.join('\n').trimEnd()}\n`;
-  }
-
-  public writeNote(note: VaultNoteRecord): string {
-    this.ensureStructure();
-    const targetPath = this.getNotePath(note);
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-
-    const serialized = this.serializeNote(note);
-    const existing = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, 'utf8') : null;
-    if (existing !== serialized) {
-      fs.writeFileSync(targetPath, serialized, 'utf8');
+  /** Validates a relative note path and returns its absolute path. Only `.md`, no symlinks. */
+  public resolve(rel: string): string {
+    const parts = rel.split('/');
+    if (
+      !rel ||
+      rel.includes('\0') ||
+      rel.includes('\\') ||
+      path.isAbsolute(rel) ||
+      parts.some((p) => !p || p.startsWith('.'))
+    ) {
+      throw new VaultPathError(`Invalid vault path: ${rel}`);
     }
+    if (!rel.toLowerCase().endsWith('.md')) throw new VaultPathError(`Not a Markdown file: ${rel}`);
+    let current = this.vaultDir;
+    for (const part of parts) {
+      current = path.join(current, part);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(current);
+      } catch {
+        break;
+      }
+      if (stat.isSymbolicLink()) throw new VaultPathError(`Symlink in vault path: ${rel}`);
+    }
+    return path.join(this.vaultDir, ...parts);
+  }
 
-    // Remove stale copies if the note moved to a different folder
-    const safeId = `${sanitizeSegment(note.id, 'note')}.md`;
-    for (const filePath of this.listMarkdownFiles()) {
-      if (filePath !== targetPath && path.basename(filePath) === safeId) {
-        try {
-          fs.unlinkSync(filePath);
-        } catch {
-          // ignore cleanup errors
+  public exists(rel: string): boolean {
+    try {
+      return fs.lstatSync(this.resolve(rel)).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  /** Size of a regular note file, 0 when there is none. */
+  public size(rel: string): number {
+    try {
+      const stat = fs.lstatSync(this.resolve(rel));
+      return stat.isFile() ? stat.size : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** In-place change of a file that is over the note limit, so `read`/`write` will not take it. */
+  public patchLarge(rel: string, change: (raw: string) => string): void {
+    if (this.size(rel) > 16 * MAX_NOTE_BYTES) return;
+    const abs = this.resolve(rel);
+    const raw = fs.readFileSync(abs, 'utf8');
+    const next = change(raw);
+    if (next === raw) return;
+    const tmp = path.join(path.dirname(abs), `.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    fs.writeFileSync(tmp, next, 'utf8');
+    fs.renameSync(tmp, abs);
+  }
+
+  /** null when the file is missing, not a regular note, or too large. */
+  public read(rel: string): { raw: string; sha: string; mtimeMs: number } | null {
+    try {
+      const abs = this.resolve(rel);
+      const stat = fs.lstatSync(abs);
+      if (!stat.isFile() || stat.size > MAX_NOTE_BYTES) return null;
+      const raw = fs.readFileSync(abs, 'utf8');
+      return { raw, sha: sha256(raw), mtimeMs: stat.mtimeMs };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Temp file + rename. `expectedSha` is the content being replaced (null: the file must not exist);
+   * returns false without writing when the disk no longer matches.
+   */
+  public write(rel: string, content: string, expectedSha: string | null): boolean {
+    const abs = this.resolve(rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    const tmp = path.join(path.dirname(abs), `.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    fs.writeFileSync(tmp, content, 'utf8');
+    try {
+      const current = this.read(rel);
+      if (expectedSha === null ? fs.existsSync(abs) : current?.sha !== expectedSha) return false;
+      fs.renameSync(tmp, abs);
+      return true;
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+
+  /** Moves a note file without changing it. Returns false when `to` is already taken. */
+  public move(from: string, to: string): boolean {
+    const source = this.resolve(from);
+    const target = this.resolve(to);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    try {
+      // Unlike rename, neither of these can replace an existing file.
+      try {
+        fs.linkSync(source, target);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw err;
+        fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw err;
+    }
+    fs.unlinkSync(source);
+    return true;
+  }
+
+  /** Every note below `start`, skipping dot entries and symlinks. */
+  public walk(start = ''): { files: string[]; dirs: string[]; truncated: boolean } {
+    const files: string[] = [];
+    const dirs: string[] = [];
+    let truncated = false;
+    const visit = (rel: string) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(path.join(this.vaultDir, rel), { withFileTypes: true });
+      } catch {
+        // An unreadable directory must not look like "all of its notes were deleted".
+        if (fs.existsSync(path.join(this.vaultDir, rel))) truncated = true;
+        return;
+      }
+      dirs.push(rel);
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (entry.name.startsWith('.')) continue;
+        const child = rel ? `${rel}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) visit(child);
+        else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+          if (files.length >= MAX_NOTE_FILES) truncated = true;
+          else files.push(child);
         }
       }
-    }
-
-    return targetPath;
-  }
-
-  public syncAllToDisk(notes: VaultNoteRecord[]): void {
-    this.ensureStructure();
-    for (const note of notes) {
-      this.writeNote(note);
-    }
-  }
-
-  private listMarkdownFiles(dir: string = this.vaultDir): string[] {
-    if (!fs.existsSync(dir)) return [];
-    const results: string[] = [];
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name.startsWith('.')) continue;
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        results.push(...this.listMarkdownFiles(fullPath));
-      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
-        results.push(fullPath);
-      }
-    }
-    return results;
-  }
-
-  public syncFromDisk(db: HubDatabase): VaultNoteRecord[] {
-    this.ensureStructure();
-    const imported: VaultNoteRecord[] = [];
-
-    for (const filePath of this.listMarkdownFiles()) {
-      const rel = path.relative(this.vaultDir, filePath);
-      const parts = rel.split(path.sep);
-      const inferredFolder = parts.length > 1 ? parts[0] : 'Learnings';
-      const stem = path.basename(filePath, path.extname(filePath));
-
-      const rawContent = fs.readFileSync(filePath, 'utf8');
-      const stat = fs.statSync(filePath);
-      const { meta, body } = extractFrontmatter(rawContent);
-
-      const id = sanitizeSegment(typeof meta.id === 'string' ? meta.id : stem, 'note');
-      const folder = sanitizeSegment(
-        typeof meta.folder === 'string' ? meta.folder : inferredFolder,
-        'Learnings'
-      );
-      const isProposal =
-        typeof meta.is_proposal === 'boolean'
-          ? meta.is_proposal
-          : folder.toLowerCase() === 'proposals';
-      const domain: DomainName =
-        typeof meta.domain === 'string' && VALID_DOMAINS.has(meta.domain as DomainName)
-          ? (meta.domain as DomainName)
-          : 'PERSONAL';
-      const status: ProposalStatus =
-        typeof meta.status === 'string' && VALID_STATUSES.has(meta.status as ProposalStatus)
-          ? (meta.status as ProposalStatus)
-          : isProposal
-            ? 'review'
-            : 'evergreen';
-      const title =
-        typeof meta.title === 'string' && meta.title.trim()
-          ? meta.title.trim()
-          : extractHeadingTitle(body, stem);
-      const projectId = typeof meta.project_id === 'string' && meta.project_id ? meta.project_id : null;
-      const author = typeof meta.author === 'string' && meta.author ? meta.author : 'kaiserdrake';
-      const tags = Array.isArray(meta.tags)
-        ? meta.tags.map(String)
-        : isProposal
-          ? ['proposal']
-          : ['note'];
-
-      const local = db.getVaultNote(id);
-      const normalizedBody = body.trimEnd();
-      if (local) {
-        const localTs = parseTimestampMs(local.updated_at);
-        const diskTs = Math.max(
-          stat.mtimeMs,
-          typeof meta.updated_at === 'string' ? parseTimestampMs(meta.updated_at) : 0
-        );
-        const sameContent =
-          local.markdown.replace(/\r\n/g, '\n').trimEnd() === normalizedBody &&
-          local.title === title &&
-          local.folder === folder &&
-          local.status === status;
-        if (sameContent || diskTs <= localTs + 1500) {
-          continue;
-        }
-      }
-
-      const saved = db.saveVaultNote({
-        id,
-        folder,
-        title,
-        isProposal,
-        domain,
-        projectId,
-        author,
-        status,
-        tags,
-        markdown: normalizedBody,
-      });
-      imported.push(saved);
-    }
-
-    return imported;
+    };
+    visit(start);
+    return { files, dirs, truncated };
   }
 }

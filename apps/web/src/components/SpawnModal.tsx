@@ -75,7 +75,7 @@ export function SpawnModal({
                     {rk} → {rule.default.provider}/{rule.default.model}
                   </option>
                 ))
-              : ['lead-orchestrator', 'ui-design', 'implementer-complex', 'implementer-medium', 'implementer-low', 'reviewer', 'tester', 'doc-writer'].map((rk) => (
+              : ['planner', 'ui-design', 'implementer-complex', 'implementer-medium', 'implementer-low', 'reviewer', 'tester', 'doc-writer'].map((rk) => (
                   <option key={rk} value={rk}>
                     {rk}
                   </option>

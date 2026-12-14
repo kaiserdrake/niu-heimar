@@ -1,4 +1,6 @@
 import type { HubDatabase } from './db.js';
+import { normalizeBody } from './vault/frontmatter.js';
+import type { RemoteOutcome, VaultService } from './vault/service.js';
 import type { CouchVaultSyncStatus, DomainName, ProposalStatus, VaultNoteRecord } from './types.js';
 
 export interface CouchVaultDoc {
@@ -53,7 +55,10 @@ export class CouchVaultSync {
   private readonly authHeader: string | null;
   private readonly intervalMs: number;
   private readonly db: HubDatabase;
-  private readonly onRemoteUpdate?: (note: VaultNoteRecord) => void;
+  private readonly vault: VaultService;
+  private readonly allowedDomains: Set<string>;
+  /** Writes run one at a time so the hub never conflicts with its own pushes. */
+  private queue: Promise<unknown> = Promise.resolve();
 
   private connected = false;
   private lastSyncAt: string | null = null;
@@ -65,17 +70,21 @@ export class CouchVaultSync {
 
   constructor(
     db: HubDatabase,
+    vault: VaultService,
     options?: {
       url?: string;
       dbName?: string;
       user?: string;
       password?: string;
       intervalMs?: number;
-      onRemoteUpdate?: (note: VaultNoteRecord) => void;
+      pushExtras?: boolean;
     }
   ) {
     this.db = db;
-    this.onRemoteUpdate = options?.onRemoteUpdate;
+    this.vault = vault;
+    // WORK is never on this list: the CouchDB server is personal.
+    const extras = options?.pushExtras ?? process.env.COUCHDB_PUSH_EXTRAS === 'true';
+    this.allowedDomains = new Set(extras ? ['PERSONAL', 'EXTRAS'] : ['PERSONAL']);
 
     const rawUrl = (options?.url ?? process.env.COUCHDB_URL ?? '').trim();
     this.baseUrl = rawUrl ? rawUrl.replace(/\/+$/, '') : null;
@@ -168,14 +177,18 @@ export class CouchVaultSync {
     throw new Error(`CouchDB check failed for "${this.dbName}": HTTP ${headRes.status}`);
   }
 
-  private toCouchDoc(note: VaultNoteRecord, revOverride?: string | null): CouchVaultDoc {
+  private syncable(note: VaultNoteRecord): boolean {
+    return this.allowedDomains.has(note.domain) && !note.rel_path?.includes('.conflict-');
+  }
+
+  private toCouchDoc(note: VaultNoteRecord, rev: string | null): CouchVaultDoc {
     const doc: CouchVaultDoc = {
       _id: note.id,
       type: 'vault_note',
       folder: note.folder,
       title: note.title,
       is_proposal: Boolean(note.is_proposal),
-      domain: note.domain,
+      domain: note.domain as DomainName,
       project_id: note.project_id,
       author: note.author,
       status: note.status,
@@ -184,57 +197,36 @@ export class CouchVaultSync {
       markdown: note.markdown,
       updated_at: note.updated_at,
     };
-    const rev = revOverride ?? note.couch_rev;
     if (rev) doc._rev = rev;
     return doc;
   }
 
-  public async pushNote(note: VaultNoteRecord): Promise<boolean> {
-    if (!this.isEnabled()) return false;
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(task);
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+
+  /** Sends the note's current state. Notes outside the allowlist are never serialised. */
+  public pushNote(id: string): Promise<boolean> {
+    if (!this.isEnabled()) return Promise.resolve(false);
+    return this.enqueue(() => this.doPush(id));
+  }
+
+  /** Tombstones a note that was deleted on disk and had been pushed before. */
+  public removeNote(id: string): Promise<boolean> {
+    if (!this.isEnabled()) return Promise.resolve(false);
+    return this.enqueue(() => this.doRemove(id));
+  }
+
+  private async attempt(task: () => Promise<boolean>): Promise<boolean> {
     try {
       await this.ensureDatabase();
-      const doc = this.toCouchDoc(note);
-      let res = await this.request(this.docUrl(note.id), {
-        method: 'PUT',
-        body: JSON.stringify(doc),
-      });
-
-      if (res.status === 409) {
-        const remoteRes = await this.request(this.docUrl(note.id), { method: 'GET' });
-        if (remoteRes.ok) {
-          const remoteDoc = (await remoteRes.json()) as CouchVaultDoc;
-          const localTs = parseTimestampMs(note.updated_at);
-          const remoteTs = parseTimestampMs(remoteDoc.updated_at);
-
-          if (remoteTs > localTs && isVaultDoc(remoteDoc) && remoteDoc._rev) {
-            const updated = this.applyRemoteDoc(remoteDoc);
-            this.onRemoteUpdate?.(updated);
-            this.connected = true;
-            this.lastError = null;
-            return true;
-          }
-
-          if (remoteDoc._rev) {
-            res = await this.request(this.docUrl(note.id), {
-              method: 'PUT',
-              body: JSON.stringify(this.toCouchDoc(note, remoteDoc._rev)),
-            });
-          }
-        }
-      }
-
-      if (!res.ok) {
-        throw new Error(`CouchDB PUT ${note.id} failed: HTTP ${res.status}`);
-      }
-
-      const payload = (await res.json()) as { ok?: boolean; rev?: string };
-      if (payload.rev) {
-        this.db.setVaultNoteCouchRev(note.id, payload.rev);
-      }
+      const sent = await task();
       this.connected = true;
       this.lastError = null;
-      this.lastSyncAt = new Date().toISOString();
-      return true;
+      if (sent) this.lastSyncAt = new Date().toISOString();
+      return sent;
     } catch (err) {
       this.connected = false;
       this.lastError = (err as Error).message;
@@ -242,22 +234,81 @@ export class CouchVaultSync {
     }
   }
 
-  private applyRemoteDoc(doc: CouchVaultDoc): VaultNoteRecord {
-    return this.db.upsertVaultNoteFromRemote({
+  private doPush(id: string): Promise<boolean> {
+    return this.attempt(async () => {
+      let note = this.db.getVaultNote(id);
+      if (!note || note.deleted_at || !this.syncable(note)) return false;
+      if (note.couch_rev && note.couch_sha && note.couch_sha === note.disk_sha) return false;
+      const put = (rev: string | null) =>
+        this.request(this.docUrl(id), { method: 'PUT', body: JSON.stringify(this.toCouchDoc(note!, rev)) });
+
+      let res = await put(note.couch_rev);
+      if (res.status === 409) {
+        const remoteRes = await this.request(this.docUrl(id), { method: 'GET' });
+        if (!remoteRes.ok) {
+          if (remoteRes.status !== 404) throw new Error(`CouchDB GET ${id} failed: HTTP ${remoteRes.status}`);
+          res = await put(null);
+        } else {
+          const remote = (await remoteRes.json()) as CouchVaultDoc;
+          if (!isVaultDoc(remote)) throw new Error(`CouchDB document ${id} is not a vault note`);
+          // Someone else wrote it: a different text is kept as a conflict copy before ours goes up.
+          const same = normalizeBody(String(remote.markdown ?? '')) === note.markdown;
+          const outcome = this.applyRemoteDoc(remote, true);
+          if (outcome === 'applied') return true;
+          if (outcome === 'refused' && !same) return false;
+          note = this.db.getVaultNote(id)!;
+          res = await put(remote._rev ?? null);
+        }
+      }
+      if (!res.ok) throw new Error(`CouchDB PUT ${id} failed: HTTP ${res.status}`);
+      const payload = (await res.json()) as { rev?: string };
+      if (payload.rev) this.vault.setCouchState(id, payload.rev, note.disk_sha);
+      return true;
+    });
+  }
+
+  private doRemove(id: string): Promise<boolean> {
+    return this.attempt(async () => {
+      const note = this.db.getVaultNote(id);
+      if (!note?.deleted_at || !note.couch_rev || !this.allowedDomains.has(note.domain)) return false;
+      const current = await this.request(this.docUrl(id), { method: 'GET' });
+      if (current.ok) {
+        const { _rev } = (await current.json()) as CouchVaultDoc;
+        const res = await this.request(`${this.docUrl(id)}?rev=${encodeURIComponent(_rev ?? '')}`, { method: 'DELETE' });
+        if (!res.ok) throw new Error(`CouchDB DELETE ${id} failed: HTTP ${res.status}`);
+      } else if (current.status !== 404) {
+        throw new Error(`CouchDB GET ${id} failed: HTTP ${current.status}`);
+      }
+      this.vault.setCouchState(id, null, null);
+      return true;
+    });
+  }
+
+  private applyRemoteDoc(doc: CouchVaultDoc, localChanged = false): RemoteOutcome {
+    const local = this.db.getVaultNote(doc._id);
+    const domain = doc.domain || 'PERSONAL';
+    if (!this.allowedDomains.has(domain) || (local && !this.allowedDomains.has(local.domain))) {
+      return 'refused';
+    }
+    return this.vault.applyRemote({
       id: doc._id,
       folder: doc.folder || 'Learnings',
       title: doc.title || doc._id,
       isProposal: Boolean(doc.is_proposal),
-      domain: doc.domain || 'PERSONAL',
+      domain,
       projectId: doc.project_id ?? null,
       author: doc.author || 'kaiserdrake',
       status: doc.status || (doc.is_proposal ? 'review' : 'evergreen'),
-      version: Number.isFinite(doc.version) ? doc.version : 1,
       tags: Array.isArray(doc.tags) ? doc.tags.map(String) : [],
       markdown: typeof doc.markdown === 'string' ? doc.markdown : '',
       couchRev: doc._rev || '',
       updatedAt: doc.updated_at || new Date().toISOString(),
-    });
+    }, { localChanged });
+  }
+
+  /** What the hub knew about each note, to tell whether it moved while a request was in flight. */
+  private snapshot(): Map<string, string> {
+    return new Map(this.db.listVaultNotes().map((n) => [n.id, `${n.couch_rev} ${n.version} ${n.disk_sha}`]));
   }
 
   public async syncAll(): Promise<CouchSyncResult> {
@@ -274,6 +325,7 @@ export class CouchVaultSync {
 
     try {
       await this.ensureDatabase();
+      const before = this.snapshot();
       const res = await this.request(`${this.docUrl()}/_all_docs?include_docs=true`, {
         method: 'GET',
       });
@@ -291,46 +343,36 @@ export class CouchVaultSync {
         }
       }
 
-      const localNotes = this.db.listVaultNotes();
-      const localById = new Map<string, VaultNoteRecord>();
-      for (const n of localNotes) {
-        localById.set(n.id, n);
-      }
+      // Queued with the pushes, so none of them is half done while the two sides are compared.
+      await this.enqueue(async () => {
+        const now = this.snapshot();
+        // A note saved since the request was sent is newer than the answer: next round.
+        const moved = (id: string) => now.has(id) && now.get(id) !== before.get(id);
 
-      // 1. Reconcile remote -> local (and push local if local is newer)
-      for (const [id, remoteDoc] of remoteById.entries()) {
-        const local = localById.get(id);
-        if (!local) {
-          const inserted = this.applyRemoteDoc(remoteDoc);
-          this.onRemoteUpdate?.(inserted);
-          pulled++;
-          continue;
+        // 1. Reconcile remote -> local (and push local if it changed)
+        for (const [id, remoteDoc] of remoteById.entries()) {
+          if (moved(id)) continue;
+          const local = this.db.getVaultNote(id);
+          if (local?.deleted_at) {
+            if (local.couch_rev && (await this.doRemove(id))) pushed++;
+            continue;
+          }
+          if (local && local.couch_rev === remoteDoc._rev) {
+            if (await this.doPush(id)) pushed++;
+            continue;
+          }
+          const outcome = this.applyRemoteDoc(remoteDoc);
+          if (outcome === 'applied') pulled++;
+          else if (outcome === 'local' && (await this.doPush(id))) pushed++;
         }
 
-        if (local.couch_rev === remoteDoc._rev) {
-          continue;
+        // 2. Push local-only notes to remote
+        for (const local of this.db.listVaultNotes()) {
+          if (remoteById.has(local.id) || moved(local.id) || !this.syncable(local)) continue;
+          if (local.couch_rev) this.vault.setCouchState(local.id, null, null);
+          if (await this.doPush(local.id)) pushed++;
         }
-
-        const localTs = parseTimestampMs(local.updated_at);
-        const remoteTs = parseTimestampMs(remoteDoc.updated_at);
-
-        if (remoteTs > localTs || (remoteTs === localTs && (remoteDoc.version ?? 0) >= local.version)) {
-          const updated = this.applyRemoteDoc(remoteDoc);
-          this.onRemoteUpdate?.(updated);
-          pulled++;
-        } else {
-          const ok = await this.pushNote({ ...local, couch_rev: remoteDoc._rev ?? local.couch_rev });
-          if (ok) pushed++;
-        }
-      }
-
-      // 2. Push local-only notes to remote
-      for (const local of localNotes) {
-        if (!remoteById.has(local.id)) {
-          const ok = await this.pushNote(local);
-          if (ok) pushed++;
-        }
-      }
+      });
 
       this.connected = true;
       this.lastError = null;

@@ -226,7 +226,7 @@ export function CommandPalette({ query, onQueryChange, commands, onClose, t }: C
           className="px-3 py-1.5 flex items-center justify-between text-[10.5px] font-mono"
           style={{ borderTop: `1px solid ${t.borderSubtle}`, color: t.textMuted, backgroundColor: t.bgMain }}
         >
-          <span>↑↓ navigate · ↵ run · esc close</span>
+          <span>&gt; ADE · ↑↓ navigate · ↵ run · esc close</span>
           <span>{commands.length} command{commands.length === 1 ? '' : 's'}</span>
         </div>
       </div>

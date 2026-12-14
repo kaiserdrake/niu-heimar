@@ -31,7 +31,7 @@ function truncateWithEllipsis(raw: string, maxLen: number): string {
 /** Hides what was added around the user's words: paste wrappers and the hub's delegation brief. */
 function stripDelegationBrief(raw: string): string {
   const unwrapped = raw.replace(/<pasted_content id="([^"]*)">\n?([\s\S]*?)\n?<\/pasted_content id="\1">/g, '$2');
-  return unwrapped.replace(/<niu-delegation-policy>[\s\S]*?<\/niu-delegation-policy>\s*/gi, '').trim();
+  return unwrapped.replace(/<(niu-delegation-policy|niu-vault)>[\s\S]*?<\/\1>\s*/gi, '').trim();
 }
 
 function stripUserRequestTags(raw: string): string {
@@ -209,116 +209,10 @@ function parseIsoMs(v: unknown, fallback: number): number {
 
 /**
  * Marker prepended to every hub-internal one-shot prompt (session summary, commit message, …).
- * Those `agy -p` / `claude -p` runs write their own conversation transcripts into the same
- * project, so the lead transcript lookup must skip them.
+ * Those `agy -p` / `claude -p` runs write their own transcripts into the same project folder,
+ * which is one reason transcripts are tied to a terminal's process rather than to the folder.
  */
 export const INTERNAL_PROMPT_MARKER = '[niu-internal]';
-
-// agy JSONL: `<USER_REQUEST>\n[niu-internal]…` (literal backslash-n); claude JSONL: `"content":"[niu-internal]…`.
-const INTERNAL_PROMPT_RE =
-  /(?:USER_REQUEST>(?:\\n|\s)*|"content":\s*")(?:\[niu-internal\]|Summarize what this software\/work session|Generate a single Conventional Commit message)/;
-
-function isInternalTranscript(file: string): boolean {
-  try {
-    const fd = fs.openSync(file, 'r');
-    try {
-      const buf = Buffer.alloc(8192);
-      const n = fs.readSync(fd, buf, 0, buf.length, 0);
-      return INTERNAL_PROMPT_RE.test(buf.slice(0, n).toString('utf8'));
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return false;
-  }
-}
-
-function headMentionsCwd(file: string, needle: string): boolean {
-  try {
-    const fd = fs.openSync(file, 'r');
-    try {
-      const buf = Buffer.alloc(16384);
-      const n = fs.readSync(fd, buf, 0, buf.length, 0);
-      return buf.slice(0, n).toString('utf8').includes(needle);
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Newest transcript for a lead. `since` (the hub session's creation time) keeps a new session from
- * showing an earlier session's trace in the same folder before its own transcript file exists.
- */
-export function findActiveTranscriptFile(provider: ProviderId, cwd?: string, since = 0): string | null {
-  const startedInSession = (st: fs.Stats) => (st.birthtimeMs || st.mtimeMs) >= since;
-  try {
-    if (provider === 'gemini-neon') {
-      const brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
-      if (!fs.existsSync(brainDir)) return null;
-      const candidates: Array<{ file: string; mtimeMs: number }> = [];
-      for (const entry of fs.readdirSync(brainDir, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        const f = path.join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
-        if (!fs.existsSync(f)) continue;
-        const st = fs.statSync(f);
-        if (st.size > 0 && startedInSession(st)) candidates.push({ file: f, mtimeMs: st.mtimeMs });
-      }
-      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-      // Skip hub-internal one-shot conversations (session summary, commit message, …).
-      const real = candidates.filter((c) => !isInternalTranscript(c.file));
-      if (cwd && real.length > 1) {
-        // Prefer the newest conversation that belongs to this lead's project folder.
-        const needle = cwd.replace(/^~/, os.homedir());
-        for (const c of real.slice(0, 25)) {
-          if (headMentionsCwd(c.file, needle)) return c.file;
-        }
-      }
-      return real[0]?.file || null;
-    }
-
-    if (provider === 'claude') {
-      const projRoot = path.join(os.homedir(), '.claude', 'projects');
-      if (!fs.existsSync(projRoot)) return null;
-      const searchDirs: string[] = [];
-      if (cwd) {
-        const abs = cwd.replace(/^~/, os.homedir());
-        const encoded = abs.replace(/[^a-zA-Z0-9]/g, '-');
-        const exact = path.join(projRoot, encoded);
-        if (fs.existsSync(exact)) searchDirs.push(exact);
-      }
-      // Only without a cwd: another project's transcript is never a stand-in for a missing one.
-      if (!cwd) {
-        for (const entry of fs.readdirSync(projRoot, { withFileTypes: true })) {
-          if (entry.isDirectory()) searchDirs.push(path.join(projRoot, entry.name));
-        }
-      }
-      const candidates: Array<{ file: string; mtimeMs: number }> = [];
-      for (const dir of searchDirs) {
-        try {
-          for (const f of fs.readdirSync(dir)) {
-            if (!f.endsWith('.jsonl')) continue;
-            const full = path.join(dir, f);
-            const st = fs.statSync(full);
-            if (st.size > 0 && startedInSession(st)) candidates.push({ file: full, mtimeMs: st.mtimeMs });
-          }
-        } catch {
-          // ignore
-        }
-      }
-      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-      for (const c of candidates.slice(0, 25)) {
-        if (!isInternalTranscript(c.file)) return c.file;
-      }
-      return null;
-    }
-  } catch {
-    // ignore fs errors
-  }
-  return null;
-}
 
 const MAX_OUTPUT_CHARS = 4000;
 const MAX_DIFF_LINES = 200;
@@ -676,13 +570,15 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number): StructuredStream
   return out.result(filePath, maxBlocks, [...background.values()]);
 }
 
+/**
+ * Parses one agent's transcript. The file comes from TranscriptResolver, which ties it to the
+ * agent's terminal; never pick "the newest transcript in the folder" here.
+ */
 export function readRichAgentTranscript(
   provider: ProviderId,
-  cwd?: string,
-  maxBlocks = 40,
-  since = 0
+  filePath: string | null,
+  maxBlocks = 40
 ): { filePath: string | null; mtimeMs: number; blocks: StructuredStreamBlock[] } {
-  const filePath = findActiveTranscriptFile(provider, cwd, since);
   if (!filePath) return { filePath: null, mtimeMs: 0, blocks: [] };
   try {
     const st = fs.statSync(filePath);
@@ -694,4 +590,49 @@ export function readRichAgentTranscript(
   } catch {
     return { filePath, mtimeMs: 0, blocks: [] };
   }
+}
+
+export interface TranscriptWrite {
+  path: string;
+  tool: 'write' | 'edit';
+}
+
+/** File writes requested by the tool calls in a chunk of Claude Code or Antigravity JSONL. */
+export function extractFileWrites(chunk: string): TranscriptWrite[] {
+  const writes: TranscriptWrite[] = [];
+  const add = (name: string, args: unknown) => {
+    const lower = name.toLowerCase();
+    const tool = /^(write|write_to_file|create_file)$/.test(lower)
+      ? 'write'
+      : /^(edit|multiedit|replace_file_content|multi_replace_file_content)$/.test(lower)
+        ? 'edit'
+        : null;
+    if (!tool || !args || typeof args !== 'object') return;
+    const a = args as Record<string, unknown>;
+    const raw = a.file_path ?? a.TargetFile ?? a.AbsolutePath;
+    if (typeof raw !== 'string') return;
+    let file = decodeArg(raw).trim();
+    if (file.startsWith('"') && file.endsWith('"')) file = file.slice(1, -1);
+    if (file) writes.push({ path: file, tool });
+  };
+
+  for (const line of chunk.split('\n')) {
+    if (!line.includes('"tool_use"') && !line.includes('"tool_calls"')) continue;
+    let rec: Record<string, unknown>;
+    try {
+      rec = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const content = (rec.message as { content?: unknown } | undefined)?.content;
+    if (Array.isArray(content)) {
+      for (const item of content as Array<Record<string, unknown>>) {
+        if (item?.type === 'tool_use') add(String(item.name || ''), item.input);
+      }
+    }
+    if (Array.isArray(rec.tool_calls)) {
+      for (const call of rec.tool_calls as Array<Record<string, unknown>>) add(String(call?.name || ''), call?.args);
+    }
+  }
+  return writes;
 }
