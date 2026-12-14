@@ -1,3 +1,4 @@
+import { writeAsset, readAsset } from '../src/vault/assets.js';
 /** P2: domains, CouchDB allowlist, path safety, migration. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -63,8 +64,8 @@ test('domain comes from the path; anything else is UNASSIGNED', (t) => {
   assert.equal(e.vault.detail('w').domain, 'WORK');
   assert.equal(e.vault.detail('loose').domain, 'UNASSIGNED');
   assert.ok(e.logs.some((l) => l.includes('declares domain PERSONAL')));
-  assert.deepEqual(e.vault.tree('PERSONAL').all.map((n) => n.id), ['loose']);
-  assert.deepEqual(e.vault.tree('WORK').all.map((n) => n.id), ['w']);
+  assert.deepEqual(e.vault.tree('PERSONAL').notes.map((n) => n.id), ['loose']);
+  assert.deepEqual(e.vault.tree('WORK').notes.map((n) => n.id), ['w']);
   assert.deepEqual(e.vault.search('PERSONAL', 'secret'), []);
   assert.deepEqual(e.vault.search('WORK', 'SECRET'), ['w']);
 });
@@ -206,4 +207,212 @@ test('migration moves the old layout once and keeps DB state', (t) => {
   e.vault.init();
   assert.ok(e.has('Proposals/late.md'));
   assert.equal(e.vault.detail('Proposals/late').domain, 'UNASSIGNED');
+});
+
+test('rename cannot reuse a live indexed destination before deletion is reconciled', (t) => {
+  const e = env(t);
+  e.put('PERSONAL/A/x.md', doc({ id: 'a' }, 'source'));
+  e.put('PERSONAL/B/x.md', doc({ id: 'b' }, 'destination'));
+  e.vault.reconcile();
+  fs.rmSync(path.join(e.vaultDir, 'PERSONAL/B'), { recursive: true });
+  assert.throws(() => e.vault.renameFolder('PERSONAL', 'A', 'B'), { statusCode: 409 });
+  e.vault.reconcile();
+  e.vault.renameFolder('PERSONAL', 'A', 'B');
+  e.vault.reconcile();
+  assert.deepEqual(e.rows().map(n => [n.id, n.markdown]), [['a', 'source']]);
+});
+
+test('restart after disk move but before SQLite commit recovers headerless identity', (t) => {
+  const e = env(t);
+  e.put('PERSONAL/A/x.md', '# Text');
+  e.vault.reconcile();
+  const [old] = e.rows();
+  e.vault.moveNote(old.id, 'B');
+  // Recreate the durable state after an interrupted transaction.
+  e.db.db.prepare('UPDATE vault_notes SET rel_path=?, folder=?, disk_sha=? WHERE id=?')
+    .run(old.rel_path, old.folder, old.disk_sha, old.id);
+  e.events.length = 0;
+  e.vault.init();
+  assert.deepEqual(e.rows().map(n => [n.id, n.version]), [[old.id, old.version]]);
+  assert.ok(!e.events.some(event => event.type === 'deleted'));
+});
+
+test('rename rechecks the destination after patching note headers', (t) => {
+  const e = env(t);
+  e.put('PERSONAL/A/x.md', '# Text');
+  e.vault.reconcile();
+  const parent = path.join(e.vaultDir, 'PERSONAL/Parent');
+  fs.mkdirSync(parent);
+  const write = e.vault.store.write.bind(e.vault.store);
+  e.vault.store.write = (...args) => {
+    const result = write(...args);
+    if (!fs.lstatSync(parent).isSymbolicLink()) {
+      fs.rmdirSync(parent);
+      fs.symlinkSync(path.join(e.vaultDir, 'WORK'), parent);
+    }
+    return result;
+  };
+  assert.throws(() => e.vault.renameFolder('PERSONAL', 'A', 'Parent/B'), { statusCode: 403 });
+  assert.equal(e.read('PERSONAL/A/x.md'), '# Text');
+  assert.ok(!e.has('WORK/B'));
+});
+
+test('WORK file mode survives header rewrite and move', (t) => {
+  const e = env(t);
+  e.put('WORK/A/x.md', '# Text');
+  fs.chmodSync(path.join(e.vaultDir, 'WORK/A/x.md'), 0o600);
+  e.vault.reconcile();
+  e.vault.moveNote(e.rows()[0].id, 'Notes');
+  assert.equal(fs.statSync(path.join(e.vaultDir, 'WORK/Notes/x.md')).mode & 0o777, 0o600);
+});
+
+for (const edit of [false, true]) {
+  test(`Couch pull follows folder moves (body edit: ${edit})`, async (t) => {
+    const e = env(t);
+    const couch = fakeCouch(t, { a: remote('a', {}) });
+    const sync = couch.sync(e);
+    await sync.syncAll();
+    const old = e.vault.detail('a');
+    const markdown = edit ? 'changed' : old.markdown;
+    couch.docs.a = remote('a', { _rev: '10-r', folder: 'New/Sub', markdown });
+    await sync.syncAll();
+    const next = e.vault.detail('a');
+    assert.equal(next.relPath, 'PERSONAL/New/Sub/a.md');
+    assert.equal(next.markdown, markdown);
+    assert.equal(next.version, old.version + Number(edit));
+    assert.ok(!e.has(old.relPath));
+    assert.equal(couch.puts().length, 0);
+  });
+}
+
+test('a move pushes the folder even when file bytes already match', async (t) => {
+  const e = env(t);
+  const couch = fakeCouch(t);
+  const sync = couch.sync(e);
+  e.put('PERSONAL/A/x.md', doc({ id: 'x', folder: 'B', domain: 'PERSONAL', is_proposal: false }, 'body'));
+  e.vault.reconcile();
+  await sync.syncAll();
+  assert.equal(couch.docs.x.folder, 'A');
+  e.vault.moveNote('x', 'B');
+  await sync.syncAll();
+  assert.equal(couch.docs.x.folder, 'B');
+});
+
+test('external empty directory changes notify once per changed domain', (t) => {
+  const e = env(t);
+  e.events.length = 0;
+  const a = path.join(e.vaultDir, 'WORK/A');
+  const b = path.join(e.vaultDir, 'WORK/B');
+  fs.mkdirSync(a);
+  e.vault.reconcile();
+  fs.renameSync(a, b);
+  e.vault.ingestChanged(['WORK/A', 'WORK/B']);
+  e.vault.reconcile();
+  fs.rmdirSync(b);
+  e.vault.reconcile();
+  e.vault.reconcile();
+  assert.deepEqual(e.events, Array(3).fill({ type: 'folders', domain: 'WORK' }));
+});
+
+test('a PUT completing after a byte-identical move cannot mark the new folder synced', async (t) => {
+  const e = env(t);
+  const couch = fakeCouch(t);
+  const sync = couch.sync(e);
+  e.put('PERSONAL/A/x.md', doc({ id: 'x', folder: 'B', domain: 'PERSONAL', is_proposal: false }, 'body'));
+  e.vault.reconcile();
+  const request = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const response = await request(url, init);
+    if (init?.method === 'PUT' && couch.puts().length === 1) e.vault.moveNote('x', 'B');
+    return response;
+  };
+  await sync.pushNote('x');
+  assert.equal(couch.docs.x.folder, 'A');
+  await sync.syncAll();
+  assert.equal(couch.docs.x.folder, 'B');
+});
+
+test('API folder events are not repeated on watcher replay', (t) => {
+  const e = env(t);
+  e.vault.createFolder('PERSONAL', 'New/Sub');
+  e.vault.ingestChanged(['PERSONAL/New']);
+  e.vault.reconcile();
+  assert.deepEqual(e.events, [{ type: 'folders', domain: 'PERSONAL' }]);
+});
+
+test('assets sync as immutable attachments, WORK stays local and EXTRAS requires opt-in', async (t) => {
+  const e = env(t);
+  const couch = fakeCouch(t);
+  const sync = couch.sync(e);
+  const personal = Buffer.from('GIF89apersonal');
+  const secret = Buffer.from('GIF89awork-secret');
+  const p = writeAsset(e.vault.store, 'PERSONAL', personal);
+  const w = writeAsset(e.vault.store, 'WORK', secret);
+  const x = writeAsset(e.vault.store, 'EXTRAS', Buffer.from('GIF89aextras'));
+  assert.equal(await sync.pushAsset('WORK', w), false);
+  assert.equal(await sync.pushAsset('PERSONAL', p), true);
+  assert.equal((await sync.syncAll()).ok, true);
+  const id = 'asset:PERSONAL:' + p;
+  assert.deepEqual(Object.keys(couch.docs), [id]);
+  assert.equal(couch.docs[id].type, 'vault_asset');
+  assert.deepEqual(couch.docs[id]._attachments, { [p]: { content_type: 'image/gif', data: personal.toString('base64') } });
+  assert.equal(couch.puts().length, 1);
+  await couch.sync(e, true).syncAll();
+  assert.ok(couch.docs['asset:EXTRAS:' + x]);
+  const other = env(t);
+  const wid = 'asset:WORK:' + w;
+  couch.docs[wid] = { _id: wid, type: 'vault_asset', domain: 'WORK' };
+  couch.docs.note = remote('note', { markdown: `![p](../Assets/${p})` });
+  assert.equal((await couch.sync(other).syncAll()).ok, true);
+  assert.deepEqual(readAsset(other.vault.store, 'PERSONAL', p), personal);
+  assert.ok(!other.has('WORK/Assets/' + w) && !other.has('EXTRAS/Assets/' + x));
+  assert.ok(!couch.sent.some((r) => r.url.includes(w) || r.body.includes(secret.toString('base64'))));
+  fs.unlinkSync(path.join(other.vaultDir, 'PERSONAL/Assets', p));
+  (couch.docs[id]._attachments as Record<string, { data: string }>)[p].data = secret.toString('base64');
+  assert.equal((await couch.sync(other).syncAll()).ok, false);
+  assert.ok(!other.has('PERSONAL/Assets/' + p));
+});
+
+test('bad assets are reported individually while healthy images and notes sync both ways', async (t) => {
+  const e = env(t, { files: { 'PERSONAL/Notes/local.md': doc({ id: 'local' }, 'send') } });
+  const good = writeAsset(e.vault.store, 'PERSONAL', Buffer.from('GIF89agood'));
+  const dir = path.join(e.vaultDir, 'PERSONAL/Assets');
+  const wrong = '0000000000000000.gif';
+  const large = '1111111111111111.gif';
+  const linked = '2222222222222222.gif';
+  const bad = '3333333333333333.gif';
+  fs.writeFileSync(path.join(dir, wrong), 'GIF89awrong');
+  fs.writeFileSync(path.join(dir, large), Buffer.alloc(5 * 1024 * 1024 + 1));
+  fs.writeFileSync(path.join(e.tmp, 'original.gif'), 'GIF89alink');
+  fs.linkSync(path.join(e.tmp, 'original.gif'), path.join(dir, linked));
+  const id = 'asset:PERSONAL:' + bad;
+  const couch = fakeCouch(t, {
+    [id]: { _id: id, type: 'vault_asset', domain: 'PERSONAL', _attachments: { [bad]: { data: 'invalid' } } },
+    incoming: remote('incoming', { markdown: `![x](../Assets/${bad})` }),
+  });
+  const sync = couch.sync(e);
+  const result = await sync.syncAll();
+  assert.equal(result.ok, false);
+  assert.equal(sync.getStatus().connected, true);
+  assert.equal(sync.getStatus().lastError, result.error);
+  for (const file of [wrong, large, linked, bad]) assert.ok(result.error?.includes(file));
+  assert.equal(couch.sent.filter((req) => req.url.includes(bad)).length, 1);
+  assert.ok(couch.docs['asset:PERSONAL:' + good]);
+  assert.equal(couch.docs.local.markdown, 'send');
+  assert.match(e.vault.detail('incoming').markdown, /Assets/);
+  assert.ok(!e.has('PERSONAL/Assets/' + bad));
+});
+
+test('unsafe Assets directory does not block notes or other allowed domains', async (t) => {
+  const e = env(t, { files: { 'PERSONAL/Notes/local.md': doc({ id: 'local' }, 'send') } });
+  const secret = writeAsset(e.vault.store, 'WORK', Buffer.from('GIF89asecret'));
+  fs.symlinkSync(path.join(e.vaultDir, 'WORK/Assets'), path.join(e.vaultDir, 'PERSONAL/Assets'));
+  const extra = writeAsset(e.vault.store, 'EXTRAS', Buffer.from('GIF89aextra'));
+  const couch = fakeCouch(t, { incoming: remote('incoming', { markdown: '![x](../Assets/1234567890abcdef.png)' }) });
+  const result = await couch.sync(e, true).syncAll();
+  assert.match(result.error ?? '', /list PERSONAL\/Assets/);
+  assert.equal(couch.docs.local.markdown, 'send');
+  assert.ok(e.vault.detail('incoming'));
+  assert.ok(couch.docs['asset:EXTRAS:' + extra]);
+  assert.ok(!couch.sent.some((r) => r.url.includes(secret) || r.body.includes(secret)));
 });

@@ -153,9 +153,7 @@ export class VaultFileStore {
     const raw = fs.readFileSync(abs, 'utf8');
     const next = change(raw);
     if (next === raw) return;
-    const tmp = path.join(path.dirname(abs), `.${crypto.randomBytes(6).toString('hex')}.tmp`);
-    fs.writeFileSync(tmp, next, 'utf8');
-    fs.renameSync(tmp, abs);
+    this.replace(abs, next, () => true);
   }
 
   /** null when the file is missing, not a regular note, or too large. */
@@ -178,11 +176,24 @@ export class VaultFileStore {
   public write(rel: string, content: string, expectedSha: string | null): boolean {
     const abs = this.resolve(rel);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
+    return this.replace(abs, content, () =>
+      expectedSha === null ? !fs.existsSync(abs) : this.read(rel)?.sha === expectedSha
+    );
+  }
+
+  private replace(abs: string, content: string, canReplace: () => boolean): boolean {
     const tmp = path.join(path.dirname(abs), `.${crypto.randomBytes(6).toString('hex')}.tmp`);
-    fs.writeFileSync(tmp, content, 'utf8');
+    const mode = fs.lstatSync(abs, { throwIfNoEntry: false })?.mode;
+    const fd = fs.openSync(tmp, 'wx', mode === undefined ? 0o666 : 0o600);
     try {
-      const current = this.read(rel);
-      if (expectedSha === null ? fs.existsSync(abs) : current?.sha !== expectedSha) return false;
+      try {
+        fs.writeFileSync(fd, content, 'utf8');
+        if (mode !== undefined) fs.fchmodSync(fd, mode & 0o777);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (!canReplace()) return false;
       fs.renameSync(tmp, abs);
       return true;
     } finally {

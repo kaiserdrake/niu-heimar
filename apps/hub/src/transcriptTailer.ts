@@ -321,6 +321,19 @@ function readJsonl(filePath: string): Array<Record<string, unknown> | null> {
     });
 }
 
+/**
+ * The permission mode a Claude session is in now. Claude can be in Auto without any launch flag
+ * (its settings or Shift+Tab), and records the mode in its transcript.
+ */
+export function readClaudePermissionMode(filePath: string): string | undefined {
+  const records = readJsonl(filePath);
+  for (let i = records.length - 1; i >= 0; i--) {
+    const mode = records[i]?.permissionMode;
+    if (typeof mode === 'string') return mode;
+  }
+  return undefined;
+}
+
 function parseAgyJsonl(filePath: string, maxBlocks: number): StructuredStreamBlock[] {
   const out = createBlockBuilder('agy');
   // Antigravity writes one GENERIC result per tool call, in call order.

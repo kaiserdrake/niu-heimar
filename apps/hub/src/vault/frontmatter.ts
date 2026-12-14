@@ -108,3 +108,18 @@ export function patchHeaderLine(raw: string, key: string, value: string): string
   const header = raw.slice(0, end).replace(new RegExp(`^(${key}:)[^\\r\\n]*`, 'gm'), `$1 ${JSON.stringify(value)}`);
   return header + raw.slice(end);
 }
+
+/** Keep hand-written fields and body bytes intact, including for headerless notes. */
+export function patchLocation(raw: string, id: string, folder: string, domain: string, proposal: boolean): string {
+  const { meta, entries } = parseNote(raw);
+  const newline = raw.includes('\r\n') ? '\r\n' : '\n';
+  const missing: string[] = [];
+  for (const [key, value] of Object.entries({ id, folder, domain, is_proposal: proposal })) {
+    if (!Object.hasOwn(meta, key)) missing.push(`${key}: ${JSON.stringify(value)}`);
+    else if (typeof value === 'string' && meta[key] !== value) raw = patchHeaderLine(raw, key, value);
+  }
+  if (!missing.length) return raw;
+  const lines = missing.join(newline) + newline;
+  if (entries.length) return raw.replace(/^(\uFEFF?---\r?\n)/, '$1' + lines);
+  return raw.replace(/^\uFEFF?/, (bom) => bom + '---' + newline + lines + '---' + newline);
+}

@@ -24,7 +24,7 @@ test('a written file is listed within a second, also in a new folder and after r
   const e = env(t);
   e.vault.start();
   e.put('PERSONAL/Proposals/fresh.md', doc({ id: 'fresh', title: 'Fresh' }, 'one'));
-  assert.ok(await within(1000, () => e.vault.tree('PERSONAL').all.some((n) => n.id === 'fresh')));
+  assert.ok(await within(1000, () => e.vault.tree('PERSONAL').notes.some((n) => n.id === 'fresh')));
   const note = e.vault.detail('fresh');
   assert.deepEqual(
     [note.folder, note.isProposal, note.status, note.domain],

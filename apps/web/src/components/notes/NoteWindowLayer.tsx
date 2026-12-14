@@ -1,3 +1,4 @@
+import { noteImages } from '../../lib/noteImages';
 import {
   useCallback,
   useEffect,
@@ -14,14 +15,28 @@ import { errorMessage } from '../../api';
 import {
   closeNoteWindow,
   openNoteEditor,
+  publishLiveDraft,
   subscribeNoteEvents,
   updateNoteWindow,
   useNoteWindows,
   type NoteWindowState,
 } from '../../lib/noteWindows';
-import { fetchNote, NoteConflictError, saveNote, type NoteDetail } from '../../lib/vaultApi';
+import {
+  applyTextEdit,
+  insertLink,
+  insertTable,
+  mixedPasteText,
+  navigateTableCell,
+  toggleBold,
+  toggleCode,
+  toggleItalic,
+  toggleTaskList,
+  type TextEdit,
+} from '../../lib/editorTransforms';
+import { fetchNote, NoteConflictError, saveNote, uploadImage, type NoteDetail } from '../../lib/vaultApi';
 import type { ThemeTokens } from '../../theme';
 import { Modal } from '../Modal';
+import { EditorToolbar } from './EditorToolbar';
 import { Markdown } from './Markdown';
 import { DiffPanel } from './NoteCompare';
 
@@ -237,11 +252,52 @@ const missingNote = (id: string, draft: Draft): NoteDetail => ({
 
 const isNotFound = (err: unknown) => /not found|404/i.test(errorMessage(err));
 
+/** Applies a TextEdit through execCommand (preserving native Ctrl+Z), falling back to setRangeText. */
+function applyEditToTextarea(
+  textarea: HTMLTextAreaElement,
+  edit: TextEdit,
+  syncText: (nextText: string) => void
+): void {
+  const expected = applyTextEdit(textarea.value, edit).text;
+  const scrollTop = textarea.scrollTop;
+  textarea.focus({ preventScroll: true });
+  textarea.setSelectionRange(edit.replaceStart, edit.replaceEnd);
+
+  let applied = false;
+  if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+    try {
+      if (edit.insertText.length > 0) {
+        applied = document.execCommand('insertText', false, edit.insertText);
+      } else if (edit.replaceEnd > edit.replaceStart) {
+        applied = document.execCommand('delete', false);
+      } else {
+        applied = true;
+      }
+    } catch {
+      applied = false;
+    }
+  }
+
+  if (!applied || textarea.value !== expected) {
+    textarea.setRangeText(edit.insertText, edit.replaceStart, edit.replaceEnd, 'end');
+  }
+
+  syncText(textarea.value);
+  textarea.scrollTop = scrollTop;
+  textarea.setSelectionRange(edit.selectionStart, edit.selectionEnd);
+  window.requestAnimationFrame(() => {
+    if (document.activeElement === textarea && textarea.value === expected) {
+      textarea.setSelectionRange(edit.selectionStart, edit.selectionEnd);
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------
 // One window
 // ---------------------------------------------------------------------------
 
 interface WindowProps {
+  notifyError: (message: string) => void;
   win: NoteWindowState;
   t: ThemeTokens;
   fontSize: number;
@@ -255,7 +311,7 @@ interface WindowProps {
   onRaise: (id: string) => void;
 }
 
-function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: restoredProp, dock, onRaise }: WindowProps) {
+function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade, restored: restoredProp, dock, onRaise }: WindowProps) {
   const { id } = win;
   const [restored] = useState(restoredProp);
   const [doc, setDocState] = useState<Doc | null>(null);
@@ -266,6 +322,7 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
   const [draftFailed, setDraftFailed] = useState(false);
   const [preview, setPreview] = useState(false);
   const [compare, setCompare] = useState<'incoming' | 'updated' | null>(null);
+  const [tablePickerOpen, setTablePickerOpen] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const [pendingRestore, setPendingRestore] = useState<string | null>(null);
   const [geom, setGeom] = useState<Geom>(() => initialGeom(id, cascade));
@@ -273,9 +330,14 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
   const closedRef = useRef(false);
   const focusedSeqRef = useRef(restored ? win.focusSeq : 0);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const imagePicker = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(false);
+  const uploads = useRef(new Set<string>());
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollTopRef = useRef(0);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+  const liveDraftTimerRef = useRef<number | null>(null);
+  const lastLivePublishRef = useRef(0);
 
   const update = useCallback((fn: (d: Doc) => Doc) => {
     if (!docRef.current) return;
@@ -339,10 +401,13 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
   const writeDraft = useCallback(() => {
     const d = docRef.current;
     if (!d || closedRef.current) return;
+    // A reload cannot resume the network request. Never persist a temporary marker.
+    let text = d.text;
+    for (const marker of uploads.current) text = text.replace(marker, '');
     const draft: Draft | null =
-      d.text === d.base.markdown
+      text === d.base.markdown
         ? null
-        : { base: d.base.version, baseText: d.base.markdown, text: d.text, title: d.note.title };
+        : { base: d.base.version, baseText: d.base.markdown, text, title: d.note.title };
     setDraftFailed(!writeStored(draftKey(id), draft));
   }, [id]);
 
@@ -351,10 +416,48 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
     return () => window.clearTimeout(timer);
   }, [doc?.text, doc?.base, writeDraft]);
 
+  const flushLiveDraft = useCallback(
+    (d: Doc | null) => {
+      if (liveDraftTimerRef.current !== null) {
+        window.clearTimeout(liveDraftTimerRef.current);
+        liveDraftTimerRef.current = null;
+      }
+      if (!d || closedRef.current || d.note.archived || d.text === d.base.markdown) {
+        publishLiveDraft(id, null);
+      } else {
+        publishLiveDraft(id, { text: d.text, baseVersion: d.base.version });
+      }
+      lastLivePublishRef.current = Date.now();
+    },
+    [id]
+  );
+
+  // Publish live drafts to same-tab readers, throttled to 100 ms.
+  useEffect(() => {
+    if (!doc) return;
+    if (doc.note.archived || doc.text === doc.base.markdown) {
+      flushLiveDraft(doc);
+      return;
+    }
+    const elapsed = Date.now() - lastLivePublishRef.current;
+    if (elapsed >= 100) {
+      flushLiveDraft(doc);
+    } else if (liveDraftTimerRef.current === null) {
+      liveDraftTimerRef.current = window.setTimeout(() => {
+        liveDraftTimerRef.current = null;
+        flushLiveDraft(docRef.current);
+      }, 100 - elapsed);
+    }
+  }, [doc?.text, doc?.base.version, doc?.base.markdown, doc?.note.archived, flushLiveDraft]);
+
   useEffect(() => {
     window.addEventListener('pagehide', writeDraft);
     return () => {
       window.removeEventListener('pagehide', writeDraft);
+      if (liveDraftTimerRef.current !== null) {
+        window.clearTimeout(liveDraftTimerRef.current);
+        liveDraftTimerRef.current = null;
+      }
       writeDraft();
       dragCleanupRef.current?.();
     };
@@ -402,7 +505,7 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
   const save = useCallback(
     async (overwrite = false): Promise<boolean> => {
       const d = docRef.current;
-      if (!d || sendingRef.current !== null || (d.incoming && !overwrite) || d.note.archived) return false;
+      if (!d || uploads.current.size || sendingRef.current !== null || (d.incoming && !overwrite) || d.note.archived) return false;
       if (d.text === d.base.markdown && !d.deleted && !overwrite) return true;
       const sent = d.text;
       sendingRef.current = sent;
@@ -427,6 +530,11 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
           updatedFrom: null,
           deleted: false,
         }));
+        const after = docRef.current;
+        if (after && after.text === after.base.markdown) {
+          writeStored(draftKey(id), null);
+          flushLiveDraft(after);
+        }
         setCompare(null);
         return true;
       } catch (err) {
@@ -438,7 +546,7 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
         setSaving(false);
       }
     },
-    [id, update]
+    [id, update, flushLiveDraft]
   );
 
   const leaveWindow = () => {
@@ -454,7 +562,12 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
 
   const discardAndClose = () => {
     closedRef.current = true;
+    if (liveDraftTimerRef.current !== null) {
+      window.clearTimeout(liveDraftTimerRef.current);
+      liveDraftTimerRef.current = null;
+    }
     writeStored(draftKey(id), null);
+    publishLiveDraft(id, null);
     closeNoteWindow(id);
     window.requestAnimationFrame(restoreFocus);
   };
@@ -473,20 +586,115 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
   };
 
   const saveAndClose = async () => {
+    if (uploads.current.size || sendingRef.current !== null) return;
     setConfirmClose(false);
     if (await save(true)) discardAndClose();
   };
 
   const togglePreview = () => {
     setCompare(null);
+    setTablePickerOpen(false);
     setPreview((p) => !p);
     focusEditor();
   };
 
   const closeCompare = () => {
     setCompare(null);
+    setTablePickerOpen(false);
     focusEditor();
   };
+
+  const closeTablePicker = useCallback((reason: 'outside' | 'escape') => {
+    setTablePickerOpen(false);
+    if (reason === 'escape') focusEditor();
+  }, [focusEditor]);
+
+  const canFormat = Boolean(doc && !preview && !compare && !doc.note.archived);
+
+  useEffect(() => {
+    if (!canFormat) setTablePickerOpen(false);
+  }, [canFormat]);
+
+  const runTransform = useCallback(
+    (fn: (text: string, start: number, end: number) => TextEdit) => {
+      const area = textareaRef.current;
+      const d = docRef.current;
+      if (!area || !d || d.note.archived) return;
+      const edit = fn(area.value, area.selectionStart, area.selectionEnd);
+      applyEditToTextarea(area, edit, (text) => update((cur) => (cur.text === text ? cur : { ...cur, text })));
+    },
+    [update]
+  );
+
+  const insertImages = (files: File[]) => {
+    const area = textareaRef.current;
+    const note = docRef.current?.note;
+    if (!canFormat || !area || !note || !files.length) return;
+    if (note.domain === 'UNASSIGNED') return notifyError('Move this note into a domain before adding images.');
+    const sync = (text: string) => update((d) => ({ ...d, text }));
+    for (const file of files) {
+      const name = file.name.replace(/[\[\]\r\n|]/g, ' ').slice(0, 150);
+      let marker = `![Uploading ${name}…]()`;
+      for (let i = 2; area.value.includes(marker) || uploads.current.has(marker); i++) {
+        marker = `![Uploading ${name} (${i})…]()`;
+      }
+      uploads.current.add(marker);
+      setUploading(true);
+      area.setRangeText(marker, area.selectionStart, area.selectionStart, 'end');
+      sync(area.value);
+      const finish = (markdown: string) => {
+        uploads.current.delete(marker);
+        setUploading(uploads.current.size > 0);
+        const current = textareaRef.current;
+        const d = docRef.current;
+        if (!d) return;
+        if (d.note.archived || d.note.domain !== note.domain) markdown = '';
+        const start = d.text.indexOf(marker);
+        if (start < 0) return; // The author removed it during upload.
+        const end = start + marker.length;
+        if (!current || current.value !== d.text) {
+          sync(d.text.slice(0, start) + markdown + d.text.slice(end));
+          return;
+        }
+        // Keep temporary text out of the undo step and preserve edits made in flight.
+        current.setRangeText('', start, end, 'preserve');
+        if (markdown && document.activeElement === current) {
+          const shift = (pos: number) => pos < start ? pos : pos + markdown.length;
+          applyEditToTextarea(current, {
+            replaceStart: start, replaceEnd: start, insertText: markdown,
+            selectionStart: shift(current.selectionStart), selectionEnd: shift(current.selectionEnd),
+          }, sync);
+        } else {
+          current.setRangeText(markdown, start, start, 'preserve');
+          sync(current.value);
+        }
+      };
+      void uploadImage(note, file).then(({ markdown }) => finish(markdown), (err) => {
+        finish('');
+        notifyError(`Image upload failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
+  };
+
+  const runLink = useCallback(async () => {
+    let clip: string | null = null;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+        clip = await navigator.clipboard.readText();
+      }
+    } catch {
+      clip = null;
+    }
+    runTransform((text, start, end) => insertLink(text, start, end, clip));
+  }, [runTransform]);
+
+  const runInsertTable = useCallback(
+    (cols: number, bodyRows: number) => {
+      setTablePickerOpen(false);
+      runTransform((text, start, end) => insertTable(text, start, end, cols, bodyRows));
+    },
+    [runTransform]
+  );
 
   const onKeyDown = (e: ReactKeyboardEvent) => {
     if (e.nativeEvent.isComposing || confirmClose || pendingRestore !== null) return;
@@ -496,11 +704,19 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
     else if (mod && !e.altKey && !e.shiftKey && (e.code === 'Enter' || e.code === 'NumpadEnter')) {
       void save().then((ok) => ok && minimize());
     } else if (!mod && !e.altKey && !e.shiftKey && e.code === 'Escape') {
-      if (compare) closeCompare();
+      if (tablePickerOpen) closeTablePicker('escape');
+      else if (compare) closeCompare();
       else restoreFocus();
     } else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyP') togglePreview();
     else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyM') minimize();
     else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyW') requestClose();
+    else if (canFormat && !mod && e.altKey && e.shiftKey && e.code === 'KeyB') runTransform(toggleBold);
+    else if (canFormat && !mod && e.altKey && e.shiftKey && e.code === 'KeyI') runTransform(toggleItalic);
+    else if (canFormat && !mod && e.altKey && e.shiftKey && e.code === 'KeyC') runTransform(toggleCode);
+    else if (canFormat && !mod && e.altKey && e.shiftKey && e.code === 'KeyK') void runLink();
+    else if (canFormat && !mod && e.altKey && e.shiftKey && e.code === 'KeyG') imagePicker.current?.click();
+    else if (canFormat && !mod && e.altKey && e.shiftKey && e.code === 'KeyT') setTablePickerOpen((o) => !o);
+    else if (canFormat && !mod && e.altKey && e.shiftKey && e.code === 'KeyX') runTransform(toggleTaskList);
     else handled = false;
     if (handled) {
       e.preventDefault();
@@ -676,6 +892,30 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
           </button>
         </div>
 
+        {canFormat && !comparing && (
+          <>
+            <input type="file" hidden multiple ref={imagePicker} accept="image/png,image/jpeg,image/gif,image/webp"
+              onChange={(e) => {
+                textareaRef.current?.focus();
+                insertImages(Array.from(e.currentTarget.files ?? []));
+                e.currentTarget.value = '';
+              }} />
+            <EditorToolbar
+              onImage={() => imagePicker.current?.click()}
+              t={t}
+              tablePickerOpen={tablePickerOpen}
+              onToggleTablePicker={() => setTablePickerOpen((o) => !o)}
+              onCloseTablePicker={closeTablePicker}
+              onBold={() => runTransform(toggleBold)}
+              onItalic={() => runTransform(toggleItalic)}
+              onCode={() => runTransform(toggleCode)}
+              onLink={() => void runLink()}
+              onInsertTable={runInsertTable}
+              onTaskList={() => runTransform(toggleTaskList)}
+            />
+          </>
+        )}
+
         {doc?.incoming &&
           banner(
             t.yellow,
@@ -694,6 +934,8 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
               })}
               {bannerButton('Discard', () => {
                 update((d) => (d.incoming ? freshDoc(d.incoming) : d));
+                writeStored(draftKey(id), null);
+                publishLiveDraft(id, null);
                 setCompare(null);
                 focusEditor();
               })}
@@ -738,11 +980,48 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
             <>
               <textarea
                 ref={textareaRef}
+                onPaste={(e) => {
+                  const files = Array.from(e.clipboardData.files).filter((file) => file.type.startsWith('image/'));
+                  if (!files.length) return;
+                  e.preventDefault();
+                  const plain = e.clipboardData.getData('text/plain');
+                  if (plain) runTransform((_, start, end) => mixedPasteText(plain, start, end));
+                  insertImages(files);
+                }}
+                onDragOver={(e) => {
+                  if (e.dataTransfer.types.includes('Files')) e.preventDefault();
+                }}
+                onDrop={(e) => {
+                  if (!e.dataTransfer.files.length) return;
+                  e.preventDefault();
+                  e.currentTarget.focus();
+                  insertImages(Array.from(e.dataTransfer.files));
+                }}
                 value={doc.text}
                 readOnly={doc.note.archived}
                 onChange={(e) => {
                   const text = e.target.value;
                   update((d) => ({ ...d, text }));
+                }}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === 'Tab' &&
+                    !e.ctrlKey &&
+                    !e.metaKey &&
+                    !e.altKey &&
+                    !e.nativeEvent.isComposing &&
+                    !doc.note.archived
+                  ) {
+                    const nav = navigateTableCell(
+                      e.currentTarget.value,
+                      e.currentTarget.selectionStart,
+                      e.shiftKey ? 'prev' : 'next'
+                    );
+                    if (nav) {
+                      e.preventDefault();
+                      e.currentTarget.setSelectionRange(nav.selectionStart, nav.selectionEnd);
+                    }
+                  }
                 }}
                 onScroll={(e) => (scrollTopRef.current = e.currentTarget.scrollTop)}
                 spellCheck={false}
@@ -752,7 +1031,7 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
               />
               {preview && !comparing && (
                 <div className="h-full overflow-auto p-3" style={{ color: t.textPrimary, fontSize }}>
-                  <Markdown text={doc.text} t={t} />
+                  <Markdown {...noteImages(doc.note.domain)} text={doc.text} t={t} />
                 </div>
               )}
               {comparing && (
@@ -789,7 +1068,7 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
               type="button"
               className="px-2.5 py-0.5 rounded niu-hover-surface disabled:opacity-40"
               style={{ border: `1px solid ${t.border}`, color: t.textPrimary }}
-              disabled={saving || Boolean(doc?.note.archived) || !(dirty || doc?.deleted)}
+              disabled={saving || uploading || Boolean(doc?.note.archived) || !(dirty || doc?.deleted)}
               // Keep the cursor in the editor: a button that disables itself would drop focus.
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => void save()}
@@ -846,9 +1125,10 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
               type="button"
               className={modalButton}
               style={{ border: `1px solid ${t.blue}`, color: t.blue }}
+              disabled={uploading || saving}
               onClick={() => void saveAndClose()}
             >
-              {doc?.incoming ? `Overwrite v${doc.incoming.version}` : 'Save'}
+              {uploading ? 'Uploading images…' : saving ? 'Saving…' : doc?.incoming ? `Overwrite v${doc.incoming.version}` : 'Save'}
             </button>
           </>,
           () => setConfirmClose(false)
@@ -885,7 +1165,7 @@ function NoteWindow({ win, t, fontSize, fontFamily, vp, z, cascade, restored: re
 // ---------------------------------------------------------------------------
 
 /** Floating note editors. Mounted at the App root so they survive view, session and nav switches. */
-export function NoteWindowLayer({ t, fontSize, fontFamily }: { t: ThemeTokens; fontSize: number; fontFamily: string }) {
+export function NoteWindowLayer({ notifyError, t, fontSize, fontFamily }: { notifyError: WindowProps['notifyError']; t: ThemeTokens; fontSize: number; fontFamily: string }) {
   const windows = useNoteWindows();
   const [vp, setVp] = useState<Size>(viewportSize);
   const [stack, setStack] = useState<string[]>([]);
@@ -972,6 +1252,7 @@ export function NoteWindowLayer({ t, fontSize, fontFamily }: { t: ThemeTokens; f
             win={w}
             t={t}
             fontSize={fontSize}
+            notifyError={notifyError}
             fontFamily={fontFamily}
             vp={vp}
             z={stack.indexOf(w.id) + 1}

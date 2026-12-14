@@ -15,7 +15,7 @@
     "build": "npm --workspace=apps/hub run build && npm --workspace=apps/web run build",
     "start:hub": "npm --workspace=apps/hub run start",
     "typecheck": "npm --workspace=apps/hub run typecheck && npm --workspace=apps/web run typecheck",
-    "test": "npm --workspace=apps/hub run test",
+    "test": "npm --workspace=apps/hub run test && npm --workspace=apps/web run test",
     "pin": "node --import tsx scripts/pin.mjs",
     "health": "node scripts/healthcheck.mjs",
     "healthcheck": "node scripts/niu-healthcheck.mjs",

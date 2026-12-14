@@ -113,6 +113,7 @@ export function GitVcsPluginPane({
     updateDraft(sessionId, (prev) => ({ log: update(prev.log || [readyLine]) }));
 
   const isGitLab = project?.vcs === 'gitlab';
+  const nothingStaged = overview !== null && overview.stagedFiles.length === 0;
 
   const loadStatus = useCallback(async () => {
     setStatusLoading(true);
@@ -438,16 +439,27 @@ export function GitVcsPluginPane({
           </div>
           <button
             type="button"
-            disabled={busy || generating}
+            disabled={busy || generating || !overview || nothingStaged}
             onClick={() => void generateCommitMessage()}
             className="px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-50 niu-hover-surface"
             style={{ backgroundColor: `${t.cyan}1f`, color: t.cyan, border: `1px solid ${t.cyan}44` }}
-            title="Generate via git-ops agent"
+            title={nothingStaged ? 'Stage changes first' : 'Generate via git-ops agent'}
           >
             {generating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
             {generating ? 'Generating…' : 'Generate with Git Agent'}
           </button>
         </div>
+
+        {nothingStaged && (
+          <div role="status" className="text-[11px] flex items-center gap-1.5" style={{ color: t.yellow }}>
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {overview.unstagedCount > 0
+                ? 'Nothing to commit. Stage your changes first.'
+                : 'Nothing to commit. The working tree has no changes.'}
+            </span>
+          </div>
+        )}
 
         <textarea
           rows={6}
@@ -461,7 +473,7 @@ export function GitVcsPluginPane({
         {commitMsg.trim() && (
           <button
             type="button"
-            disabled={busy || generating}
+            disabled={busy || generating || !overview || nothingStaged}
             onClick={() => void trigger('commit')}
             className="px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 disabled:opacity-50"
             style={{ backgroundColor: `${t.green}24`, color: t.green, border: `1px solid ${t.green}55` }}

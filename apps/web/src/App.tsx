@@ -65,7 +65,7 @@ import {
 import { classifyBlockedOptionResolution, type BlockedResolutionRecord, type NiuTranscriptBlock } from './HerdrChat';
 import type { AgentEdge, AgentNode, ChatAttachment, DomainName, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchSessionRecord, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, UiPluginConfig, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
 import { ArcSpinner } from './components/ArcSpinner';
-import { CommandPalette, filterPaletteCommands, type PaletteCommand } from './components/CommandPalette';
+import { CommandPalette, filterPaletteCommands, type PaletteCommand, type PaletteMode } from './components/CommandPalette';
 import { LeadModelSelector } from './components/LeadModelSelector';
 import { Modal } from './components/Modal';
 import { ModernTooltip } from './components/ModernTooltip';
@@ -77,7 +77,8 @@ import { QuakeTerminalDrawer, type QuakeConnState } from './components/QuakeTerm
 import { SpawnModal } from './components/SpawnModal';
 import { ToastStack, type ToastItem } from './components/Toast';
 import { NoteWindowLayer } from './components/notes/NoteWindowLayer';
-import { publishNoteEvent, useNoteWindows } from './lib/noteWindows';
+import { openNoteEditor, publishNoteEvent, useNoteWindows } from './lib/noteWindows';
+import { getBookmarkedNote } from './lib/noteBookmark';
 import { fetchNote } from './lib/vaultApi';
 import type { NotesTarget } from './views/NotesVaultView';
 import { AdeSuggestionPill } from './components/AdeSuggestionPill';
@@ -508,7 +509,10 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteMode, setPaletteMode] = useState<PaletteMode>('commands');
   const [paletteQuery, setPaletteQuery] = useState('');
+  const paletteStateRef = useRef({ open: false, mode: 'commands' as PaletteMode });
+  paletteStateRef.current = { open: paletteOpen, mode: paletteMode };
   const [spawnModalOpen, setSpawnModalOpen] = useState(false);
   const [pluginSpecOpen, setPluginSpecOpen] = useState(false);
   const [spawnRole, setSpawnRole] = useState('ui-design');
@@ -744,6 +748,12 @@ export default function App() {
     setSettingsOpen(false);
     setActiveNav('notes');
     setNotesTarget({ ...request, seq: ++notesTargetSeqRef.current });
+  };
+
+  const openBookmarkedNote = () => {
+    const noteId = getBookmarkedNote(activeDomainRef.current);
+    if (!noteId) return flashPill('No bookmarked note. Right-click a note and choose Bookmark.');
+    openNotesView({ noteId });
   };
 
   const insertIntoPrompt = (text: string) => {
@@ -982,11 +992,33 @@ export default function App() {
         return;
       }
 
-      if (e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'Space') {
+      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === 'Space') {
         e.preventDefault();
         e.stopPropagation();
         if (e.repeat) return;
-        setPaletteOpen((p) => !p);
+        const { open, mode } = paletteStateRef.current;
+        if (open && mode === 'notes') {
+          setPaletteOpen(false);
+          setPaletteMode('commands');
+        } else {
+          setPaletteMode('notes');
+          setPaletteOpen(true);
+        }
+        setPaletteQuery('');
+        return;
+      }
+
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.code === 'Space') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        const { open, mode } = paletteStateRef.current;
+        if (open && mode === 'commands') {
+          setPaletteOpen(false);
+        } else {
+          setPaletteMode('commands');
+          setPaletteOpen(true);
+        }
         setPaletteQuery('');
         return;
       }
@@ -1178,6 +1210,8 @@ export default function App() {
         if (sid && sid === activeSessionIdRef.current && agentHerdrId && label) {
           triggerHcFlight(direction, agentHerdrId, label, direction === 'to-agent' ? 80 : 0);
         }
+      } else if (event === 'vault:folders') {
+        if (p.domain === activeDomainRef.current) publishNoteEvent({ type: 'resync' });
       } else if (event === 'vault:updated' || event === 'vault:deleted') {
         const id = String(p.id || '');
         if (id) {
@@ -2618,8 +2652,18 @@ export default function App() {
     { id: 'v-preview', label: '/view preview', desc: 'Live Browser Preview + UI Annotations', run: () => switchView('preview') },
     { id: 'v-git', label: '/view git', desc: 'GitHub / GitLab Commit, Push & Merge', run: () => switchView('git') },
     { id: 'v-tmux', label: '/view tmux', desc: 'Global persistent tmux terminal', run: () => switchView('tmux') },
-    { id: 'v-notes', label: '/view proposals', desc: 'Obsidian-style Notes & Proposals Vault', run: () => setActiveNav('notes') },
-    { id: 'n-open', label: '/note open', desc: 'Open note… (Notes view)', run: () => openNotesView() },
+    { id: 'v-notes', label: '/view notes', desc: 'Notes & proposals vault', run: () => openNotesView() },
+    {
+      id: 'n-search',
+      label: '/notes search',
+      desc: 'Fuzzy search notes & content (Ctrl+Shift+Space, #)',
+      keepOpen: true,
+      run: () => {
+        setPaletteMode('notes');
+        setPaletteQuery('');
+      },
+    },
+    { id: 'n-bookmark', label: '/note bookmark', desc: 'Open the bookmarked note (Ctrl+Space, ?)', run: openBookmarkedNote },
     { id: 'n-new', label: '/note new', desc: 'New note', run: () => openNotesView({ draft: { isProposal: false } }) },
     { id: 'v-skills', label: '/skills', desc: 'Skills, Wizard & Stats', run: () => setActiveNav('skills') },
     { id: 'v-research', label: '/research', desc: 'Projectless Research (Gemini Flash)', run: () => setActiveNav('research') },
@@ -2998,6 +3042,7 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setPaletteOpen(true);
+                    setPaletteMode('commands');
                     setPaletteQuery('');
                   }}
                   className="flex-1 min-w-0 h-8 px-2.5 rounded-lg flex items-center gap-2 text-xs transition-colors niu-hover-surface"
@@ -3643,6 +3688,7 @@ export default function App() {
                   onInterruptAgent={handleInterruptAgent}
                   onOpenPalette={() => {
                     setPaletteOpen(true);
+                    setPaletteMode('commands');
                     setPaletteQuery('');
                   }}
                   skills={skills}
@@ -4022,7 +4068,7 @@ export default function App() {
         </div>
       )}
 
-      <NoteWindowLayer t={t} fontSize={fontSize} fontFamily={activeFontStack} />
+      <NoteWindowLayer notifyError={notifyError} t={t} fontSize={fontSize} fontFamily={activeFontStack} />
       {proposalToast && (
         <div
           role="status"
@@ -4066,18 +4112,41 @@ export default function App() {
 
       {paletteOpen && (
         <CommandPalette
+          mode={paletteMode}
+          onModeChange={setPaletteMode}
+          domain={activeDomain}
           query={paletteQuery}
           onQueryChange={(query) => {
-            // `>` typed into the empty palette is the "Switch to ADE" shortcut.
-            if (query === '>') {
-              setPaletteOpen(false);
-              acceptAdeSuggestion();
-              return;
+            if (paletteMode === 'commands') {
+              // `>` typed into the empty palette is the "Switch to ADE" shortcut.
+              if (query === '>') {
+                setPaletteOpen(false);
+                acceptAdeSuggestion();
+                return;
+              }
+              // `?` likewise opens the bookmarked note.
+              if (query === '?') {
+                setPaletteOpen(false);
+                openBookmarkedNote();
+                return;
+              }
+              // `#` switches the palette into fuzzy note search mode.
+              if (query === '#') {
+                setPaletteMode('notes');
+                setPaletteQuery('');
+                return;
+              }
             }
             setPaletteQuery(query);
           }}
           commands={paletteCommands}
-          onClose={() => setPaletteOpen(false)}
+          onOpenNote={(noteId, line) => openNotesView({ noteId, line })}
+          onEditNote={(noteId) => openNoteEditor(noteId)}
+          onClose={() => {
+            setPaletteOpen(false);
+            setPaletteMode('commands');
+            setPaletteQuery('');
+          }}
           t={t}
         />
       )}

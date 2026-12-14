@@ -1,4 +1,5 @@
 /** P4: revisions and the HTTP API. */
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import Fastify from 'fastify';
@@ -21,7 +22,7 @@ async function env(t: TestContext) {
     await app.close();
     e.cleanup();
   });
-  const call = async (method: 'GET' | 'POST' | 'PUT' | 'PATCH', url: string, payload?: object) => {
+  const call = async (method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: string, payload?: object) => {
     const res = await app.inject({ method, url: `/api/vault${url}`, payload });
     return { status: res.statusCode, body: res.json() };
   };
@@ -157,7 +158,7 @@ test('ids with slashes, long ids, deleted-then-saved, search, contract, rescan',
   assert.equal((await e.call('POST', '/rescan')).status, 200);
   assert.equal((await e.call('GET', one(long))).body.note.id, long);
   assert.deepEqual((await e.call('GET', '/search?domain=PERSONAL&q=NEEDLE')).body.ids, [long]);
-  assert.equal((await e.call('GET', '/tree?domain=PERSONAL&sessionId=s1')).body.all.length, 1);
+  assert.equal((await e.call('GET', '/tree?domain=PERSONAL&sessionId=s1')).body.notes.length, 1);
 
   const fs = await import('node:fs');
   fs.rmSync(`${e.vaultDir}/${long}.md`);
@@ -263,4 +264,153 @@ test('search is a case-insensitive substring match, so wikilink prefixes work', 
     (await e.call('GET', `/search?${new URLSearchParams({ domain: 'PERSONAL', q })}`)).body.ids;
   for (const q of ['[[some-id', '[[SOME-ID', '[[Some Title', '[[some title']) assert.deepEqual(await search(q), ['a'], q);
   assert.deepEqual(await search('[[nothing'), []);
+});
+
+test('folder lifecycle includes empty directories and broadcasts reloads', async (t) => {
+  const e = await env(t);
+  const domain = 'PERSONAL';
+  const folder = 'Research/Empty';
+  assert.deepEqual((await e.call('POST', '/folders', { domain, folder })).body, { folder });
+  const tree = (await e.call('GET', '/tree?domain=PERSONAL')).body;
+  assert.deepEqual(tree, { notes: [], archived: [], folders: ['Notes', 'Proposals', 'Research', folder] });
+  assert.equal((await e.call('DELETE', '/folders', { domain, folder: 'Research' })).status, 409);
+  assert.deepEqual((await e.call('PATCH', '/folders', { domain, from: folder, to: 'Moved' })).body, { folder: 'Moved' });
+  assert.deepEqual((await e.call('DELETE', '/folders', { domain, folder: 'Moved' })).body, { ok: true });
+  assert.deepEqual(e.sent, Array(3).fill({ event: 'vault:folders', payload: { domain } }));
+  assert.ok(!e.vault.tree('WORK').folders.includes('Research'));
+});
+
+test('move and recursive rename keep proposal identity through watcher replay', async (t) => {
+  const e = await env(t);
+  const domain = 'PERSONAL';
+  e.put('PERSONAL/Proposals/a.md', doc({ id: 'a', session_id: 's1', folder: 'Proposals', custom: 'keep' }, 'body'));
+  e.vault.reconcile();
+  const before = e.vault.detail('a');
+  const history = e.vault.revisions('a');
+  const folder = 'Research/Deep';
+  const move = '/notes/a/move';
+  assert.equal((await e.call('PATCH', move, { folder, baseVersion: 0 })).status, 409);
+  assert.equal((await e.call('PATCH', move, { folder, domain: 'WORK' })).status, 403);
+  const moved = await e.call('PATCH', move, { folder, baseVersion: before.version });
+  assert.deepEqual(moved.body, { ...before, folder, relPath: 'PERSONAL/Research/Deep/a.md' });
+  assert.equal((await e.call('PATCH', '/folders', { domain, from: 'Research', to: 'New' })).status, 200);
+  const relPath = 'PERSONAL/New/Deep/a.md';
+  assert.match(e.read(relPath), /folder: "New\/Deep"/);
+  assert.match(e.read(relPath), /custom: "keep"/);
+  const count = e.sent.length;
+  e.vault.ingestChanged([before.relPath, moved.body.relPath, 'PERSONAL/Research', 'PERSONAL/New']);
+  e.vault.reconcile();
+  assert.equal(e.sent.length, count);
+  assert.deepEqual(e.vault.detail('a'), { ...before, relPath, folder: 'New/Deep' });
+  assert.deepEqual(e.vault.revisions('a'), history);
+  e.vault.archive('a');
+  assert.equal((await e.call('PATCH', move, { folder })).status, 409);
+});
+
+test('folder protections, symlinks and unassigned isolation', async (t) => {
+  const e = await env(t);
+  const domain = 'PERSONAL';
+  fs.symlinkSync(e.vaultDir + '/WORK', e.vaultDir + '/PERSONAL/link');
+  for (const folder of ['../x', 'a/.hidden', '/abs', 'a//b', 'Archive/sub', 'bad:name', 'link/test']) {
+    assert.ok([400, 403].includes((await e.call('POST', '/folders', { domain, folder })).status));
+  }
+  for (const folder of ['Notes', 'Proposals', 'Archive', 'Unsorted']) {
+    assert.equal((await e.call('DELETE', '/folders', { domain, folder })).status, 403);
+    assert.equal((await e.call('PATCH', '/folders', { domain, from: folder, to: 'Other' })).status, 403);
+  }
+  e.put('loose.md', doc({ id: 'loose' }, 'body'));
+  e.vault.reconcile();
+  const move = (domain?: string) => e.call('PATCH', '/notes/loose/move', { domain, folder: 'Notes' });
+  assert.equal((await move()).status, 400);
+  assert.equal((await move('WORK')).status, 403);
+  assert.equal((await move(domain)).body.domain, domain);
+  assert.match(e.read('PERSONAL/Notes/loose.md'), /domain: "PERSONAL"/);
+});
+
+test('a failed subtree rename rolls back paths, hashes and earlier header edits', async (t) => {
+  const e = await env(t);
+  const raw = doc({ id: 'a', folder: 'Old' }, 'body');
+  e.put('PERSONAL/Old/a.md', raw);
+  e.put('PERSONAL/Old/sub/b.md', '# B');
+  e.vault.reconcile();
+  const rows = e.rows();
+  const write = e.vault.store.write.bind(e.vault.store);
+  e.vault.store.write = (rel, ...rest) => !rel.endsWith('/b.md') && write(rel, ...rest);
+  const result = await e.call('PATCH', '/folders', { domain: 'PERSONAL', from: 'Old', to: 'New' });
+  assert.equal(result.status, 409);
+  assert.deepEqual(e.rows(), rows);
+  assert.equal(e.read('PERSONAL/Old/a.md'), raw);
+  assert.ok(!e.has('PERSONAL/New'));
+});
+
+test('search mode=lines returns snippets, line numbers, AND of terms, domain isolation and archive filtering', async (t) => {
+  const e = await env(t);
+  e.put(
+    'PERSONAL/Notes/a.md',
+    doc(
+      { id: 'a', title: 'Alpha Note', domain: 'PERSONAL' },
+      [
+        'first line alpha',
+        'second line beta',
+        'third line alpha beta',
+        'fourth line alpha',
+        'fifth line alpha',
+        'sixth line alpha',
+      ].join('\n')
+    )
+  );
+  e.put(
+    'PERSONAL/Notes/b.md',
+    doc({ id: 'b', title: 'Beta Only', domain: 'PERSONAL' }, 'only beta here\nno first word')
+  );
+  e.put(
+    'PERSONAL/Notes/c.md',
+    doc({ id: 'c', title: 'Case Note', domain: 'PERSONAL' }, 'lowercase needle\nUpperCase Needle')
+  );
+  e.put(
+    'WORK/Notes/w.md',
+    doc({ id: 'w', title: 'Work Secret', domain: 'WORK' }, 'alpha beta secret work line')
+  );
+  e.put(
+    'PERSONAL/Archive/Notes/arch.md',
+    doc({ id: 'arch', title: 'Archived Note', domain: 'PERSONAL' }, 'alpha beta archived line')
+  );
+  e.vault.reconcile();
+
+  const searchLines = async (domain: string, q: string, archived = false) => {
+    const params = new URLSearchParams({ domain, q, mode: 'lines', ...(archived ? { archived: '1' } : {}) });
+    const res = await e.call('GET', `/search?${params}`);
+    assert.equal(res.status, 200);
+    return res.body.hits as Array<{ id: string; line: number; snippet: string }>;
+  };
+
+  // AND of terms: only 'a' has both alpha and beta; 'w' is WORK, 'arch' is archived, 'b' lacks alpha.
+  const both = await searchLines('PERSONAL', 'alpha beta');
+  assert.ok(both.every((h) => h.id === 'a'), `expected only 'a', got ${JSON.stringify(both)}`);
+  assert.equal(both.length, 3);
+  assert.deepEqual(
+    both.map((h) => h.line),
+    [1, 2, 3]
+  );
+  assert.ok(both.some((h) => h.line === 3 && h.snippet.includes('third line alpha beta')));
+
+  // Cap of 3 lines per note even when 5 lines match
+  const capped = await searchLines('PERSONAL', 'alpha');
+  const aHits = capped.filter((h) => h.id === 'a');
+  assert.equal(aHits.length, 3);
+
+  // Smart case: uppercase letter forces case-sensitive match
+  const insensitive = await searchLines('PERSONAL', 'needle');
+  assert.equal(insensitive.filter((h) => h.id === 'c').length, 2);
+  const sensitive = await searchLines('PERSONAL', 'Needle');
+  assert.deepEqual(sensitive, [{ id: 'c', line: 2, snippet: 'UpperCase Needle' }]);
+
+  // Domain scoping: WORK query sees 'w' and never 'a'
+  const workHits = await searchLines('WORK', 'alpha beta');
+  assert.deepEqual(workHits, [{ id: 'w', line: 1, snippet: 'alpha beta secret work line' }]);
+
+  // Archived excluded by default, included with archived=1
+  const withArchived = await searchLines('PERSONAL', 'alpha beta', true);
+  assert.ok(withArchived.some((h) => h.id === 'arch' && h.line === 1 && h.snippet.includes('archived line')));
+  assert.ok(!withArchived.some((h) => h.id === 'w'));
 });

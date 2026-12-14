@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useMemo, useState } from 'react';
 import { Check, Copy, Terminal } from 'lucide-react';
 import type { ThemePalette } from '../../theme';
+import { parseMarkdownBlocks } from '../../lib/markdownBlocks';
 
 const CODE_KEYWORDS = new Set([
   'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'default', 'delete',
@@ -123,7 +124,7 @@ function highlightCode(code: string, lang: string, t: ThemePalette): React.React
 
 export const TerminalSendContext = createContext<((code: string) => void) | null>(null);
 
-export function CopyableCodeBlock({ lang, code, t }: { lang: string; code: string; t: ThemePalette }) {
+export function CopyableCodeBlock({ lang, code, t, sourceLine }: { sourceLine?: number; lang: string; code: string; t: ThemePalette }) {
   const [copied, setCopied] = useState(false);
   const [sent, setSent] = useState(false);
   const sendToTerminal = useContext(TerminalSendContext);
@@ -170,7 +171,7 @@ export function CopyableCodeBlock({ lang, code, t }: { lang: string; code: strin
           </button>
         </div>
       </div>
-      <pre className="p-2.5 overflow-x-auto leading-relaxed" style={{ color: t.textPrimary }}>
+      <pre data-source-line={sourceLine} className="p-2.5 overflow-x-auto leading-relaxed" style={{ color: t.textPrimary }}>
         {highlighted}
       </pre>
     </div>
@@ -309,6 +310,52 @@ function renderPlainWithSyntax(text: string, t: ThemePalette, keyPrefix: string)
   return out;
 }
 
+interface ImageOptions {
+  resolveImage?: (src: string) => string | null;
+  allowExternalImages?: boolean;
+}
+
+const ImageContext = createContext<ImageOptions>({});
+const loadedImages = new Set<string>();
+
+function MarkdownImage({ alt, src, block }: { alt: string; src: string; block: boolean }) {
+  const { resolveImage, allowExternalImages } = useContext(ImageContext);
+  const [loaded, setLoaded] = useState(() => loadedImages.has(src));
+  const [failed, setFailed] = useState(false);
+  const box = 'rounded border px-2 py-1 text-sm ' + (block ? 'block w-fit' : 'inline-block');
+  const broken = <span className={box} title="Image unavailable">▧ {alt || 'Image unavailable'}</span>;
+  if (failed || !src || /^data:/i.test(src)) return broken;
+  let url: string | null;
+  if (/^https?:\/\//i.test(src)) {
+    let host: string;
+    try { host = new URL(src).host; } catch { return broken; }
+    if (!allowExternalImages) {
+      return <a href={src} target="_blank" rel="noreferrer" className="underline">{alt || 'External image'} · {host}</a>;
+    }
+    if (!loaded) {
+      return (
+        <span className={box}>
+          External image · {host}{' '}
+          <button type="button" className="underline" onClick={() => {
+            loadedImages.add(src);
+            setLoaded(true);
+          }}>Load</button>
+        </span>
+      );
+    }
+    url = src;
+  } else {
+    url = resolveImage?.(src) ?? null;
+  }
+  if (!url || /^data:/i.test(url)) return broken;
+  return (
+    <a href={url} target="_blank" rel="noreferrer" className={block ? 'block w-fit max-w-full' : 'inline'}>
+      <img src={url} alt={alt} referrerPolicy="no-referrer" onError={() => setFailed(true)}
+        style={{ maxWidth: '100%', display: block ? 'block' : 'inline' }} />
+    </a>
+  );
+}
+
 function renderInlineMarkdown(
   text: string,
   t: ThemePalette,
@@ -317,7 +364,7 @@ function renderInlineMarkdown(
 ): React.ReactNode[] {
   // Underscore emphasis needs non-word characters around it so snake_case identifiers stay intact.
   const pattern =
-    /(`[^`\n]+`)|(\*\*[^*\n]+\*\*|(?<!\w)__[^_\n]+__(?!\w))|(\*(?!\s)[^*\n]+?(?<!\s)\*|(?<!\w)_[^_\n]+_(?!\w))|(\[[^\]\n]+\]\([^)\s]+\))|(\[\[[^[\]\n]+\]\])/g;
+    /(`[^`\n]+`)|(\*\*[^*\n]+\*\*|(?<!\w)__[^_\n]+__(?!\w))|(\*(?!\s)[^*\n]+?(?<!\s)\*|(?<!\w)_[^_\n]+_(?!\w))|(!\[[^\]\n]*\]\([^)\n]*\))|(\[[^\]\n]+\]\([^)\s]+\))|(\[\[[^[\]\n]+\]\])/g;
   const nodes: React.ReactNode[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
@@ -356,6 +403,13 @@ function renderInlineMarkdown(
       nodes.push(<em key={key}>{renderPlainWithSyntax(token.slice(1, -1), t, `${key}-e`)}</em>);
     } else if (m[4]) {
       const close = token.indexOf('](');
+      const src = token.slice(close + 2, -1).trim();
+      const lineStart = text.lastIndexOf('\n', m.index - 1) + 1;
+      const lineEnd = text.indexOf('\n', m.index + token.length);
+      const block = text.slice(lineStart, lineEnd < 0 ? undefined : lineEnd).trim() === token;
+      nodes.push(<MarkdownImage key={key + src} src={src} alt={token.slice(2, close)} block={block} />);
+    } else if (m[5]) {
+      const close = token.indexOf('](');
       const label = token.slice(1, close);
       const href = token.slice(close + 2, -1);
       if (SAFE_HREF.test(href)) {
@@ -378,7 +432,7 @@ function renderInlineMarkdown(
       } else {
         nodes.push(label);
       }
-    } else if (m[5]) {
+    } else if (m[6]) {
       if (wl) {
         const [ref, alias] = token.slice(2, -2).split('|');
         const target = ref.split('#')[0].trim();
@@ -403,130 +457,8 @@ function safeDecode(value: string): string {
   }
 }
 
-function splitTableRow(line: string): string[] {
-  return line
-    .trim()
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split('|')
-    .map((c) => c.trim());
-}
-
-const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
-
-interface ListItem {
-  depth: number;
-  ordered: boolean;
-  checked?: boolean;
-  text: string;
-}
-
-export function MarkdownText({ text, t, wikilinks }: { text: string; t: ThemePalette; wikilinks?: WikilinkHandler }) {
-  const blocks = useMemo(() => {
-    type Block =
-      | { kind: 'heading'; level: number; text: string }
-      | { kind: 'list'; ordered: boolean; start: number; items: ListItem[] }
-      | { kind: 'quote'; lines: string[] }
-      | { kind: 'rule' }
-      | { kind: 'table'; header: string[]; rows: string[][] }
-      | { kind: 'para'; lines: string[] };
-
-    const lines = text.replace(/\r\n/g, '\n').split('\n');
-    const out: Block[] = [];
-    let i = 0;
-
-    while (i < lines.length) {
-      const line = lines[i];
-      const trimmed = line.trim();
-
-      if (!trimmed) {
-        i++;
-        continue;
-      }
-
-      const heading = /^(#{1,6})\s+(.*)$/.exec(trimmed);
-      if (heading) {
-        out.push({ kind: 'heading', level: heading[1].length, text: heading[2].replace(/\s+#+\s*$/, '') });
-        i++;
-        continue;
-      }
-
-      if (/^([-*_])(\s*\1){2,}$/.test(trimmed)) {
-        out.push({ kind: 'rule' });
-        i++;
-        continue;
-      }
-
-      // GFM table: header row followed by a |---|---| separator row
-      if (trimmed.includes('|') && i + 1 < lines.length && /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$/.test(lines[i + 1].trim())) {
-        const header = splitTableRow(trimmed);
-        const rows: string[][] = [];
-        i += 2;
-        while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim()) {
-          rows.push(splitTableRow(lines[i]));
-          i++;
-        }
-        out.push({ kind: 'table', header, rows });
-        continue;
-      }
-
-      const first = LIST_ITEM.exec(line);
-      if (first) {
-        const isOrdered = /\d/.test(first[2]);
-        const baseIndent = first[1].length;
-        const items: ListItem[] = [];
-        while (i < lines.length) {
-          const m = LIST_ITEM.exec(lines[i]);
-          if (m) {
-            const depth = Math.min(4, Math.floor(Math.max(0, m[1].length - baseIndent) / 2));
-            const ordered = /\d/.test(m[2]);
-            // A top-level marker of the other kind starts a new list.
-            if (depth === 0 && ordered !== isOrdered) break;
-            const task = /^\[([ xX])\]\s+(.*)$/.exec(m[3]);
-            items.push({
-              depth,
-              ordered,
-              checked: task ? task[1] !== ' ' : undefined,
-              text: task ? task[2] : m[3],
-            });
-          } else if (/^\s{2,}\S/.test(lines[i]) && !lines[i].trim().startsWith('>')) {
-            // Indented continuation of the item above.
-            items[items.length - 1].text += ` ${lines[i].trim()}`;
-          } else {
-            break;
-          }
-          i++;
-        }
-        out.push({ kind: 'list', ordered: isOrdered, start: isOrdered ? parseInt(first[2], 10) : 1, items });
-        continue;
-      }
-
-      if (trimmed.startsWith('>')) {
-        const quoted: string[] = [];
-        while (i < lines.length && lines[i].trim().startsWith('>')) {
-          quoted.push(lines[i].trim().replace(/^>\s?/, ''));
-          i++;
-        }
-        out.push({ kind: 'quote', lines: quoted });
-        continue;
-      }
-
-      const para: string[] = [];
-      while (i < lines.length) {
-        const cur = lines[i].trim();
-        if (!cur || /^(#{1,6})\s+/.test(cur) || /^[-*+]\s+/.test(cur) || /^\d+[.)]\s+/.test(cur) || cur.startsWith('>')) break;
-        para.push(lines[i]);
-        i++;
-      }
-      if (para.length === 0) {
-        // Unrecognised single line (e.g. a lone '|'): consume it so the loop always advances
-        para.push(lines[i]);
-        i++;
-      }
-      out.push({ kind: 'para', lines: para });
-    }
-    return out;
-  }, [text]);
+export function MarkdownText({ text, t, wikilinks, firstLine }: { firstLine?: number; text: string; t: ThemePalette; wikilinks?: WikilinkHandler }) {
+  const blocks = useMemo(() => parseMarkdownBlocks(text, firstLine), [text, firstLine]);
 
   const headingSize = ['text-[length:calc(var(--niu-font-size)*1.2)]', 'text-[length:calc(var(--niu-font-size)*1.1)]', 'text-[length:var(--niu-font-size)]', 'text-[length:var(--niu-font-size)]', 'text-[length:var(--niu-font-size)]', 'text-[length:var(--niu-font-size)]'];
 
@@ -536,13 +468,13 @@ export function MarkdownText({ text, t, wikilinks }: { text: string; t: ThemePal
         const k = `b${bi}`;
         if (b.kind === 'heading') {
           return (
-            <div key={k} className={`font-bold ${headingSize[b.level - 1]} pt-1`} style={{ color: t.textPrimary }}>
+            <div key={k} data-source-line={b.sourceLine} className={`font-bold ${headingSize[b.level - 1]} pt-1`} style={{ color: t.textPrimary }}>
               {renderInlineMarkdown(b.text, t, k, wikilinks)}
             </div>
           );
         }
         if (b.kind === 'rule') {
-          return <hr key={k} style={{ borderColor: t.borderSubtle }} />;
+          return <hr key={k} data-source-line={b.sourceLine} style={{ borderColor: t.borderSubtle }} />;
         }
         if (b.kind === 'list') {
           const ListTag = b.ordered ? 'ol' : 'ul';
@@ -556,6 +488,7 @@ export function MarkdownText({ text, t, wikilinks }: { text: string; t: ThemePal
               {b.items.map((item, ii) => (
                 <li
                   key={ii}
+                  data-source-line={item.sourceLine}
                   style={{
                     marginLeft: item.depth ? `${item.depth * 1.25}rem` : undefined,
                     listStyleType: item.checked !== undefined ? 'none' : item.depth && !item.ordered ? 'circle' : undefined,
@@ -572,7 +505,7 @@ export function MarkdownText({ text, t, wikilinks }: { text: string; t: ThemePal
         }
         if (b.kind === 'quote') {
           return (
-            <blockquote key={k} className="px-3 py-1 whitespace-pre-wrap" style={{ borderLeft: `2px solid ${t.textMuted}`, color: t.textSecondary }}>
+            <blockquote key={k} data-source-line={b.sourceLine} className="px-3 py-1 whitespace-pre-wrap" style={{ borderLeft: `2px solid ${t.textMuted}`, color: t.textSecondary }}>
               {renderInlineMarkdown(b.lines.join('\n'), t, k, wikilinks)}
             </blockquote>
           );
@@ -582,9 +515,9 @@ export function MarkdownText({ text, t, wikilinks }: { text: string; t: ThemePal
             <div key={k} className="overflow-x-auto rounded" style={{ border: `1px solid ${t.borderSubtle}` }}>
               <table className="w-full text-[length:var(--niu-font-size)] border-collapse">
                 <thead>
-                  <tr style={{ backgroundColor: t.bgChrome }}>
+                  <tr data-source-line={b.sourceLine} style={{ backgroundColor: t.bgChrome }}>
                     {b.header.map((h, hi) => (
-                      <th key={hi} className="px-2 py-1 text-left font-semibold" style={{ color: t.textPrimary, borderBottom: `1px solid ${t.borderSubtle}` }}>
+                      <th key={hi} className="px-2 py-1 text-left font-semibold" style={{ color: t.textPrimary, borderBottom: `1px solid ${t.borderSubtle}`, textAlign: b.alignments[hi] }}>
                         {renderInlineMarkdown(h, t, `${k}-h${hi}`, wikilinks)}
                       </th>
                     ))}
@@ -592,9 +525,9 @@ export function MarkdownText({ text, t, wikilinks }: { text: string; t: ThemePal
                 </thead>
                 <tbody>
                   {b.rows.map((row, ri) => (
-                    <tr key={ri} style={{ borderTop: `1px solid ${t.borderSubtle}` }}>
+                    <tr key={ri} data-source-line={b.sourceLine === undefined ? undefined : b.sourceLine + 2 + ri} style={{ borderTop: `1px solid ${t.borderSubtle}` }}>
                       {row.map((cell, ci) => (
-                        <td key={ci} className="px-2 py-1 align-top" style={{ color: t.textSecondary }}>
+                        <td key={ci} className="px-2 py-1 align-top" style={{ color: t.textSecondary, textAlign: b.alignments[ci] }}>
                           {renderInlineMarkdown(cell, t, `${k}-${ri}-${ci}`, wikilinks)}
                         </td>
                       ))}
@@ -606,7 +539,7 @@ export function MarkdownText({ text, t, wikilinks }: { text: string; t: ThemePal
           );
         }
         return (
-          <div key={k} className="whitespace-pre-wrap break-words">
+          <div key={k} data-source-line={b.sourceLine} className="whitespace-pre-wrap break-words">
             {renderInlineMarkdown(b.lines.join('\n'), t, k, wikilinks)}
           </div>
         );
@@ -621,36 +554,41 @@ export function Markdown({
   t,
   onWikilink,
   isMissingLink,
-}: {
+  resolveImage,
+  allowExternalImages,
+}: ImageOptions & {
   text: string;
   t: ThemePalette;
   onWikilink?: (target: string) => void;
   isMissingLink?: (target: string) => boolean;
 }) {
   const segments = useMemo(() => {
-    const out: Array<{ code: false; text: string } | { code: true; lang: string; text: string }> = [];
+    const out: Array<{ firstLine: number; text: string; lang?: string }> = [];
+    let firstLine = 1;
     let plain: string[] = [];
     let fence: { mark: string; lang: string; lines: string[] } | null = null;
     const flush = () => {
-      if (plain.join('').trim()) out.push({ code: false, text: plain.join('\n') });
+      if (plain.join('').trim()) out.push({ firstLine, text: plain.join('\n') });
       plain = [];
     };
-    for (const line of text.replace(/\r\n/g, '\n').split('\n')) {
+    for (const [index, line] of text.replace(/\r\n/g, '\n').split('\n').entries()) {
       if (fence) {
         const trimmed = line.trim();
         if (trimmed.startsWith(fence.mark) && !trimmed.replace(/[`~]/g, '')) {
-          out.push({ code: true, lang: fence.lang, text: fence.lines.join('\n') });
+          out.push({ firstLine, lang: fence.lang, text: fence.lines.join('\n') });
           fence = null;
+          firstLine = index + 2;
         } else fence.lines.push(line);
         continue;
       }
       const open = /^\s*(`{3,}|~{3,})\s*([^\s`]*)/.exec(line);
       if (open) {
         flush();
+        firstLine = index + 1;
         fence = { mark: open[1], lang: open[2].toLowerCase(), lines: [] };
       } else plain.push(line);
     }
-    if (fence) out.push({ code: true, lang: fence.lang, text: fence.lines.join('\n') });
+    if (fence) out.push({ firstLine, lang: fence.lang, text: fence.lines.join('\n') });
     flush();
     return out;
   }, [text]);
@@ -658,14 +596,16 @@ export function Markdown({
   const wikilinks = onWikilink ? { open: onWikilink, isMissing: isMissingLink } : undefined;
 
   return (
-    <div className="space-y-2">
-      {segments.map((seg, i) =>
-        seg.code ? (
-          <CopyableCodeBlock key={i} lang={seg.lang} code={seg.text} t={t} />
-        ) : (
-          <MarkdownText key={i} text={seg.text} t={t} wikilinks={wikilinks} />
-        )
-      )}
-    </div>
+    <ImageContext.Provider value={{ resolveImage, allowExternalImages }}>
+      <div className="space-y-2">
+        {segments.map((seg, i) =>
+          seg.lang !== undefined ? (
+            <CopyableCodeBlock key={i} sourceLine={seg.firstLine} lang={seg.lang} code={seg.text} t={t} />
+          ) : (
+            <MarkdownText key={i} firstLine={seg.firstLine} text={seg.text} t={t} wikilinks={wikilinks} />
+          )
+        )}
+      </div>
+    </ImageContext.Provider>
   );
 }

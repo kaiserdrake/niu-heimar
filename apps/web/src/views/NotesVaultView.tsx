@@ -20,6 +20,7 @@ const lastKey = (domain: DomainName) => `niu:notes:last:${domain}`;
 export interface NotesTarget {
   seq: number;
   noteId?: string;
+  line?: number;
   compare?: boolean;
   draft?: { isProposal: boolean };
 }
@@ -53,23 +54,31 @@ export function NotesVaultView({
     id: localStorage.getItem(lastKey(activeDomain)) || '',
     history: [] as string[],
     compare: false,
+    highlightLine: undefined as { line: number; seq: number } | undefined,
   }));
   if (view.domain !== activeDomain) {
-    setView({ domain: activeDomain, id: localStorage.getItem(lastKey(activeDomain)) || '', history: [], compare: false });
+    setView({
+      domain: activeDomain,
+      id: localStorage.getItem(lastKey(activeDomain)) || '',
+      history: [],
+      compare: false,
+      highlightLine: undefined,
+    });
   }
-  const { id: selectedId, history, compare } = view;
+  const { id: selectedId, history, compare, highlightLine } = view;
 
-  const navigate = (id: string, withCompare = false) =>
+  const navigate = (id: string, withCompare = false, lineTarget?: { line: number; seq: number }) =>
     setView((v) => ({
       ...v,
       id,
       compare: withCompare,
+      highlightLine: lineTarget,
       history: v.id && v.id !== id ? [...v.history.slice(-30), v.id] : v.history,
     }));
   const back = () =>
     setView((v) =>
       v.history.length
-        ? { ...v, id: v.history[v.history.length - 1], history: v.history.slice(0, -1), compare: false }
+        ? { ...v, id: v.history[v.history.length - 1], history: v.history.slice(0, -1), compare: false, highlightLine: undefined }
         : v
     );
 
@@ -84,7 +93,13 @@ export function NotesVaultView({
 
   useEffect(() => {
     if (!target) return;
-    if (target.noteId) navigate(target.noteId, target.compare);
+    if (target.noteId) {
+      navigate(
+        target.noteId,
+        target.compare,
+        target.line ? { line: target.line, seq: target.seq } : undefined
+      );
+    }
     if (target.draft) requestDraft('', target.draft.isProposal);
     onTargetHandled();
   }, [target?.seq]);
@@ -130,24 +145,6 @@ export function NotesVaultView({
           <div className="flex-1 flex flex-col items-center justify-center gap-3 font-mono text-xs" style={{ color: t.textMuted }}>
             <BookOpen className="w-6 h-6" />
             <div>{data.tree && notes.length === 0 ? 'No notes yet' : 'Pick a note from the tree'}</div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => requestDraft('', false)}
-                className="px-2.5 py-1 rounded"
-                style={{ backgroundColor: `${t.blue}24`, color: t.blue }}
-              >
-                New note
-              </button>
-              <button
-                type="button"
-                onClick={() => requestDraft('', true)}
-                className="px-2.5 py-1 rounded"
-                style={{ backgroundColor: `${t.purple}24`, color: t.purple }}
-              >
-                New proposal
-              </button>
-            </div>
           </div>
         ) : compare ? (
           <NoteCompare
@@ -162,6 +159,7 @@ export function NotesVaultView({
             domain={activeDomain}
             sessionId={sessionId}
             notes={[...notes, ...(data.tree?.archived ?? [])]}
+            highlightLine={highlightLine}
             onNavigate={(id) => navigate(id)}
             onBack={history.length ? back : undefined}
             onCompare={() => setView((v) => ({ ...v, compare: true }))}

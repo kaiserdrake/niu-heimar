@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { AlertTriangle, Archive, ChevronDown, ChevronRight, Loader2, Pencil, Plus, Search, X } from 'lucide-react';
+import { AlertTriangle, Archive, Bookmark, ChevronDown, ChevronRight, Loader2, MoreHorizontal, Pencil, Plus, Search, X } from 'lucide-react';
 import type { ThemePalette, ThemeTokens } from '../../theme';
 import type { DomainName, ProposalStatus } from '../../types';
 import {
@@ -12,6 +12,10 @@ import {
 import {
   archiveNote,
   createNote,
+  createFolder,
+  deleteFolder,
+  renameFolder,
+  moveNote,
   fetchNoteTree,
   NoteConflictError,
   restoreNote,
@@ -21,8 +25,11 @@ import {
   type NoteSummary,
   type NoteTree,
 } from '../../lib/vaultApi';
+import { setBookmarkedNote, useBookmarkedNote } from '../../lib/noteBookmark';
 import { copyTextToClipboard } from '../../XtermPane';
 import { TerminalContextMenu, type TerminalContextMenuGroup } from '../TerminalContextMenu';
+import { Modal } from '../Modal';
+import { buildRows, inScope, matchesFilter, noteFolder, type Filter, type Row, type Scope } from './noteRows';
 import type { ToastItem } from '../Toast';
 
 // ----------------------------------------------------------------------------
@@ -172,7 +179,7 @@ function isUnseen(note: NoteSummary, state: SeenState): boolean {
 
 /** The active notes; archived ones are only in `tree.archived`. */
 export function allTreeNotes(tree: NoteTree | null): NoteSummary[] {
-  return tree ? [...tree.session, ...tree.project, ...tree.all] : [];
+  return tree?.notes ?? [];
 }
 
 export interface NoteTreeData {
@@ -191,8 +198,11 @@ export function useNoteTree(domain: DomainName, sessionId?: string): NoteTreeDat
     error: null,
   });
   const seqRef = useRef(0);
+  const currentKey = useRef(key);
+  useEffect(() => { currentKey.current = key; }, [key]);
 
   const reload = useCallback(() => {
+    if (currentKey.current !== key) return;
     const seq = ++seqRef.current;
     fetchNoteTree(domain, sessionId || undefined)
       .then((tree) => {
@@ -251,13 +261,19 @@ export interface NoteDraftRequest {
   seq: number;
 }
 
-type Filter = 'all' | 'proposals' | 'notes' | 'review';
-type GroupKey = keyof NoteTree;
+const SCOPE_KEY = 'niu:notes:scope';
+const scopes: Scope[] = ['session', 'project', 'all'];
+const protectedFolder = (path: string) => ['Proposals', 'Notes', 'Archive', 'Unsorted'].includes(path);
 
-type Row =
-  | { type: 'group'; key: string; level: 0; label: string; count: number; open: boolean }
-  | { type: 'folder'; key: string; level: 1; label: string; open: boolean }
-  | { type: 'note'; key: string; level: 2; note: NoteSummary };
+function loadScope(): Scope {
+  try {
+    const saved = localStorage.getItem(SCOPE_KEY);
+    if (saved === 'session' || saved === 'all') return saved;
+  } catch {
+    // Storage may be disabled.
+  }
+  return 'project';
+}
 
 const OPEN_KEY = 'niu:notes:treeOpen';
 
@@ -268,12 +284,6 @@ function loadOpenMap(): Record<string, boolean> {
     return {};
   }
 }
-
-const matchesFilter = (n: NoteSummary, filter: Filter) =>
-  filter === 'all' ||
-  (filter === 'proposals' && n.isProposal) ||
-  (filter === 'notes' && !n.isProposal) ||
-  (filter === 'review' && n.isProposal && n.status === 'review');
 
 export function NotesTree({
   data,
@@ -308,13 +318,25 @@ export function NotesTree({
 }) {
   const { tree, error, reload, unseenIds } = data;
   const windows = useNoteWindows();
+  const bookmarkedId = useBookmarkedNote(domain);
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<{ q: string; ids: Set<string> }>({ q: '', ids: new Set() });
   const [showArchive, setShowArchive] = useState(false);
   const [filter, setFilter] = useState<Filter>('all');
   const [openMap, setOpenMap] = useState<Record<string, boolean>>(loadOpenMap);
   const [focusKey, setFocusKey] = useState('');
-  const [menu, setMenu] = useState<{ x: number; y: number; note: NoteSummary } | null>(null);
+  const [menu, setMenu] = useState<({ x: number; y: number } & ({ note: NoteSummary } | { path: string })) | null>(null);
+  const [preferredScope, setPreferredScope] = useState(loadScope);
+  const scope = sessionId ? preferredScope : 'all';
+  const [folderEdit, setFolderEdit] = useState<{ parent: string; from?: string; name: string } | null>(null);
+  const [moving, setMoving] = useState<NoteSummary | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setMenu(null);
+    setFolderEdit(null);
+    setMoving(null);
+  }, [domain, sessionId]);
+
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const [draft, setDraft] = useState<Omit<NoteDraftRequest, 'seq'> | null>(null);
   const [creating, setCreating] = useState(false);
@@ -353,49 +375,30 @@ export function NotesTree({
     return () => document.removeEventListener('mousedown', onDown);
   }, [createMenuOpen]);
 
-  const reviewCount = useMemo(
-    () => allTreeNotes(tree).filter((n) => matchesFilter(n, 'review')).length,
-    [tree]
+  const chooseScope = (value: Scope) => {
+    setPreferredScope(value);
+    try {
+      localStorage.setItem(SCOPE_KEY, value);
+    } catch {
+      // Keep the in-memory preference.
+    }
+  };
+
+  const scoped = useMemo(() => tree?.notes.filter((n) => inScope(n, scope)) ?? [], [tree, scope]);
+  const narrowed = Boolean(q) || filter !== 'all';
+  const [resultOpen, setResultOpen] = useState<Record<string, boolean>>({});
+  useEffect(() => setResultOpen({}), [q, filter, scope]);
+  const expansion = narrowed ? resultOpen : openMap;
+  const rows = useMemo(
+    () => tree ? buildRows(tree, scope, filter, q, hits.q === q ? hits.ids : undefined, showArchive, expansion) : [],
+    [tree, scope, filter, q, hits, showArchive, expansion]
   );
 
-  const narrowed = Boolean(q) || filter !== 'all';
-
-  const rows = useMemo(() => {
-    const out: Row[] = [];
-    if (!tree) return out;
-    const match = (n: NoteSummary) =>
-      matchesFilter(n, filter) &&
-      (!q || n.title.toLowerCase().includes(q) || (hits.q === q && hits.ids.has(n.id)));
-    const groups: Array<{ id: GroupKey; label: string; defaultOpen: boolean }> = [
-      { id: 'session', label: 'This session', defaultOpen: true },
-      { id: 'project', label: 'This project', defaultOpen: false },
-      { id: 'all', label: 'All vault', defaultOpen: !tree.session.length && !tree.project.length },
-      ...(showArchive ? [{ id: 'archived' as const, label: 'Archived', defaultOpen: true }] : []),
-    ];
-    for (const g of groups) {
-      const notes = tree[g.id].filter(match);
-      // An empty "Archived" header still shows, so the toggle visibly does something.
-      const keepEmpty = (g.id === 'session' && sessionId) || g.id === 'archived';
-      if (!notes.length && (narrowed || !keepEmpty)) continue;
-      const open = narrowed || (openMap[g.id] ?? g.defaultOpen);
-      out.push({ type: 'group', key: g.id, level: 0, label: g.label, count: notes.length, open });
-      if (!open) continue;
-      const folders = new Map<string, NoteSummary[]>();
-      for (const n of notes) folders.set(n.folder, [...(folders.get(n.folder) || []), n]);
-      for (const folder of [...folders.keys()].sort((a, b) => a.localeCompare(b))) {
-        const key = `${g.id}/${folder}`;
-        const folderOpen = narrowed || (openMap[key] ?? true);
-        out.push({ type: 'folder', key, level: 1, label: folder || '(root)', open: folderOpen });
-        if (!folderOpen) continue;
-        for (const note of folders.get(folder)!.sort((a, b) => a.title.localeCompare(b.title))) {
-          out.push({ type: 'note', key: `${g.id}:${note.id}`, level: 2, note });
-        }
-      }
-    }
-    return out;
-  }, [tree, q, filter, hits, openMap, sessionId, narrowed, showArchive]);
-
   const setOpen = (key: string, open: boolean) => {
+    if (narrowed) {
+      setResultOpen((prev) => ({ ...prev, [key]: open }));
+      return;
+    }
     setOpenMap((prev) => {
       const next = { ...prev, [key]: open };
       try {
@@ -425,7 +428,7 @@ export function NotesTree({
     else if (e.key === 'ArrowUp') focusRow(index - 1);
     else if (e.key === 'ArrowRight') {
       if (row.type !== 'note' && !row.open) setOpen(row.key, true);
-      else if (row.type !== 'note') focusRow(index + 1);
+      else if (rows[index + 1]?.level > row.level) focusRow(index + 1);
     } else if (e.key === 'ArrowLeft') {
       if (row.type !== 'note' && row.open) setOpen(row.key, false);
       else {
@@ -438,9 +441,12 @@ export function NotesTree({
       }
     } else if (row.type === 'note' && e.key === 'Enter') onRead(row.note.id);
     else if (row.type === 'note' && e.code === 'KeyE') edit(row.note);
-    else if (row.type === 'note' && e.shiftKey && e.key === 'F10') {
+    else if (row.type === 'folder' && !row.archived && e.key === 'F2' && !protectedFolder(row.path)) {
+      beginRename(row.path);
+    } else if (e.shiftKey && e.key === 'F10' && (row.type === 'note' || (row.type === 'folder' && !row.archived))) {
       const rect = e.currentTarget.getBoundingClientRect();
-      setMenu({ x: rect.left + 24, y: rect.bottom, note: row.note });
+      const position = { x: rect.left + 24, y: rect.bottom };
+      setMenu(row.type === 'note' ? { ...position, note: row.note } : { ...position, path: row.path });
     } else handled = false;
     if (handled) e.preventDefault();
   };
@@ -498,6 +504,90 @@ export function NotesTree({
     reload();
   };
 
+  const runMutation = async (action: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await action();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(false);
+      reload();
+    }
+  };
+
+  const beginRename = (from: string) => {
+    const parts = from.split('/');
+    const name = parts.pop()!;
+    setFolderEdit({ from, name, parent: parts.join('/') });
+  };
+
+  const saveFolder = () => {
+    if (!folderEdit) return;
+    const { parent, from } = folderEdit;
+    const name = folderEdit.name.trim();
+    if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) {
+      notify('Enter a single folder name without slashes.', 'error');
+      return;
+    }
+    const path = parent ? `${parent}/${name}` : name;
+    if (path === from) return setFolderEdit(null);
+    void runMutation(async () => {
+      if (from) await renameFolder(domain, from, path);
+      else await createFolder(domain, path);
+      setFolderEdit(null);
+      if (!from && (scope !== 'all' || narrowed)) notify(`Created ${path}. Empty folders appear in All.`, 'success');
+      if (parent) setOpen(`folder/${parent}`, true);
+    });
+  };
+
+  const folderGroups = (path: string): TerminalContextMenuGroup[] => {
+    const locked = protectedFolder(path);
+    const populated = tree?.notes.some((n) => {
+      const folder = noteFolder(n);
+      return folder === path || folder.startsWith(path + '/');
+    }) ||
+      tree?.folders.some((folder) => folder.startsWith(path + '/'));
+    return [{
+      id: 'folder',
+      items: [
+        { id: 'note', label: 'New note here', onSelect: () => startDraft(false, path) },
+        { id: 'proposal', label: 'New proposal here', onSelect: () => startDraft(true, path) },
+        { id: 'subfolder', label: 'New subfolder', onSelect: () => setFolderEdit({ parent: path, name: '' }) },
+        { id: 'rename', label: 'Rename', shortcut: 'F2', disabled: locked, onSelect: () => beginRename(path) },
+        {
+          id: 'delete', label: 'Delete empty folder', disabled: locked || populated, accentColor: t.red,
+          onSelect: () => void runMutation(async () => { await deleteFolder(domain, path); }),
+        },
+      ],
+    }];
+  };
+
+  const folderInput = (level: number) => folderEdit && (
+    <div className="flex py-1 pr-2" style={{ paddingLeft: 12 + level * 12 }}>
+      <input
+        autoFocus
+        onFocus={(e) => e.target.select()}
+        aria-label={folderEdit.from ? 'Rename folder' : 'New folder name'}
+        placeholder="Folder name"
+        readOnly={busy}
+        value={folderEdit.name}
+        onChange={(e) => setFolderEdit({ ...folderEdit, name: e.target.value })}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') saveFolder();
+          else if (e.key === 'Escape') setFolderEdit(null);
+          else return;
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onBlur={() => { if (!busy) setFolderEdit(null); }}
+        className="flex-1 min-w-0 rounded px-1 outline-none"
+        style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.blue}`, color: t.textPrimary }}
+      />
+    </div>
+  );
+
   const menuGroups = (note: NoteSummary): TerminalContextMenuGroup[] => {
     const dirty = windows.some((w) => w.id === note.id && w.dirty);
     const groups: TerminalContextMenuGroup[] = [
@@ -512,6 +602,15 @@ export function NotesTree({
             onSelect: () => openNoteEditor(note.id),
           },
           { id: 'read', label: 'Open in Notes view', onSelect: () => onOpenInNotes(note.id) },
+          {
+            id: 'bookmark',
+            label: note.id === bookmarkedId ? 'Remove bookmark' : 'Bookmark',
+            onSelect: () => {
+              const remove = note.id === bookmarkedId;
+              setBookmarkedNote(domain, remove ? null : note.id);
+              notify(remove ? 'Bookmark removed' : `Bookmarked ${note.title}. Ctrl+Space, ? opens it.`);
+            },
+          },
           {
             id: 'compare',
             label: 'Compare with previous',
@@ -531,9 +630,16 @@ export function NotesTree({
           { id: 'wikilink', label: 'Copy [[wikilink]]', onSelect: () => copy(`[[${note.id}]]`, 'wikilink') },
           { id: 'path', label: 'Copy file path', onSelect: () => copy(note.relPath, 'vault path') },
           {
+            id: 'move',
+            label: 'Move to folder...',
+            disabled: note.archived,
+            onSelect: () => setMoving(note),
+          },
+          {
             id: 'new',
             label: 'New note in folder',
-            onSelect: () => startDraft(note.isProposal, note.folder || undefined),
+            disabled: !noteFolder(note),
+            onSelect: () => startDraft(note.isProposal, noteFolder(note)),
           },
         ],
       },
@@ -575,34 +681,13 @@ export function NotesTree({
     return groups;
   };
 
-  const empty = tree && allTreeNotes(tree).length === 0 && !(showArchive && tree.archived.length);
+  const empty = tree && !narrowed && !scoped.length && !showArchive && !rows.length;
   const filters: Array<[Filter, string]> = [
     ['all', 'All'],
     ['proposals', 'Proposals'],
     ['notes', 'Notes'],
-    ['review', reviewCount ? `Review ${reviewCount}` : 'Review'],
+    ['review', 'Review'],
   ];
-
-  const createButtons = (
-    <div className="flex items-center justify-center gap-2">
-      <button
-        type="button"
-        onClick={() => startDraft(false)}
-        className="px-2 py-0.5 rounded"
-        style={{ backgroundColor: `${t.blue}24`, color: t.blue }}
-      >
-        New note
-      </button>
-      <button
-        type="button"
-        onClick={() => startDraft(true)}
-        className="px-2 py-0.5 rounded"
-        style={{ backgroundColor: `${t.purple}24`, color: t.purple }}
-      >
-        New proposal
-      </button>
-    </div>
-  );
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -655,8 +740,8 @@ export function NotesTree({
               onClick={() => setCreateMenuOpen((o) => !o)}
               className="p-1.5 rounded-lg niu-hover-surface"
               style={{ color: t.textSecondary, border: `1px solid ${t.border}` }}
-              title="New note or proposal"
-              aria-label="New note or proposal"
+              title="New note, proposal or folder"
+              aria-label="New note, proposal or folder"
               aria-haspopup="menu"
               aria-expanded={createMenuOpen}
             >
@@ -680,9 +765,54 @@ export function NotesTree({
                     {isProposal ? 'New proposal' : 'New note'}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setCreateMenuOpen(false);
+                    setFolderEdit({ parent: '', name: '' });
+                    listRef.current?.scrollTo(0, 0);
+                  }}
+                  className="w-full px-3 py-1.5 text-left niu-hover-surface"
+                  style={{ color: t.textPrimary }}
+                >
+                  New folder
+                </button>
               </div>
             )}
           </div>
+        </div>
+        <div
+          role="radiogroup"
+          aria-label="Notes scope"
+          className="flex items-center rounded-lg p-0.5 text-[10.5px] overflow-x-auto"
+          style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}` }}
+        >
+          {scopes.map((id, index) => (sessionId || id === 'all') && (
+            <button
+              key={id}
+              type="button"
+              role="radio"
+              aria-checked={id === scope}
+              tabIndex={id === scope ? 0 : -1}
+              onClick={() => { if (sessionId) chooseScope(id); }}
+              onKeyDown={(e) => {
+                if (!sessionId || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+                e.preventDefault();
+                const delta = e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 1;
+                const next = (index + delta + scopes.length) % scopes.length;
+                chooseScope(scopes[next]);
+                (e.currentTarget.parentElement?.children[next] as HTMLElement)?.focus();
+              }}
+              className="flex-1 px-2 py-0.5 rounded-md font-medium whitespace-nowrap"
+              style={{
+                backgroundColor: id === scope ? t.bgElevated : 'transparent',
+                color: id === scope ? t.textPrimary : t.textSecondary,
+              }}
+            >
+              {id[0].toUpperCase() + id.slice(1)} {tree?.notes.filter((n) => inScope(n, id)).length ?? 0}
+            </button>
+          ))}
         </div>
         <div className="flex items-center gap-1 flex-wrap text-[10.5px] font-mono">
           {filters.map(([id, label]) => (
@@ -697,7 +827,7 @@ export function NotesTree({
                 color: filter === id ? t.cyan : t.textSecondary,
               }}
             >
-              {label}
+              {label} {scoped.filter((n) => matchesFilter(n, id)).length}
             </button>
           ))}
         </div>
@@ -754,17 +884,10 @@ export function NotesTree({
         )}
         {empty && (
           <div className="p-4 text-center space-y-2" style={{ color: t.textMuted }}>
-            <div>No notes yet</div>
-            {createButtons}
+            <div>No notes yet. Use + to create one.</div>
           </div>
         )}
-        {!empty && !narrowed && sessionId && tree && tree.session.length === 0 && (
-          <div className="px-3 py-2 text-center space-y-2 text-[11px]" style={{ color: t.textMuted }}>
-            <div>Nothing from this session yet. Ask the lead to write a proposal, or start one.</div>
-            {createButtons}
-          </div>
-        )}
-        {tree && !empty && narrowed && rows.length === 0 && (
+        {tree && narrowed && rows.every((row) => row.type === 'group' && !row.count) && (
           <div className="p-4 text-center space-y-1" style={{ color: t.textMuted }}>
             <div>No match</div>
             <button
@@ -779,6 +902,7 @@ export function NotesTree({
             </button>
           </div>
         )}
+        {folderEdit && !folderEdit.parent && !folderEdit.from && folderInput(0)}
         {rows.map((row, index) => {
           const common = {
             type: 'button' as const,
@@ -792,21 +916,53 @@ export function NotesTree({
           if (row.type !== 'note') {
             const Chevron = row.open ? ChevronDown : ChevronRight;
             const group = row.type === 'group';
+            const path = !group && !row.archived ? row.path : undefined;
+            if (path && folderEdit?.from === path) {
+              return <React.Fragment key={row.key}>{folderInput(row.level)}</React.Fragment>;
+            }
             return (
-              <button
-                key={row.key}
-                {...common}
-                aria-expanded={row.open}
-                onClick={() => setOpen(row.key, !row.open)}
-                className={`w-full flex items-center gap-1 py-1 pr-2 text-left niu-hover-surface ${
-                  group ? 'uppercase text-[10px] font-semibold' : ''
-                }`}
-                style={{ paddingLeft: 6 + row.level * 12, color: group ? t.textMuted : t.textSecondary }}
-              >
-                <Chevron className="w-3 h-3 shrink-0" />
-                <span className="truncate flex-1">{row.label}</span>
-                {row.type === 'group' && <span>{row.count}</span>}
-              </button>
+              <React.Fragment key={row.key}>
+                <div
+                  className="group flex items-center niu-hover-surface"
+                  onContextMenu={(e) => {
+                    if (!path) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setMenu({ x: e.clientX, y: e.clientY, path });
+                  }}
+                >
+                  <button
+                    {...common}
+                    aria-expanded={row.open}
+                    onClick={() => setOpen(row.key, !row.open)}
+                    className={`flex-1 min-w-0 flex items-center gap-1 py-1 pr-2 text-left ${
+                      group ? 'uppercase text-[10px] font-semibold' : ''
+                    }`}
+                    style={{ paddingLeft: 6 + row.level * 12, color: group ? t.textMuted : t.textSecondary }}
+                  >
+                    <Chevron className="w-3 h-3 shrink-0" />
+                    <span className="truncate flex-1">{row.label}</span>
+                    {group && <span>{row.count}</span>}
+                  </button>
+                  {path && (
+                    <button
+                      type="button"
+                      aria-label={`Actions for ${path}`}
+                      aria-haspopup="menu"
+                      tabIndex={row.key === tabKey ? 0 : -1}
+                      className="px-2 py-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                      style={{ color: t.textSecondary }}
+                      onClick={(e) => {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        setMenu({ x: rect.left, y: rect.bottom, path });
+                      }}
+                    >
+                      <MoreHorizontal className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+                {path && !folderEdit?.from && folderEdit?.parent === path && folderInput(row.level + 1)}
+              </React.Fragment>
             );
           }
           const n = row.note;
@@ -825,7 +981,7 @@ export function NotesTree({
                 setMenu({ x: e.clientX, y: e.clientY, note: n });
               }}
               className="w-full flex items-center gap-1.5 py-1 pr-2 text-left niu-hover-surface"
-              style={{ paddingLeft: 30, backgroundColor: selected ? t.bgElevated : undefined }}
+              style={{ paddingLeft: 6 + row.level * 12, backgroundColor: selected ? t.bgElevated : undefined }}
               title={`${n.title}\n${n.author} · ${new Date(n.updatedAt).toLocaleString()}\n${n.relPath}`}
             >
               <span className="w-3 shrink-0 flex justify-center">
@@ -848,6 +1004,12 @@ export function NotesTree({
               <span className="truncate flex-1 min-w-0 font-sans text-[12px]" style={{ color: t.textPrimary }}>
                 {n.title}
               </span>
+              {scope !== 'session' && n.inSession && (
+                <span title="Current session" className="text-[10px] shrink-0" style={{ color: t.cyan }}>S</span>
+              )}
+              {n.id === bookmarkedId && (
+                <Bookmark className="w-3 h-3 shrink-0" style={{ color: t.cyan }} aria-label="Bookmarked" />
+              )}
               {(n.conflict || n.domain === 'UNASSIGNED') && (
                 <AlertTriangle
                   className="w-3 h-3 shrink-0"
@@ -864,13 +1026,48 @@ export function NotesTree({
         })}
       </div>
 
+      {moving && (
+        <Modal ariaLabel="Move to folder" onClose={() => setMoving(null)}>
+          <div
+            className="w-80 max-w-full rounded-lg shadow-xl p-3 text-xs"
+            style={{ color: t.textPrimary, backgroundColor: t.bgElevated, border: `1px solid ${t.border}` }}
+          >
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <h3 className="truncate font-medium">Move “{moving.title}” to folder</h3>
+              <button type="button" aria-label="Cancel" onClick={() => setMoving(null)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="mb-2 break-all" style={{ color: t.textSecondary }}>
+              Current folder: {noteFolder(moving) || '(root)'}
+            </div>
+            <div className="max-h-[50vh] overflow-y-auto">
+              {tree?.folders.map((folder) => (
+                <button
+                  type="button"
+                  key={folder}
+                  disabled={busy || (moving.domain !== 'UNASSIGNED' && noteFolder(moving) === folder)}
+                  className="block w-full rounded px-2 py-1.5 text-left break-all niu-hover-surface disabled:opacity-50"
+                  onClick={() => void runMutation(async () => {
+                    await moveNote(moving, folder, domain);
+                    setMoving(null);
+                    notify(`Moved ${moving.title} to ${folder}`, 'success');
+                  })}
+                >
+                  {folder}
+                </button>
+              ))}
+            </div>
+          </div>
+        </Modal>
+      )}
       {menu && (
         <TerminalContextMenu
           x={menu.x}
           y={menu.y}
-          groups={menuGroups(menu.note)}
+          groups={'note' in menu ? menuGroups(menu.note) : folderGroups(menu.path)}
           onClose={() => setMenu(null)}
-          ariaLabel={`Actions for ${menu.note.title}`}
+          ariaLabel={`Actions for ${'note' in menu ? menu.note.title : menu.path}`}
           bgElevated={t.bgElevated}
           border={t.border}
           borderSubtle={t.borderSubtle}

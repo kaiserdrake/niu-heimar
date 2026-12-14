@@ -1,3 +1,5 @@
+import { assetFile, decodeImage, imageType, listAssets, readAsset, writeAsset } from './vault/assets.js';
+import { isDomain } from './vaultfs.js';
 import type { HubDatabase } from './db.js';
 import { normalizeBody } from './vault/frontmatter.js';
 import type { RemoteOutcome, VaultService } from './vault/service.js';
@@ -25,6 +27,43 @@ export interface CouchSyncResult {
   pulled: number;
   pushed: number;
   error?: string;
+}
+
+// Keep a failed asset from blocking unrelated images or note reconciliation.
+// A note may reference an asset already attempted during the same pass.
+class AssetSync {
+  private readonly attempted = new Set<string>();
+  private readonly errors: string[] = [];
+  private readonly local = new Map<DomainName, Set<string> | undefined>();
+
+  constructor(private readonly vault: VaultService) {}
+
+  files(domain: DomainName) {
+    if (!this.local.has(domain)) {
+      try {
+        this.local.set(domain, new Set(listAssets(this.vault.store, domain)));
+      } catch (err) {
+        this.errors.push(`list ${domain}/Assets: ${(err as Error).message}`);
+        this.local.set(domain, undefined);
+      }
+    }
+    return this.local.get(domain);
+  }
+
+  async run(key: string, task: () => Promise<boolean>): Promise<boolean> {
+    if (this.attempted.has(key)) return false;
+    this.attempted.add(key);
+    try {
+      return await task();
+    } catch (err) {
+      this.errors.push(`${key}: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  get error(): string | null {
+    return this.errors.length ? this.errors.join('; ') : null;
+  }
 }
 
 function parseTimestampMs(ts: string | undefined): number {
@@ -177,8 +216,57 @@ export class CouchVaultSync {
     throw new Error(`CouchDB check failed for "${this.dbName}": HTTP ${headRes.status}`);
   }
 
-  private syncable(note: VaultNoteRecord): boolean {
+  private syncable(note: { domain: string; rel_path?: string | null }): boolean {
     return this.allowedDomains.has(note.domain) && !note.rel_path?.includes('.conflict-');
+  }
+
+  public pushAsset(domain: DomainName, file: string): Promise<boolean> {
+    if (!this.isEnabled() || !this.syncable({ domain })) return Promise.resolve(false);
+    return this.enqueue(() => this.attempt(() => this.putAsset(domain, file)));
+  }
+
+  private async putAsset(domain: DomainName, file: string) {
+    if (!this.syncable({ domain })) return false;
+    const bytes = readAsset(this.vault.store, domain, file);
+    const _id = `asset:${domain}:${file}`;
+    const res = await this.request(this.docUrl(_id), {
+      method: 'PUT',
+      body: JSON.stringify({
+        _id, domain, type: 'vault_asset',
+        _attachments: { [file]: { content_type: imageType(file), data: bytes.toString('base64') } },
+      }),
+    });
+    if (res.status === 409) return false; // Another writer already created the immutable document.
+    if (!res.ok) throw new Error(`CouchDB PUT ${_id} failed: HTTP ${res.status}`);
+    return true;
+  }
+
+  private async pullAsset(domain: DomainName, file: string) {
+    if (!this.syncable({ domain }) || !assetFile.test(file)) return false;
+    const id = `asset:${domain}:${file}`;
+    const res = await this.request(this.docUrl(id) + '?attachments=true');
+    if (res.status === 404) return false;
+    if (!res.ok) throw new Error(`CouchDB GET ${id} failed: HTTP ${res.status}`);
+    const doc = await res.json() as {
+      type: string; _id: string; domain: string; _attachments?: Record<string, { data?: string }>;
+    };
+    if (doc.type !== 'vault_asset' || doc._id !== id || doc.domain !== domain) {
+      throw new Error('Unexpected asset document');
+    }
+    writeAsset(this.vault.store, domain, decodeImage(doc._attachments?.[file]?.data), file);
+    return true;
+  }
+
+  private async pullReferencedAssets(doc: CouchVaultDoc, assets: AssetSync) {
+    if (!this.syncable(doc) || typeof doc.markdown !== 'string' || !doc.markdown.includes('Assets/')) return;
+    const local = assets.files(doc.domain);
+    if (!local) return;
+    for (const match of doc.markdown.matchAll(/!\[[^\]\n]*\]\((?:[^():\n]*\/)?Assets\/([^/)\n]+)\)/g)) {
+      const file = match[1];
+      if (!local.has(file) && assetFile.test(file)) {
+        await assets.run(`pull ${doc.domain}/Assets/${file}`, () => this.pullAsset(doc.domain, file));
+      }
+    }
   }
 
   private toCouchDoc(note: VaultNoteRecord, rev: string | null): CouchVaultDoc {
@@ -210,7 +298,12 @@ export class CouchVaultSync {
   /** Sends the note's current state. Notes outside the allowlist are never serialised. */
   public pushNote(id: string): Promise<boolean> {
     if (!this.isEnabled()) return Promise.resolve(false);
-    return this.enqueue(() => this.doPush(id));
+    return this.enqueue(async () => {
+      const assets = new AssetSync(this.vault);
+      const pushed = await this.doPush(id, assets);
+      if (assets.error) this.lastError = [this.lastError, assets.error].filter(Boolean).join('; ');
+      return pushed;
+    });
   }
 
   /** Tombstones a note that was deleted on disk and had been pushed before. */
@@ -234,7 +327,7 @@ export class CouchVaultSync {
     }
   }
 
-  private doPush(id: string): Promise<boolean> {
+  private doPush(id: string, assets: AssetSync): Promise<boolean> {
     return this.attempt(async () => {
       let note = this.db.getVaultNote(id);
       if (!note || note.deleted_at || !this.syncable(note)) return false;
@@ -254,6 +347,7 @@ export class CouchVaultSync {
           // Someone else wrote it: a different text is kept as a conflict copy before ours goes up.
           const same = normalizeBody(String(remote.markdown ?? '')) === note.markdown;
           const outcome = this.applyRemoteDoc(remote, true);
+          if (outcome !== 'refused') await this.pullReferencedAssets(remote, assets);
           if (outcome === 'applied') return true;
           if (outcome === 'refused' && !same) return false;
           note = this.db.getVaultNote(id)!;
@@ -262,7 +356,11 @@ export class CouchVaultSync {
       }
       if (!res.ok) throw new Error(`CouchDB PUT ${id} failed: HTTP ${res.status}`);
       const payload = (await res.json()) as { rev?: string };
-      if (payload.rev) this.vault.setCouchState(id, payload.rev, note.disk_sha);
+      // A move during PUT can leave the file hash unchanged.
+      if (payload.rev) {
+        const current = this.db.getVaultNote(id);
+        this.vault.setCouchState(id, payload.rev, current?.folder === note.folder ? note.disk_sha : null);
+      }
       return true;
     });
   }
@@ -292,7 +390,7 @@ export class CouchVaultSync {
     }
     return this.vault.applyRemote({
       id: doc._id,
-      folder: doc.folder || 'Learnings',
+      folder: doc.folder || 'Notes',
       title: doc.title || doc._id,
       isProposal: Boolean(doc.is_proposal),
       domain,
@@ -308,7 +406,7 @@ export class CouchVaultSync {
 
   /** What the hub knew about each note, to tell whether it moved while a request was in flight. */
   private snapshot(): Map<string, string> {
-    return new Map(this.db.listVaultNotes().map((n) => [n.id, `${n.couch_rev} ${n.version} ${n.disk_sha}`]));
+    return new Map(this.db.listVaultNotes().map((n) => [n.id, `${n.couch_rev} ${n.version} ${n.disk_sha} ${n.folder}`]));
   }
 
   public async syncAll(): Promise<CouchSyncResult> {
@@ -322,6 +420,7 @@ export class CouchVaultSync {
     this.syncing = true;
     let pulled = 0;
     let pushed = 0;
+    const assets = new AssetSync(this.vault);
 
     try {
       await this.ensureDatabase();
@@ -337,7 +436,18 @@ export class CouchVaultSync {
         rows?: Array<{ id: string; doc?: unknown }>;
       };
       const remoteById = new Map<string, CouchVaultDoc>();
+      const remoteAssets = new Map<string, Set<string>>();
       for (const row of body.rows || []) {
+        const doc = row.doc as { type?: string; _id?: string; domain?: string } | undefined;
+        if (doc?.type === 'vault_asset' && doc._id === row.id && isDomain(doc.domain) && this.syncable({ domain: doc.domain })) {
+          const prefix = `asset:${doc.domain}:`;
+          const file = row.id.slice(prefix.length);
+          if (row.id.startsWith(prefix) && assetFile.test(file)) {
+            const files = remoteAssets.get(doc.domain) ?? new Set<string>();
+            files.add(file);
+            remoteAssets.set(doc.domain, files);
+          }
+        }
         if (isVaultDoc(row.doc)) {
           remoteById.set(row.doc._id, row.doc);
         }
@@ -349,6 +459,22 @@ export class CouchVaultSync {
         // A note saved since the request was sent is newer than the answer: next round.
         const moved = (id: string) => now.has(id) && now.get(id) !== before.get(id);
 
+        // Reconcile assets before publishing notes that may reference them.
+        for (const domain of this.allowedDomains) {
+          if (!isDomain(domain)) continue;
+          const local = assets.files(domain);
+          if (!local) continue;
+          const remote = remoteAssets.get(domain) ?? new Set<string>();
+          for (const file of remote) {
+            if (local.has(file)) continue;
+            if (await assets.run(`pull ${domain}/Assets/${file}`, () => this.pullAsset(domain, file))) pulled++;
+          }
+          for (const file of local) {
+            if (remote.has(file)) continue;
+            if (await assets.run(`push ${domain}/Assets/${file}`, () => this.putAsset(domain, file))) pushed++;
+          }
+        }
+
         // 1. Reconcile remote -> local (and push local if it changed)
         for (const [id, remoteDoc] of remoteById.entries()) {
           if (moved(id)) continue;
@@ -358,29 +484,31 @@ export class CouchVaultSync {
             continue;
           }
           if (local && local.couch_rev === remoteDoc._rev) {
-            if (await this.doPush(id)) pushed++;
+            if (await this.doPush(id, assets)) pushed++;
             continue;
           }
           const outcome = this.applyRemoteDoc(remoteDoc);
+          if (outcome !== 'refused') await this.pullReferencedAssets(remoteDoc, assets);
           if (outcome === 'applied') pulled++;
-          else if (outcome === 'local' && (await this.doPush(id))) pushed++;
+          else if (outcome === 'local' && (await this.doPush(id, assets))) pushed++;
         }
 
         // 2. Push local-only notes to remote
         for (const local of this.db.listVaultNotes()) {
           if (remoteById.has(local.id) || moved(local.id) || !this.syncable(local)) continue;
           if (local.couch_rev) this.vault.setCouchState(local.id, null, null);
-          if (await this.doPush(local.id)) pushed++;
+          if (await this.doPush(local.id, assets)) pushed++;
         }
       });
 
       this.connected = true;
-      this.lastError = null;
+      this.lastError = assets.error;
       this.lastSyncAt = new Date().toISOString();
       this.syncedCount = this.db.listVaultNotes().length;
+      if (this.lastError) return { ok: false, pulled, pushed, error: this.lastError };
       return { ok: true, pulled, pushed };
     } catch (err) {
-      const msg = (err as Error).message;
+      const msg = [(err as Error).message, assets.error].filter(Boolean).join('; ');
       this.connected = false;
       this.lastError = msg;
       return { ok: false, pulled, pushed, error: msg };

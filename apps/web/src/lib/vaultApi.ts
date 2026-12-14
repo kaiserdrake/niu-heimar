@@ -1,4 +1,4 @@
-import { hubFetch } from '../api';
+import { hubFetch, readFileAsBase64 } from '../api';
 import type { DomainName, ProposalStatus } from '../types';
 
 export type NoteDomain = DomainName | 'UNASSIGNED';
@@ -26,12 +26,37 @@ export interface NoteDetail extends NoteSummary {
   sessionIds: string[];
 }
 
-export interface NoteTree {
-  session: NoteSummary[];
-  project: NoteSummary[];
-  all: NoteSummary[];
-  archived: NoteSummary[];
+export interface TreeNote extends NoteSummary {
+  inSession: boolean;
+  inProject: boolean;
 }
+
+export interface NoteTree {
+  notes: TreeNote[];
+  archived: TreeNote[];
+  folders: string[];
+}
+
+const folderPath = '/api/vault/folders';
+
+export const createFolder = (domain: DomainName, folder: string) =>
+  hubFetch<{ folder: string }>(folderPath, { method: 'POST', body: JSON.stringify({ domain, folder }) });
+
+export const renameFolder = (domain: DomainName, from: string, to: string) =>
+  hubFetch<{ folder: string }>(folderPath, { method: 'PATCH', body: JSON.stringify({ domain, from, to }) });
+
+export const deleteFolder = (domain: DomainName, folder: string) =>
+  hubFetch<{ ok: true }>(folderPath, { method: 'DELETE', body: JSON.stringify({ domain, folder }) });
+
+export const moveNote = (note: NoteSummary, folder: string, domain: DomainName) =>
+  hubFetch<NoteDetail>(`${notePath(note.id)}/move`, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      folder,
+      baseVersion: note.version,
+      domain: note.domain === 'UNASSIGNED' ? domain : undefined,
+    }),
+  });
 
 export interface NoteRevisionMeta {
   version: number;
@@ -68,6 +93,17 @@ export const searchNotes = (domain: DomainName, q: string, archived = false) =>
     `/api/vault/search?${new URLSearchParams({ domain, q, ...(archived ? { archived: '1' } : {}) })}`
   ).then((r) => r.ids);
 
+export interface NoteLineHit {
+  id: string;
+  line: number;
+  snippet: string;
+}
+
+export const searchNoteLines = (domain: DomainName, q: string, archived = false) =>
+  hubFetch<{ hits: NoteLineHit[] }>(
+    `/api/vault/search?${new URLSearchParams({ domain, q, mode: 'lines', ...(archived ? { archived: '1' } : {}) })}`
+  ).then((r) => r.hits);
+
 export const fetchNote = (id: string) => hubFetch<{ note: NoteDetail }>(notePath(id)).then((r) => r.note);
 
 export const createNote = (input: {
@@ -100,3 +136,12 @@ export const fetchRevisions = (id: string) =>
 
 export const fetchRevision = (id: string, version: number) =>
   hubFetch<{ version: number; markdown: string }>(`${notePath(id)}/revisions/${version}`);
+
+export async function uploadImage(note: NoteSummary, file: File) {
+  if (file.size > 5 * 1024 * 1024) throw new Error('Image exceeds 5 MB');
+  const dataBase64 = await readFileAsBase64(file);
+  return hubFetch<{ file: string; url: string; markdown: string }>('/api/vault/assets', {
+    method: 'POST',
+    body: JSON.stringify({ domain: note.domain, noteId: note.id, name: file.name, dataBase64 }),
+  });
+}

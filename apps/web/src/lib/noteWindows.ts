@@ -1,4 +1,13 @@
 import { useSyncExternalStore } from 'react';
+import {
+  draftStorageKey,
+  parseStoredDraft,
+  reduceLiveDraftState,
+  type LiveDraft,
+  type LiveDraftState,
+} from './liveDraft';
+
+export type { LiveDraft };
 
 /** Which notes have a floating editor. Shared by the tree (badges) and NoteWindowLayer (windows). */
 export interface NoteWindowState {
@@ -70,4 +79,68 @@ export function publishNoteEvent(e: NoteEvent): void {
 export function subscribeNoteEvents(listener: (e: NoteEvent) => void): () => void {
   eventListeners.add(listener);
   return () => eventListeners.delete(listener);
+}
+
+// ---------------------------------------------------------------------------
+// Live draft store (same tab in-memory + cross-tab via `storage` event)
+// ---------------------------------------------------------------------------
+
+let liveDraftState: LiveDraftState = {};
+const draftListeners = new Set<() => void>();
+let storageBound = false;
+
+function readStorageDraft(id: string): LiveDraft | null {
+  try {
+    return parseStoredDraft(localStorage.getItem(draftStorageKey(id)));
+  } catch {
+    return null;
+  }
+}
+
+function getLiveDraftSnapshot(id: string): LiveDraft | null {
+  if (Object.prototype.hasOwnProperty.call(liveDraftState, id)) {
+    return liveDraftState[id];
+  }
+  const initial = readStorageDraft(id);
+  liveDraftState = { ...liveDraftState, [id]: initial };
+  return initial;
+}
+
+function handleStorageEvent(e: StorageEvent): void {
+  const next = reduceLiveDraftState(liveDraftState, {
+    type: 'storage',
+    key: e.key,
+    newValue: e.newValue,
+  });
+  if (next === liveDraftState) return;
+  liveDraftState = next;
+  for (const l of draftListeners) l();
+}
+
+function ensureStorageListener(): void {
+  if (storageBound || typeof window === 'undefined') return;
+  window.addEventListener('storage', handleStorageEvent);
+  storageBound = true;
+}
+
+/** Publishes the current unsaved draft for `id` in this tab, or `null` when clean/saved/discarded. */
+export function publishLiveDraft(id: string, draft: LiveDraft | null): void {
+  const next = reduceLiveDraftState(liveDraftState, { type: 'publish', id, draft });
+  if (next === liveDraftState) return;
+  liveDraftState = next;
+  for (const l of draftListeners) l();
+}
+
+/** Subscribes to live unsaved edits for `id` in this browser (same tab or another tab). */
+export function useLiveDraft(id: string): LiveDraft | null {
+  return useSyncExternalStore(
+    (l) => {
+      draftListeners.add(l);
+      ensureStorageListener();
+      return () => {
+        draftListeners.delete(l);
+      };
+    },
+    () => getLiveDraftSnapshot(id)
+  );
 }

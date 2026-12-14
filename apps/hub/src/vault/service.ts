@@ -3,6 +3,7 @@
  * history and session links. Everything here is synchronous (fs + node:sqlite), so two mutations
  * can never interleave inside the hub.
  */
+import path from 'node:path';
 import fs from 'node:fs';
 import type { HubDatabase } from '../db.js';
 import type { DomainName, NoteDomain, ProposalStatus, VaultNoteRecord } from '../types.js';
@@ -10,6 +11,7 @@ import {
   ARCHIVE_FOLDER,
   MAX_NOTE_BYTES,
   VaultFileStore,
+  VAULT_DOMAINS,
   archivedPath,
   domainOfPath,
   folderOfPath,
@@ -20,7 +22,7 @@ import {
   safeSegment,
   sha256,
 } from '../vaultfs.js';
-import { buildNote, normalizeBody, parseNote, patchHeaderLine, type ParsedNote } from './frontmatter.js';
+import { buildNote, normalizeBody, parseNote, patchHeaderLine, patchLocation, type ParsedNote } from './frontmatter.js';
 import { markMigrated, migrateVaultLayout, needsMigration } from './migrate.js';
 import { VaultWatcher } from './watcher.js';
 
@@ -34,6 +36,7 @@ export interface SessionInfo {
 }
 
 export type VaultEvent =
+  | { type: 'folders'; domain: DomainName }
   | {
       type: 'updated';
       note: VaultNoteRecord;
@@ -99,6 +102,11 @@ const RECONCILE_MS = 60_000;
 const TOO_LARGE = 'The note is larger than the 1 MiB limit';
 const ID_RE = /^[A-Za-z0-9/_ .-]{1,200}$/;
 const ARCHIVED = 'This note is archived; restore it first';
+
+function validFolder(folder: string): boolean {
+  const parts = folder.split('/');
+  return parts[0] !== ARCHIVE_FOLDER && parts[0].toLowerCase() !== 'assets' && parts.every((p) => p && p === safeSegment(p, ''));
+}
 
 function iso(ts: string | undefined, fallback: number): string {
   if (ts) {
@@ -225,7 +233,7 @@ export class VaultService {
 
   public start(): void {
     if (this.watcher) return;
-    this.watcher = new VaultWatcher(this.store, (rels) => this.ingestChanged(rels));
+    this.watcher = new VaultWatcher(this.store, (rels, dirs) => this.ingestChanged(rels, dirs));
     this.watcher.start();
     const every = (ms: number, task: () => void) => {
       const timer = setInterval(() => this.guard(task), ms);
@@ -419,7 +427,8 @@ export class VaultService {
   public reconcile(context: IngestContext = {}): void {
     const root = this.store.getVaultDir();
     if (!fs.existsSync(root) || this.detached()) return;
-    const { files, truncated } = this.store.walk();
+    const { files, dirs, truncated } = this.store.walk();
+    if (!truncated) this.observeFolders(dirs);
     for (const rel of files) this.guard(() => void this.ingest(rel, context));
     if (truncated) {
       this.log('vault: walk incomplete (limit or unreadable folder); deletions skipped');
@@ -435,8 +444,9 @@ export class VaultService {
   }
 
   /** Handles a batch of changed paths (files or directories): additions first so moves keep their id. */
-  public ingestChanged(rels: string[]): void {
+  public ingestChanged(rels: string[], dirs?: string[]): void {
     if (!fs.existsSync(this.store.getVaultDir()) || this.detached()) return;
+    this.observeFolders(dirs ?? this.store.walk().dirs);
     const added = new Set<string>();
     const gone = new Set<string>();
     for (const rel of rels) {
@@ -597,7 +607,9 @@ export class VaultService {
         rel_path: rel,
         disk_sha: sha,
         // A legacy row already on CouchDB that matches its file is in sync.
-        couch_sha: adopting && prior?.couch_rev && !contentChanged && status === prior.status ? sha : (prior?.couch_sha ?? null),
+        couch_sha: adopting && prior?.couch_rev && !contentChanged && status === prior.status
+          ? sha
+          : prior?.folder === folder ? prior.couch_sha : null,
         file_status: fileStatus,
         deleted_at: null,
         conflict: prior?.conflict ?? 0,
@@ -791,23 +803,18 @@ export class VaultService {
           ).map((r) => r.note_id)
         : []
     );
-    const groups = {
-      session: [] as NoteSummary[],
-      project: [] as NoteSummary[],
-      all: [] as NoteSummary[],
-      archived: [] as NoteSummary[],
+    const scoped = this.visible(domain).map((note) => {
+      const inSession = linked.has(note.id) && (!session || session.domain === domain);
+      const inProject = inSession || (session?.domain === domain && note.project_id === session.projectId);
+      return { ...this.summary(note), inSession, inProject };
+    });
+    this.folderPath(domain);
+    const folders = this.listFolders(domain, this.store.walk(domain).dirs);
+    return {
+      notes: scoped.filter((n) => !n.archived),
+      archived: scoped.filter((n) => n.archived),
+      folders,
     };
-    for (const note of this.visible(domain)) {
-      const group = isArchivedPath(note.rel_path)
-        ? groups.archived
-        : linked.has(note.id)
-        ? groups.session
-        : session && note.project_id === session.projectId
-          ? groups.project
-          : groups.all;
-      group.push(this.summary(note));
-    }
-    return groups;
   }
 
   public search(domain: DomainName, query: string, includeArchived = false): string[] {
@@ -817,6 +824,94 @@ export class VaultService {
       .filter((n) => includeArchived || !isArchivedPath(n.rel_path))
       .filter((n) => n.title.toLowerCase().includes(q) || n.markdown.toLowerCase().includes(q))
       .map((n) => n.id);
+  }
+
+  public searchLines(
+    domain: DomainName,
+    query: string,
+    includeArchived = false
+  ): Array<{ id: string; line: number; snippet: string }> {
+    const rawTerms = query.trim().split(/\s+/).filter(Boolean);
+    if (rawTerms.length === 0) return [];
+    const terms = rawTerms.map((raw) => {
+      const sensitive = /[A-Z]/.test(raw);
+      return { needle: sensitive ? raw : raw.toLowerCase(), sensitive };
+    });
+    const matchesTerm = (text: string, lower: string, term: { needle: string; sensitive: boolean }) =>
+      term.sensitive ? text.includes(term.needle) : lower.includes(term.needle);
+
+    const MAX_NOTES = 30;
+    const MAX_LINES_PER_NOTE = 3;
+    const MAX_SNIPPET = 140;
+
+    const makeSnippet = (rawLine: string): string => {
+      const trimmed = rawLine.trim();
+      if (trimmed.length <= MAX_SNIPPET) return trimmed;
+      const lower = trimmed.toLowerCase();
+      let firstIdx = -1;
+      for (const t of terms) {
+        const idx = t.sensitive ? trimmed.indexOf(t.needle) : lower.indexOf(t.needle);
+        if (idx !== -1 && (firstIdx === -1 || idx < firstIdx)) firstIdx = idx;
+      }
+      if (firstIdx === -1 || firstIdx < MAX_SNIPPET - 40) {
+        return `${trimmed.slice(0, MAX_SNIPPET - 1).trimEnd()}…`;
+      }
+      const start = Math.max(0, firstIdx - 40);
+      const end = Math.min(trimmed.length, start + MAX_SNIPPET - 2);
+      const prefix = start > 0 ? '…' : '';
+      const suffix = end < trimmed.length ? '…' : '';
+      return `${prefix}${trimmed.slice(start, end).trim()}${suffix}`;
+    };
+
+    const candidates = this.visible(domain)
+      .filter((n) => includeArchived || !isArchivedPath(n.rel_path))
+      .sort((a, b) => (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0));
+
+    const hits: Array<{ id: string; line: number; snippet: string }> = [];
+    let matchedNotes = 0;
+
+    for (const note of candidates) {
+      if (matchedNotes >= MAX_NOTES) break;
+      const body = note.markdown;
+      const bodyLower = body.toLowerCase();
+      if (!terms.every((t) => matchesTerm(body, bodyLower, t))) continue;
+
+      const lines = body.split(/\r?\n/);
+      const allTermLines: number[] = [];
+      const anyTermLines: number[] = [];
+
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line.trim()) continue;
+        const lower = line.toLowerCase();
+        let count = 0;
+        for (const t of terms) {
+          if (matchesTerm(line, lower, t)) count++;
+        }
+        if (count === terms.length) {
+          allTermLines.push(i);
+          if (allTermLines.length >= MAX_LINES_PER_NOTE) break;
+        } else if (count > 0 && anyTermLines.length < MAX_LINES_PER_NOTE) {
+          anyTermLines.push(i);
+        }
+      }
+
+      const chosen = allTermLines.slice(0, MAX_LINES_PER_NOTE);
+      for (const idx of anyTermLines) {
+        if (chosen.length >= MAX_LINES_PER_NOTE) break;
+        if (!chosen.includes(idx)) chosen.push(idx);
+      }
+      chosen.sort((a, b) => a - b);
+
+      if (chosen.length > 0) {
+        matchedNotes++;
+        for (const idx of chosen) {
+          hits.push({ id: note.id, line: idx + 1, snippet: makeSnippet(lines[idx]) });
+        }
+      }
+    }
+
+    return hits;
   }
 
   // ---- hub-side writes ----
@@ -837,9 +932,7 @@ export class VaultService {
     if (!title) throw new VaultError(400, 'title is required');
     if (!isDomain(input.domain)) throw new VaultError(400, 'Unknown domain');
     const folder = input.folder || (input.isProposal ? 'Proposals' : 'Notes');
-    if (folder.split('/').some((p) => !p || p !== safeSegment(p, '')) || folder.split('/')[0] === ARCHIVE_FOLDER) {
-      throw new VaultError(400, 'Invalid folder name');
-    }
+    this.folderPath(input.domain, folder);
     const session = input.sessionId ? this.options.sessionInfo?.(input.sessionId) : undefined;
     if (session && session.domain !== input.domain) {
       throw new VaultError(400, 'The session belongs to another domain');
@@ -931,16 +1024,195 @@ export class VaultService {
     return this.detail(id);
   }
 
+  private folderPath(domain: DomainName, folder?: string): string {
+    if (!isDomain(domain) || (folder !== undefined && !validFolder(folder))) {
+      throw new VaultError(400, 'Invalid folder name');
+    }
+    let dir = this.store.getVaultDir();
+    for (const part of [domain, ...(folder?.split('/') ?? [])]) {
+      dir = path.join(dir, part);
+      const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink()) throw new VaultError(403, 'Symlinks are not allowed');
+      if (stat && !stat.isDirectory()) throw new VaultError(409, 'Path is occupied');
+    }
+    return dir;
+  }
+
+  private mutableFolder(domain: DomainName, folder: string): string {
+    if (['Proposals', 'Notes', ARCHIVE_FOLDER, 'Assets', 'Unsorted'].includes(folder)) {
+      throw new VaultError(403, 'Protected folder');
+    }
+    const dir = this.folderPath(domain, folder);
+    if (!fs.existsSync(dir)) throw new VaultError(404, 'Folder not found');
+    return dir;
+  }
+
+  private readonly folderSnapshots = new Map<DomainName, string>();
+
+  private listFolders(domain: DomainName, dirs: string[]): string[] {
+    const folders = new Set(['Notes', 'Proposals']);
+    for (const dir of dirs) {
+      if (!dir.startsWith(domain + '/')) continue;
+      const folder = dir.slice(domain.length + 1);
+      if (validFolder(folder)) folders.add(folder);
+    }
+    return [...folders].sort();
+  }
+
+  private observeFolders(dirs: string[], changed?: DomainName): void {
+    for (const domain of VAULT_DOMAINS) {
+      const snapshot = JSON.stringify(this.listFolders(domain, dirs));
+      const previous = this.folderSnapshots.get(domain);
+      this.folderSnapshots.set(domain, snapshot);
+      if (changed === domain || (previous !== undefined && previous !== snapshot)) {
+        this.emit({ type: 'folders', domain });
+      }
+    }
+  }
+
+  private foldersChanged(domain: DomainName): void {
+    this.observeFolders(this.watcher?.sync() ?? this.store.walk().dirs, domain);
+  }
+
+  public createFolder(domain: DomainName, folder: string) {
+    const dir = this.folderPath(domain, folder);
+    if (!fs.mkdirSync(dir, { recursive: true })) throw new VaultError(409, 'Folder already exists');
+    this.foldersChanged(domain);
+    return { folder };
+  }
+
+  public deleteFolder(domain: DomainName, folder: string) {
+    const dir = this.mutableFolder(domain, folder);
+    if (fs.readdirSync(dir).length) throw new VaultError(409, 'Folder is not empty');
+    fs.rmdirSync(dir);
+    this.foldersChanged(domain);
+    return { ok: true };
+  }
+
+  public renameFolder(domain: DomainName, from: string, to: string) {
+    this.mutableFolder(domain, from);
+    const target = this.folderPath(domain, to);
+    if (to.startsWith(from + '/')) throw new VaultError(400, 'Cannot move a folder inside itself');
+    if (fs.existsSync(target)) throw new VaultError(409, 'Folder already exists');
+    const destination = domain + '/' + to + '/';
+    if (this.db.db.prepare(
+      'SELECT 1 FROM vault_notes WHERE deleted_at IS NULL AND substr(rel_path, 1, length(?)) = ? LIMIT 1'
+    ).get(destination, destination)) {
+      throw new VaultError(409, 'Destination still has indexed notes. Rescan before retrying.');
+    }
+    const prefix = domain + '/' + from;
+    const { files, truncated } = this.store.walk(prefix);
+    if (truncated) throw new VaultError(409, 'Cannot read entire folder');
+    const changes = files.map((rel) => {
+      const note = this.ingest(rel);
+      if (!note) throw new VaultError(409, 'Cannot read note');
+      return { note, rel, target: domain + '/' + to + rel.slice(prefix.length) };
+    });
+    this.folderPath(domain, to);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const rename = (oldName: string, newName: string) => {
+      // Header writes may take time. Recheck every component immediately before the rename.
+      const src = this.folderPath(domain, oldName);
+      const dst = this.folderPath(domain, newName);
+      if (fs.existsSync(dst)) throw new VaultError(409, 'Folder already exists');
+      const root = fs.realpathSync.native(this.store.getVaultDir());
+      if (fs.realpathSync.native(src) !== path.join(root, domain, oldName) ||
+          fs.realpathSync.native(path.dirname(dst)) !== path.dirname(path.join(root, domain, newName))) {
+        throw new VaultError(403, 'Folder path changed during rename');
+      }
+      fs.renameSync(src, dst);
+    };
+    this.changeLocations(domain, changes, () => rename(from, to), () => rename(to, from));
+    this.foldersChanged(domain);
+    return { folder: to };
+  }
+
+  public moveNote(id: string, folder: string, domain?: DomainName, baseVersion?: number): NoteDetail {
+    const note = this.movable(id, undefined, true);
+    if (baseVersion !== undefined && note.version !== baseVersion) {
+      throw new VaultError(409, 'This note changed since you opened it.');
+    }
+    if (isArchivedPath(note.rel_path)) throw new VaultError(409, ARCHIVED);
+    const destination = note.domain === 'UNASSIGNED' ? domain : note.domain;
+    if (!destination) throw new VaultError(400, 'domain is required');
+    if (!domainsCompatible(note.domain, destination) || (domain && domain !== destination)) {
+      throw new VaultError(403, 'Cannot move between domains');
+    }
+    this.moveFile(note, note.rel_path, destination, folder, 'ui');
+    return this.detail(id);
+  }
+
+  private moveFile(note: VaultNoteRecord, rel: string, destination: DomainName, folder: string, source: 'ui' | 'couch'): void {
+    this.folderPath(destination, folder);
+    const desired = destination + '/' + folder + '/' + path.posix.basename(rel);
+    if (rel === desired) return;
+    const target = this.freeSibling(desired);
+    this.changeLocations(destination, [{ note, rel, target }], () => {
+      if (!this.store.move(rel, target)) throw new VaultError(409, 'Target already exists');
+    }, () => this.store.move(target, rel), source);
+    this.watcher?.sync();
+  }
+
+  /** Patch at the original paths, then move once. Undo disk changes if the transaction fails. */
+  private changeLocations(
+    domain: DomainName,
+    changes: Array<{ note: VaultNoteRecord; rel: string; target: string }>,
+    move: () => void,
+    undoMove: () => void,
+    source: 'ui' | 'couch' = 'ui'
+  ): void {
+    const undo: Array<() => void> = [];
+    try {
+      this.atomically(() => {
+        const update = this.db.db.prepare(
+          'UPDATE vault_notes SET rel_path = ?, folder = ?, domain = ?, disk_sha = ?, couch_sha = NULL WHERE id = ?'
+        );
+        const parents = new Set<string>();
+        for (const { note, rel, target } of changes) {
+          const file = this.store.read(rel);
+          if (!file || file.sha !== note.disk_sha) throw new VaultError(409, 'Note changed on disk');
+          const folder = folderOfPath(target);
+          const raw = patchLocation(file.raw, note.id, folder, domain, Boolean(note.is_proposal));
+          const sha = sha256(raw);
+          if (Buffer.byteLength(raw) > MAX_NOTE_BYTES) throw new VaultError(409, TOO_LARGE);
+          if (!this.store.write(rel, raw, file.sha)) throw new VaultError(409, 'Note changed on disk');
+          undo.push(() => this.store.write(rel, file.raw, sha));
+          parents.add(path.dirname(this.store.resolve(rel)));
+          update.run(target, folder, domain, sha, note.id);
+        }
+        // write() flushed each file. Persist its directory entry too, so recovery
+        // can match the new path by ID even if SQLite rolls back after the move.
+        for (const parent of parents) {
+          const fd = fs.openSync(parent, 'r');
+          try {
+            fs.fsyncSync(fd);
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+        move();
+        undo.push(undoMove);
+      });
+    } catch (err) {
+      for (const revert of undo.reverse()) this.guard(revert);
+      throw err;
+    }
+    // Remote edits publish once the entire document has been applied.
+    if (source === 'ui') {
+      for (const { note } of changes) this.emitUpdated(note.id, source);
+    }
+  }
+
   // ---- archive ----
 
   /** The note as it is on disk now, ready to be moved. */
-  private movable(id: string, baseVersion?: number): VaultNoteRecord & { rel_path: string } {
+  private movable(id: string, baseVersion?: number, allowUnassigned = false): VaultNoteRecord & { rel_path: string } {
     if (this.detached()) throw new VaultError(503, 'The vault folder is not available');
     const note = this.current(id);
     if (note.deleted_at || !note.rel_path || !this.store.exists(note.rel_path)) {
       throw new VaultError(404, 'Note not found');
     }
-    if (note.domain === 'UNASSIGNED') throw new VaultError(400, 'Unsorted notes cannot be archived or restored');
+    if (!allowUnassigned && note.domain === 'UNASSIGNED') throw new VaultError(400, 'Unsorted notes cannot be archived or restored');
     if (baseVersion !== undefined && note.version !== baseVersion) throw new VaultConflictError(this.detail(id));
     return note as VaultNoteRecord & { rel_path: string };
   }
@@ -994,7 +1266,7 @@ export class VaultService {
       return this.create({
         ...input,
         id,
-        folder: safeSegment(input.folder || 'Learnings', 'Learnings'),
+        folder: safeSegment(input.folder || 'Notes', 'Notes'),
         domain: input.domain || 'PERSONAL',
         isProposal: Boolean(input.isProposal),
       });
@@ -1054,6 +1326,9 @@ export class VaultService {
     }
     if (local?.deleted_at) return 'skipped';
     if (!local && !ID_RE.test(remote.id)) return 'refused';
+    if (typeof remote.folder !== 'string' || !validFolder(remote.folder) || (local && local.domain !== remote.domain)) {
+      return 'refused';
+    }
     const body = normalizeBody(remote.markdown);
     // Leaves room for the header the hub adds.
     if (Buffer.byteLength(body) > MAX_NOTE_BYTES - 4096 || (local?.rel_path && this.store.size(local.rel_path) > MAX_NOTE_BYTES)) {
@@ -1063,8 +1338,13 @@ export class VaultService {
 
     if (local) {
       const dirty = options.localChanged || !local.couch_sha || local.couch_sha !== local.disk_sha;
+      const moved = local.folder !== remote.folder && !isArchivedPath(local.rel_path);
       if (body === local.markdown) {
-        if (remote.title === local.title && remote.status === local.status) {
+        if (moved && dirty) {
+          this.setCouchState(local.id, remote.couchRev, null);
+          return 'local';
+        }
+        if (!moved && remote.title === local.title && remote.status === local.status) {
           this.setCouchState(local.id, remote.couchRev, local.disk_sha);
           return 'skipped';
         }
@@ -1083,6 +1363,15 @@ export class VaultService {
           .run(remote.couchRev, local.id);
         this.emitUpdated(local.id, 'couch');
         return 'local';
+      }
+      if (moved && local.rel_path) {
+        this.moveFile(local, local.rel_path, remote.domain, remote.folder, 'couch');
+        local = this.live(remote.id);
+        if (body === local.markdown && remote.title === local.title && remote.status === local.status) {
+          this.setCouchState(local.id, remote.couchRev, local.disk_sha);
+          this.emitUpdated(local.id, 'couch');
+          return 'applied';
+        }
       }
     }
 

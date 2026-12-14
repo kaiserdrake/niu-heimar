@@ -27,12 +27,11 @@ test('frontmatter session_id links within the domain only, and fills project_id'
   assert.equal(e.vault.detail('a').projectId, 'p1');
 
   const tree = e.vault.tree('PERSONAL', 's1');
-  assert.deepEqual(tree.session.map((n) => n.id).sort(), ['a', 'b']);
-  assert.deepEqual(tree.project.map((n) => n.id), ['d']);
-  assert.deepEqual(tree.all, []);
+  assert.deepEqual(tree.notes.filter(n => n.inSession).map(n => n.id).sort(), ["a", "b"]);
+  assert.deepEqual(tree.notes.filter(n => n.inProject).map(n => n.id).sort(), ["a", "b", "d"]);
   // Another domain's session never pulls notes into its groups.
   const work = e.vault.tree('WORK', 's1');
-  assert.deepEqual([work.session.length, work.project.length, work.all.map((n) => n.id)], [0, 0, ['c']]);
+  assert.deepEqual(work.notes.map(n => [n.id, n.inSession, n.inProject]), [["c", false, false]]);
 });
 
 test('the brief points at the domain folder', () => {

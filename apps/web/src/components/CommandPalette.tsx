@@ -1,13 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Command, CornerDownLeft } from 'lucide-react';
 import type { ThemeTokens } from '../theme';
-import { Modal } from './Modal';
+import type { DomainName } from '../types';
+import { NoteSearchList } from './NoteSearchList';
+import { PaletteFrame } from './PaletteFrame';
+
+export type PaletteMode = 'commands' | 'notes';
 
 export interface PaletteCommand {
   id: string;
   label: string;
   desc: string;
   run: () => unknown;
+  /** Keep the palette open after running (e.g. switching modes). */
+  keepOpen?: boolean;
 }
 
 /**
@@ -101,135 +107,116 @@ export function filterPaletteCommands(commands: PaletteCommand[], rawQuery: stri
 }
 
 export interface CommandPaletteProps {
+  mode: PaletteMode;
+  onModeChange: (mode: PaletteMode) => void;
+  domain: DomainName;
   query: string;
   onQueryChange: (query: string) => void;
   /** Already filtered by `query`. */
   commands: PaletteCommand[];
+  onOpenNote: (noteId: string, line?: number) => void;
+  onEditNote: (noteId: string) => void;
   onClose: () => void;
   t: ThemeTokens;
 }
 
-export function CommandPalette({ query, onQueryChange, commands, onClose, t }: CommandPaletteProps) {
+export function CommandPalette({
+  mode,
+  onModeChange,
+  domain,
+  query,
+  onQueryChange,
+  commands,
+  onOpenNote,
+  onEditNote,
+  onClose,
+  t,
+}: CommandPaletteProps) {
   const [selectedIdx, setSelectedIdx] = useState(0);
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     setSelectedIdx(0);
-  }, [query, commands.length]);
+  }, [query, commands.length, mode]);
 
-  useEffect(() => {
-    itemRefs.current[selectedIdx]?.scrollIntoView({ block: 'nearest' });
-  }, [selectedIdx]);
+  if (mode === 'notes') {
+    return (
+      <NoteSearchList
+        domain={domain}
+        query={query}
+        onQueryChange={onQueryChange}
+        onReturnToCommands={() => {
+          onModeChange('commands');
+          onQueryChange('');
+        }}
+        onOpenNote={onOpenNote}
+        onEditNote={onEditNote}
+        onClose={onClose}
+        t={t}
+      />
+    );
+  }
 
   const execute = (cmd?: PaletteCommand) => {
     if (!cmd) return;
     cmd.run();
-    onClose();
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      if (commands.length > 0) setSelectedIdx((i) => (i + 1) % commands.length);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (commands.length > 0) setSelectedIdx((i) => (i - 1 + commands.length) % commands.length);
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      setSelectedIdx(0);
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      if (commands.length > 0) setSelectedIdx(commands.length - 1);
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      execute(commands[selectedIdx] || commands[0]);
-    }
+    if (!cmd.keepOpen) onClose();
   };
 
   const activeCmd = commands[selectedIdx];
 
   return (
-    <Modal onClose={onClose} ariaLabel="Command palette" align="top">
-      <div
-        className="w-full max-w-lg rounded-xl overflow-hidden shadow-2xl"
-        style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
-      >
-        <div className="p-3 flex items-center gap-2.5" style={{ borderBottom: `1px solid ${t.border}` }}>
-          <Command className="w-4 h-4 shrink-0" style={{ color: t.cyan }} />
-          <input
-            autoFocus
-            role="combobox"
-            aria-expanded="true"
-            aria-controls="niu-command-palette-list"
-            aria-activedescendant={activeCmd ? `palette-cmd-${activeCmd.id}` : undefined}
-            aria-label="Filter commands"
-            value={query}
-            onChange={(e) => onQueryChange(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Type a command or shorthand (/v t, /v st, /s n, /spawn)..."
-            className="flex-1 bg-transparent outline-none font-mono text-xs niu-composer-textarea"
-            style={{ color: t.textPrimary }}
-          />
-          <kbd
-            className="hidden sm:inline-block px-1.5 py-0.5 rounded text-[10px] font-mono shrink-0"
-            style={{ backgroundColor: t.bgElevated, color: t.textMuted, border: `1px solid ${t.borderSubtle}` }}
-          >
-            ESC
-          </kbd>
+    <PaletteFrame
+      ariaLabel="Command palette"
+      listId="niu-command-palette-list"
+      listAriaLabel="Commands"
+      inputAriaLabel="Filter commands"
+      placeholder="Type a command or shorthand (/v t, /v st, /s n, /spawn)..."
+      leading={<Command className="w-4 h-4 shrink-0" style={{ color: t.cyan }} />}
+      query={query}
+      onQueryChange={onQueryChange}
+      itemCount={commands.length}
+      selectedIdx={selectedIdx}
+      onSelectedIdxChange={setSelectedIdx}
+      activeDescendantId={activeCmd ? `palette-cmd-${activeCmd.id}` : undefined}
+      onConfirm={(idx) => execute(commands[idx] || commands[0])}
+      onClose={onClose}
+      footerLeft="> ADE · ? bookmark · # notes · ↑↓ navigate · ↵ run · esc close"
+      footerRight={`${commands.length} command${commands.length === 1 ? '' : 's'}`}
+      t={t}
+    >
+      {commands.length === 0 ? (
+        <div className="px-3 py-6 text-center text-xs font-mono" style={{ color: t.textMuted }}>
+          No matching commands for &ldquo;{query}&rdquo;
         </div>
-
-        <div
-          id="niu-command-palette-list"
-          role="listbox"
-          aria-label="Commands"
-          className="max-h-72 overflow-y-auto p-1.5 space-y-0.5"
-        >
-          {commands.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs font-mono" style={{ color: t.textMuted }}>
-              No matching commands for &ldquo;{query}&rdquo;
-            </div>
-          ) : (
-            commands.map((cmd, idx) => {
-              const selected = idx === selectedIdx;
-              return (
-                <button
-                  key={cmd.id}
-                  id={`palette-cmd-${cmd.id}`}
-                  ref={(el) => {
-                    itemRefs.current[idx] = el;
-                  }}
-                  type="button"
-                  role="option"
-                  aria-selected={selected}
-                  onMouseEnter={() => setSelectedIdx(idx)}
-                  onClick={() => execute(cmd)}
-                  className="w-full px-3 py-2 rounded-lg text-left flex items-center justify-between gap-3 text-xs transition-colors"
-                  style={{
-                    backgroundColor: selected ? t.bgElevated : 'transparent',
-                    border: `1px solid ${selected ? t.blue : 'transparent'}`,
-                  }}
-                >
-                  <span className="font-mono font-semibold shrink-0" style={{ color: selected ? t.blue : t.cyan }}>
-                    {cmd.label}
-                  </span>
-                  <span className="text-[11px] truncate flex-1 text-right" style={{ color: t.textSecondary }}>
-                    {cmd.desc}
-                  </span>
-                  {selected && <CornerDownLeft className="w-3 h-3 shrink-0" style={{ color: t.blue }} />}
-                </button>
-              );
-            })
-          )}
-        </div>
-
-        <div
-          className="px-3 py-1.5 flex items-center justify-between text-[10.5px] font-mono"
-          style={{ borderTop: `1px solid ${t.borderSubtle}`, color: t.textMuted, backgroundColor: t.bgMain }}
-        >
-          <span>&gt; ADE · ↑↓ navigate · ↵ run · esc close</span>
-          <span>{commands.length} command{commands.length === 1 ? '' : 's'}</span>
-        </div>
-      </div>
-    </Modal>
+      ) : (
+        commands.map((cmd, idx) => {
+          const selected = idx === selectedIdx;
+          return (
+            <button
+              key={cmd.id}
+              id={`palette-cmd-${cmd.id}`}
+              type="button"
+              role="option"
+              aria-selected={selected}
+              onMouseEnter={() => setSelectedIdx(idx)}
+              onClick={() => execute(cmd)}
+              className="w-full px-3 py-2 rounded-lg text-left flex items-center justify-between gap-3 text-xs transition-colors"
+              style={{
+                backgroundColor: selected ? t.bgElevated : 'transparent',
+                border: `1px solid ${selected ? t.blue : 'transparent'}`,
+              }}
+            >
+              <span className="font-mono font-semibold shrink-0" style={{ color: selected ? t.blue : t.cyan }}>
+                {cmd.label}
+              </span>
+              <span className="text-[11px] truncate flex-1 text-right" style={{ color: t.textSecondary }}>
+                {cmd.desc}
+              </span>
+              {selected && <CornerDownLeft className="w-3 h-3 shrink-0" style={{ color: t.blue }} />}
+            </button>
+          );
+        })
+      )}
+    </PaletteFrame>
   );
 }

@@ -1,9 +1,11 @@
+import { noteImages } from '../../lib/noteImages';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Check, ChevronDown, ChevronRight, Loader2, Pencil } from 'lucide-react';
 import type { ThemeTokens } from '../../theme';
 import type { DomainName, ProposalStatus } from '../../types';
 import { extractWikilinks } from '../../lib/format';
-import { openNoteEditor, subscribeNoteEvents, useNoteWindows } from '../../lib/noteWindows';
+import { openNoteEditor, subscribeNoteEvents, useLiveDraft } from '../../lib/noteWindows';
+import { resolveReaderDraft } from '../../lib/liveDraft';
 import {
   fetchNote,
   NoteConflictError,
@@ -12,6 +14,7 @@ import {
   type NoteDetail,
   type NoteSummary,
 } from '../../lib/vaultApi';
+import { TerminalContextMenu } from '../TerminalContextMenu';
 import type { ToastItem } from '../Toast';
 import { Markdown } from './Markdown';
 import { archiveProposal, markNoteSeen, NoteStatusChip, restoreProposal } from './NotesTree';
@@ -79,6 +82,7 @@ export function NoteReader({
   domain,
   sessionId,
   notes,
+  highlightLine,
   onNavigate,
   onBack,
   onCompare,
@@ -93,6 +97,8 @@ export function NoteReader({
   sessionId?: string;
   /** Every note in the tree, archived ones last, for resolving links. */
   notes: NoteSummary[];
+  /** Optional 1-based line number from content search to scroll to and flash. */
+  highlightLine?: { line: number; seq: number };
   onNavigate: (id: string) => void;
   onBack?: () => void;
   onCompare: () => void;
@@ -109,9 +115,60 @@ export function NoteReader({
   const [deleted, setDeleted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [linksOpen, setLinksOpen] = useState(() => localStorage.getItem('niu:notes:linksOpen') === '1');
+  const [showSaved, setShowSaved] = useState(false);
+  const [draftMenuPos, setDraftMenuPos] = useState<{ x: number; y: number } | null>(null);
   const noteRef = useRef(note);
   noteRef.current = note;
-  const windows = useNoteWindows();
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const articleRef = useRef<HTMLElement | null>(null);
+  const liveDraft = useLiveDraft(noteId);
+
+  useEffect(() => {
+    if (!highlightLine || !note || note.id !== noteId) return;
+    const container = scrollContainerRef.current;
+    const article = articleRef.current;
+    if (!container || !article) return;
+
+    // Blocks are in source order. Continuation lines belong to the preceding marker.
+    let targetEl: HTMLElement | null = null;
+    for (const block of Array.from(article.querySelectorAll<HTMLElement>('[data-source-line]'))) {
+      if (Number(block.dataset.sourceLine) > highlightLine.line) break;
+      targetEl = block;
+    }
+
+    if (!targetEl) {
+      const lines = note.markdown.split(/\r?\n/);
+      const ratio = lines.length > 1 ? (highlightLine.line - 1) / (lines.length - 1) : 0;
+      container.scrollTo({ top: Math.max(0, ratio * container.scrollHeight - container.clientHeight / 3), behavior: 'smooth' });
+      return;
+    }
+
+    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const prevBg = targetEl.style.backgroundColor;
+    const prevOutline = targetEl.style.outline;
+    const prevRadius = targetEl.style.borderRadius;
+    const prevTransition = targetEl.style.transition;
+    targetEl.style.transition = 'background-color 250ms ease, outline-color 250ms ease';
+    targetEl.style.backgroundColor = `${t.yellow}33`;
+    targetEl.style.outline = `1px solid ${t.yellow}88`;
+    targetEl.style.borderRadius = '4px';
+
+    const el = targetEl;
+    const timer = window.setTimeout(() => {
+      el.style.backgroundColor = prevBg;
+      el.style.outline = prevOutline;
+      el.style.borderRadius = prevRadius;
+      el.style.transition = prevTransition;
+    }, 1500);
+
+    return () => {
+      window.clearTimeout(timer);
+      el.style.backgroundColor = prevBg;
+      el.style.outline = prevOutline;
+      el.style.borderRadius = prevRadius;
+      el.style.transition = prevTransition;
+    };
+  }, [note?.id, noteId, highlightLine?.seq, highlightLine?.line, t.yellow]);
 
   useEffect(() => {
     let cancelled = false;
@@ -120,6 +177,8 @@ export function NoteReader({
     setLoadError(null);
     setDeleted(false);
     setBusy(false);
+    setShowSaved(false);
+    setDraftMenuPos(null);
 
     const load = () => {
       fetchNote(noteId)
@@ -157,6 +216,15 @@ export function NoteReader({
   }, [noteId]);
 
   const current = note?.id === noteId ? note : null;
+  const draftState = current ? resolveReaderDraft(current, liveDraft, showSaved) : null;
+  const hasDraft = Boolean(draftState?.hasDraft);
+
+  useEffect(() => {
+    if (!hasDraft) {
+      setShowSaved(false);
+      setDraftMenuPos(null);
+    }
+  }, [hasDraft]);
 
   useEffect(() => {
     if (current) markNoteSeen(current.id, current.version);
@@ -200,18 +268,18 @@ export function NoteReader({
     );
   }
 
-  const dirty = windows.some((w) => w.id === current.id && w.dirty);
+  const viewingDraft = Boolean(draftState?.viewingDraft);
   const archived = current.archived;
-  const blocked = busy || dirty || deleted || Boolean(pending) || archived;
+  const blocked = busy || viewingDraft || deleted || Boolean(pending) || archived;
   const blockedHint = archived
     ? 'Archived: restore to edit or review'
-    : dirty
-    ? 'Save or discard your unsaved draft first'
-    : pending
-      ? 'View the new version first'
-      : deleted
-        ? 'This file was deleted'
-        : undefined;
+    : viewingDraft
+      ? 'Viewing unsaved draft'
+      : pending
+        ? 'View the new version first'
+        : deleted
+          ? 'This file was deleted'
+          : undefined;
 
   const act = async (status: ProposalStatus) => {
     setBusy(true);
@@ -255,7 +323,8 @@ export function NoteReader({
       {current.author} · v{current.version} · {new Date(current.updatedAt).toLocaleString()}
     </div>
   );
-  const startsWithHeading = /^\s*#\s/.test(current.markdown);
+  const displayMarkdown = draftState?.displayMarkdown ?? current.markdown;
+  const startsWithHeading = /^\s*#\s/.test(displayMarkdown);
 
   return (
     <div className="flex-1 flex flex-col min-h-0 min-w-0">
@@ -286,6 +355,40 @@ export function NoteReader({
             {current.domain === 'UNASSIGNED' ? 'UNSORTED' : current.domain}
           </span>
           {current.isProposal && <NoteStatusChip status={current.status} t={t} />}
+          {draftState?.hasDraft && (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setDraftMenuPos({ x: rect.left, y: rect.bottom + 4 });
+                }}
+                className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0 niu-hover-surface"
+                style={{
+                  border: `1px dashed ${t.yellow}`,
+                  backgroundColor: `${t.yellow}14`,
+                  color: t.yellow,
+                }}
+                title={draftState.chipTooltip}
+                aria-haspopup="menu"
+                aria-expanded={draftMenuPos !== null}
+              >
+                <Pencil className="w-2.5 h-2.5 shrink-0" />
+                <span>{draftState.chipLabel}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSaved((s) => !s)}
+                className="text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0 niu-hover-surface"
+                style={{
+                  border: `1px solid ${t.border}`,
+                  color: t.textSecondary,
+                }}
+              >
+                {draftState.viewingDraft ? 'Show saved' : 'Show draft'}
+              </button>
+            </>
+          )}
           {archived && (
             <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ border: `1px solid ${t.border}`, color: t.textMuted }}>
               ARCHIVED
@@ -394,8 +497,8 @@ export function NoteReader({
         </div>
       )}
 
-      <div key={current.id} className="flex-1 overflow-y-auto px-5 py-4" style={{ backgroundColor: t.bgPty }}>
-        <article className="max-w-[76ch] mx-auto space-y-3">
+      <div key={current.id} ref={scrollContainerRef} className="flex-1 overflow-y-auto px-5 py-4" style={{ backgroundColor: t.bgPty }}>
+        <article ref={articleRef} className="max-w-[76ch] mx-auto space-y-3">
           {!startsWithHeading && (
             <h1 className="text-lg font-bold" style={{ color: t.textPrimary }}>
               {current.title}
@@ -403,7 +506,7 @@ export function NoteReader({
           )}
           {meta}
           <Markdown
-            text={current.markdown}
+            text={displayMarkdown} {...noteImages(current.domain)}
             t={t}
             onWikilink={follow}
             isMissingLink={(target) => notes.length > 0 && !resolveWikilink(target, notes)}
@@ -456,6 +559,46 @@ export function NoteReader({
           </div>
         )}
       </div>
+
+      {draftMenuPos && draftState?.hasDraft && (
+        <TerminalContextMenu
+          x={draftMenuPos.x}
+          y={draftMenuPos.y}
+          ariaLabel="Draft actions"
+          onClose={() => setDraftMenuPos(null)}
+          bgElevated={t.bgElevated}
+          border={t.border}
+          borderSubtle={t.borderSubtle}
+          textPrimary={t.textPrimary}
+          textSecondary={t.textSecondary}
+          textMuted={t.textMuted}
+          accentBlue={t.blue}
+          groups={[
+            {
+              id: 'draft',
+              items: [
+                {
+                  id: 'open-editor',
+                  label: 'Open in editor',
+                  icon: <Pencil className="w-3.5 h-3.5" />,
+                  onSelect: () => {
+                    setDraftMenuPos(null);
+                    openNoteEditor(current.id);
+                  },
+                },
+                {
+                  id: 'toggle-view',
+                  label: draftState.viewingDraft ? 'Show saved' : 'Show draft',
+                  onSelect: () => {
+                    setDraftMenuPos(null);
+                    setShowSaved((s) => !s);
+                  },
+                },
+              ],
+            },
+          ]}
+        />
+      )}
     </div>
   );
 }

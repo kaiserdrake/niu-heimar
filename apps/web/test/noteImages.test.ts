@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { Markdown } from '../src/components/notes/Markdown';
+import { noteImages } from '../src/lib/noteImages';
+import { ONE_DARK_PRO_THEMES } from '../src/theme';
+
+const file = '0123456789abcdef.png';
+const render = (text: string, domain: 'PERSONAL' | 'WORK' | 'EXTRAS' = 'PERSONAL') =>
+  renderToStaticMarkup(createElement(Markdown, { text, ...noteImages(domain), t: ONE_DARK_PRO_THEMES['one-dark-pro'] }));
+
+test('image tokens resolve within the note domain after moves and retain inline, code and link behavior', () => {
+  const image = `![photo](../../WORK/Assets/${file})`;
+  const html = render('before\n' + image + '\nafter');
+  assert.ok(html.includes(`<img src="/api/vault/assets/PERSONAL/${file}" alt="photo"`));
+  assert.match(html, /max-width:100%;display:block/);
+  assert.match(render('inline ' + image, 'WORK'), /WORK\/0123456789abcdef.png.*display:inline/);
+  assert.doesNotMatch(render('`' + image + '`'), /<img/);
+  assert.match(render('[label](https://example.org)'), /href="https:\/\/example.org"/);
+  assert.match(render('![missing](other.png)'), /Image unavailable.*missing/);
+});
+
+test('data and external images never load automatically, WORK offers only a link', () => {
+  const text = `![local](data:image/png;base64,AAAA) ![site](https://host.test/Assets/${file})`;
+  for (const domain of ['PERSONAL', 'EXTRAS', 'WORK'] as const) {
+    const html = render(text, domain);
+    assert.doesNotMatch(html, /<img|data:image|preload/);
+    if (domain === 'WORK') {
+      assert.match(html, /href="https:\/\/host.test/);
+      assert.doesNotMatch(html, />Load</);
+    } else {
+      assert.match(html, /External image · .*host.test/);
+      assert.match(html, />Load</);
+    }
+  }
+});

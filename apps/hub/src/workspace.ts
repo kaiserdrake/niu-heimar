@@ -499,8 +499,9 @@ export class WorkspaceService {
 
     const stagedFiles: Array<{ status: string; path: string }> = [];
     for (const line of stagedRes.stdout.split('\n')) {
-      const m = /^([A-Z?]+)\s+(.+)$/.exec(line.trim());
-      if (m) stagedFiles.push({ status: m[1], path: m[2].trim() });
+      // Renames and copies are `R100<tab>old<tab>new`; the new path is last.
+      const m = /^([A-Z?])\d*\t(?:.*\t)?(.+)$/.exec(line.replace(/\r$/, ''));
+      if (m) stagedFiles.push({ status: m[1], path: m[2] });
     }
 
     const unstagedFiles: Array<{ status: string; path: string; blocked?: string }> = [];
@@ -619,13 +620,8 @@ export class WorkspaceService {
     cwdOverride?: string
   ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
     if (action === 'commit') {
-      // Respect curated staged files (e.g. from /git-stage); only stage all if index is empty
-      return this.runCommand(
-        project,
-        'if git diff --cached --quiet; then git add -A; fi && git commit -F -',
-        cwdOverride,
-        { input: message || 'chore: update' }
-      );
+      // Commits only what is staged; git itself refuses an empty index.
+      return this.runCommand(project, 'git commit -F -', cwdOverride, { input: message || 'chore: update' });
     }
     if (action === 'push') {
       return this.runCommand(project, `git push -u origin -- ${shellQuote(branch)}`, cwdOverride);

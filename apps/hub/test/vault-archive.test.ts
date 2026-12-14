@@ -77,7 +77,8 @@ test('archived notes are left out of listings, tree groups and search', async (t
   const listed = await e.call('GET', '/notes');
   assert.deepEqual(listed.body.notes, []);
   const tree = (await e.call('GET', '/tree?domain=PERSONAL&sessionId=s1')).body;
-  assert.deepEqual([tree.session, tree.project, tree.all, ids(tree.archived)], [[], [], [], [id]]);
+  assert.deepEqual([tree.notes, ids(tree.archived)], [[], [id]]);
+  assert.ok(tree.archived[0].inSession && tree.archived[0].inProject);
   assert.deepEqual((await e.call('GET', '/search?domain=PERSONAL&q=hidden')).body.ids, []);
   assert.deepEqual((await e.call('GET', '/search?domain=PERSONAL&q=hidden&archived=1')).body.ids, [id]);
   // Still readable, with its history.

@@ -15,7 +15,7 @@ export class VaultWatcher {
 
   constructor(
     private readonly store: VaultFileStore,
-    private readonly onChange: (rels: string[]) => void
+    private readonly onChange: (rels: string[], dirs: string[]) => void
   ) {}
 
   public start(): void {
@@ -31,7 +31,7 @@ export class VaultWatcher {
   }
 
   /** Watches directories that appeared and drops the ones that are gone. */
-  public sync(): void {
+  public sync(): string[] {
     const dirs = new Set(this.store.walk().dirs);
     for (const [rel, watcher] of this.watchers) {
       if (dirs.has(rel)) continue;
@@ -39,6 +39,7 @@ export class VaultWatcher {
       this.watchers.delete(rel);
     }
     for (const rel of dirs) this.watch(rel);
+    return [...dirs];
   }
 
   private watch(rel: string): void {
@@ -63,7 +64,6 @@ export class VaultWatcher {
     this.timer = null;
     const changed = [...this.pending];
     this.pending.clear();
-    this.sync();
-    this.onChange(changed);
+    this.onChange(changed, this.sync());
   }
 }

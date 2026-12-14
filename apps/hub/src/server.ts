@@ -11,7 +11,7 @@ import { AttachmentStore, formatPromptWithAttachments } from './attachments.js';
 import { registerAuthRoutes } from './auth.js';
 import { registerFileRoutes } from './fileRoutes.js';
 import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
-import { INTERNAL_PROMPT_MARKER, readRichAgentTranscript } from './transcriptTailer.js';
+import { INTERNAL_PROMPT_MARKER, readClaudePermissionMode, readRichAgentTranscript } from './transcriptTailer.js';
 import { TranscriptResolver } from './transcriptResolver.js';
 import { CouchVaultSync } from './couchdb.js';
 import { buildVaultBrief } from './vault/brief.js';
@@ -491,7 +491,7 @@ const couchVault = new CouchVaultSync(db, vault);
 forwardVaultEvents(vault, emitEvent);
 vault.subscribe((e) => {
   if (e.type === 'deleted') void couchVault.removeNote(e.id);
-  else if (e.source !== 'couch' && e.source !== 'link') void couchVault.pushNote(e.note.id);
+  else if (e.type === 'updated' && e.source !== 'couch' && e.source !== 'link') void couchVault.pushNote(e.note.id);
 });
 
 function sessionVaultDirs(sessionId: string): string[] {
@@ -1814,7 +1814,15 @@ app.post<{
   // so they need the request to ask for it.
   const requestedMode = req.body.permissionMode || (req.body.bypassPermissions ? 'auto' : undefined);
   const leadTerm = lead ? await herdr.getTerminal(lead.herdr_id) : null;
-  const leadIsAuto = leadTerm?.labels?.session === sess.id && isAutoModeArgv(leadTerm.argv);
+  let leadIsAuto = false;
+  if (lead && leadTerm?.labels?.session === sess.id) {
+    leadIsAuto = isAutoModeArgv(leadTerm.argv);
+    if (!leadIsAuto && lead.provider === 'claude') {
+      const transcript = await transcriptResolver.resolve(lead.herdr_id);
+      const mode = transcript ? readClaudePermissionMode(transcript.file) : undefined;
+      leadIsAuto = mode === 'auto' || mode === 'bypassPermissions';
+    }
+  }
   const workerMode = (provider: ProviderId) =>
     requestedMode || (provider === 'codex' && leadIsAuto ? 'auto' : undefined);
 

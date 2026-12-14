@@ -1,14 +1,19 @@
+import { assetMarkdown, decodeImage, imageType, readAsset, writeAsset } from './assets.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { CouchVaultSync } from '../couchdb.js';
 import type { HubDatabase } from '../db.js';
 import type { DomainName, ProposalStatus } from '../types.js';
-import { isArchivedPath, isDomain } from '../vaultfs.js';
+import { isArchivedPath, isDomain, VaultPathError } from '../vaultfs.js';
 import { buildVaultBrief } from './brief.js';
 import { VaultConflictError, VaultError, type SessionInfo, type VaultService } from './service.js';
 
-/** The `vault:updated` / `vault:deleted` WebSocket messages for one vault event. */
+/** Forward vault changes without broadcasting note bodies. */
 export function forwardVaultEvents(vault: VaultService, emit: (event: string, payload: unknown) => void): void {
   vault.subscribe((e) => {
+    if (e.type === 'folders') {
+      emit('vault:folders', { domain: e.domain });
+      return;
+    }
     if (e.type === 'deleted') {
       emit('vault:deleted', { id: e.id });
       return;
@@ -42,6 +47,12 @@ export function registerVaultRoutes(
         return reply.code(409).send({ error: err.message, current: err.current });
       }
       if (err instanceof VaultError) return reply.code(err.statusCode).send({ error: err.message });
+      if (err instanceof VaultPathError) return reply.code(403).send({ error: err.message });
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') return reply.code(404).send({ error: 'Path not found' });
+      if (code === 'ENAMETOOLONG') return reply.code(400).send({ error: 'Path too long' });
+      if (code === 'EPERM' || code === 'EACCES') return reply.code(403).send({ error: 'Access denied' });
+      if (code === 'EEXIST' || code === 'ENOTEMPTY') return reply.code(409).send({ error: 'Path occupied' });
       throw err;
     }
   };
@@ -68,10 +79,59 @@ export function registerVaultRoutes(
     run(reply, () => vault.tree(domainOf(req.query.domain), req.query.sessionId))
   );
 
-  app.get<{ Querystring: { domain?: string; q?: string; archived?: string } }>('/api/vault/search', async (req, reply) =>
-    run(reply, () => ({
-      ids: vault.search(domainOf(req.query.domain), String(req.query.q ?? ''), req.query.archived === '1'),
-    }))
+  type FolderRequest = { Body: Record<string, unknown> | undefined };
+  app.post<FolderRequest>('/api/vault/assets', async ({ body }, reply) =>
+    run(reply, () => {
+      const domain = domainOf(body?.domain);
+      const note = vault.detail(str(body?.noteId, 'noteId'));
+      if (note.domain !== domain || !note.relPath.startsWith(domain + '/')) {
+        throw new VaultError(403, 'Note belongs to another domain');
+      }
+      if (note.archived) throw new VaultError(409, 'Restore the note before uploading');
+      const name = str(body?.name, 'name');
+      const file = writeAsset(vault.store, domain, decodeImage(body?.dataBase64));
+      void couch.pushAsset(domain, file);
+      return { file, url: `/api/vault/assets/${domain}/${file}`, markdown: assetMarkdown(note.relPath, file, name) };
+    })
+  );
+  app.get<{ Params: { domain: string; file: string } }>('/api/vault/assets/:domain/:file', async ({ params }, reply) =>
+    run(reply, () => {
+      const bytes = readAsset(vault.store, domainOf(params.domain), params.file);
+      return reply.type(imageType(params.file))
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('Content-Security-Policy', 'sandbox')
+        .header('Cache-Control', 'private, max-age=31536000, immutable')
+        .send(bytes);
+    })
+  );
+
+  app.post<FolderRequest>('/api/vault/folders', async ({ body }, reply) =>
+    run(reply, () => vault.createFolder(domainOf(body?.domain), str(body?.folder, 'folder')))
+  );
+  app.patch<FolderRequest>('/api/vault/folders', async ({ body }, reply) =>
+    run(reply, () => vault.renameFolder(domainOf(body?.domain), str(body?.from, 'from'), str(body?.to, 'to')))
+  );
+  app.delete<FolderRequest>('/api/vault/folders', async ({ body }, reply) =>
+    run(reply, () => vault.deleteFolder(domainOf(body?.domain), str(body?.folder, 'folder')))
+  );
+  app.patch<FolderRequest & { Params: { id: string } }>('/api/vault/notes/:id/move', async ({ params, body }, reply) =>
+    run(reply, () => {
+      const { folder, domain, baseVersion } = body ?? {};
+      if (baseVersion !== undefined && typeof baseVersion !== 'number') throw new VaultError(400, 'Invalid baseVersion');
+      return vault.moveNote(params.id, str(folder, 'folder'), domain === undefined ? undefined : domainOf(domain), baseVersion);
+    })
+  );
+
+  app.get<{ Querystring: { domain?: string; q?: string; archived?: string; mode?: string } }>('/api/vault/search', async (req, reply) =>
+    run(reply, () => {
+      const domain = domainOf(req.query.domain);
+      const q = String(req.query.q ?? '');
+      const archived = req.query.archived === '1';
+      if (req.query.mode === 'lines') {
+        return { hits: vault.searchLines(domain, q, archived) };
+      }
+      return { ids: vault.search(domain, q, archived) };
+    })
   );
 
   app.get<{ Params: { id: string } }>('/api/vault/notes/:id', async (req, reply) =>
