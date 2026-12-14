@@ -7,7 +7,7 @@ import coins from '../assets/processing-sprite-coins.png';
 const animations = [
   { sprite: duel, frames: 30 },
   { sprite: capture, frames: 30 },
-  { sprite: fighter, frames: 40 },
+  { sprite: fighter, frames: 30 },
   { sprite: coins, frames: 40 },
 ];
 
