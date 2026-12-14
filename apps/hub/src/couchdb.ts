@@ -1,5 +1,5 @@
 import { assetFile, decodeImage, imageType, listAssets, readAsset, writeAsset } from './vault/assets.js';
-import { isDomain } from './vaultfs.js';
+import { isDomain, sha256 } from './vaultfs.js';
 import type { HubDatabase } from './db.js';
 import { normalizeBody } from './vault/frontmatter.js';
 import type { RemoteOutcome, VaultService } from './vault/service.js';
@@ -17,6 +17,8 @@ export interface CouchVaultDoc {
   author: string;
   status: ProposalStatus;
   version: number;
+  autosave_stamp?: string | null;
+  autosave_sha?: string;
   tags: string[];
   markdown: string;
   updated_at: string;
@@ -281,6 +283,8 @@ export class CouchVaultSync {
       author: note.author,
       status: note.status,
       version: note.version,
+      autosave_stamp: note.autosave_stamp,
+      autosave_sha: note.autosave_stamp ? sha256(note.markdown) : undefined,
       tags: parseTags(note.tags_json),
       markdown: note.markdown,
       updated_at: note.updated_at,
@@ -399,6 +403,10 @@ export class CouchVaultSync {
       status: doc.status || (doc.is_proposal ? 'review' : 'evergreen'),
       tags: Array.isArray(doc.tags) ? doc.tags.map(String) : [],
       markdown: typeof doc.markdown === 'string' ? doc.markdown : '',
+      version: doc.version,
+      // Another CouchDB editor may have changed the body but left our metadata intact.
+      autosaveStamp: doc.autosave_sha && doc.autosave_sha !== sha256(String(doc.markdown ?? ''))
+        ? null : doc.autosave_stamp,
       couchRev: doc._rev || '',
       updatedAt: doc.updated_at || new Date().toISOString(),
     }, { localChanged });

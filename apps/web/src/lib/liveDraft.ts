@@ -1,15 +1,20 @@
+import { revisionKey, sameBody } from './noteAutosave';
+
 export const DRAFT_STORAGE_PREFIX = 'niu:noteDraft:';
 
 /** Unsaved edits for a note held in this browser (in-memory or localStorage). */
 export interface LiveDraft {
   text: string;
   baseVersion: number;
+  autosaveStamp?: string | null;
 }
 
 /** Shape persisted under `localStorage['niu:noteDraft:<id>']` by the floating editor. */
 export interface StoredNoteDraft {
   base: number;
+  autosaveStamp?: string | null;
   baseText: string;
+  replacement?: 'held' | 'ready';
   text: string;
   title: string;
 }
@@ -34,7 +39,9 @@ export function parseStoredDraft(raw: string | null): LiveDraft | null {
       typeof parsed.base === 'number' &&
       Number.isFinite(parsed.base)
     ) {
-      return { text: parsed.text, baseVersion: parsed.base };
+      if (typeof parsed.baseText === 'string' && sameBody(parsed.text, parsed.baseText)) return null;
+      return { text: parsed.text, baseVersion: parsed.base,
+        ...(parsed.autosaveStamp ? { autosaveStamp: parsed.autosaveStamp } : {}) };
     }
   } catch {
     // Ignore malformed entries in storage.
@@ -45,7 +52,7 @@ export function parseStoredDraft(raw: string | null): LiveDraft | null {
 export function sameLiveDraft(a: LiveDraft | null, b: LiveDraft | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
-  return a.text === b.text && a.baseVersion === b.baseVersion;
+  return a.text === b.text && a.baseVersion === b.baseVersion && a.autosaveStamp === b.autosaveStamp;
 }
 
 /** State map of known live drafts keyed by note id (`null` means known absent). */
@@ -92,6 +99,7 @@ export function reduceLiveDraftState(state: LiveDraftState, action: LiveDraftAct
 
 export interface SavedNoteSnapshot {
   version: number;
+  autosaveStamp?: string | null;
   markdown: string;
   archived: boolean;
 }
@@ -121,7 +129,7 @@ export function resolveReaderDraft(
   draft: LiveDraft | null,
   showSaved: boolean
 ): ReaderDraftView {
-  const hasDraft = !saved.archived && draft !== null && draft.text !== saved.markdown;
+  const hasDraft = !saved.archived && draft !== null && !sameBody(draft.text, saved.markdown);
   if (!hasDraft || !draft) {
     return {
       hasDraft: false,
@@ -134,17 +142,18 @@ export function resolveReaderDraft(
     };
   }
 
+  const base = revisionKey({ version: draft.baseVersion, autosaveStamp: draft.autosaveStamp });
   const baseRelation: DraftBaseRelation =
-    draft.baseVersion < saved.version
+    Number(base) < Number(revisionKey(saved))
       ? 'older'
-      : draft.baseVersion > saved.version
+      : Number(base) > Number(revisionKey(saved))
         ? 'newer'
         : 'current';
 
   const viewingDraft = !showSaved;
   const chipLabel =
     baseRelation === 'older'
-      ? `DRAFT · based on v${draft.baseVersion} (saved v${saved.version})`
+      ? `DRAFT · based on v${base} (saved v${revisionKey(saved)})`
       : 'DRAFT';
 
   return {
@@ -153,7 +162,7 @@ export function resolveReaderDraft(
     displayMarkdown: viewingDraft ? draft.text : saved.markdown,
     baseRelation,
     chipLabel,
-    chipTooltip: `Unsaved edits in this browser, based on v${draft.baseVersion}`,
+    chipTooltip: `Unsaved edits in this browser, based on v${base}`,
     actionsBlockedByDraft: viewingDraft,
   };
 }

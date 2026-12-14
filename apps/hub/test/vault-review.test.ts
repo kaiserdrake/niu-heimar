@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CouchVaultSync } from '../src/couchdb.js';
+import { HubDatabase } from '../src/db.js';
 import { VaultService } from '../src/vault/service.js';
 import { doc, setup } from './vaultHelpers.js';
 
@@ -205,4 +206,40 @@ test('7: an approved file grown past the limit loses its approval', (t) => {
   e.vault.reconcile();
   assert.equal(e.vault.detail('plan').status, 'review');
   assert.match(e.read(rel), /^status: "review"$/m);
+});
+
+test('a pre-autosave database migrates without losing history, and restart keeps both revisions', (t) => {
+  const e = env(t);
+  const n = e.vault.create(note('Migration'));
+  e.db.db.exec('ALTER TABLE vault_notes DROP COLUMN autosave_stamp; ALTER TABLE vault_note_revisions DROP COLUMN autosave_stamp');
+  const db = new HubDatabase(path.dirname(e.db.dbPath));
+  try {
+    const migrated = new VaultService(db, { vaultDir: e.vaultDir });
+    const saved = migrated.save(n.id, 1, 'edit', { baseText: n.markdown, autosave: true });
+    const reopened = new VaultService(db, { vaultDir: e.vaultDir });
+    reopened.init();
+    assert.equal(reopened.detail(n.id).autosaveStamp, saved.autosaveStamp);
+    assert.equal(reopened.revision(n.id, 1).markdown, n.markdown);
+    assert.equal(reopened.revision(n.id, '1.' + saved.autosaveStamp).markdown, 'edit');
+    assert.equal(reopened.revisions(n.id).length, 2);
+  } finally {
+    db.db.close();
+  }
+});
+
+test('CouchDB round trip retains the autosave stamp until a normal sync edit', async (t) => {
+  const e = env(t);
+  const couch = fakeCouch(t, e);
+  const n = e.vault.create(note('Daily'));
+  const saved = e.vault.save(n.id, 1, 'edit', { baseText: n.markdown, autosave: true });
+  await couch.sync.pushNote(n.id);
+  const pushed = couch.docs[n.id];
+  assert.equal(pushed.autosave_stamp, saved.autosaveStamp);
+  couch.docs.copy = { ...pushed, _id: 'copy', _rev: '1-copy' };
+  await couch.sync.syncAll();
+  assert.equal(e.vault.detail('copy').autosaveStamp, saved.autosaveStamp);
+  couch.docs.copy = { ...couch.docs.copy, _rev: '2-copy', markdown: 'external' };
+  await couch.sync.syncAll();
+  const external = e.vault.detail('copy');
+  assert.deepEqual([external.version, external.autosaveStamp], [2, null]);
 });

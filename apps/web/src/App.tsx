@@ -753,7 +753,7 @@ export default function App() {
   const openBookmarkedNote = () => {
     const noteId = getBookmarkedNote(activeDomainRef.current);
     if (!noteId) return flashPill('No bookmarked note. Right-click a note and choose Bookmark.');
-    openNotesView({ noteId });
+    openNoteEditor(noteId);
   };
 
   const insertIntoPrompt = (text: string) => {

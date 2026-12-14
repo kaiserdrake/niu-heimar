@@ -8,10 +8,14 @@ export interface NoteSummary {
   relPath: string;
   folder: string;
   title: string;
+  /** An active session is linked, so there is someone to act on an approval. */
+  hasSession: boolean;
+  textHash?: string;
   isProposal: boolean;
   domain: NoteDomain;
   status: ProposalStatus;
   version: number;
+  autosaveStamp?: string | null;
   author: string;
   updatedAt: string;
   conflict: boolean;
@@ -24,6 +28,8 @@ export interface NoteDetail extends NoteSummary {
   tags: string[];
   projectId: string | null;
   sessionIds: string[];
+  /** Set on the reply to an approval: whether a session was told to continue. */
+  notice?: string;
 }
 
 export interface TreeNote extends NoteSummary {
@@ -60,7 +66,8 @@ export const moveNote = (note: NoteSummary, folder: string, domain: DomainName) 
 
 export interface NoteRevisionMeta {
   version: number;
-  source: 'disk' | 'ui' | 'couch' | 'migration';
+  autosaveStamp?: string | null;
+  source: 'autosave' | 'status' | 'disk' | 'ui' | 'couch' | 'migration';
   author: string;
   createdAt: string;
 }
@@ -79,10 +86,10 @@ async function writeNote(url: string, method: 'POST' | 'PUT' | 'PATCH', body: un
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const data = (await res.json().catch(() => ({}))) as { note?: NoteDetail; current?: NoteDetail; error?: string };
+  const data = (await res.json().catch(() => ({}))) as { note?: NoteDetail; current?: NoteDetail; error?: string; notice?: string };
   if (res.status === 409 && data.current) throw new NoteConflictError(data.current);
   if (!res.ok || !data.note) throw new Error(data.error || `HTTP ${res.status}`);
-  return data.note;
+  return data.notice ? { ...data.note, notice: data.notice } : data.note;
 }
 
 export const fetchNoteTree = (domain: DomainName, sessionId?: string) =>
@@ -118,11 +125,18 @@ export const createNote = (input: {
     (r) => r.note
   );
 
-export const saveNote = (id: string, baseVersion: number, markdown: string) =>
-  writeNote(notePath(id), 'PUT', { baseVersion, markdown });
+export const saveNote = (
+  id: string,
+  base: Pick<NoteDetail, 'version' | 'markdown' | 'textHash'>,
+  markdown: string,
+  autosave = false,
+  promote = false
+) => writeNote(notePath(id), 'PUT', {
+  baseVersion: base.version, baseText: base.markdown, baseHash: base.textHash, markdown, autosave, promote,
+});
 
-export const setNoteStatus = (id: string, baseVersion: number, status: ProposalStatus) =>
-  writeNote(`${notePath(id)}/status`, 'PATCH', { baseVersion, status });
+export const setNoteStatus = (id: string, baseVersion: number, status: ProposalStatus, baseHash?: string) =>
+  writeNote(`${notePath(id)}/status`, 'PATCH', { baseVersion, status, baseHash });
 
 export const archiveNote = (id: string, baseVersion: number) =>
   writeNote(`${notePath(id)}/archive`, 'POST', { baseVersion });
@@ -134,7 +148,7 @@ export const restoreNote = (id: string, sessionId?: string) =>
 export const fetchRevisions = (id: string) =>
   hubFetch<{ revisions: NoteRevisionMeta[] }>(`${notePath(id)}/revisions`).then((r) => r.revisions);
 
-export const fetchRevision = (id: string, version: number) =>
+export const fetchRevision = (id: string, version: string) =>
   hubFetch<{ version: number; markdown: string }>(`${notePath(id)}/revisions/${version}`);
 
 export async function uploadImage(note: NoteSummary, file: File) {

@@ -14,6 +14,7 @@ import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
 import { INTERNAL_PROMPT_MARKER, readClaudePermissionMode, readRichAgentTranscript } from './transcriptTailer.js';
 import { TranscriptResolver } from './transcriptResolver.js';
 import { CouchVaultSync } from './couchdb.js';
+import { notifyApproval } from './vault/approval.js';
 import { buildVaultBrief } from './vault/brief.js';
 import { forwardVaultEvents, registerVaultRoutes } from './vault/routes.js';
 import { VaultService, type SessionInfo } from './vault/service.js';
@@ -483,7 +484,9 @@ function emitEvent(event: string, payload: unknown): void {
 function vaultSessionInfo(sessionId: string): SessionInfo | undefined {
   const sess = db.getSession(sessionId);
   const project = sess ? projectsById.get(sess.project_id) : undefined;
-  return sess && project ? { id: sess.id, domain: project.domain, projectId: project.id } : undefined;
+  return sess && project
+    ? { id: sess.id, domain: project.domain, projectId: project.id, archived: sess.status === 'archived' }
+    : undefined;
 }
 
 const vault = new VaultService(db, { sessionInfo: vaultSessionInfo });
@@ -1810,8 +1813,9 @@ app.post<{
       ? `${req.body.task}\n\n${buildSessionVaultBrief(sess.id)}`
       : req.body.task;
 
-  // Codex workers follow a lead running in Auto (still sandboxed); other CLIs would skip every check,
-  // so they need the request to ask for it.
+  // Codex and Antigravity workers follow a lead running in Auto; otherwise they stop at every prompt.
+  // Codex stays sandboxed. Antigravity's Auto skips every check: its reviewed `--mode auto` needs a
+  // sandbox that is not available everywhere, and silently falls back to prompting.
   const requestedMode = req.body.permissionMode || (req.body.bypassPermissions ? 'auto' : undefined);
   const leadTerm = lead ? await herdr.getTerminal(lead.herdr_id) : null;
   let leadIsAuto = false;
@@ -1824,7 +1828,7 @@ app.post<{
     }
   }
   const workerMode = (provider: ProviderId) =>
-    requestedMode || (provider === 'codex' && leadIsAuto ? 'auto' : undefined);
+    requestedMode || ((provider === 'codex' || provider === 'gemini-neon') && leadIsAuto ? 'auto' : undefined);
 
   let spawned = await herdr.spawnInteractiveAgent({
     provider: resolved.provider,
@@ -3135,7 +3139,26 @@ app.post<{ Params: { id: string }; Body: { paths?: unknown } }>(
   }
 );
 
-registerVaultRoutes(app, { db, vault, couch: couchVault, sessionInfo: vaultSessionInfo });
+registerVaultRoutes(app, {
+  db,
+  vault,
+  couch: couchVault,
+  sessionInfo: vaultSessionInfo,
+  onApproved: (note) =>
+    notifyApproval(note, {
+      vaultDir: vault.store.getVaultDir(),
+      sessions: (noteId) =>
+        vault.activeSessions(noteId).map((id) => ({ id, title: db.getSession(id)?.title || id })),
+      lead: async (sessionId) => {
+        const lead = getSessionLead(sessionId);
+        const term = lead ? await herdr.getTerminal(lead.herdr_id) : null;
+        // Addresses get reused, so the terminal must still carry this session's label.
+        if (!lead || term?.labels?.session !== sessionId || term.state === 'finished') return null;
+        return { address: lead.herdr_id, blocked: mapHcTerminalStatus(term) === 'blocked' };
+      },
+      send: async (address, message) => !(await herdr.sendMessage(address, message)).simulated,
+    }),
+});
 
 app.get('/api/skills', async () => ({ skills: db.listSkills() }));
 

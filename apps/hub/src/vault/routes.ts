@@ -5,7 +5,7 @@ import type { HubDatabase } from '../db.js';
 import type { DomainName, ProposalStatus } from '../types.js';
 import { isArchivedPath, isDomain, VaultPathError } from '../vaultfs.js';
 import { buildVaultBrief } from './brief.js';
-import { VaultConflictError, VaultError, type SessionInfo, type VaultService } from './service.js';
+import { VaultConflictError, VaultError, type SessionInfo, type VaultService, type NoteDetail } from './service.js';
 
 /** Forward vault changes without broadcasting note bodies. */
 export function forwardVaultEvents(vault: VaultService, emit: (event: string, payload: unknown) => void): void {
@@ -35,6 +35,8 @@ export function registerVaultRoutes(
     vault: VaultService;
     couch: CouchVaultSync;
     sessionInfo: (id: string) => SessionInfo | undefined;
+    /** Called after a proposal becomes approved; returns what to tell the user. */
+    onApproved?: (note: NoteDetail) => Promise<string>;
   }
 ): void {
   const { db, vault, couch } = deps;
@@ -158,22 +160,43 @@ export function registerVaultRoutes(
     })
   );
 
-  app.put<{ Params: { id: string }; Body: { baseVersion?: unknown; markdown?: unknown } | undefined }>(
+  app.put<{
+    Params: { id: string };
+    Body: { baseVersion?: unknown; markdown?: unknown; baseText?: unknown; baseHash?: string;
+      autosave?: unknown; promote?: unknown } | undefined;
+  }>(
     '/api/vault/notes/:id',
     async (req, reply) =>
       run(reply, () => {
-        const { baseVersion, markdown } = req.body ?? {};
+        const { baseVersion, markdown, baseText, baseHash, autosave, promote } = req.body ?? {};
         if (typeof baseVersion !== 'number') throw new VaultError(400, 'baseVersion is required');
-        return { note: vault.save(req.params.id, baseVersion, str(markdown, 'markdown')) };
+        return { note: vault.save(req.params.id, baseVersion, str(markdown, 'markdown'), {
+          baseText: baseText === undefined ? undefined : str(baseText, 'baseText'),
+          baseHash,
+          autosave: autosave === true,
+          promote: promote === true,
+        }) };
       })
   );
 
-  app.patch<{ Params: { id: string }; Body: { status?: ProposalStatus; baseVersion?: number } | undefined }>(
+  app.patch<{ Params: { id: string }; Body: { status?: ProposalStatus; baseVersion?: number; baseHash?: string } | undefined }>(
     '/api/vault/notes/:id/status',
-    async (req, reply) =>
-      run(reply, () => ({
-        note: vault.setStatus(req.params.id, req.body?.status as ProposalStatus, req.body?.baseVersion),
-      }))
+    async (req, reply) => {
+      let approved: NoteDetail | undefined;
+      const result = await run(reply, () => {
+        const current = vault.detail(req.params.id);
+        const approving = req.body?.status === 'approved' && current.isProposal && current.status !== 'approved';
+        // The list a client is looking at may predate its session being archived.
+        if (approving && !current.hasSession) throw new VaultError(409, 'No active session to approve for');
+        const note = vault.setStatus(req.params.id, req.body?.status as ProposalStatus, req.body?.baseVersion, req.body?.baseHash);
+        if (approving) approved = note;
+        return { note };
+      });
+      if (!approved || !deps.onApproved) return result;
+      // The approval is already saved, so a failed notice must not turn into a failed request.
+      const notice = await deps.onApproved(approved).catch(() => 'The session could not be told. Tell it to continue.');
+      return { note: approved, notice };
+    }
   );
 
   app.post<{ Params: { id: string }; Body: { baseVersion?: number } | undefined }>(
@@ -196,7 +219,7 @@ export function registerVaultRoutes(
 
   app.get<{ Params: { id: string; version: string } }>(
     '/api/vault/notes/:id/revisions/:version',
-    async (req, reply) => run(reply, () => vault.revision(req.params.id, Number(req.params.version)))
+    async (req, reply) => run(reply, () => vault.revision(req.params.id, req.params.version))
   );
 
   app.get<{ Querystring: { sessionId?: string } }>('/api/vault/contract', async (req, reply) =>

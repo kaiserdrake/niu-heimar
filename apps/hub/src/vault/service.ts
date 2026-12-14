@@ -26,13 +26,14 @@ import { buildNote, normalizeBody, parseNote, patchHeaderLine, patchLocation, ty
 import { markMigrated, migrateVaultLayout, needsMigration } from './migrate.js';
 import { VaultWatcher } from './watcher.js';
 
-export type RevisionSource = 'disk' | 'ui' | 'couch' | 'migration' | 'status';
+export type RevisionSource = 'autosave' | 'disk' | 'ui' | 'couch' | 'migration' | 'status';
 export type LinkKind = 'created' | 'edited' | 'referenced';
 
 export interface SessionInfo {
   id: string;
   domain: DomainName;
   projectId: string;
+  archived?: boolean;
 }
 
 export type VaultEvent =
@@ -52,10 +53,14 @@ export interface NoteSummary {
   relPath: string;
   folder: string;
   title: string;
+  /** An active session is linked, so there is someone to act on an approval. */
+  hasSession: boolean;
   isProposal: boolean;
   domain: NoteDomain;
   status: ProposalStatus;
   version: number;
+  autosaveStamp: string | null;
+  textHash: string;
   author: string;
   updatedAt: string;
   conflict: boolean;
@@ -146,6 +151,8 @@ interface IngestContext {
 }
 
 export interface RemoteNote {
+  version?: number;
+  autosaveStamp?: string | null;
   id: string;
   folder: string;
   title: string;
@@ -282,6 +289,25 @@ export class VaultService {
     ).map((r) => r.session_id);
   }
 
+  /**
+   * Sessions that wrote the note and can still act on it: existing, not archived and in a domain the note
+   * is compatible with now (it may have moved since it was linked). The creator first, then newest.
+   */
+  public activeSessions(noteId: string): string[] {
+    const rows = this.db.db
+      .prepare(
+        "SELECT session_id FROM vault_note_links WHERE note_id = ? AND kind != 'referenced' ORDER BY kind = 'created' DESC, created_at DESC"
+      )
+      .all(noteId) as unknown as Array<{ session_id: string }>;
+    const note = this.row(noteId);
+    return rows
+      .map((r) => r.session_id)
+      .filter((id) => {
+        const info = this.options.sessionInfo?.(id);
+        return note && info && !info.archived && domainsCompatible(note.domain, info.domain);
+      });
+  }
+
   /** Returns true when a new link was stored. */
   public link(noteId: string, sessionId: string, kind: LinkKind): boolean {
     const note = this.row(noteId);
@@ -322,16 +348,26 @@ export class VaultService {
       tags: parseTags(note.tags_json),
       domain: note.domain,
     });
+    if (note.autosave_stamp) {
+      const result = this.db.db.prepare(
+        `UPDATE vault_note_revisions SET rel_path = ?, meta_json = ?, markdown = ?, sha = ?,
+          author = ?, created_at = ?, source = ?
+         WHERE note_id = ? AND version = ? AND autosave_stamp = ?`
+      ).run(note.rel_path, meta, note.markdown, note.disk_sha, author, new Date(now).toISOString(),
+        source, note.id, note.version, note.autosave_stamp);
+      if (result.changes) return;
+    }
     const last = this.db.db
       .prepare('SELECT * FROM vault_note_revisions WHERE note_id = ? ORDER BY id DESC LIMIT 1')
       .get(note.id) as
-      | { id: number; source: string; session_id: string | null; created_at: string; meta_json: string }
+      | { id: number; autosave_stamp: string | null; source: string; session_id: string | null; created_at: string; meta_json: string }
       | undefined;
     // An agent's stream of small edits collapses into one revision; approved text is never replaced.
     if (
       last &&
       source === 'disk' &&
       last.source === 'disk' &&
+      !last.autosave_stamp && !note.autosave_stamp &&
       last.session_id === (sessionId ?? null) &&
       now - Date.parse(last.created_at) < COALESCE_MS &&
       (JSON.parse(last.meta_json) as { status?: string }).status !== 'approved'
@@ -347,12 +383,13 @@ export class VaultService {
     this.db.db
       .prepare(
         `INSERT INTO vault_note_revisions
-           (note_id, version, rel_path, meta_json, markdown, sha, source, author, session_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (note_id, version, autosave_stamp, rel_path, meta_json, markdown, sha, source, author, session_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         note.id,
         note.version,
+        note.autosave_stamp,
         note.rel_path,
         meta,
         note.markdown,
@@ -364,25 +401,30 @@ export class VaultService {
       );
   }
 
-  public revisions(id: string): Array<{ version: number; source: string; author: string; createdAt: string }> {
+  public revisions(id: string): Array<{ version: number; autosaveStamp: string | null; source: string; author: string; createdAt: string }> {
     this.live(id);
     return this.db.db
       .prepare(
-        `SELECT version, source, author, created_at AS createdAt FROM vault_note_revisions
-         WHERE note_id = ? AND source != 'status' ORDER BY id DESC`
+        `SELECT version, autosave_stamp AS autosaveStamp, source, author, created_at AS createdAt FROM vault_note_revisions
+         WHERE note_id = ? AND (source != 'status' OR EXISTS (
+           SELECT 1 FROM vault_note_revisions a WHERE a.note_id = vault_note_revisions.note_id
+             AND a.version = vault_note_revisions.version AND a.autosave_stamp IS NOT NULL
+         )) ORDER BY id DESC`
       )
-      .all(id) as unknown as Array<{ version: number; source: string; author: string; createdAt: string }>;
+      .all(id) as unknown as Array<{ version: number; autosaveStamp: string | null; source: string; author: string; createdAt: string }>;
   }
 
-  public revision(id: string, version: number): { version: number; markdown: string } {
+  public revision(id: string, version: number | string) {
+    const key = /^(\d+)(?:\.(\d{6}))?$/.exec(String(version));
+    if (!key) throw new VaultError(404, 'Revision not found');
     this.live(id);
     const found = this.db.db
       .prepare(
-        'SELECT version, markdown FROM vault_note_revisions WHERE note_id = ? AND version = ? ORDER BY id DESC LIMIT 1'
+        'SELECT version, autosave_stamp AS autosaveStamp, markdown FROM vault_note_revisions WHERE note_id = ? AND version = ? AND autosave_stamp IS ? ORDER BY id DESC LIMIT 1'
       )
-      .get(id, version) as unknown as { version: number; markdown: string } | undefined;
+      .get(id, Number(key[1]), key[2] ?? null) as unknown as { version: number; autosaveStamp: string | null; markdown: string } | undefined;
     if (!found) throw new VaultError(404, 'Revision not found');
-    return { version: found.version, markdown: found.markdown };
+    return { ...found };
   }
 
   /** Everything for 30 days, then one per day, at most 200. Approved proposals keep all. */
@@ -391,20 +433,27 @@ export class VaultService {
       .prepare("SELECT id FROM vault_notes WHERE NOT (is_proposal = 1 AND status = 'approved')")
       .all() as unknown as Array<{ id: string }>;
     const select = this.db.db.prepare(
-      'SELECT id, created_at FROM vault_note_revisions WHERE note_id = ? ORDER BY id DESC'
+      'SELECT id, version, autosave_stamp, created_at FROM vault_note_revisions WHERE note_id = ? ORDER BY id DESC'
     );
     const remove = this.db.db.prepare('DELETE FROM vault_note_revisions WHERE id = ?');
     const cutoff = this.now() - KEEP_ALL_MS;
     for (const { id } of notes) {
       const days = new Set<string>();
+      const bases = new Set<number>();
       let kept = 0;
-      for (const rev of select.all(id) as unknown as Array<{ id: number; created_at: string }>) {
+      for (const rev of select.all(id) as unknown as Array<{
+        id: number; version: number; autosave_stamp: string | null; created_at: string;
+      }>) {
         const old = Date.parse(rev.created_at) < cutoff;
         const day = rev.created_at.slice(0, 10);
-        if (kept > 0 && (kept >= MAX_REVISIONS || (old && days.has(day)))) {
+        // Keep the integer counterpart of a retained daily snapshot for compare/restore.
+        const base = !rev.autosave_stamp && bases.delete(rev.version);
+        const reserve = rev.autosave_stamp && !bases.has(rev.version) ? 1 : 0;
+        if (!base && (kept + bases.size + reserve >= MAX_REVISIONS || (old && days.has(day)))) {
           remove.run(rev.id);
           continue;
         }
+        if (rev.autosave_stamp) bases.add(rev.version);
         days.add(day);
         kept++;
       }
@@ -576,6 +625,15 @@ export class VaultService {
       : changed
         ? Math.max(prior.version, adopting ? fileVersion : 0) + 1
         : prior.version;
+    const stamp = prior ? (changed ? null : prior.autosave_stamp)
+      : typeof meta.autosave_stamp === 'string' && /^\d{6}$/.test(meta.autosave_stamp) ? meta.autosave_stamp : null;
+    if (prior && changed && meta.autosave_stamp !== undefined) {
+      const end = raw.indexOf('\n---', 3);
+      const header = raw.slice(0, end).replace(/^autosave_stamp:.*\r?\n?/m, '')
+        .replace(/^version:.*$/m, `version: ${version}`);
+      const patched = header + raw.slice(end);
+      if (this.store.write(rel, patched, sha)) sha = sha256(patched);
+    }
     const live = !context.boot;
     const updatedAt = prior
       ? changed
@@ -600,6 +658,7 @@ export class VaultService {
         author,
         status,
         version,
+        autosave_stamp: stamp,
         tags_json: tagsJson,
         markdown: body,
         couch_rev: prior?.couch_rev ?? null,
@@ -633,7 +692,7 @@ export class VaultService {
       this.db.db
         .prepare(
           // Without a sha the file is read again in full once it is small enough.
-          `UPDATE vault_notes SET status = 'review', file_status = 'review', version = version + 1,
+          `UPDATE vault_notes SET status = 'review', file_status = 'review', version = version + 1, autosave_stamp = NULL,
              disk_sha = NULL, updated_at = ? WHERE id = ?`
         )
         .run(new Date(this.now()).toISOString(), note.id);
@@ -715,6 +774,7 @@ export class VaultService {
         ['author', note.author],
         ['status', note.status],
         ['version', note.version],
+        ['autosave_stamp', note.autosave_stamp ?? undefined],
         ['tags', parseTags(note.tags_json)],
         ['updated_at', note.updated_at],
       ],
@@ -736,6 +796,12 @@ export class VaultService {
     const file = this.store.read(rel);
     if (!file && this.store.size(rel) > MAX_NOTE_BYTES) {
       throw new VaultError(413, 'The file on disk is over the 1 MiB limit; shrink it outside the hub');
+    }
+    // The file may have changed after current() checked the client's base.
+    if (source === 'autosave' && !file) throw new VaultError(404, 'Note not found');
+    if (file && next.disk_sha && file.sha !== next.disk_sha && !next.deleted_at) {
+      this.ingest(rel);
+      throw new VaultConflictError(this.detail(next.id));
     }
     const content = this.compose(next, file ? parseNote(file.raw) : undefined);
     if (Buffer.byteLength(content) > MAX_NOTE_BYTES) throw new VaultError(413, TOO_LARGE);
@@ -766,10 +832,13 @@ export class VaultService {
       relPath: note.rel_path ?? '',
       folder: note.folder,
       title: note.title,
+      hasSession: this.activeSessions(note.id).length > 0,
       isProposal: Boolean(note.is_proposal),
       domain: note.domain,
       status: note.status,
       version: note.version,
+      autosaveStamp: note.autosave_stamp,
+      textHash: sha256(note.markdown),
       author: note.author,
       updatedAt: iso(note.updated_at, this.now()),
       conflict: Boolean(note.conflict),
@@ -958,6 +1027,7 @@ export class VaultService {
       author: UI_AUTHOR,
       status: input.status ?? (input.isProposal ? 'review' : 'evergreen'),
       version: 1,
+      autosave_stamp: null,
       tags_json: JSON.stringify(input.tags ?? [input.isProposal ? 'proposal' : 'note']),
       markdown: normalizeBody(input.markdown ?? `# ${title}\n`),
       couch_rev: null,
@@ -982,41 +1052,70 @@ export class VaultService {
     return this.row(id)!;
   }
 
-  public save(id: string, baseVersion: number, markdown: string): NoteDetail {
+  private checkBase(note: VaultNoteRecord, baseHash?: string, baseText?: string): void {
+    // Before the first autosave the integer version alone identifies the text.
+    const checkHash = note.autosave_stamp !== null || baseHash !== undefined;
+    if ((checkHash && baseHash !== sha256(note.markdown)) || (baseText !== undefined && baseText !== note.markdown)) {
+      if (note.deleted_at) throw new VaultError(409, 'Deleted note changed');
+      throw new VaultConflictError(this.detail(note.id));
+    }
+  }
+
+  public save(
+    id: string,
+    baseVersion: number,
+    markdown: string,
+    { autosave, baseText, baseHash, promote }: {
+      autosave?: boolean; baseText?: string; baseHash?: string; promote?: boolean;
+    } = {}
+  ): NoteDetail {
     const note = this.current(id);
     if (!note.rel_path) throw new VaultError(404, 'Note not found');
     if (isArchivedPath(note.rel_path)) throw new VaultError(409, ARCHIVED);
-    // A deleted note is recreated whatever the base version; its last disk text stays in history.
+    if (autosave && (note.deleted_at || !this.store.exists(note.rel_path))) throw new VaultError(404, 'Note not found');
+    if (autosave && (note.conflict || (note.is_proposal && note.status === 'approved'))) {
+      throw new VaultConflictError(this.detail(id));
+    }
+    this.checkBase(note, baseHash, baseText);
+    if (autosave && baseHash === undefined && baseText === undefined) throw new VaultConflictError(this.detail(id));
+    // Restore and Keep mine require a new revision even when the timer initiates the write.
+    const daily = autosave && !promote;
     if (!note.deleted_at && note.version !== baseVersion) throw new VaultConflictError(this.detail(id));
     const body = normalizeBody(markdown);
     // Saving a note that was deleted on disk recreates it.
-    if (body === note.markdown && !note.deleted_at && this.store.exists(note.rel_path)) {
+    if (body === note.markdown && (daily || !note.autosave_stamp) && !note.deleted_at && this.store.exists(note.rel_path)) {
       if (note.conflict) this.db.db.prepare('UPDATE vault_notes SET conflict = 0 WHERE id = ?').run(id);
       return this.detail(id);
     }
+    const now = new Date(this.now());
+    const stamp = [now.getFullYear() % 100, now.getMonth() + 1, now.getDate()]
+      .map(n => String(n).padStart(2, '0')).join('');
     this.commit(
       {
         ...note,
         markdown: body,
-        version: note.version + 1,
-        updated_at: new Date(this.now()).toISOString(),
+        version: daily ? note.version : note.version + 1,
+        autosave_stamp: daily ? stamp : null,
+        // Give successive saves on one integer a strict order, even within a millisecond.
+        updated_at: new Date(Math.max(now.getTime(), (Date.parse(note.updated_at) || 0) + 1)).toISOString(),
         conflict: 0,
       },
-      'ui',
+      daily ? 'autosave' : 'ui',
       UI_AUTHOR
     );
     return this.detail(id);
   }
 
-  public setStatus(id: string, status: ProposalStatus, baseVersion?: number): NoteDetail {
+  public setStatus(id: string, status: ProposalStatus, baseVersion?: number, baseHash?: string): NoteDetail {
     if (!VALID_STATUSES.has(status)) throw new VaultError(400, 'Unknown status');
     const note = this.current(id);
     if (note.deleted_at || !note.rel_path) throw new VaultError(404, 'Note not found');
     if (isArchivedPath(note.rel_path)) throw new VaultError(409, ARCHIVED);
     if (baseVersion !== undefined && note.version !== baseVersion) throw new VaultConflictError(this.detail(id));
+    this.checkBase(note, baseHash);
     if (note.status !== status) {
       this.commit(
-        { ...note, status, version: note.version + 1, updated_at: new Date(this.now()).toISOString() },
+        { ...note, status, version: note.version + 1, autosave_stamp: null, updated_at: new Date(this.now()).toISOString() },
         'status',
         UI_AUTHOR
       );
@@ -1246,7 +1345,7 @@ export class VaultService {
     return this.detail(id);
   }
 
-  /** The old `POST /api/vault/notes` body: an upsert by id, last writer wins. */
+  /** Legacy upserts need a text base to replace an autosaved version. */
   public legacySave(input: {
     id: string;
     folder?: string;
@@ -1257,6 +1356,8 @@ export class VaultService {
     status?: ProposalStatus;
     tags?: string[];
     markdown: string;
+    baseText?: string;
+    baseHash?: string;
   }): VaultNoteRecord {
     const id = input.id.replace(/[^a-zA-Z0-9_-]/g, '-');
     // The old body cannot approve; that is the status PATCH's job.
@@ -1274,6 +1375,7 @@ export class VaultService {
     const note = this.current(id);
     if (!note.rel_path) throw new VaultError(404, 'Note not found');
     if (isArchivedPath(note.rel_path)) throw new VaultError(409, ARCHIVED);
+    this.checkBase(note, input.baseHash, input.baseText);
     const body = normalizeBody(input.markdown ?? note.markdown);
     return this.commit(
       {
@@ -1287,6 +1389,7 @@ export class VaultService {
             : (validStatus(input.status) ?? note.status),
         tags_json: input.tags ? JSON.stringify(input.tags) : note.tags_json,
         version: note.version + 1,
+        autosave_stamp: null,
         updated_at: new Date(this.now()).toISOString(),
       },
       'ui',
@@ -1330,6 +1433,11 @@ export class VaultService {
       return 'refused';
     }
     const body = normalizeBody(remote.markdown);
+    const remoteVersion = remote.version && Number.isSafeInteger(remote.version) && remote.version > 0 ? remote.version : 1;
+    const stamp = typeof remote.autosaveStamp === 'string' && /^\d{6}$/.test(remote.autosaveStamp)
+      && (!local || remoteVersion > local.version || (remoteVersion === local.version
+        && remote.status === local.status && remote.title === local.title))
+      && !(remote.isProposal && remote.status === 'approved') ? remote.autosaveStamp : null;
     // Leaves room for the header the hub adds.
     if (Buffer.byteLength(body) > MAX_NOTE_BYTES - 4096 || (local?.rel_path && this.store.size(local.rel_path) > MAX_NOTE_BYTES)) {
       this.log(`vault: CouchDB note ${remote.id} not applied. ${TOO_LARGE}`);
@@ -1344,7 +1452,7 @@ export class VaultService {
           this.setCouchState(local.id, remote.couchRev, null);
           return 'local';
         }
-        if (!moved && remote.title === local.title && remote.status === local.status) {
+        if (!moved && remote.title === local.title && remote.status === local.status && stamp === local.autosave_stamp) {
           this.setCouchState(local.id, remote.couchRev, local.disk_sha);
           return 'skipped';
         }
@@ -1355,7 +1463,7 @@ export class VaultService {
       } else if (dirty && local.rel_path) {
         const suffix = remote.couchRev.replace(/[^A-Za-z0-9-]/g, '').slice(0, 12) || 'remote';
         const rel = `${local.rel_path.slice(0, -3)}.conflict-${suffix}.md`;
-        const copy = this.compose({ ...local, id: rel.slice(0, -3), title: `${remote.title} (conflict)`, markdown: body });
+        const copy = this.compose({ ...local, autosave_stamp: null, id: rel.slice(0, -3), title: `${remote.title} (conflict)`, markdown: body });
         if (this.store.write(rel, copy, null)) this.ingest(rel);
         else if (!this.store.exists(rel)) return 'refused';
         this.db.db
@@ -1367,7 +1475,7 @@ export class VaultService {
       if (moved && local.rel_path) {
         this.moveFile(local, local.rel_path, remote.domain, remote.folder, 'couch');
         local = this.live(remote.id);
-        if (body === local.markdown && remote.title === local.title && remote.status === local.status) {
+        if (body === local.markdown && remote.title === local.title && remote.status === local.status && stamp === local.autosave_stamp) {
           this.setCouchState(local.id, remote.couchRev, local.disk_sha);
           this.emitUpdated(local.id, 'couch');
           return 'applied';
@@ -1385,7 +1493,8 @@ export class VaultService {
       project_id: remote.projectId,
       author: remote.author,
       status: remote.status,
-      version: (local?.version ?? 0) + 1,
+      version: stamp ? remoteVersion : Math.max(remoteVersion, (local?.version ?? 0) + 1),
+      autosave_stamp: stamp,
       tags_json: JSON.stringify(remote.tags),
       markdown: body,
       couch_rev: remote.couchRev,

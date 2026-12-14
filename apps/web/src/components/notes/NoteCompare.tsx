@@ -1,3 +1,4 @@
+import { revisionKey } from '../../lib/noteAutosave';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronUp, X } from 'lucide-react';
 import { errorMessage } from '../../api';
@@ -221,13 +222,13 @@ export function DiffPanel({
   );
 }
 
-const describe = (r: NoteRevisionMeta, latest: number) =>
-  `v${r.version} · ${new Date(r.createdAt).toLocaleString(undefined, {
+const describe = (r: NoteRevisionMeta, latest: string) =>
+  `v${revisionKey(r)} · ${new Date(r.createdAt).toLocaleString(undefined, {
     day: 'numeric',
     month: 'short',
     hour: '2-digit',
     minute: '2-digit',
-  })} · ${r.author}${r.version === latest ? ' (latest)' : ''}`;
+  })} · ${r.author}${revisionKey(r) === latest ? ' (latest)' : ''}`;
 
 /** The version this browser last read, as recorded by the notes tree. */
 function lastReadVersion(noteId: string): number | undefined {
@@ -247,8 +248,8 @@ export function NoteCompare({ noteId, t, onClose }: { noteId: string; t: ThemeTo
   const [title, setTitle] = useState('');
   const [archived, setArchived] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [picked, setPicked] = useState<{ left?: number; right?: number }>({});
-  const [texts, setTexts] = useState<Record<number, string>>({});
+  const [picked, setPicked] = useState<{ left?: string; right?: string }>({});
+  const [texts, setTexts] = useState<Record<string, string>>({});
   // Taken on mount: reading the note afterwards must not move the default.
   const [read] = useState(() => lastReadVersion(noteId));
 
@@ -256,6 +257,7 @@ export function NoteCompare({ noteId, t, onClose }: { noteId: string; t: ThemeTo
     try {
       const [list, note] = await Promise.all([fetchRevisions(noteId), fetchNote(noteId)]);
       setRevisions(list);
+      setTexts({});
       setTitle(note.title);
       setArchived(note.archived);
       setError(null);
@@ -274,13 +276,11 @@ export function NoteCompare({ noteId, t, onClose }: { noteId: string; t: ThemeTo
     });
   }, [noteId, load]);
 
-  const latest = revisions?.[0]?.version;
+  const latest = revisions?.[0] && revisionKey(revisions[0]);
   const right = picked.right ?? latest;
-  const sinceRead =
-    read !== undefined && latest !== undefined && read < latest
-      ? revisions?.find((r) => r.version <= read)?.version
-      : undefined;
-  const left = picked.left ?? (sinceRead !== latest ? sinceRead : undefined) ?? revisions?.[1]?.version;
+  const sinceRead = read === undefined ? undefined : revisions?.find((r) => r.version <= read);
+  const older = sinceRead && revisionKey(sinceRead) !== latest ? sinceRead : revisions?.[1];
+  const left = picked.left ?? (older && revisionKey(older));
 
   useEffect(() => {
     let active = true;
@@ -326,16 +326,16 @@ export function NoteCompare({ noteId, t, onClose }: { noteId: string; t: ThemeTo
     );
   }
 
-  const picker = (label: string, value: number, key: 'left' | 'right') => (
+  const picker = (label: string, value: string, key: 'left' | 'right') => (
     <select
       aria-label={label}
       value={value}
-      onChange={(e) => setPicked((p) => ({ ...p, [key]: Number(e.target.value) }))}
+      onChange={(e) => setPicked((p) => ({ ...p, [key]: e.target.value }))}
       className="rounded px-1.5 py-0.5 min-w-0"
       style={{ backgroundColor: t.bgElevated, color: t.textPrimary, border: `1px solid ${t.border}` }}
     >
       {revisions.map((r) => (
-        <option key={r.version} value={r.version}>
+        <option key={revisionKey(r)} value={revisionKey(r)}>
           {describe(r, latest)}
         </option>
       ))}

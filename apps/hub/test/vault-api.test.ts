@@ -244,6 +244,9 @@ test('a disk ingest never approves; only the PATCH does', async (t) => {
   write('PERSONAL/Proposals/p.md', 'p', 'approved', 'y');
   check('p', 'PERSONAL/Proposals/p.md', 'changes_requested');
   // Once approved, frontmatter-only rewrites keep it and a body change drops it.
+  // Nobody to act on it yet.
+  assert.equal((await e.call('PATCH', `${one('p')}/status`, { status: 'approved' })).status, 409);
+  e.vault.link('p', 's1', 'created');
   await e.call('PATCH', `${one('p')}/status`, { status: 'approved' });
   write('PERSONAL/Proposals/p.md', 'p', 'draft', 'y');
   check('p', 'PERSONAL/Proposals/p.md', 'approved');
@@ -413,4 +416,115 @@ test('search mode=lines returns snippets, line numbers, AND of terms, domain iso
   const withArchived = await searchLines('PERSONAL', 'alpha beta', true);
   assert.ok(withArchived.some((h) => h.id === 'arch' && h.line === 1 && h.snippet.includes('archived line')));
   assert.ok(!withArchived.some((h) => h.id === 'w'));
+});
+
+test('autosave retains the integer revision, replaces only today, rejects stale tabs and promotes unchanged text', async (t) => {
+  const e = await env(t);
+  e.clock.now = new Date(2026, 11, 14, 23, 59).getTime();
+  const n = e.vault.create({ title: 'Daily', domain: 'PERSONAL', folder: 'Notes', isProposal: false, markdown: 'initial' });
+  const url = one(n.id);
+  const save = (baseText: string, markdown: string, autosave = true) =>
+    e.call('PUT', url, { baseVersion: 1, markdown, baseText, autosave, baseHash: e.vault.detail(n.id).textHash });
+  const first = (await save('initial', 'one')).body.note;
+  assert.deepEqual([first.version, first.autosaveStamp], [1, '261214']);
+  assert.match(e.read(first.relPath), /autosave_stamp: "261214"/);
+  e.vault.reconcile();
+  assert.equal((await save('one', 'two')).status, 200);
+  for (const automatic of [true, false]) {
+    const stale = await save('one', 'clobber', automatic);
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.current.markdown, 'two');
+  }
+  assert.equal((await e.call('PUT', url, { baseVersion: 1, markdown: 'legacy' })).status, 409);
+  e.clock.now += 120_000;
+  assert.equal((await save('two', 'three')).body.note.autosaveStamp, '261215');
+  assert.deepEqual(e.vault.revisions(n.id).map(r => r.autosaveStamp), ['261215', '261214', null]);
+  for (const [key, text] of [['1', 'initial'], ['1.261214', 'two'], ['1.261215', 'three']]) {
+    assert.equal((await e.call('GET', url + '/revisions/' + key)).body.markdown, text);
+  }
+  e.clock.now += 40 * 86_400_000;
+  e.vault.prune();
+  assert.equal(e.vault.revision(n.id, 1).markdown, 'initial');
+  const promoted = (await save('three', 'three', false)).body.note;
+  assert.deepEqual([promoted.version, promoted.autosaveStamp], [2, null]);
+  assert.doesNotMatch(e.read(first.relPath), /autosave_stamp/);
+});
+
+test('status and disk changes clear stamps, approved, conflicted, archived and missing notes refuse autosave', async (t) => {
+  const e = await env(t);
+  const n = e.vault.create({ title: 'Guard', domain: 'PERSONAL', folder: 'Proposals', isProposal: true });
+  const auto = (baseVersion: number, baseText: string) =>
+    e.call('PUT', one(n.id), { baseVersion, baseText, markdown: 'changed', autosave: true });
+  assert.equal((await auto(1, n.markdown)).status, 200);
+  assert.throws(() => e.vault.setStatus(n.id, 'approved', 1, 'stale'), /changed/);
+  const approved = e.vault.setStatus(n.id, 'approved', 1, e.vault.detail(n.id).textHash);
+  assert.deepEqual([approved.version, approved.autosaveStamp], [2, null]);
+  assert.equal((await auto(2, 'changed')).status, 409);
+  e.vault.setStatus(n.id, 'review', 2);
+  e.vault.save(n.id, 3, 'daily', { autosave: true, baseText: 'changed' });
+  assert.equal(e.vault.revision(n.id, 3).markdown, 'changed');
+  e.put(n.rel_path!, e.read(n.rel_path!).replace('daily', 'external'));
+  e.vault.reconcile();
+  const disk = e.vault.detail(n.id);
+  assert.deepEqual([disk.version, disk.autosaveStamp], [4, null]);
+  assert.doesNotMatch(e.read(n.rel_path!), /autosave_stamp/);
+  e.db.db.prepare('UPDATE vault_notes SET conflict = 1 WHERE id = ?').run(n.id);
+  assert.equal((await auto(4, 'external')).status, 409);
+  e.db.db.prepare('UPDATE vault_notes SET conflict = 0 WHERE id = ?').run(n.id);
+  e.vault.archive(n.id, 4);
+  assert.equal((await auto(4, 'external')).status, 409);
+  const restored = e.vault.restore(n.id);
+  fs.unlinkSync(e.vaultDir + '/' + restored.relPath);
+  assert.equal((await auto(4, 'external')).status, 404);
+  assert.equal(e.has(restored.relPath), false);
+});
+
+test('reindex and remote autosaves preserve the stamp, ordinary remote edits promote', async (t) => {
+  const e = await env(t);
+  e.put('PERSONAL/Notes/indexed.md', doc({ id: 'indexed', version: 5, autosave_stamp: '261210' }, 'first'));
+  e.vault.reconcile();
+  const n = e.vault.detail('indexed');
+  assert.equal(n.autosaveStamp, '261210');
+  e.vault.setCouchState(n.id, '1-a', e.vault.row(n.id)!.disk_sha);
+  const remote = { ...n, domain: 'PERSONAL' as const, couchRev: '2-b', markdown: 'second' };
+  assert.equal(e.vault.applyRemote(remote), 'applied');
+  assert.equal(e.vault.revision(n.id, '5.261210').markdown, 'second');
+  e.vault.applyRemote({ ...remote, autosaveStamp: null, couchRev: '3-c', markdown: 'third' });
+  const next = e.vault.detail(n.id);
+  assert.deepEqual([next.version, next.autosaveStamp], [6, null]);
+});
+
+test('stamped writes require the matching hash, including approval and legacy saves', async (t) => {
+  const e = await env(t);
+  const n = e.vault.create({ title: 'Hash', folder: 'Proposals', isProposal: true, domain: 'PERSONAL', sessionId: 's1' });
+  const url = one(n.id);
+  const put = (markdown: string, baseHash?: string) =>
+    e.call('PUT', url, { markdown, baseVersion: 1, baseHash, autosave: true });
+  const first = (await put('one', e.vault.detail(n.id).textHash)).body.note;
+  const second = (await put('two', first.textHash)).body.note;
+  assert.ok(second.updatedAt > first.updatedAt);
+  const approve = (baseHash?: string) =>
+    e.call('PATCH', url + '/status', { baseHash, baseVersion: 1, status: 'approved' });
+  for (const baseHash of [undefined, first.textHash]) {
+    assert.equal((await approve(baseHash)).status, 409);
+    assert.equal((await put('overwrite', baseHash)).status, 409);
+    assert.equal((await e.call('PUT', url, { baseVersion: 1, baseText: 'two', baseHash, markdown: 'overwrite' })).status, 409);
+    assert.equal((await e.call('POST', '/notes', { id: n.id, title: n.title, baseHash, baseText: 'two', markdown: 'overwrite' })).status, 409);
+  }
+  assert.equal((await approve(second.textHash)).body.note.status, 'approved');
+});
+
+test('automatic promotion preserves the replaced daily text and respects autosave guards', async (t) => {
+  const e = await env(t);
+  const n = e.vault.create({ title: 'Restore', folder: 'Notes', domain: 'PERSONAL', isProposal: false });
+  const daily = e.vault.save(n.id, 1, 'today', { autosave: true, baseText: n.markdown });
+  const promote = () => e.call('PUT', one(n.id), {
+    markdown: 'restored and edited', baseVersion: 1, baseHash: daily.textHash, autosave: true, promote: true,
+  });
+  e.db.db.prepare('UPDATE vault_notes SET conflict = 1 WHERE id = ?').run(n.id);
+  assert.equal((await promote()).status, 409);
+  e.db.db.prepare('UPDATE vault_notes SET conflict = 0 WHERE id = ?').run(n.id);
+  const next = (await promote()).body.note;
+  assert.deepEqual([next.version, next.autosaveStamp], [2, null]);
+  assert.equal(e.vault.revision(n.id, '1.' + daily.autosaveStamp).markdown, 'today');
 });

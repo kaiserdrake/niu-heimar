@@ -1,3 +1,4 @@
+import { revisionKey, canCompare } from '../../lib/noteAutosave';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AlertTriangle, Archive, Bookmark, ChevronDown, ChevronRight, Loader2, MoreHorizontal, Pencil, Plus, Search, X } from 'lucide-react';
 import type { ThemePalette, ThemeTokens } from '../../theme';
@@ -491,8 +492,8 @@ export function NotesTree({
 
   const changeStatus = async (note: NoteSummary, status: ProposalStatus) => {
     try {
-      await setNoteStatus(note.id, note.version, status);
-      notify(`${note.title}: ${STATUS_LABEL[status].toLowerCase()}`, 'success');
+      const next = await setNoteStatus(note.id, note.version, status, note.textHash);
+      notify(next.notice ?? `${note.title}: ${STATUS_LABEL[status].toLowerCase()}`, 'success');
     } catch (err) {
       notify(
         err instanceof NoteConflictError
@@ -614,7 +615,7 @@ export function NotesTree({
           {
             id: 'compare',
             label: 'Compare with previous',
-            disabled: note.version < 2,
+            disabled: !canCompare(note),
             onSelect: () => onOpenInNotes(note.id, true),
           },
         ],
@@ -666,7 +667,10 @@ export function NotesTree({
       groups.push({
         id: 'proposal',
         items: [
-          action('approved', `Approve v${note.version}`, t.green),
+          {
+            ...action('approved', `Approve v${revisionKey(note)}${note.hasSession ? '' : ' (no session)'}`, t.green),
+            disabled: dirty || !note.hasSession || note.status === 'approved',
+          },
           action('changes_requested', 'Request changes', t.yellow),
           action('rejected', 'Reject', t.red),
         ],
@@ -1019,7 +1023,7 @@ export function NotesTree({
               )}
               {n.isProposal && <NoteStatusChip status={n.status} t={t} />}
               <span className="text-[10px] shrink-0" style={{ color: t.textMuted }}>
-                v{n.version}
+                v{revisionKey(n)}
               </span>
             </button>
           );

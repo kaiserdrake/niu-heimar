@@ -48,7 +48,7 @@ export function hasUnsavedDraft(id: string): boolean {
   if (!open) return false;
   try {
     // A window that has not loaded yet only has its stored draft to show for it.
-    return open.dirty || localStorage.getItem(`niu:noteDraft:${id}`) !== null;
+    return open.dirty || parseStoredDraft(localStorage.getItem(draftStorageKey(id))) !== null;
   } catch {
     return open.dirty;
   }

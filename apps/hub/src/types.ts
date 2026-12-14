@@ -222,6 +222,7 @@ export interface VaultNoteRecord {
   author: string;
   status: ProposalStatus;
   version: number;
+  autosave_stamp: string | null;
   tags_json: string;
   markdown: string;
   couch_rev: string | null;

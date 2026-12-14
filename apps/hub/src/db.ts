@@ -170,6 +170,7 @@ export class HubDatabase {
     }
     const vaultColNames = new Set(vaultCols.map((c) => c.name));
     for (const [name, type] of [
+      ['autosave_stamp', 'TEXT'],
       ['rel_path', 'TEXT'],
       ['disk_sha', 'TEXT'],
       ['couch_sha', 'TEXT'],
@@ -203,6 +204,10 @@ export class HubDatabase {
         PRIMARY KEY (note_id, session_id)
       );
     `);
+
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('vault_note_revisions') WHERE name = 'autosave_stamp'").get()) {
+      this.db.exec('ALTER TABLE vault_note_revisions ADD COLUMN autosave_stamp TEXT');
+    }
 
     const usageCols = this.db
       .prepare('PRAGMA table_info(usage_events)')

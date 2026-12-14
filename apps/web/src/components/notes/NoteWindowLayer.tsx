@@ -1,3 +1,9 @@
+import {
+  acknowledgeSave, applyServer, canCloseAfterSave, editText, freshDoc, isDirty,
+  keepMine, loadDraft, restoreDraft, storedDraft, type Doc,
+} from '../../lib/noteEditor';
+import type { StoredNoteDraft as Draft } from '../../lib/liveDraft';
+import { revisionKey, autosaveBlocked, sameBody, scheduleAutosave } from '../../lib/noteAutosave';
 import { noteImages } from '../../lib/noteImages';
 import {
   useCallback,
@@ -40,6 +46,7 @@ import { EditorToolbar } from './EditorToolbar';
 import { Markdown } from './Markdown';
 import { DiffPanel } from './NoteCompare';
 
+const AUTOSAVE_KEY = 'niu:noteAutosave';
 const OPEN_KEY = 'niu:noteWindows';
 const draftKey = (id: string) => `niu:noteDraft:${id}`;
 const geomKey = (id: string) => `niu:noteGeom:${id}`;
@@ -179,57 +186,6 @@ function dragGeom(start: Geom, dir: string, dx: number, dy: number, vp: Size): G
 // Document state
 // ---------------------------------------------------------------------------
 
-interface Base {
-  version: number;
-  markdown: string;
-}
-
-interface Doc {
-  note: NoteDetail;
-  /** The saved version the text in the editor is based on. */
-  base: Base;
-  text: string;
-  /** A newer version that arrived while there were unsaved changes. */
-  incoming: NoteDetail | null;
-  /** Set after a clean window reloaded in place, to offer "View changes". */
-  updatedFrom: Base | null;
-  deleted: boolean;
-}
-
-interface Draft {
-  base: number;
-  baseText: string;
-  text: string;
-  title: string;
-}
-
-const baseOf = (note: NoteDetail): Base => ({ version: note.version, markdown: note.markdown });
-
-const freshDoc = (note: NoteDetail): Doc => ({
-  note,
-  base: baseOf(note),
-  text: note.markdown,
-  incoming: null,
-  updatedFrom: null,
-  deleted: false,
-});
-
-/** Folds a version read from the hub into the window. `sent` is the text of a save in flight. */
-function applyServer(d: Doc, server: NoteDetail, sent: string | null): Doc {
-  if (!d.deleted && server.version < Math.max(d.base.version, d.incoming?.version ?? 0)) return d;
-  const rebased = { ...d, note: server, base: baseOf(server), incoming: null, deleted: false };
-  // Status-only change, or the content went back to what we started from.
-  if (server.markdown === d.base.markdown) return rebased;
-  // Our own save echoing back, or someone wrote exactly what we have.
-  if (server.markdown === d.text || (sent !== null && server.markdown.trimEnd() === sent.trimEnd())) {
-    return { ...rebased, text: d.text === sent || d.text === server.markdown ? server.markdown : d.text };
-  }
-  if (d.text === d.base.markdown && !d.incoming) {
-    return { ...rebased, text: server.markdown, updatedFrom: d.updatedFrom ?? d.base };
-  }
-  return { ...d, incoming: server, deleted: false };
-}
-
 /** Stand-in for a note that vanished while we still hold a draft of it. */
 const missingNote = (id: string, draft: Draft): NoteDetail => ({
   id,
@@ -240,6 +196,7 @@ const missingNote = (id: string, draft: Draft): NoteDetail => ({
   domain: 'UNASSIGNED',
   status: 'draft',
   version: draft.base,
+  autosaveStamp: draft.autosaveStamp,
   author: '',
   updatedAt: '',
   conflict: false,
@@ -248,6 +205,7 @@ const missingNote = (id: string, draft: Draft): NoteDetail => ({
   tags: [],
   projectId: null,
   sessionIds: [],
+  hasSession: false,
 });
 
 const isNotFound = (err: unknown) => /not found|404/i.test(errorMessage(err));
@@ -318,6 +276,8 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
   const docRef = useRef<Doc | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [autosave, setAutosave] = useState(() => readStored<boolean>(AUTOSAVE_KEY) === true);
+  const inFlight = useRef<Promise<boolean> | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [draftFailed, setDraftFailed] = useState(false);
   const [preview, setPreview] = useState(false);
@@ -351,12 +311,14 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
     let next: Doc;
     try {
       const note = await fetchNote(id);
-      next = freshDoc(note);
-      if (draft && draft.text !== note.markdown) {
-        const fromDraft = { ...next, base: { version: draft.base, markdown: draft.baseText }, text: draft.text };
-        next = applyServer(fromDraft, note, null);
+      // An earlier load can finish after the editor has already accepted edits or a refresh.
+      if (docRef.current) {
+        update((d) => applyServer(d, note, sendingRef.current));
+        return;
       }
+      next = loadDraft(note, draft);
     } catch (err) {
+      if (docRef.current) return;
       if (isNotFound(err) && draft) {
         next = { ...freshDoc(missingNote(id, draft)), text: draft.text, deleted: true };
       } else if (isNotFound(err) && restored) {
@@ -369,7 +331,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
     }
     docRef.current = next;
     setDocState(next);
-  }, [id, restored]);
+  }, [id, restored, update]);
 
   const refresh = useCallback(async () => {
     if (!docRef.current) return;
@@ -391,30 +353,27 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
     });
   }, [id, load, refresh, update]);
 
-  const dirty = doc !== null && doc.text !== doc.base.markdown;
+  const dirty = doc !== null && isDirty(doc);
 
   useEffect(() => {
     if (doc) updateNoteWindow(id, { dirty });
   }, [id, dirty, doc !== null]);
 
-  // The draft lives only in this browser; saving is always explicit.
+  // Keep a local draft until the hub acknowledges the save.
   const writeDraft = useCallback(() => {
     const d = docRef.current;
     if (!d || closedRef.current) return;
     // A reload cannot resume the network request. Never persist a temporary marker.
     let text = d.text;
     for (const marker of uploads.current) text = text.replace(marker, '');
-    const draft: Draft | null =
-      text === d.base.markdown
-        ? null
-        : { base: d.base.version, baseText: d.base.markdown, text, title: d.note.title };
+    const draft = storedDraft(d, text);
     setDraftFailed(!writeStored(draftKey(id), draft));
   }, [id]);
 
   useEffect(() => {
     const timer = window.setTimeout(writeDraft, 500);
     return () => window.clearTimeout(timer);
-  }, [doc?.text, doc?.base, writeDraft]);
+  }, [doc?.text, doc?.base, doc?.replacement, writeDraft]);
 
   const flushLiveDraft = useCallback(
     (d: Doc | null) => {
@@ -422,10 +381,10 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
         window.clearTimeout(liveDraftTimerRef.current);
         liveDraftTimerRef.current = null;
       }
-      if (!d || closedRef.current || d.note.archived || d.text === d.base.markdown) {
+      if (!d || closedRef.current || d.note.archived || !isDirty(d)) {
         publishLiveDraft(id, null);
       } else {
-        publishLiveDraft(id, { text: d.text, baseVersion: d.base.version });
+        publishLiveDraft(id, { text: d.text, baseVersion: d.base.version, autosaveStamp: d.base.autosaveStamp });
       }
       lastLivePublishRef.current = Date.now();
     },
@@ -435,7 +394,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
   // Publish live drafts to same-tab readers, throttled to 100 ms.
   useEffect(() => {
     if (!doc) return;
-    if (doc.note.archived || doc.text === doc.base.markdown) {
+    if (doc.note.archived || !isDirty(doc)) {
       flushLiveDraft(doc);
       return;
     }
@@ -448,7 +407,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
         flushLiveDraft(docRef.current);
       }, 100 - elapsed);
     }
-  }, [doc?.text, doc?.base.version, doc?.base.markdown, doc?.note.archived, flushLiveDraft]);
+  }, [doc?.text, doc?.base.version, doc?.base.autosaveStamp, doc?.base.markdown, doc?.note.archived, flushLiveDraft]);
 
   useEffect(() => {
     window.addEventListener('pagehide', writeDraft);
@@ -498,44 +457,37 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
     updateNoteWindow(id, { restoreText: undefined });
     setCompare(null);
     setPreview(false);
-    if (d.text !== d.base.markdown && d.text !== text) setPendingRestore(text);
-    else update((cur) => ({ ...cur, text }));
+    if (isDirty(d) && !sameBody(d.text, text)) setPendingRestore(text);
+    else update((cur) => restoreDraft(cur, text));
   }, [id, win.restoreText, doc !== null, update]);
 
-  const save = useCallback(
-    async (overwrite = false): Promise<boolean> => {
+  const write = useCallback(
+    async (overwrite = false, automatic = false): Promise<boolean> => {
       const d = docRef.current;
       if (!d || uploads.current.size || sendingRef.current !== null || (d.incoming && !overwrite) || d.note.archived) return false;
-      if (d.text === d.base.markdown && !d.deleted && !overwrite) return true;
+      if (automatic && autosaveBlocked(d, uploads.current.size > 0)) return false;
+      if (!isDirty(d) && !d.deleted && !overwrite && (automatic || !d.base.autosaveStamp)) return true;
       const sent = d.text;
       sendingRef.current = sent;
       setSaving(true);
       setSaveError(null);
       try {
-        let version = d.incoming?.version ?? d.base.version;
+        const base = d.incoming ?? d.base;
         let note: NoteDetail;
         try {
-          note = await saveNote(id, version, sent);
+          note = await saveNote(id, base, sent, automatic, d.replacement === 'ready');
         } catch (err) {
           // Only the status changed underneath us: not a content conflict, so try once more.
-          if (!(err instanceof NoteConflictError) || err.current.markdown !== d.base.markdown) throw err;
-          version = err.current.version;
-          note = await saveNote(id, version, sent);
+          if (automatic || !(err instanceof NoteConflictError) || err.current.markdown !== base.markdown) throw err;
+          note = await saveNote(id, err.current, sent);
         }
-        update((cur) => ({
-          note,
-          base: baseOf(note),
-          text: cur.text === sent ? note.markdown : cur.text,
-          incoming: null,
-          updatedFrom: null,
-          deleted: false,
-        }));
+        update((cur) => acknowledgeSave(cur, d, note));
         const after = docRef.current;
-        if (after && after.text === after.base.markdown) {
+        if (after && !isDirty(after)) {
           writeStored(draftKey(id), null);
           flushLiveDraft(after);
         }
-        setCompare(null);
+        if (!automatic) setCompare(null);
         return true;
       } catch (err) {
         if (err instanceof NoteConflictError) update((cur) => applyServer(cur, err.current, null));
@@ -549,6 +501,27 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
     [id, update, flushLiveDraft]
   );
 
+  const save = useCallback(async (overwrite = false, automatic = false): Promise<boolean> => {
+    while (inFlight.current) {
+      if (!(await inFlight.current)) return false;
+    }
+    if (closedRef.current) return false;
+    const pending = write(overwrite, automatic);
+    inFlight.current = pending;
+    try {
+      return await pending;
+    } finally {
+      inFlight.current = null;
+    }
+  }, [write]);
+
+  const blocked = doc ? autosaveBlocked(doc, uploading) : 'Loading';
+  const canAutosave = autosave && !blocked && pendingRestore === null;
+  useEffect(() => {
+    if (!canAutosave || !dirty || saving || saveError || confirmClose) return;
+    return scheduleAutosave(() => void save(false, true));
+  }, [canAutosave, dirty, saving, saveError, confirmClose, doc?.text, save]);
+
   const leaveWindow = () => {
     if (inNoteWindow(document.activeElement) || document.activeElement === document.body) {
       window.requestAnimationFrame(restoreFocus);
@@ -556,6 +529,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
   };
 
   const minimize = () => {
+    if (canAutosave && dirty) void save(false, true);
     leaveWindow();
     updateNoteWindow(id, { minimized: true });
   };
@@ -572,9 +546,12 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
     window.requestAnimationFrame(restoreFocus);
   };
 
-  const requestClose = () => {
+  const requestClose = async () => {
+    if (canAutosave && !saveError && (dirty || inFlight.current)) {
+      if (!(await save(false, true))) return;
+    } else if (inFlight.current && !(await inFlight.current)) return;
     const d = docRef.current;
-    if (d && d.text !== d.base.markdown) {
+    if (d && isDirty(d)) {
       // The modal must be visible even when closing from a minimized or background window.
       setConfirmClose(true);
     } else if (d) discardAndClose();
@@ -588,7 +565,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
   const saveAndClose = async () => {
     if (uploads.current.size || sendingRef.current !== null) return;
     setConfirmClose(false);
-    if (await save(true)) discardAndClose();
+    if (await save(true) && canCloseAfterSave(docRef.current, uploads.current.size > 0)) discardAndClose();
   };
 
   const togglePreview = () => {
@@ -621,7 +598,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
       const d = docRef.current;
       if (!area || !d || d.note.archived) return;
       const edit = fn(area.value, area.selectionStart, area.selectionEnd);
-      applyEditToTextarea(area, edit, (text) => update((cur) => (cur.text === text ? cur : { ...cur, text })));
+      applyEditToTextarea(area, edit, (text) => update((cur) => editText(cur, text)));
     },
     [update]
   );
@@ -631,7 +608,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
     const note = docRef.current?.note;
     if (!canFormat || !area || !note || !files.length) return;
     if (note.domain === 'UNASSIGNED') return notifyError('Move this note into a domain before adding images.');
-    const sync = (text: string) => update((d) => ({ ...d, text }));
+    const sync = (text: string) => update((d) => editText(d, text));
     for (const file of files) {
       const name = file.name.replace(/[\[\]\r\n|]/g, ' ').slice(0, 150);
       let marker = `![Uploading ${name}…]()`;
@@ -758,7 +735,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
     ? { label: 'Save failed', color: t.red }
     : dirty
     ? { label: '● Unsaved', color: t.yellow }
-    : { label: `Saved v${doc.base.version}`, color: t.textMuted };
+    : { label: `${doc.base.autosaveStamp ? 'Autosaved' : 'Saved'} v${revisionKey(doc.base)}`, color: t.textMuted };
 
   const iconButton = 'p-1 rounded niu-hover-surface shrink-0';
   const banner = (color: string, children: ReactNode) => (
@@ -783,9 +760,9 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
 
   const comparing =
     doc && compare === 'incoming' && doc.incoming
-      ? { old: doc.incoming.markdown, from: `v${doc.incoming.version} (on disk)`, to: 'your draft' }
+      ? { old: doc.incoming.markdown, from: `v${revisionKey(doc.incoming)} (on disk)`, to: 'your draft' }
       : doc && compare === 'updated' && doc.updatedFrom
-      ? { old: doc.updatedFrom.markdown, from: `v${doc.updatedFrom.version}`, to: `v${doc.base.version}` }
+      ? { old: doc.updatedFrom.markdown, from: `v${revisionKey(doc.updatedFrom)}`, to: `v${revisionKey(doc.base)}` }
       : null;
 
   const modalButton = 'px-3 py-1 rounded niu-hover-surface';
@@ -841,7 +818,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
           <span className="truncate text-[12px]" style={{ color: t.textPrimary }} title={doc?.note.relPath}>
             {title}
             {/* The "Saved vN" state already names the version. */}
-            {doc && (saving || saveError || dirty) && <span style={{ color: t.textMuted }}> · v{doc.base.version}</span>}
+            {doc && (saving || saveError || dirty) && <span style={{ color: t.textMuted }}> · v{revisionKey(doc.base)}</span>}
           </span>
           <span className="text-[11px] whitespace-nowrap" style={{ color: state.color }}>
             {state.label}
@@ -901,6 +878,12 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
                 e.currentTarget.value = '';
               }} />
             <EditorToolbar
+              autosave={autosave}
+              blocked={blocked}
+              onAutosave={(enabled) => {
+                setAutosave(enabled);
+                writeStored(AUTOSAVE_KEY, enabled);
+              }}
               onImage={() => imagePicker.current?.click()}
               t={t}
               tablePickerOpen={tablePickerOpen}
@@ -921,14 +904,12 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
             t.yellow,
             <>
               <span>
-                ! Changed on disk (v{doc.incoming.version}, {doc.incoming.author})
+                ! Changed on disk (v{revisionKey(doc.incoming)}, {doc.incoming.author})
               </span>
               {bannerButton('Compare', () => setCompare('incoming'))}
               {/* Rebase only: the text stays, and the next Save replaces the newer version. */}
               {bannerButton('Keep mine', () => {
-                update((d) =>
-                  d.incoming ? { ...d, note: d.incoming, base: baseOf(d.incoming), incoming: null } : d
-                );
+                update(keepMine);
                 setCompare(null);
                 focusEditor();
               })}
@@ -946,7 +927,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
           banner(
             t.blue,
             <>
-              <span>Updated to v{doc.base.version}</span>
+              <span>Updated to v{revisionKey(doc.base)}</span>
               {bannerButton('View changes', () => setCompare('updated'))}
               {bannerButton('Dismiss', () => {
                 update((d) => ({ ...d, updatedFrom: null }));
@@ -1000,8 +981,9 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
                 value={doc.text}
                 readOnly={doc.note.archived}
                 onChange={(e) => {
+                  setSaveError(null);
                   const text = e.target.value;
-                  update((d) => ({ ...d, text }));
+                  update((d) => editText(d, text));
                 }}
                 onKeyDown={(e) => {
                   if (
@@ -1068,7 +1050,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
               type="button"
               className="px-2.5 py-0.5 rounded niu-hover-surface disabled:opacity-40"
               style={{ border: `1px solid ${t.border}`, color: t.textPrimary }}
-              disabled={saving || uploading || Boolean(doc?.note.archived) || !(dirty || doc?.deleted)}
+              disabled={saving || uploading || Boolean(doc?.note.archived) || !(dirty || doc?.deleted || doc?.base.autosaveStamp)}
               // Keep the cursor in the editor: a button that disables itself would drop focus.
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => void save()}
@@ -1112,7 +1094,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
         dialog(
           'Unsaved changes',
           doc?.incoming
-            ? `"${title}" changed on disk (v${doc.incoming.version}). Saving replaces that version.`
+            ? `"${title}" changed on disk (v${revisionKey(doc.incoming)}). Saving replaces that version.`
             : `Save your changes to "${title}" before closing?`,
           <>
             <button type="button" className={modalButton} onClick={() => setConfirmClose(false)}>
@@ -1128,7 +1110,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
               disabled={uploading || saving}
               onClick={() => void saveAndClose()}
             >
-              {uploading ? 'Uploading images…' : saving ? 'Saving…' : doc?.incoming ? `Overwrite v${doc.incoming.version}` : 'Save'}
+              {uploading ? 'Uploading images…' : saving ? 'Saving…' : doc?.incoming ? `Overwrite v${revisionKey(doc.incoming)}` : 'Save'}
             </button>
           </>,
           () => setConfirmClose(false)
@@ -1147,7 +1129,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
               className={modalButton}
               style={{ border: `1px solid ${t.red}`, color: t.red }}
               onClick={() => {
-                update((d) => ({ ...d, text: pendingRestore }));
+                update((d) => restoreDraft(d, pendingRestore));
                 setPendingRestore(null);
               }}
             >

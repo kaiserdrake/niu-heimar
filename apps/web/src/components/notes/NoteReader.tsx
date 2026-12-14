@@ -1,3 +1,4 @@
+import { revisionKey, canCompare } from '../../lib/noteAutosave';
 import { noteImages } from '../../lib/noteImages';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Check, ChevronDown, ChevronRight, Loader2, Pencil } from 'lucide-react';
@@ -280,15 +281,16 @@ export function NoteReader({
         : deleted
           ? 'This file was deleted'
           : undefined;
+  const noSessionHint = current.hasSession ? undefined : 'No active session to approve for';
 
   const act = async (status: ProposalStatus) => {
     setBusy(true);
     try {
-      const next = await setNoteStatus(current.id, current.version, status);
+      const next = await setNoteStatus(current.id, current.version, status, current.textHash);
       noteRef.current = next;
       setNote(next);
       markNoteSeen(next.id, next.version);
-      notify(`${next.title}: ${status.replace('_', ' ')}`, 'success');
+      notify(next.notice ?? `${next.title}: ${status.replace('_', ' ')}`, 'success');
     } catch (err) {
       if (err instanceof NoteConflictError) setPending(err.current);
       else notify(`Proposal update failed: ${errorText(err)}`, 'error');
@@ -320,7 +322,7 @@ export function NoteReader({
   const button = 'px-2.5 py-1 rounded text-xs flex items-center gap-1 disabled:opacity-40';
   const meta = (
     <div className="font-mono text-[11px]" style={{ color: t.textMuted }}>
-      {current.author} · v{current.version} · {new Date(current.updatedAt).toLocaleString()}
+      {current.author} · v{revisionKey(current)} · {new Date(current.updatedAt).toLocaleString()}
     </div>
   );
   const displayMarkdown = draftState?.displayMarkdown ?? current.markdown;
@@ -409,8 +411,8 @@ export function NoteReader({
             onClick={onCompare}
             className={button}
             style={{ color: t.textSecondary }}
-            disabled={current.version < 2}
-            title={current.version < 2 ? 'No earlier revision' : undefined}
+            disabled={!canCompare(current)}
+            title={!canCompare(current) ? 'No earlier revision' : undefined}
           >
             Compare
           </button>
@@ -438,19 +440,19 @@ export function NoteReader({
           )}
           {current.isProposal && (
             <div className="ml-auto flex items-center gap-2 flex-wrap" title={blockedHint}>
-              {blockedHint && (
+              {(blockedHint ?? noSessionHint) && (
                 <span className="text-[10.5px] font-mono" style={{ color: t.textMuted }}>
-                  {blockedHint}
+                  {blockedHint ?? noSessionHint}
                 </span>
               )}
               <button
                 type="button"
                 onClick={() => void act('approved')}
-                disabled={blocked || current.status === 'approved'}
+                disabled={blocked || !current.hasSession || current.status === 'approved'}
                 className={`${button} font-semibold`}
                 style={{ backgroundColor: t.green, color: '#1e2227' }}
               >
-                <Check className="w-3.5 h-3.5" /> Approve v{current.version}
+                <Check className="w-3.5 h-3.5" /> Approve v{revisionKey(current)}
               </button>
               <button
                 type="button"
@@ -487,10 +489,10 @@ export function NoteReader({
           ) : (
             <>
               <span>
-                Updated to v{pending!.version} by {pending!.author}.
+                Updated to v{revisionKey(pending!)} by {pending!.author}.
               </span>
               <button type="button" onClick={viewPending} className="underline">
-                View v{pending!.version}
+                View v{revisionKey(pending!)}
               </button>
             </>
           )}

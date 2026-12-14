@@ -15,6 +15,9 @@ export interface EditorToolbarProps {
   onInsertTable: (cols: number, bodyRows: number) => void;
   onTaskList: () => void;
   onImage: () => void;
+  autosave: boolean;
+  blocked: string | null;
+  onAutosave: (enabled: boolean) => void;
 }
 
 /** Single 24 px formatting row below the floating editor title bar. */
@@ -30,6 +33,7 @@ export function EditorToolbar({
   onInsertTable,
   onTaskList,
   onImage,
+  autosave, blocked, onAutosave,
 }: EditorToolbarProps) {
   const btnClass = 'p-1 rounded niu-hover-surface shrink-0 inline-flex items-center justify-center';
   const keepEditorFocus = (e: ReactMouseEvent) => e.preventDefault();
@@ -138,6 +142,12 @@ export function EditorToolbar({
       >
         <ListChecks className="w-3.5 h-3.5" />
       </button>
+      <label className="ml-auto flex items-center gap-1 text-[11px] min-w-0" title={blocked ?? 'Save after a second of inactivity'}>
+        <input type="checkbox" checked={autosave && !blocked} disabled={!!blocked}
+          onChange={(e) => onAutosave(e.target.checked)} />
+        Autosave
+        {blocked && <span className="truncate">({blocked})</span>}
+      </label>
     </div>
   );
 }
