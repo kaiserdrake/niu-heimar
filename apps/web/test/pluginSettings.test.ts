@@ -9,8 +9,9 @@ import { parseSettingsHash, settingsHash, toggleDomain, urlPluginForm, VALID_SET
 
 test('settings tabs round trip and unknown tabs fall back', () => {
   for (const tab of VALID_SETTINGS_TABS) assert.deepEqual(parseSettingsHash(settingsHash(tab)), { tab });
-  assert.equal(settingsHash('plugins'), '#/settings/plugins');
+  assert.equal(settingsHash('updates'), '#/settings/updates');
   assert.ok(!VALID_SETTINGS_TABS.has('help' as never));
+  assert.ok(!VALID_SETTINGS_TABS.has('plugins' as never));
   assert.equal(parseSettingsHash('#/settings/help', 'machines')?.tab, 'machines');
   assert.equal(parseSettingsHash('#/settings/unknown', 'machines')?.tab, 'machines');
   assert.equal(parseSettingsHash('#/workspace/chat'), null);

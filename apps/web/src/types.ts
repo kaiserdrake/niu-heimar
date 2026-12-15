@@ -6,7 +6,7 @@ export type ProviderId = 'claude' | 'gemini-neon' | 'codex' | 'opencode' | 'olla
 export type DomainName = 'WORK' | 'PERSONAL' | 'EXTRAS';
 export type VcsType = 'github' | 'gitlab' | 'other';
 export type ProposalStatus = 'draft' | 'review' | 'approved' | 'changes_requested' | 'rejected' | 'evergreen';
-export type NavId = 'workspace' | 'tmux' | 'notes' | 'skills' | 'research' | 'routing' | 'usage' | 'notifications' | 'providers' | 'settings';
+export type NavId = 'workspace' | 'tmux' | 'notes' | 'skills' | 'plugins' | 'research' | 'routing' | 'usage' | 'notifications' | 'providers' | 'settings';
 /** "focus" hides both sidebars. */
 export type IdeLayout = 'default' | 'focus';
 

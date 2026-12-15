@@ -12,4 +12,5 @@ When developing `niu-heimar` inside itself, follow these rules so deployments st
    - Keep `WORK` domain isolation intact: personal MCPs (`github`, `notebooklm-mcp`) and `gh` CLI must remain blocked in `WORK`.
 
 3. **Verification**:
-   - After modifying code or dependencies, always run `npm run typecheck` (and `npm run doctor` if `config/dependencies.json` changed).
+   - Do not run the test harness (tests, `npm run typecheck`, build loops) after every change.
+   - When `/git-stage` is requested, first suggest running it, and run it before staging if the user agrees: `npm run typecheck` (and `npm run doctor` if `config/dependencies.json` changed).

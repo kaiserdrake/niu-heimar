@@ -114,6 +114,7 @@ const ResearchView = lazy(() => import('./views/ResearchView').then((m) => ({ de
 const RoutingView = lazy(() => import('./views/RoutingView').then((m) => ({ default: m.RoutingView })));
 const ProvidersView = lazy(() => import('./views/ProvidersView').then((m) => ({ default: m.ProvidersView })));
 const SettingsView = lazy(() => import('./views/SettingsView').then((m) => ({ default: m.SettingsView })));
+const PluginsView = lazy(() => import('./views/PluginsView').then((m) => ({ default: m.PluginsView })));
 const SkillsView = lazy(() => import('./views/SkillsView').then((m) => ({ default: m.SkillsView })));
 const UsageView = lazy(() => import('./views/UsageView').then((m) => ({ default: m.UsageView })));
 
@@ -175,6 +176,7 @@ const VALID_NAV_IDS: ReadonlySet<NavId> = new Set([
   'tmux',
   'notes',
   'skills',
+  'plugins',
   'research',
   'routing',
   'usage',
@@ -218,7 +220,11 @@ function loadInitialRoute(): {
   } else if (hash) {
     const [head, sub] = hash.split('/');
     const settings = parseSettingsHash(hash, settingsTab);
-    if (settings) {
+    if (head === 'settings' && sub === 'plugins') {
+      // Legacy deep link: Plugins moved out of Settings into its own page.
+      settingsOpen = false;
+      activeNav = 'plugins';
+    } else if (settings) {
       settingsOpen = true;
       settingsTab = settings.tab;
     } else if (head === 'workspace') {
@@ -2761,6 +2767,7 @@ export default function App() {
     },
     { id: 'n-bookmark', label: '/note bookmark', desc: 'Open the bookmarked note (Ctrl+Space, ?)', run: openBookmarkedNote },
     { id: 'n-new', label: '/note new', desc: 'New note', run: () => openNotesView({ draft: { isProposal: false } }) },
+    { id: 'v-plugins', label: '/plugins', desc: 'Plugins', run: () => setActiveNav('plugins') },
     { id: 'v-skills', label: '/skills', desc: 'Skills, Wizard & Stats', run: () => setActiveNav('skills') },
     { id: 'v-research', label: '/research', desc: 'Projectless Research (Gemini Flash)', run: () => setActiveNav('research') },
     {
@@ -2899,16 +2906,16 @@ export default function App() {
             );
           })()}
 
-          {/* Plugins live in Settings -> Plugins; this is the shortcut to them. */}
+          {/* Plugins page */}
           {(() => {
-            const pluginsOpen = settingsOpen && settingsTab === 'plugins';
+            const pluginsOpen = !settingsOpen && !mcpMenuOpen && activeNav === 'plugins';
             return (
               <button
                 type="button"
                 onClick={() => {
+                  setSettingsOpen(false);
                   setMcpMenuOpen(false);
-                  setSettingsTab('plugins');
-                  setSettingsOpen(true);
+                  setActiveNav('plugins');
                 }}
                 aria-pressed={pluginsOpen}
                 title="Plugins"
@@ -3097,6 +3104,12 @@ export default function App() {
           notify={notify}
           t={t}
         />
+      )}
+
+      {activeNav === 'plugins' && (
+        <Suspense fallback={<ViewLoading t={t} />}>
+          <PluginsView t={t} />
+        </Suspense>
       )}
 
       {activeNav === 'skills' && (
