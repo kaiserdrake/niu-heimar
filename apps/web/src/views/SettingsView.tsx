@@ -12,14 +12,12 @@ import {
   Monitor,
   Palette,
   Plus,
-  Puzzle,
   RefreshCw,
   Server,
   Shield,
   Trash2,
   X,
 } from 'lucide-react';
-import { PluginSettings } from '../components/PluginSettings';
 import { WorktreeUsage } from '../components/WorktreeUsage';
 import { SecuritySettings } from '../components/SecuritySettings';
 import { HealthcheckPanel, type HealthcheckReport } from '../components/HealthcheckPanel';
@@ -43,7 +41,7 @@ export interface HealthcheckFixOptions {
   includeOptional: boolean;
 }
 
-export type SettingsTabId = 'look' | 'worktrees' | 'machines' | 'plugins' | 'alerts' | 'health' | 'updates' | 'privacy' | 'security';
+export type SettingsTabId = 'look' | 'worktrees' | 'machines' | 'alerts' | 'health' | 'updates' | 'privacy' | 'security';
 
 export interface SettingsViewProps {
   activeTab: SettingsTabId;
@@ -87,7 +85,6 @@ const SETTINGS_NAV: Array<{ id: SettingsTabId; label: string; icon: typeof Palet
   { id: 'look', label: 'Look', icon: Palette },
   { id: 'machines', label: 'Machines', icon: Server },
   { id: 'worktrees', label: 'Worktrees', icon: HardDrive },
-  { id: 'plugins', label: 'Plugins', icon: Puzzle },
   { id: 'alerts', label: 'Alerts', icon: Bell },
   { id: 'health', label: 'Health Check', icon: Activity },
   { id: 'updates', label: 'Updates', icon: RefreshCw },
@@ -1013,8 +1010,6 @@ export function SettingsView({
             </div>
           )}
 
-          {/* ======================== PLUGINS TAB ======================== */}
-          {activeTab === 'plugins' && <PluginSettings t={t} />}
 
           {/* ======================== ALERTS TAB ======================== */}
           {activeTab === 'alerts' && (

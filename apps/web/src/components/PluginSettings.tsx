@@ -69,7 +69,12 @@ function PluginEntry({ row, t, run }: Theme & { row: PluginRow; run(action: () =
     {!!sites.length && sites.every(url => panelSite(url, location.href)) &&
       <SiteStorage t={t} checked={!!state.allowSiteStorage} change={value => run(() => setSiteStorage(id, value))} />}
     {builtin && active && manifest.settings &&
-      <PluginBoundary name={name} disable={() => disable(id)}><SettingsSlot row={row} /></PluginBoundary>}
+      <details className="rounded-lg border" style={{ borderColor: t.border }}>
+        <summary className="cursor-pointer select-none px-3 py-2 text-xs font-semibold">Plugin Configuration</summary>
+        <div className="p-3">
+          <PluginBoundary name={name} disable={() => disable(id)}><SettingsSlot row={row} /></PluginBoundary>
+        </div>
+      </details>}
     <div className="flex justify-between items-center gap-2">
       {!builtin && <button type="button" style={{ color: t.red }} onClick={() => {
         if (window.confirm('Remove ' + name + ' from this hub?')) run(() => remove(id));

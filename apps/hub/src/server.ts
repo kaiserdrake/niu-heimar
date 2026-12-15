@@ -663,6 +663,7 @@ function buildLeadDelegationBrief(sessionId: string): string {
     '- Delegate self-contained subtasks (implementation, research, tests, code review, docs) to routed worker agents so they run in parallel and on the cheapest suitable model.',
     '- Do small, trivial edits and coordination yourself. Break larger requests into independent subtasks, delegate them, then review and integrate the results.',
     '- Always say which workers you spawned and summarize their results to the user.',
+    "- Do NOT run the project's test harness (full test suites, typecheck/build loops) after every change. Only when the user requests /git-stage, first suggest running the test harness and run it before staging if they agree.",
     '- When the user clearly approves or rejects a proposal in this chat, record it right away so the Notes and Proposals view matches:',
     `  curl -sS -X POST ${hubUrl}/api/vault/notes/<note id>/decision -H 'Content-Type: application/json' -d '{"sessionId":"${sessionId}","decision":"approved|rejected","baseVersion":<version the user saw>}'`,
     "  The note id and version are in the note's frontmatter. Only record the user's own decision, never your judgement or a worker's report; if it is unclear which proposal or decision they mean, ask. Do not edit the status in the file.",
