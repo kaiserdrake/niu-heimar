@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../lib/clipboard';
 import {
   useCallback,
   useEffect,
@@ -24,9 +25,10 @@ import {
   RefreshCw,
   Trash2,
   Upload,
+  Download,
 } from 'lucide-react';
 import { errorMessage } from '../api';
-import { Modal } from '../components/Modal';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import {
   TerminalContextMenu,
   type TerminalContextMenuGroup,
@@ -37,6 +39,7 @@ import {
   FilesApiError,
   MAX_FILE_BYTES,
   deletePath,
+  downloadFile,
   fileStatus,
   listDir,
   makeDir,
@@ -460,12 +463,8 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
   };
 
   const copyPath = async (path: string) => {
-    try {
-      await navigator.clipboard.writeText(path);
-      notify('Path copied', 'success');
-    } catch {
-      notify('Clipboard is not available', 'error');
-    }
+    if (await copyTextToClipboard(path)) notify('Path copied', 'success');
+    else notify('Clipboard is not available', 'error');
   };
 
   const menuGroups = (row: Row | null): TerminalContextMenuGroup[] => {
@@ -489,10 +488,14 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
     if (row.type === 'dir') {
       return [group('create', insert, mkdir(row.path), up(row.path)), group('view', reload), group('delete', del)];
     }
+    const download = item('download', 'Download', Download, () => {
+      downloadFile(sessionId, row.path, row.name).catch((err: Error) => notify(`Download failed: ${err.message}`, 'error'));
+    });
     return [
       group(
         'file',
         insert,
+        ...(row.type === 'file' ? [download] : []),
         up(parentOf(row.path), 'Upload file(s) here…'),
         item('copy', 'Copy relative path', Copy, () => void copyPath(row.path))
       ),
@@ -873,49 +876,5 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
         </ConfirmDialog>
       )}
     </div>
-  );
-}
-
-function ConfirmDialog({
-  title,
-  actions,
-  onClose,
-  children,
-  t,
-}: {
-  title: string;
-  actions: Array<{ label: string; onClick: () => void; color?: string }>;
-  onClose: () => void;
-  children: React.ReactNode;
-  t: ThemeTokens;
-}) {
-  return (
-    <Modal onClose={onClose} ariaLabel={title}>
-      <div
-        className="w-full max-w-sm rounded-2xl p-4 space-y-3 text-xs font-mono shadow-2xl"
-        style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}` }}
-      >
-        <div className="text-[13px] font-semibold break-all" style={{ color: t.textPrimary }}>
-          {title}
-        </div>
-        {children}
-        <div className="flex justify-end gap-2">
-          {actions.map((a) => (
-            <button
-              key={a.label}
-              type="button"
-              onClick={a.onClick}
-              className="px-3 py-1.5 rounded-lg font-semibold"
-              style={{
-                backgroundColor: a.color ? `${a.color}22` : t.bgElevated,
-                color: a.color ?? t.textPrimary,
-              }}
-            >
-              {a.label}
-            </button>
-          ))}
-        </div>
-      </div>
-    </Modal>
   );
 }

@@ -12,8 +12,8 @@ export interface Doc {
   incoming: NoteDetail | null;
   updatedFrom: Base | null;
   deleted: boolean;
-  /** Replacing saved text must preserve its revision. Wait for a user edit or explicit save. */
-  replacement?: 'held' | 'ready';
+  /** Pause after Restore or Keep mine until a user edit or explicit save. */
+  replacement?: 'held';
 }
 
 export const freshDoc = (note: NoteDetail): Doc => ({
@@ -36,7 +36,7 @@ export function keepMine(d: Doc): Doc {
 
 export function editText(d: Doc, text: string): Doc {
   if (d.text === text) return d;
-  return { ...d, text, replacement: d.replacement ? 'ready' : undefined };
+  return { ...d, text, replacement: undefined };
 }
 
 export function storedDraft(d: Doc, text = d.text): StoredNoteDraft | null {
@@ -51,7 +51,7 @@ export function loadDraft(note: NoteDetail, draft: StoredNoteDraft | null): Doc 
   const d = freshDoc(note);
   if (!draft || sameBody(draft.text, draft.baseText) || sameBody(draft.text, note.markdown)) return d;
   return applyServer({
-    ...d, text: draft.text, replacement: draft.replacement,
+    ...d, text: draft.text, replacement: draft.replacement === 'held' ? 'held' : undefined,
     base: { version: draft.base, autosaveStamp: draft.autosaveStamp, markdown: draft.baseText, updatedAt: '' },
   }, note, null);
 }

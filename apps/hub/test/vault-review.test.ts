@@ -200,7 +200,7 @@ test('7: an approved file grown past the limit loses its approval', (t) => {
   assert.match(e.read(rel), /^status: "review"$/m);
   assert.throws(() => e.vault.save('plan', e.vault.detail('plan').version, 'x'), { statusCode: 413 });
   e.vault.reconcile();
-  assert.equal(e.vault.detail('plan').version, 3);
+  assert.equal(e.vault.detail('plan').version, 2);
   // Shrunk back to the approved text, it still needs a new approval.
   fs.writeFileSync(path.join(e.vaultDir, rel), small);
   e.vault.reconcile();

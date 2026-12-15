@@ -11,7 +11,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { getAgentStatusColor, getProviderColor, type ThemeTokens } from '../theme';
+import { agentDot } from '../lib/sessionDot';
+import { isLightTheme, getAgentStatusColor, getProviderColor, type ThemeTokens } from '../theme';
 import type { AgentEdge, AgentNode, UiPluginConfig } from '../types';
 import { CustomPluginPane } from '../panes/CustomPluginPane';
 import { FileManagerPane } from './FileManagerPane';
@@ -29,7 +30,7 @@ const DONE_FADE = 'border-color 2s ease';
 // Module-level so reopening the panel doesn't light up long-finished agents again.
 const doneSeenAt = new Map<string, number>();
 
-function useAgentBorderColor(agents: AgentNode[], t: ThemeTokens) {
+function useAgentStatus(agents: AgentNode[]) {
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
@@ -53,7 +54,7 @@ function useAgentBorderColor(agents: AgentNode[], t: ThemeTokens) {
   return (ag: AgentNode) => {
     const since = doneSeenAt.get(ag.id);
     const faded = ag.status === 'done' && since !== undefined && Date.now() - since >= DONE_HIGHLIGHT_MS;
-    return getAgentStatusColor(faded ? 'idle' : ag.status, t);
+    return faded ? 'idle' : ag.status;
   };
 }
 
@@ -76,6 +77,7 @@ export function SubAgentsContextPanel({
   onOpenPluginSpec,
   onClose,
   sessionId,
+  leadWaiting,
   notify,
   filesDirtySeq,
   onInsertPath,
@@ -106,6 +108,7 @@ export function SubAgentsContextPanel({
   onOpenPluginSpec: () => void;
   onClose: () => void;
   sessionId: string;
+  leadWaiting?: string;
   notify: (message: string, kind?: ToastItem['kind']) => void;
   filesDirtySeq: number;
   onInsertPath: (path: string) => void;
@@ -119,7 +122,8 @@ export function SubAgentsContextPanel({
   onInsertReference: (text: string) => void;
   t: ThemeTokens;
 }) {
-  const borderColor = useAgentBorderColor(agents, t);
+  const displayedStatus = useAgentStatus(agents);
+  const borderColor = (ag: AgentNode) => getAgentStatusColor(displayedStatus(ag), t);
   const [agentsView, setAgentsView] = useState<'list' | 'graph'>(() =>
     localStorage.getItem('niu:agentsPanelView') === 'graph' ? 'graph' : 'list'
   );
@@ -160,12 +164,18 @@ export function SubAgentsContextPanel({
     }
   }, [agentsView]);
 
-  const leadAgent = agents.find((a) => a.role === 'orchestrator' || !a.parent_agent_id) || null;
+  const leadAgent = agents.find((a) => a.role === 'orchestrator') ?? agents.find((a) => !a.parent_agent_id) ?? null;
   const subagents = agents
     .filter((a) => a.id !== leadAgent?.id)
     .slice()
     .reverse();
   const rosterAgents = leadAgent ? [leadAgent, ...subagents] : subagents;
+  const errors = agents.filter(a => a.status === 'error').length;
+  const blocked = agents.filter(a => a.status === 'blocked').length;
+  const attentionSummary = [
+    errors && `${errors} error${errors === 1 ? '' : 's'}`,
+    blocked && `Needs input (${blocked})`,
+  ].filter(Boolean).join(' · ');
   const activePlugin = mode.startsWith('plugin:')
     ? plugins.find((p) => `plugin:${p.id}` === mode)
     : undefined;
@@ -198,13 +208,20 @@ export function SubAgentsContextPanel({
           <button
             type="button"
             onClick={() => setMode('agents')}
-            className="px-2 py-0.5 rounded-md font-medium shrink-0"
+            className={`px-2 py-0.5 rounded-md font-medium shrink-0 ${attentionSummary ? 'sticky left-0 z-10' : ''}`}
             style={{
-              backgroundColor: mode === 'agents' ? t.bgElevated : 'transparent',
+              backgroundColor: mode === 'agents' ? t.bgElevated : t.bgMain,
               color: mode === 'agents' ? t.textPrimary : t.textSecondary,
             }}
           >
             Agents ({rosterAgents.length})
+            {attentionSummary && (
+              <span className="block rounded px-1 text-[9px] leading-3 font-semibold" style={{
+                color: t.textPrimary, backgroundColor: `${errors ? t.red : t.yellow}33`,
+              }}>
+                {attentionSummary}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -379,6 +396,10 @@ export function SubAgentsContextPanel({
             rosterAgents.map((ag) => {
               const isLeadCard = Boolean(leadAgent && ag.id === leadAgent.id);
               const pColor = getProviderColor(ag.provider, t);
+              const dot = agentDot(displayedStatus(ag), isLeadCard ? leadWaiting : undefined);
+              const idleGray = isLightTheme(t) ? t.border : t.textPrimary;
+              const color = dot.color === 'gray' ? idleGray : t[dot.color];
+              const alert = ag.status === 'blocked' ? 'Needs input' : ag.status === 'error' ? 'Error' : '';
               const isFocused = activeHerdrId === ag.herdr_id;
               return (
                 <div
@@ -387,9 +408,9 @@ export function SubAgentsContextPanel({
                   onClick={() => onSelectNode(ag.herdr_id)}
                   className="rounded-xl overflow-hidden cursor-pointer"
                   style={{
-                    backgroundColor: isFocused || selectedNodeId === ag.herdr_id ? t.bgElevated : t.bgChrome,
-                    border: `1px solid ${borderColor(ag)}`,
-                    transition: `background-color 0.15s, ${DONE_FADE}`,
+                    backgroundColor: alert ? `${color}18` : isFocused || selectedNodeId === ag.herdr_id ? t.bgElevated : t.bgChrome,
+                    border: `1px solid ${alert ? color : borderColor(ag)}`,
+                    transition: alert ? undefined : `background-color 0.15s, ${DONE_FADE}`,
                   }}
                 >
                   <div
@@ -397,7 +418,16 @@ export function SubAgentsContextPanel({
                     style={{ borderBottom: `1px solid ${t.borderSubtle}` }}
                   >
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: pColor }} />
+                      <span
+                        role="img"
+                        aria-label={dot.label}
+                        title={dot.label}
+                        className={`w-2 h-2 rounded-full shrink-0 ${dot.pulse ? 'motion-safe:animate-pulse' : ''}`}
+                        style={{
+                          backgroundColor: color,
+                          border: dot.color === 'gray' ? `1px solid ${t.textMuted}` : undefined,
+                        }}
+                      />
                       <span className="font-semibold truncate" style={{ color: t.textPrimary }}>
                         {ag.herdr_id} · {ag.name}
                       </span>
@@ -430,7 +460,12 @@ export function SubAgentsContextPanel({
                     style={{ backgroundColor: t.bgPty, color: t.textSecondary }}
                   >
                     <div className="text-[10px] mb-1" style={{ color: pColor }}>
-                      {ag.provider}/{ag.model} · {ag.status}
+                      {alert && (
+                        <strong className="mr-1.5 rounded px-1 py-0.5" style={{ color: t.textPrimary, backgroundColor: `${color}33` }}>
+                          {alert}
+                        </strong>
+                      )}
+                      {ag.provider}/{ag.model}{!alert && ` · ${ag.status}`}
                     </div>
                     {ag.summary}
                   </div>

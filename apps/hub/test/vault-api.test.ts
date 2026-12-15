@@ -62,11 +62,21 @@ test('retention: all for 30 days, then daily, capped; approved proposals keep al
   const count = (id: string) =>
     (e.db.db.prepare('SELECT COUNT(*) AS c FROM vault_note_revisions WHERE note_id = ?').get(id) as { c: number }).c;
   e.vault.prune();
-  assert.deepEqual([count(a), count(b)], [200, 207]);
+  assert.deepEqual([count(a), count(b)], [200, 206]);
   e.clock.now += 40 * 86_400_000;
   e.vault.prune();
   assert.equal(count(a), 1);
   assert.equal(e.vault.revisions(a)[0].version, 206);
+});
+
+test('reviewing adds no version or history entry', async (t) => {
+  const e = await env(t);
+  const n = e.vault.create({ title: 'Steady', domain: 'PERSONAL', folder: 'Proposals', isProposal: true });
+  const history = e.vault.revisions(n.id).map((r) => [r.version, r.source]);
+  for (const status of ['changes_requested', 'rejected', 'approved'] as const) {
+    assert.equal(e.vault.setStatus(n.id, status, 1).version, 1, status);
+  }
+  assert.deepEqual(e.vault.revisions(n.id).map((r) => [r.version, r.source]), history);
 });
 
 test('create, read, save, stale save, status, revisions', async (t) => {
@@ -94,8 +104,10 @@ test('create, read, save, stale save, status, revisions', async (t) => {
 
   const approved = await e.call('PATCH', `${one(note.id)}/status`, { baseVersion: 2, status: 'approved' });
   assert.equal(approved.body.note.status, 'approved');
+  // The text did not change, so neither did the version.
+  assert.equal(approved.body.note.version, 2);
   assert.match(e.read(note.relPath), /status: "approved"/);
-  assert.equal((await e.call('PATCH', `${one(note.id)}/status`, { baseVersion: 2, status: 'draft' })).status, 409);
+  assert.equal((await e.call('PATCH', `${one(note.id)}/status`, { baseVersion: 1, status: 'draft' })).status, 409);
   assert.equal((await e.call('PATCH', `${one(note.id)}/status`, { status: 'bogus' })).status, 400);
 
   const revisions = (await e.call('GET', `${one(note.id)}/revisions`)).body.revisions;
@@ -113,7 +125,7 @@ test('create, read, save, stale save, status, revisions', async (t) => {
   const event = e.sent.filter((m) => m.event === 'vault:updated').at(-1)!.payload;
   assert.deepEqual(
     [event.id, event.version, event.domain, event.sessionIds, event.markdown],
-    [note.id, 3, 'PERSONAL', ['s1'], undefined]
+    [note.id, 2, 'PERSONAL', ['s1'], undefined]
   );
 });
 
@@ -458,24 +470,29 @@ test('status and disk changes clear stamps, approved, conflicted, archived and m
   assert.equal((await auto(1, n.markdown)).status, 200);
   assert.throws(() => e.vault.setStatus(n.id, 'approved', 1, 'stale'), /changed/);
   const approved = e.vault.setStatus(n.id, 'approved', 1, e.vault.detail(n.id).textHash);
-  assert.deepEqual([approved.version, approved.autosaveStamp], [2, null]);
-  assert.equal((await auto(2, 'changed')).status, 409);
-  e.vault.setStatus(n.id, 'review', 2);
-  e.vault.save(n.id, 3, 'daily', { autosave: true, baseText: 'changed' });
-  assert.equal(e.vault.revision(n.id, 3).markdown, 'changed');
-  e.put(n.rel_path!, e.read(n.rel_path!).replace('daily', 'external'));
+  // Approving keeps the version and its date.
+  assert.equal(approved.version, 1);
+  assert.match(String(approved.autosaveStamp), /^\d{6}$/);
+  assert.equal((await auto(1, 'changed')).status, 409);
+  e.vault.setStatus(n.id, 'review', 1, approved.textHash);
+  // Autosaving after a review must not rewrite the reviewed text, so it takes the next version.
+  const next = e.vault.save(n.id, 1, 'daily', { autosave: true, baseHash: approved.textHash });
+  assert.deepEqual([next.version, next.autosaveStamp], [2, null]);
+  assert.equal(e.vault.revision(n.id, `1.${approved.autosaveStamp}`).markdown, 'changed');
+  assert.equal(e.vault.save(n.id, 2, 'daily 2', { autosave: true, baseText: 'daily' }).version, 2);
+  e.put(n.rel_path!, e.read(n.rel_path!).replace('daily 2', 'external'));
   e.vault.reconcile();
   const disk = e.vault.detail(n.id);
-  assert.deepEqual([disk.version, disk.autosaveStamp], [4, null]);
+  assert.deepEqual([disk.version, disk.autosaveStamp], [3, null]);
   assert.doesNotMatch(e.read(n.rel_path!), /autosave_stamp/);
   e.db.db.prepare('UPDATE vault_notes SET conflict = 1 WHERE id = ?').run(n.id);
-  assert.equal((await auto(4, 'external')).status, 409);
+  assert.equal((await auto(3, 'external')).status, 409);
   e.db.db.prepare('UPDATE vault_notes SET conflict = 0 WHERE id = ?').run(n.id);
-  e.vault.archive(n.id, 4);
-  assert.equal((await auto(4, 'external')).status, 409);
+  e.vault.archive(n.id, 3);
+  assert.equal((await auto(3, 'external')).status, 409);
   const restored = e.vault.restore(n.id);
   fs.unlinkSync(e.vaultDir + '/' + restored.relPath);
-  assert.equal((await auto(4, 'external')).status, 404);
+  assert.equal((await auto(3, 'external')).status, 404);
   assert.equal(e.has(restored.relPath), false);
 });
 
@@ -514,17 +531,41 @@ test('stamped writes require the matching hash, including approval and legacy sa
   assert.equal((await approve(second.textHash)).body.note.status, 'approved');
 });
 
-test('automatic promotion preserves the replaced daily text and respects autosave guards', async (t) => {
+test('replacement autosaves update the same daily revision and respect autosave guards', async (t) => {
   const e = await env(t);
   const n = e.vault.create({ title: 'Restore', folder: 'Notes', domain: 'PERSONAL', isProposal: false });
   const daily = e.vault.save(n.id, 1, 'today', { autosave: true, baseText: n.markdown });
-  const promote = () => e.call('PUT', one(n.id), {
+  const replace = () => e.call('PUT', one(n.id), {
     markdown: 'restored and edited', baseVersion: 1, baseHash: daily.textHash, autosave: true, promote: true,
   });
   e.db.db.prepare('UPDATE vault_notes SET conflict = 1 WHERE id = ?').run(n.id);
-  assert.equal((await promote()).status, 409);
+  assert.equal((await replace()).status, 409);
   e.db.db.prepare('UPDATE vault_notes SET conflict = 0 WHERE id = ?').run(n.id);
-  const next = (await promote()).body.note;
-  assert.deepEqual([next.version, next.autosaveStamp], [2, null]);
-  assert.equal(e.vault.revision(n.id, '1.' + daily.autosaveStamp).markdown, 'today');
+  const next = (await replace()).body.note;
+  assert.deepEqual([next.version, next.autosaveStamp], [1, daily.autosaveStamp]);
+  assert.equal(e.vault.revision(n.id, '1.' + daily.autosaveStamp).markdown, 'restored and edited');
+});
+
+test('editing a restored draft at v3 autosaves twice under v3 before manual v4', async (t) => {
+  const e = await env(t);
+  e.clock.now = new Date(2026, 11, 14, 12).getTime();
+  const { id } = e.vault.create({ title: 'Draft', folder: 'Notes', domain: 'PERSONAL', isProposal: false });
+  e.vault.save(id, 1, 'second');
+  e.vault.save(id, 2, 'third');
+  const save = async (markdown: string, autosave: boolean, promote = false) => {
+    const base = e.vault.detail(id);
+    const res = await e.call('PUT', one(id), {
+      baseVersion: base.version, baseHash: base.textHash, markdown, autosave, promote,
+    });
+    assert.equal(res.status, 200);
+    e.vault.reconcile();
+    return [res.body.note.version, res.body.note.autosaveStamp];
+  };
+  // Older clients send promote on the first edit after Restore or Keep mine.
+  const first = await save('second edited', true, true);
+  const second = await save('second edited again', true);
+  assert.deepEqual([first, second], [[3, '261214'], [3, '261214']]);
+  assert.equal(e.vault.revision(id, 3).markdown, 'third');
+  assert.equal(e.vault.revision(id, '3.261214').markdown, 'second edited again');
+  assert.deepEqual(await save('second edited again', false), [4, null]);
 });

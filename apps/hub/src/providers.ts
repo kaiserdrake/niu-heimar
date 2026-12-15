@@ -105,6 +105,17 @@ export interface RegisterProviderInput {
   allowInWorkDomain?: boolean;
 }
 
+/** Header for an Ollama endpoint behind a gateway; a plain local Ollama ignores it. */
+function bearer(key: string): Record<string, string> {
+  return key ? { Authorization: `Bearer ${key}` } : {};
+}
+
+/** A refused key, told apart from an endpoint that cannot be reached at all. */
+function keyProblem(status: number, key: string): string | null {
+  if (status !== 401 && status !== 403) return null;
+  return key ? `API key rejected (HTTP ${status})` : `API key required: set OLLAMA_API_KEY in .env (HTTP ${status})`;
+}
+
 export class ProviderRegistry {
   private readonly configPath: string;
   private readonly examplePath: string;
@@ -114,7 +125,10 @@ export class ProviderRegistry {
   private statusById = new Map<string, ProviderRuntimeStatus>();
   private checkedAt: string | null = null;
 
-  constructor(rootDir: string, depsManager: DependencyManager, hasExistingSessions: boolean) {
+  private readonly ollamaKey: string;
+
+  constructor(rootDir: string, depsManager: DependencyManager, hasExistingSessions: boolean, ollamaKey = '') {
+    this.ollamaKey = ollamaKey.trim();
     this.configPath = path.join(rootDir, 'config/providers.json');
     this.examplePath = path.join(rootDir, 'config/providers.example.json');
     this.ollamaConfigPath = path.join(rootDir, 'config/ollama.json');
@@ -288,10 +302,13 @@ export class ProviderRegistry {
             const probeUrl =
               prov.transport === 'ollama-http' ? `${base}/api/tags` : `${base}/v1/models`;
             try {
-              const res = await fetch(probeUrl, { signal: AbortSignal.timeout(3_000) });
+              const key = prov.transport === 'ollama-http' ? this.ollamaKey : '';
+              const res = await fetch(probeUrl, { headers: bearer(key), signal: AbortSignal.timeout(3_000) });
               endpointReachable = res.ok;
               if (!res.ok) {
-                error = `HTTP ${res.status} from ${probeUrl}`;
+                error =
+                  (prov.transport === 'ollama-http' && keyProblem(res.status, key)) ||
+                  `HTTP ${res.status} from ${probeUrl}`;
               }
             } catch (err) {
               endpointReachable = false;
@@ -473,10 +490,18 @@ export class ProviderRegistry {
       } else if (prov.transport === 'ollama-http') {
         const base = normalizeBaseUrl(prov.baseUrl || 'http://127.0.0.1:11434');
         let httpOk = false;
+        let refused: string | null = null;
         if (base) {
           try {
-            const res = await fetch(`${base}/api/tags`, { signal: AbortSignal.timeout(5_000) });
-            if (res.ok) {
+            const res = await fetch(`${base}/api/tags`, {
+              headers: bearer(this.ollamaKey),
+              signal: AbortSignal.timeout(5_000),
+            });
+            if (!res.ok) {
+              // Listing the local daemon instead would hide that this endpoint refused us.
+              refused = keyProblem(res.status, this.ollamaKey);
+              fetchError = refused ?? `HTTP ${res.status} from ${base}/api/tags`;
+            } else {
               httpOk = true;
               const data = (await res.json()) as { models?: Array<{ name?: string }> };
               for (const m of data.models || []) {
@@ -488,7 +513,7 @@ export class ProviderRegistry {
           }
         }
         // Fallback to local `ollama list` if HTTP probe failed
-        if (!httpOk && discovered.length === 0) {
+        if (!httpOk && !refused && discovered.length === 0) {
           try {
             const { stdout } = await execFileAsync(prov.command || 'ollama', ['list'], { timeout: 5_000, env });
             for (const rawLine of stdout.split('\n').slice(1)) {

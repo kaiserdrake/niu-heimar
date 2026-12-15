@@ -16,6 +16,18 @@
   ],
   "dependencies": [
     {
+      "id": "du",
+      "name": "Disk usage (du)",
+      "category": "runtime",
+      "required": true,
+      "checkCmd": "command -v du",
+      "install": {
+        "linux": "sudo apt-get update && sudo apt-get install -y coreutils",
+        "darwin": "brew install coreutils"
+      },
+      "authHint": "No authentication required. Worktree scans use du on each project host."
+    },
+    {
       "id": "node",
       "name": "Node.js (>=22.5 for node:sqlite)",
       "category": "runtime",

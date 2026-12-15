@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from './lib/clipboard';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
@@ -63,31 +64,6 @@ function getViewScaleFactor(): number {
 }
 
 /** Copy text reliably on both HTTPS/localhost and non-HTTPS LAN/Tailscale HTTP origins. */
-export function copyTextToClipboard(text: string): void {
-  if (!text) return;
-  const fallbackCopy = () => {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed';
-      ta.style.top = '-9999px';
-      ta.style.left = '-9999px';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-    } catch {
-      // ignore copy errors
-    }
-  };
-  if (navigator.clipboard?.writeText) {
-    void navigator.clipboard.writeText(text).catch(fallbackCopy);
-  } else {
-    fallbackCopy();
-  }
-}
-
 export interface XtermPaneActions {
   focus: () => void;
   clear: () => void;

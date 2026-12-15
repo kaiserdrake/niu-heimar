@@ -1,3 +1,5 @@
+import { latestLeadRun, sessionAttention } from './sessionWaiting.js';
+import { missingWorktreeError } from './sessionWorktree.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,6 +13,8 @@ import { TraceImages, registerTraceImages, compactImages } from './traceImages.j
 import { AttachmentStore, formatPromptWithAttachments } from './attachments.js';
 import { registerAuthRoutes } from './auth.js';
 import { registerFileRoutes } from './fileRoutes.js';
+import { registerWorktreeRoutes } from './worktreeRoutes.js';
+import { registerVcsRoutes } from './vcsRoutes.js';
 import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
 import { INTERNAL_PROMPT_MARKER, readClaudePermissionMode, readRichAgentTranscript } from './transcriptTailer.js';
 import { TranscriptResolver } from './transcriptResolver.js';
@@ -56,6 +60,9 @@ import { WorkspaceService, isValidSshTarget } from './workspace.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '../../..');
 dotenv.config({ path: path.join(ROOT_DIR, '.env') });
+// Held by the hub only: every agent terminal and command inherits process.env.
+const OLLAMA_API_KEY = process.env.OLLAMA_API_KEY || '';
+delete process.env.OLLAMA_API_KEY;
 
 const HUB_HOST = process.env.HUB_HOST || '127.0.0.1';
 const HUB_PORT = Number(process.env.HUB_PORT || 8765);
@@ -201,6 +208,12 @@ function classifyOptionKind(label: string): 'approve' | 'deny' | 'neutral' {
   return 'neutral';
 }
 
+/** Codex prints each choice's own shortcut, as in "Yes, proceed (y)"; other menus take the number. */
+function menuKey(label: string, digit: string): string {
+  const shortcut = /\((y|a|p|d|n|esc)\)\s*$/i.exec(label)?.[1].toLowerCase();
+  return shortcut === 'esc' ? 'Escape' : (shortcut ?? digit);
+}
+
 function parseBlockedTerminalPrompt(
   rawText: string,
   statusSummary: string
@@ -234,7 +247,7 @@ function parseBlockedTerminalPrompt(
         id: `opt-${digit}`,
         keyHint: digit,
         label,
-        keys: [digit],
+        keys: [menuKey(label, digit)],
         kind: classifyOptionKind(label),
       });
     }
@@ -324,8 +337,11 @@ function sessionStartMs(sess?: { created_at: string }): number {
 }
 
 // Keep Lead Stream transcripts continuously synced even when the user works directly in PTY mode.
+let lastAttention: string | undefined;
+let pollingLeads = false;
 const leadPtyStreamPoller = setInterval(() => {
-  if (eventClients.size === 0) return;
+  if (eventClients.size === 0 || pollingLeads) return;
+  pollingLeads = true;
   void (async () => {
     try {
       const liveTerms = await herdr.listTerminals(false);
@@ -376,6 +392,7 @@ const leadPtyStreamPoller = setInterval(() => {
         }
       }
 
+      const latestRuns = new Map<string, { kind: string; pendingTasks?: string[] }>();
       for (const lead of activeLeads) {
         const key = `${lead.session_id}:${lead.herdr_id}`;
 
@@ -383,6 +400,8 @@ const leadPtyStreamPoller = setInterval(() => {
         if (lead.provider === 'gemini-neon' || lead.provider === 'claude') {
           const rich = await readAgentTranscript(db.getSession(lead.session_id), lead.provider, lead.herdr_id);
           if (rich.filePath && rich.blocks.length > 0) {
+            const run = latestLeadRun(rich.blocks);
+            if (run) latestRuns.set(key, run);
             if (lastTranscriptMtime.get(key) !== rich.mtimeMs) {
               lastTranscriptMtime.set(key, rich.mtimeMs);
               emitEvent('agent:transcript:sync', {
@@ -474,8 +493,19 @@ const leadPtyStreamPoller = setInterval(() => {
           });
         }
       }
+      const attention = sessionAttention(allActiveAgents.map(agent => {
+        const term = byAddr.get(agent.herdr_id);
+        return { ...agent, hc_state: term?.state ?? 'missing', status: term ? mapHcTerminalStatus(term) : 'idle' };
+      }), latestRuns);
+      const signature = JSON.stringify(attention);
+      if (signature !== lastAttention) {
+        emitEvent('sessions:attention', { attention });
+        lastAttention = signature;
+      }
     } catch {
       // best-effort background sync
+    } finally {
+      pollingLeads = false;
     }
   })();
 }, 2000);
@@ -848,7 +878,7 @@ async function ensureSessionLeadTerminal(sessionId: string): Promise<string | nu
   return task;
 }
 
-const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSessions().length > 0);
+const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSessions().length > 0, OLLAMA_API_KEY);
 
 if (db.listSessions().length === 0) {
   const firstProj = Array.from(projectsById.values())[0];
@@ -1668,6 +1698,27 @@ app.post<{
   return reply.code(201).send(sess);
 });
 
+/** Routes that start a process or hand work to one in the session's folder. */
+const NEEDS_SESSION_FOLDER = new Set(
+  [
+    'ensure-lead',
+    'spawn',
+    'delegate',
+    'orchestrator',
+    'agents/:herdrId/restart',
+    'agents/:herdrId/send',
+    'terminal/write',
+  ].map((route) => `/api/sessions/:id/${route}`)
+);
+// Checked before the route runs, so a lead is not stopped for a replacement that cannot start.
+app.addHook('preHandler', async (req, reply) => {
+  if (!NEEDS_SESSION_FOLDER.has(req.routeOptions.url ?? '')) return;
+  const sess = db.getSession((req.params as { id: string }).id);
+  if (!sess || projectsById.get(sess.project_id)?.type !== 'local') return;
+  const error = missingWorktreeError(sess.worktree_path, sess.worktree_branch);
+  if (error) return reply.code(409).send({ error });
+});
+
 app.patch<{ Params: { id: string }; Body: { archived?: boolean } }>(
   '/api/sessions/:id/archive',
   async (req, reply) => {
@@ -1738,7 +1789,7 @@ app.get('/api/agents/attention', async () => {
       return {
         ...n,
         hc_state: t?.state ?? 'missing',
-        status: t ? mapHcTerminalStatus(t) : n.status,
+        status: t ? mapHcTerminalStatus(t) : 'idle',
       };
     })
     .filter((n) => n.status === 'blocked');
@@ -3075,16 +3126,17 @@ app.get('/api/sessions/vcs/summary', async () => {
   return { summary };
 });
 
-app.get<{ Params: { id: string } }>(
-  '/api/sessions/:id/vcs/status',
-  async (req, reply) => {
-    const sess = db.getSession(req.params.id);
-    if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const project = projectsById.get(sess.project_id);
-    if (!project) return reply.code(404).send({ error: 'Project not found' });
-    return workspace.getVcsOverview(project, sess.worktree_path || undefined);
-  }
-);
+registerWorktreeRoutes(app, {
+  projects: () => Array.from(projectsById.values()),
+  sessions: () => db.listSessions(),
+  workspace,
+});
+
+registerVcsRoutes(app, {
+  getSession: (id) => db.getSession(id),
+  getProject: (id) => projectsById.get(id),
+  workspace,
+});
 
 app.post<{ Params: { id: string }; Body: { action: 'commit' | 'push' | 'merge'; message?: string; branch?: string } }>(
   '/api/sessions/:id/vcs',
@@ -3140,27 +3192,6 @@ app.post<{ Params: { id: string }; Body: { title?: string; body?: string } }>(
       return await submitMergeRequest(workspace, project, status, title, req.body.body || '', sess.worktree_path);
     } catch (err) {
       return reply.code(502).send({ error: (err as Error).message });
-    }
-  }
-);
-
-app.post<{ Params: { id: string }; Body: { paths?: unknown } }>(
-  '/api/sessions/:id/vcs/stage',
-  async (req, reply) => {
-    const sess = db.getSession(req.params.id);
-    if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const project = projectsById.get(sess.project_id);
-    if (!project) return reply.code(404).send({ error: 'Project not found' });
-    const paths = req.body.paths;
-    if (!Array.isArray(paths) || !paths.length || !paths.every((p) => typeof p === 'string' && p && !p.includes('\0'))) {
-      return reply.code(400).send({ error: 'No files to stage' });
-    }
-    try {
-      const res = await workspace.stageFiles(project, paths as string[], sess.worktree_path || undefined);
-      if (res.exitCode !== 0) return reply.code(502).send({ error: res.stderr.trim() || 'git add failed' });
-      return { staged: paths.length };
-    } catch (err) {
-      return reply.code(400).send({ error: (err as Error).message });
     }
   }
 );
@@ -3286,6 +3317,7 @@ app.post<{ Params: { id: string }; Body: { prompt?: string; attachments?: ChatAt
 
 app.get('/ws/events', { websocket: true }, (socket) => {
   eventClients.add(socket);
+  lastAttention = undefined; // Send a fresh snapshot on the next poll, even for unchanged transcripts.
   socket.send(JSON.stringify({ event: 'connected', ts: Date.now() }));
   socket.on('close', () => eventClients.delete(socket));
 });
@@ -3301,6 +3333,12 @@ app.get<{ Params: { sessionId: string } }>('/ws/terminal/:sessionId', { websocke
     return;
   }
   const project = projectsById.get(sess.project_id)!;
+  const missing = project.type === 'local' && missingWorktreeError(sess.worktree_path, sess.worktree_branch);
+  if (missing) {
+    socket.send(JSON.stringify({ type: 'data', data: `\r\n[${missing}]\r\n` }));
+    socket.close(1011, 'Worktree folder missing');
+    return;
+  }
   await terminals.attachSession(sess.id, project, sess.worktree_path, socket);
 });
 

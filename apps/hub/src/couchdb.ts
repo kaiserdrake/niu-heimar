@@ -375,8 +375,13 @@ export class CouchVaultSync {
       if (!note?.deleted_at || !note.couch_rev || !this.allowedDomains.has(note.domain)) return false;
       const current = await this.request(this.docUrl(id), { method: 'GET' });
       if (current.ok) {
-        const { _rev } = (await current.json()) as CouchVaultDoc;
-        const res = await this.request(`${this.docUrl(id)}?rev=${encodeURIComponent(_rev ?? '')}`, { method: 'DELETE' });
+        const remote = await current.json();
+        if (!isVaultDoc(remote) || remote._id !== id || (remote.domain || 'PERSONAL') !== note.domain || !remote._rev) {
+          throw new Error(`Refusing to delete mismatched CouchDB note ${id}`);
+        }
+        if (!this.db.getVaultNote(id)?.deleted_at) return false;
+        const { _rev } = remote;
+        const res = await this.request(`${this.docUrl(id)}?rev=${encodeURIComponent(_rev)}`, { method: 'DELETE' });
         if (!res.ok) throw new Error(`CouchDB DELETE ${id} failed: HTTP ${res.status}`);
       } else if (current.status !== 404) {
         throw new Error(`CouchDB GET ${id} failed: HTTP ${current.status}`);

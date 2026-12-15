@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -6,6 +6,7 @@ import {
   GitCommit,
   GitMerge,
   Loader2,
+  Minus,
   RefreshCw,
   Sparkles,
   Upload,
@@ -13,6 +14,8 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { hubFetch } from '../api';
+import { TerminalContextMenu } from '../components/TerminalContextMenu';
+import { readScoped, SessionRequestGuard, type ScopedState } from '../lib/vcsSessionGuard';
 import type { ThemeTokens } from '../theme';
 import type { ProjectConfig } from '../types';
 import { StageFilesModal, type UnstagedFile } from './StageFilesModal';
@@ -30,6 +33,19 @@ const CONVENTIONAL_PLACEHOLDER = [
   '[optional footers: e.g. BREAKING CHANGE: ... or Refs: #...]',
 ].join('\n');
 
+type GitInProgressOp = 'merge' | 'cherry-pick' | 'revert' | 'rebase';
+
+interface StagedFile {
+  status: string;
+  path: string;
+  origPath?: string;
+  conflict?: boolean;
+}
+
+const stagedFileKey = (f: StagedFile) => `${f.conflict ? 'U!' : f.status}:${f.origPath ?? ''}:${f.path}`;
+const stagedFileLabel = (f: StagedFile) => (f.origPath ? `${f.origPath} → ${f.path}` : f.path);
+const stagedFilePaths = (f: StagedFile) => (f.status === 'R' && f.origPath ? [f.origPath, f.path] : [f.path]);
+
 interface VcsOverview {
   remoteUrl: string | null;
   currentBranch: string;
@@ -37,7 +53,10 @@ interface VcsOverview {
   defaultBranchHasCommits: boolean;
   defaultBranchPublished: boolean;
   currentBranchPublished: boolean;
-  stagedFiles: Array<{ status: string; path: string }>;
+  /** Absent from an older hub; null when git has no identity configured. */
+  commitIdentity?: { name: string; email: string; scope: string } | null;
+  inProgressOp?: GitInProgressOp | null;
+  stagedFiles: StagedFile[];
   unstagedCount: number;
   unstagedFiles?: UnstagedFile[];
   unpushedCommits: Array<{ hash: string; subject: string }>;
@@ -96,45 +115,89 @@ export function GitVcsPluginPane({
   const draft = useSyncExternalStore(subscribeDrafts, () => drafts.get(sessionId) || EMPTY_DRAFT);
   const { commitMsg, generatedBy, generating } = draft;
   const setCommitMsg = (value: string) => updateDraft(sessionId, () => ({ commitMsg: value }));
-  const setGeneratedBy = (value: string | null) => updateDraft(sessionId, () => ({ generatedBy: value }));
-  const [busy, setBusy] = useState(false);
-  const [statusLoading, setStatusLoading] = useState(false);
-  const [staging, setStaging] = useState(false);
-  const closeStaging = useCallback(() => setStaging(false), []);
-  const [overview, setOverview] = useState<VcsOverview | null>(null);
-  const [pendingConfirm, setPendingConfirm] = useState<{
-    action: 'push' | 'merge';
-    targetBranch?: string;
-    effectiveBranch: string;
-  } | null>(null);
+  const guardRef = useRef<SessionRequestGuard | null>(null);
+  if (!guardRef.current) guardRef.current = new SessionRequestGuard(sessionId);
+  guardRef.current.syncSession(sessionId);
+
+  const [busyState, setBusyState] = useState<ScopedState<boolean> | null>(null);
+  const [unstagingState, setUnstagingState] = useState<ScopedState<string> | null>(null);
+  const [statusLoadingState, setStatusLoadingState] = useState<ScopedState<boolean> | null>(null);
+  const [stagingState, setStagingState] = useState<ScopedState<boolean> | null>(null);
+  const [unstagePickerState, setUnstagePickerState] = useState<ScopedState<boolean> | null>(null);
+  const [stagedMenuState, setStagedMenuState] = useState<
+    ScopedState<{ x: number; y: number; file: StagedFile }> | null
+  >(null);
+  const [overviewState, setOverviewState] = useState<ScopedState<VcsOverview> | null>(null);
+  const [pendingConfirmState, setPendingConfirmState] = useState<
+    ScopedState<{ action: 'push' | 'merge'; targetBranch?: string; effectiveBranch: string }> | null
+  >(null);
+  const stagedRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  const busy = readScoped(busyState, sessionId) ?? false;
+  const unstagingKey = readScoped(unstagingState, sessionId);
+  const statusLoading = readScoped(statusLoadingState, sessionId) ?? false;
+  const staging = readScoped(stagingState, sessionId) ?? false;
+  const unstagePicking = readScoped(unstagePickerState, sessionId) ?? false;
+  const stagedMenu = readScoped(stagedMenuState, sessionId);
+  const overview = readScoped(overviewState, sessionId);
+  const pendingConfirm = readScoped(pendingConfirmState, sessionId);
+
+  const closeStaging = useCallback(() => setStagingState(null), []);
+  const closeUnstagePicker = useCallback(() => setUnstagePickerState(null), []);
   const readyLine = `Ready · ${project?.vcs === 'gitlab' ? 'GitLab (glab)' : 'GitHub (gh)'} · branch ${branch}`;
   const log = draft.log || [readyLine];
-  const setLog = (update: (prev: string[]) => string[]) =>
-    updateDraft(sessionId, (prev) => ({ log: update(prev.log || [readyLine]) }));
+  const appendLog = (targetSessionId: string, baseReadyLine: string, lines: string[]) =>
+    updateDraft(targetSessionId, (prev) => ({ log: [...(prev.log || [baseReadyLine]), ...lines] }));
 
   const isGitLab = project?.vcs === 'gitlab';
   const nothingStaged = overview !== null && overview.stagedFiles.length === 0;
+  const hasConflicts = overview !== null && overview.stagedFiles.some((f) => f.conflict);
+  const hasUnstageableFiles = overview !== null && overview.stagedFiles.some((f) => !f.conflict);
+  const inProgressOp = overview?.inProgressOp ?? null;
+  const unstageBlockedReason = inProgressOp
+    ? `Cannot unstage while a ${inProgressOp} is in progress`
+    : null;
 
-  const loadStatus = useCallback(async () => {
-    setStatusLoading(true);
+  const loadStatus = useCallback(async (targetSessionId = sessionId): Promise<boolean> => {
+    const guard = guardRef.current!;
+    const token = guard.beginStatus(targetSessionId);
+    setStatusLoadingState({ sessionId: targetSessionId, value: true });
     try {
       const res = await hubFetch<VcsOverview>(
-        `/api/sessions/${encodeURIComponent(sessionId)}/vcs/status`
+        `/api/sessions/${encodeURIComponent(targetSessionId)}/vcs/status`
       );
-      setOverview(res);
+      if (!guard.isStatusCurrent(token)) return false;
+      setOverviewState({ sessionId: targetSessionId, value: res });
+      return true;
     } catch {
-      // keep previous overview
+      // keep previous overview for the same session
+      return false;
     } finally {
-      setStatusLoading(false);
+      if (guard.isStatusCurrent(token)) {
+        setStatusLoadingState({ sessionId: targetSessionId, value: false });
+      }
     }
   }, [sessionId]);
 
   useEffect(() => {
-    void loadStatus();
-  }, [loadStatus]);
+    guardRef.current?.syncSession(sessionId);
+    stagedRowRefs.current.clear();
+    setOverviewState(null);
+    setBusyState(null);
+    setUnstagingState(null);
+    setStagingState(null);
+    setUnstagePickerState(null);
+    setStagedMenuState(null);
+    setPendingConfirmState(null);
+    setStatusLoadingState(null);
+    void loadStatus(sessionId);
+  }, [sessionId, loadStatus]);
 
   const generateCommitMessage = async () => {
-    updateDraft(sessionId, () => ({ generating: true }));
+    const reqSession = sessionId;
+    const reqReady = readyLine;
+    const guard = guardRef.current!;
+    updateDraft(reqSession, () => ({ generating: true }));
     try {
       const res = await hubFetch<{
         message: string;
@@ -143,45 +206,162 @@ export function GitVcsPluginPane({
         route: string;
         usedFallback?: boolean;
         fallbackReason?: string;
-      }>(`/api/sessions/${encodeURIComponent(sessionId)}/vcs/generate-commit-message`, {
+      }>(`/api/sessions/${encodeURIComponent(reqSession)}/vcs/generate-commit-message`, {
         method: 'POST',
         body: JSON.stringify({}),
       });
-      setCommitMsg(res.message);
       const agentLabel = `${res.provider}/${res.model}${res.usedFallback ? ' (fallback)' : ''}`;
-      setGeneratedBy(agentLabel);
-      setLog((prev) => [
-        ...prev,
-        `$ git-ops agent (${agentLabel}) generated Conventional Commit message`,
-      ]);
-      onNotify(`Commit message generated by ${agentLabel}`);
+      updateDraft(reqSession, (prev) => ({
+        commitMsg: res.message,
+        generatedBy: agentLabel,
+        log: [...(prev.log || [reqReady]), `$ git-ops agent (${agentLabel}) generated Conventional Commit message`],
+      }));
+      if (guard.isSessionActive(reqSession)) {
+        onNotify(`Commit message generated by ${agentLabel}`);
+      }
     } catch (err) {
       const msg = (err as Error).message || 'Failed to generate commit message';
-      setLog((prev) => [...prev, `Error: ${msg}`]);
-      onNotify(msg);
+      appendLog(reqSession, reqReady, [`Error: ${msg}`]);
+      if (guard.isSessionActive(reqSession)) onNotify(msg);
     } finally {
-      updateDraft(sessionId, () => ({ generating: false }));
+      updateDraft(reqSession, () => ({ generating: false }));
     }
   };
 
   const stageFiles = async (paths: string[]) => {
-    setBusy(true);
+    const reqSession = sessionId;
+    const reqReady = readyLine;
+    const guard = guardRef.current!;
+    const token = guard.beginOp(reqSession);
+    setBusyState({ sessionId: reqSession, value: true });
     try {
-      await hubFetch(`/api/sessions/${encodeURIComponent(sessionId)}/vcs/stage`, {
+      await hubFetch(`/api/sessions/${encodeURIComponent(reqSession)}/vcs/stage`, {
         method: 'POST',
         body: JSON.stringify({ paths }),
       });
-      setLog((prev) => [...prev, `$ git add (${paths.length} file${paths.length === 1 ? '' : 's'})`, paths.join('\n')]);
-      setStaging(false);
-      await loadStatus();
+      appendLog(reqSession, reqReady, [`$ git add (${paths.length} file${paths.length === 1 ? '' : 's'})`, paths.join('\n')]);
       onVcsChanged?.();
+      if (!guard.isSessionActive(reqSession)) return;
+      setStagingState(null);
+      await loadStatus(reqSession);
     } catch (err) {
       const msg = (err as Error).message;
-      setLog((prev) => [...prev, `Error: ${msg}`]);
-      onNotify(msg);
+      appendLog(reqSession, reqReady, [`Error: ${msg}`]);
+      if (guard.isSessionActive(reqSession)) onNotify(msg);
     } finally {
-      setBusy(false);
+      if (guard.isOpCurrent(token)) {
+        setBusyState(null);
+      }
     }
+  };
+
+  const unstageFile = async (file: StagedFile) => {
+    if (busy || generating || file.conflict || inProgressOp) return;
+    const reqSession = sessionId;
+    const reqReady = readyLine;
+    const guard = guardRef.current!;
+    const token = guard.beginOp(reqSession);
+    const key = stagedFileKey(file);
+    const paths = stagedFilePaths(file);
+    const label = stagedFileLabel(file);
+    setStagedMenuState(null);
+    setBusyState({ sessionId: reqSession, value: true });
+    setUnstagingState({ sessionId: reqSession, value: key });
+    try {
+      await hubFetch(`/api/sessions/${encodeURIComponent(reqSession)}/vcs/unstage`, {
+        method: 'POST',
+        body: JSON.stringify({ paths }),
+      });
+      appendLog(reqSession, reqReady, [`$ git reset -- ${label}`]);
+      onVcsChanged?.();
+      if (!guard.isSessionActive(reqSession)) return;
+      const refreshed = await loadStatus(reqSession);
+      if (!refreshed && guard.isSessionActive(reqSession)) {
+        setOverviewState((prev) =>
+          prev && prev.sessionId === reqSession
+            ? {
+                sessionId: reqSession,
+                value: {
+                  ...prev.value,
+                  stagedFiles: prev.value.stagedFiles.filter((item) => stagedFileKey(item) !== key),
+                },
+              }
+            : prev
+        );
+      }
+    } catch (err) {
+      const msg = (err as Error).message;
+      appendLog(reqSession, reqReady, [`Error: ${msg}`]);
+      if (guard.isSessionActive(reqSession)) onNotify(msg);
+    } finally {
+      if (guard.isOpCurrent(token)) {
+        setBusyState(null);
+        setUnstagingState(null);
+      }
+    }
+  };
+
+  /** Unstages the files ticked in the picker, identified by their staged-row key. */
+  const unstagePicked = async (keys: string[]) => {
+    if (busy || generating || !overview || inProgressOp) return;
+    const files = overview.stagedFiles.filter((f) => !f.conflict && keys.includes(stagedFileKey(f)));
+    if (files.length === 0) return;
+    const reqSession = sessionId;
+    const reqReady = readyLine;
+    const guard = guardRef.current!;
+    const token = guard.beginOp(reqSession);
+    setBusyState({ sessionId: reqSession, value: true });
+    try {
+      await hubFetch(`/api/sessions/${encodeURIComponent(reqSession)}/vcs/unstage`, {
+        method: 'POST',
+        body: JSON.stringify({ paths: files.flatMap(stagedFilePaths) }),
+      });
+      appendLog(reqSession, reqReady, [
+        `$ git reset (${files.length} file${files.length === 1 ? '' : 's'})`,
+        files.map(stagedFileLabel).join('\n'),
+      ]);
+      onVcsChanged?.();
+      if (!guard.isSessionActive(reqSession)) return;
+      setUnstagePickerState(null);
+      await loadStatus(reqSession);
+    } catch (err) {
+      const msg = (err as Error).message;
+      appendLog(reqSession, reqReady, [`Error: ${msg}`]);
+      if (guard.isSessionActive(reqSession)) onNotify(msg);
+    } finally {
+      if (guard.isOpCurrent(token)) {
+        setBusyState(null);
+      }
+    }
+  };
+
+  const focusStagedRow = (key: string) => stagedRowRefs.current.get(key)?.focus();
+  const openStagedMenuAt = (el: Element, file: StagedFile) => {
+    if (file.conflict) return;
+    const rect = el.getBoundingClientRect();
+    setStagedMenuState({ sessionId, value: { x: rect.left + 24, y: rect.bottom, file } });
+  };
+  const onStagedRowKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>, file: StagedFile, idx: number) => {
+    if (e.target !== e.currentTarget || !overview) return;
+    const files = overview.stagedFiles;
+    if (e.key === 'ArrowDown' && files.length > 0) {
+      focusStagedRow(stagedFileKey(files[Math.min(files.length - 1, idx + 1)]));
+    } else if (e.key === 'ArrowUp' && files.length > 0) {
+      focusStagedRow(stagedFileKey(files[Math.max(0, idx - 1)]));
+    } else if (e.key === 'Home' && files.length > 0) {
+      focusStagedRow(stagedFileKey(files[0]));
+    } else if (e.key === 'End' && files.length > 0) {
+      focusStagedRow(stagedFileKey(files[files.length - 1]));
+    } else if (e.key === 'Backspace' || e.key === 'Delete') {
+      if (!busy && !generating && !file.conflict && !inProgressOp) void unstageFile(file);
+    } else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+      if (file.conflict) return;
+      openStagedMenuAt(e.currentTarget, file);
+    } else {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
   };
 
   useEffect(() => {
@@ -189,7 +369,7 @@ export function GitVcsPluginPane({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !busy) {
         e.preventDefault();
-        setPendingConfirm(null);
+        setPendingConfirmState(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -197,10 +377,14 @@ export function GitVcsPluginPane({
   }, [pendingConfirm, busy]);
 
   const executeAction = async (action: 'commit' | 'push' | 'merge', targetBranch?: string) => {
-    setBusy(true);
+    const reqSession = sessionId;
+    const reqReady = readyLine;
+    const guard = guardRef.current!;
+    const token = guard.beginOp(reqSession);
+    setBusyState({ sessionId: reqSession, value: true });
     try {
       const res = await hubFetch<{ stdout: string; stderr: string; exitCode: number }>(
-        `/api/sessions/${encodeURIComponent(sessionId)}/vcs`,
+        `/api/sessions/${encodeURIComponent(reqSession)}/vcs`,
         {
           method: 'POST',
           body: JSON.stringify({
@@ -210,23 +394,24 @@ export function GitVcsPluginPane({
           }),
         }
       );
-      setLog((prev) => [
-        ...prev,
+      appendLog(reqSession, reqReady, [
         `$ vcs ${action}${targetBranch ? ` ${targetBranch}` : ''} [exit ${res.exitCode}]`,
         ...(res.stdout ? [res.stdout.trim()] : []),
         ...(res.stderr ? [res.stderr.trim()] : []),
       ]);
       if (action === 'commit' && res.exitCode === 0) {
-        setCommitMsg('');
-        setGeneratedBy(null);
+        updateDraft(reqSession, () => ({ commitMsg: '', generatedBy: null }));
       }
-      onNotify(`VCS ${action}${targetBranch ? ` (${targetBranch})` : ''}: exit ${res.exitCode}`);
-      await loadStatus();
       onVcsChanged?.();
+      if (!guard.isSessionActive(reqSession)) return;
+      onNotify(`VCS ${action}${targetBranch ? ` (${targetBranch})` : ''}: exit ${res.exitCode}`);
+      await loadStatus(reqSession);
     } catch (err) {
-      setLog((prev) => [...prev, `Error: ${(err as Error).message}`]);
+      appendLog(reqSession, reqReady, [`Error: ${(err as Error).message}`]);
     } finally {
-      setBusy(false);
+      if (guard.isOpCurrent(token)) {
+        setBusyState(null);
+      }
     }
   };
 
@@ -240,7 +425,7 @@ export function GitVcsPluginPane({
       await executeAction('commit', targetBranch);
       return;
     }
-    setPendingConfirm({ action, targetBranch, effectiveBranch });
+    setPendingConfirmState({ sessionId, value: { action, targetBranch, effectiveBranch } });
   };
 
   const activeBranch = overview?.currentBranch || branch;
@@ -261,6 +446,25 @@ export function GitVcsPluginPane({
           >
             branch: {activeBranch}
           </span>
+          {overview?.commitIdentity !== undefined && (
+            <span
+              className="px-2 py-0.5 rounded text-[11px]"
+              style={{
+                backgroundColor: t.bgChrome,
+                color: overview.commitIdentity ? t.textPrimary : t.red,
+                border: `1px solid ${overview.commitIdentity ? t.border : t.red}`,
+              }}
+              title="Author of the next commit in this checkout"
+            >
+              {overview.commitIdentity
+                ? `commit as: ${overview.commitIdentity.name} <${overview.commitIdentity.email}> · ${
+                    { local: 'repo config', worktree: 'worktree config', global: 'global config', system: 'system config' }[
+                      overview.commitIdentity.scope
+                    ] ?? overview.commitIdentity.scope
+                  }`
+                : 'commit as: no git user.name / user.email set'}
+            </span>
+          )}
           <button
             type="button"
             disabled={statusLoading}
@@ -356,12 +560,24 @@ export function GitVcsPluginPane({
                     <button
                       type="button"
                       disabled={busy || generating}
-                      onClick={() => setStaging(true)}
+                      onClick={() => setStagingState({ sessionId, value: true })}
                       className="underline disabled:opacity-50"
                       style={{ color: t.yellow }}
                       title="Choose files to stage"
                     >
-                      {overview.unstagedCount} unstaged
+                      Stage ({overview.unstagedCount} unstaged)
+                    </button>
+                  )}
+                  {hasUnstageableFiles && (
+                    <button
+                      type="button"
+                      disabled={busy || generating || Boolean(inProgressOp)}
+                      onClick={() => setUnstagePickerState({ sessionId, value: true })}
+                      className="underline disabled:opacity-50"
+                      style={{ color: t.textSecondary }}
+                      title={unstageBlockedReason || 'Choose files to unstage'}
+                    >
+                      Unstage
                     </button>
                   )}
                   <button
@@ -382,15 +598,67 @@ export function GitVcsPluginPane({
                   No staged files yet.
                 </div>
               ) : (
-                <div className="max-h-28 overflow-y-auto space-y-0.5 text-[10.5px]">
-                  {overview.stagedFiles.map((f) => (
-                    <div key={`${f.status}:${f.path}`} className="flex items-center gap-1.5 truncate">
-                      <span style={{ color: t.green }}>{f.status}</span>
-                      <span className="truncate" style={{ color: t.textPrimary }}>
-                        {f.path}
-                      </span>
-                    </div>
-                  ))}
+                <div
+                  role="list"
+                  aria-label="Staged files"
+                  className="max-h-28 overflow-y-auto space-y-0.5 text-[10.5px]"
+                >
+                  {overview.stagedFiles.map((f, idx) => {
+                    const key = stagedFileKey(f);
+                    const label = stagedFileLabel(f);
+                    const isConflict = Boolean(f.conflict);
+                    const isUnstaging = unstagingKey === key;
+                    return (
+                      <div
+                        key={key}
+                        role="listitem"
+                        tabIndex={0}
+                        ref={(el) => {
+                          if (el) stagedRowRefs.current.set(key, el);
+                          else stagedRowRefs.current.delete(key);
+                        }}
+                        onKeyDown={(e) => onStagedRowKeyDown(e, f, idx)}
+                        onContextMenu={(e) => {
+                          if (isConflict) return;
+                          e.preventDefault();
+                          setStagedMenuState({ sessionId, value: { x: e.clientX, y: e.clientY, file: f } });
+                        }}
+                        className="niu-file-row niu-hover-surface rounded px-1 py-0.5 flex items-center gap-1.5"
+                        title={isConflict ? `${label} (merge conflict)` : label}
+                      >
+                        <span
+                          className={`shrink-0 ${isConflict ? 'font-semibold' : ''}`}
+                          style={{ color: isConflict ? t.red : t.green }}
+                        >
+                          {isConflict ? 'U' : f.status}
+                        </span>
+                        <span className="truncate flex-1 min-w-0" style={{ color: t.textPrimary }}>
+                          {label}
+                          {isConflict && <span style={{ color: t.red }}> · conflict</span>}
+                        </span>
+                        {!isConflict && (
+                          <button
+                            type="button"
+                            disabled={busy || generating || Boolean(inProgressOp)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void unstageFile(f);
+                            }}
+                            className={`p-0.5 rounded shrink-0 niu-hover-surface disabled:opacity-40 ${isUnstaging ? '' : 'niu-file-more'}`}
+                            style={{ color: t.textSecondary }}
+                            title={unstageBlockedReason || `Unstage ${label}`}
+                            aria-label={`Unstage ${label}`}
+                          >
+                            {isUnstaging ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Minus className="w-3 h-3" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -490,8 +758,8 @@ export function GitVcsPluginPane({
         refreshKey={overview}
         disabled={busy || generating}
         onSubmitted={(line) => {
-          setLog((prev) => [...prev, line]);
-          void loadStatus();
+          appendLog(sessionId, readyLine, [line]);
+          void loadStatus(sessionId);
         }}
         onNotify={onNotify}
         t={t}
@@ -508,11 +776,59 @@ export function GitVcsPluginPane({
 
       {staging && overview && (
         <StageFilesModal
+          mode="stage"
           files={overview.unstagedFiles || []}
           busy={busy}
-          onStage={(paths) => void stageFiles(paths)}
+          onConfirm={(paths) => void stageFiles(paths)}
           onClose={closeStaging}
           t={t}
+        />
+      )}
+
+      {unstagePicking && overview && (
+        <StageFilesModal
+          mode="unstage"
+          files={overview.stagedFiles.map((f) => ({
+            status: f.conflict ? 'U' : f.status,
+            path: stagedFileKey(f),
+            label: stagedFileLabel(f),
+            ...(f.conflict ? { blocked: 'merge conflict' } : {}),
+          }))}
+          busy={busy}
+          onConfirm={(keys) => void unstagePicked(keys)}
+          onClose={closeUnstagePicker}
+          t={t}
+        />
+      )}
+
+      {stagedMenu && (
+        <TerminalContextMenu
+          x={stagedMenu.x}
+          y={stagedMenu.y}
+          ariaLabel="Staged file actions"
+          onClose={() => setStagedMenuState(null)}
+          bgElevated={t.bgElevated}
+          border={t.border}
+          borderSubtle={t.borderSubtle}
+          textPrimary={t.textPrimary}
+          textSecondary={t.textSecondary}
+          textMuted={t.textMuted}
+          accentBlue={t.blue}
+          groups={[
+            {
+              id: 'unstage',
+              items: [
+                {
+                  id: 'unstage-file',
+                  label: 'Unstage file',
+                  icon: <Minus className="w-3.5 h-3.5" />,
+                  shortcut: 'Del',
+                  disabled: busy || generating || Boolean(stagedMenu.file.conflict) || Boolean(inProgressOp),
+                  onSelect: () => void unstageFile(stagedMenu.file),
+                },
+              ],
+            },
+          ]}
         />
       )}
 
@@ -520,7 +836,7 @@ export function GitVcsPluginPane({
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ backgroundColor: 'rgba(0, 0, 0, 0.55)', backdropFilter: 'blur(2px)' }}
-          onClick={() => !busy && setPendingConfirm(null)}
+          onClick={() => !busy && setPendingConfirmState(null)}
         >
           <div
             role="dialog"
@@ -564,7 +880,7 @@ export function GitVcsPluginPane({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => setPendingConfirm(null)}
+                onClick={() => setPendingConfirmState(null)}
                 className="p-1 rounded-md transition-colors hover:bg-black/15 disabled:opacity-40"
                 style={{ color: t.textMuted }}
                 aria-label="Close"
@@ -607,7 +923,7 @@ export function GitVcsPluginPane({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => setPendingConfirm(null)}
+                onClick={() => setPendingConfirmState(null)}
                 className="px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors hover:bg-black/10 disabled:opacity-50"
                 style={{
                   backgroundColor: t.bgElevated,
@@ -622,7 +938,7 @@ export function GitVcsPluginPane({
                 disabled={busy}
                 onClick={() => {
                   const next = pendingConfirm;
-                  setPendingConfirm(null);
+                  setPendingConfirmState(null);
                   void executeAction(next.action, next.targetBranch);
                 }}
                 className="px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"

@@ -416,3 +416,33 @@ test('unsafe Assets directory does not block notes or other allowed domains', as
   assert.ok(couch.docs['asset:EXTRAS:' + extra]);
   assert.ok(!couch.sent.some((r) => r.url.includes(secret) || r.body.includes(secret)));
 });
+
+test('trashed rejection stays out of scans and sync, including a stale remote pull', async (t) => {
+  const e = env(t);
+  const proposal = e.vault.create({ title: 'Obsolete', domain: 'PERSONAL', folder: 'Proposals', isProposal: true });
+  const note = e.vault.setStatus(proposal.id, 'rejected');
+  const couch = fakeCouch(t);
+  const sync = couch.sync(e);
+  await sync.syncAll();
+  const stale = couch.docs[note.id];
+  assert.ok(stale);
+  const { trashPath } = e.vault.deleteRejected(note.id, 'PERSONAL', note.version);
+  e.vault.ingestChanged([note.relPath]);
+  e.vault.reconcile();
+  couch.docs[note.id] = { ...stale, domain: 'WORK' };
+  assert.equal(await sync.removeNote(note.id), false);
+  assert.ok(!couch.sent.some(r => r.method === 'DELETE'));
+  couch.docs[note.id] = stale;
+  assert.equal((await sync.syncAll()).ok, true);
+  assert.ok(couch.sent.some(r => r.method === 'DELETE'));
+  assert.equal(couch.docs[note.id], undefined);
+  couch.docs[note.id] = stale;
+  assert.equal((await sync.syncAll()).ok, true);
+  e.vault.init();
+  assert.ok(e.has(trashPath));
+  assert.ok(!e.has(note.relPath));
+  assert.deepEqual(e.rows(), []);
+  assert.deepEqual(e.vault.tree('PERSONAL').notes, []);
+  assert.deepEqual(e.vault.search('PERSONAL', 'Obsolete', true), []);
+  assert.throws(() => e.vault.detail(note.id), /not found/);
+});

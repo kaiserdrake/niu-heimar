@@ -348,6 +348,21 @@ export class VaultService {
       tags: parseTags(note.tags_json),
       domain: note.domain,
     });
+    if (source === 'status' || source === 'couch') {
+      // Same text at the same version: update its entry. "reviewed" keeps that text from being replaced.
+      const same = this.db.db
+        .prepare('SELECT id, version, autosave_stamp, markdown, meta_json FROM vault_note_revisions WHERE note_id = ? ORDER BY id DESC LIMIT 1')
+        .get(note.id) as
+        | { id: number; version: number; autosave_stamp: string | null; markdown: string; meta_json: string }
+        | undefined;
+      if (same && same.version === note.version && same.autosave_stamp === note.autosave_stamp && same.markdown === note.markdown) {
+        const reviewed = source === 'status' || (JSON.parse(same.meta_json) as { reviewed?: boolean }).reviewed;
+        this.db.db
+          .prepare('UPDATE vault_note_revisions SET rel_path = ?, meta_json = ?, sha = ? WHERE id = ?')
+          .run(note.rel_path, JSON.stringify({ ...JSON.parse(meta), reviewed }), note.disk_sha, same.id);
+        return;
+      }
+    }
     if (note.autosave_stamp) {
       const result = this.db.db.prepare(
         `UPDATE vault_note_revisions SET rel_path = ?, meta_json = ?, markdown = ?, sha = ?,
@@ -370,7 +385,8 @@ export class VaultService {
       !last.autosave_stamp && !note.autosave_stamp &&
       last.session_id === (sessionId ?? null) &&
       now - Date.parse(last.created_at) < COALESCE_MS &&
-      (JSON.parse(last.meta_json) as { status?: string }).status !== 'approved'
+      (JSON.parse(last.meta_json) as { status?: string }).status !== 'approved' &&
+      !(JSON.parse(last.meta_json) as { reviewed?: boolean }).reviewed
     ) {
       this.db.db
         .prepare(
@@ -1065,8 +1081,8 @@ export class VaultService {
     id: string,
     baseVersion: number,
     markdown: string,
-    { autosave, baseText, baseHash, promote }: {
-      autosave?: boolean; baseText?: string; baseHash?: string; promote?: boolean;
+    { autosave, baseText, baseHash }: {
+      autosave?: boolean; baseText?: string; baseHash?: string;
     } = {}
   ): NoteDetail {
     const note = this.current(id);
@@ -1078,15 +1094,15 @@ export class VaultService {
     }
     this.checkBase(note, baseHash, baseText);
     if (autosave && baseHash === undefined && baseText === undefined) throw new VaultConflictError(this.detail(id));
-    // Restore and Keep mine require a new revision even when the timer initiates the write.
-    const daily = autosave && !promote;
     if (!note.deleted_at && note.version !== baseVersion) throw new VaultConflictError(this.detail(id));
     const body = normalizeBody(markdown);
     // Saving a note that was deleted on disk recreates it.
-    if (body === note.markdown && (daily || !note.autosave_stamp) && !note.deleted_at && this.store.exists(note.rel_path)) {
+    if (body === note.markdown && (autosave || !note.autosave_stamp) && !note.deleted_at && this.store.exists(note.rel_path)) {
       if (note.conflict) this.db.db.prepare('UPDATE vault_notes SET conflict = 0 WHERE id = ?').run(id);
       return this.detail(id);
     }
+    // Autosave rewrites today's dated version in place, which must not happen to text that was reviewed.
+    if (autosave && note.autosave_stamp && this.reviewed(note)) autosave = false;
     const now = new Date(this.now());
     const stamp = [now.getFullYear() % 100, now.getMonth() + 1, now.getDate()]
       .map(n => String(n).padStart(2, '0')).join('');
@@ -1094,16 +1110,25 @@ export class VaultService {
       {
         ...note,
         markdown: body,
-        version: daily ? note.version : note.version + 1,
-        autosave_stamp: daily ? stamp : null,
+        version: autosave ? note.version : note.version + 1,
+        autosave_stamp: autosave ? stamp : null,
         // Give successive saves on one integer a strict order, even within a millisecond.
         updated_at: new Date(Math.max(now.getTime(), (Date.parse(note.updated_at) || 0) + 1)).toISOString(),
         conflict: 0,
       },
-      daily ? 'autosave' : 'ui',
+      autosave ? 'autosave' : 'ui',
       UI_AUTHOR
     );
     return this.detail(id);
+  }
+
+  private reviewed(note: VaultNoteRecord): boolean {
+    const found = this.db.db
+      .prepare(
+        'SELECT meta_json FROM vault_note_revisions WHERE note_id = ? AND version = ? AND autosave_stamp = ? ORDER BY id DESC LIMIT 1'
+      )
+      .get(note.id, note.version, note.autosave_stamp) as { meta_json: string } | undefined;
+    return Boolean(found && (JSON.parse(found.meta_json) as { reviewed?: boolean }).reviewed);
   }
 
   public setStatus(id: string, status: ProposalStatus, baseVersion?: number, baseHash?: string): NoteDetail {
@@ -1115,7 +1140,8 @@ export class VaultService {
     this.checkBase(note, baseHash);
     if (note.status !== status) {
       this.commit(
-        { ...note, status, version: note.version + 1, autosave_stamp: null, updated_at: new Date(this.now()).toISOString() },
+        // The text is the same, so the version is too. The time still moves on, which is how viewers order it.
+        { ...note, status, updated_at: new Date(Math.max(this.now(), (Date.parse(note.updated_at) || 0) + 1)).toISOString() },
         'status',
         UI_AUTHOR
       );
@@ -1324,6 +1350,23 @@ export class VaultService {
     this.watcher?.sync();
   }
 
+  /** Archived proposals retain their archive path inside the trash. */
+  public deleteRejected(id: string, domain: DomainName, baseVersion: number, baseHash?: string) {
+    const note = this.movable(id);
+    if (note.domain !== domain || domainOfPath(note.rel_path) !== domain) {
+      throw new VaultError(403, 'Note belongs to another domain');
+    }
+    if (note.version !== baseVersion) throw new VaultConflictError(this.detail(id));
+    if (!note.is_proposal || note.status !== 'rejected') {
+      throw new VaultError(409, 'Only rejected proposals can be deleted');
+    }
+    this.checkBase(note, baseHash);
+    if (this.store.read(note.rel_path)?.sha !== note.disk_sha) throw new VaultError(409, 'File changed on disk');
+    const trashPath = this.store.trash(note.rel_path);
+    this.softDelete(id);
+    return { trashPath };
+  }
+
   public archive(id: string, baseVersion?: number): NoteDetail {
     const note = this.movable(id, baseVersion);
     if (!note.is_proposal) throw new VaultError(400, 'Only proposals can be archived');
@@ -1493,7 +1536,9 @@ export class VaultService {
       project_id: remote.projectId,
       author: remote.author,
       status: remote.status,
-      version: stamp ? remoteVersion : Math.max(remoteVersion, (local?.version ?? 0) + 1),
+      version: stamp
+        ? remoteVersion
+        : Math.max(remoteVersion, local && body === local.markdown ? local.version : (local?.version ?? 0) + 1),
       autosave_stamp: stamp,
       tags_json: JSON.stringify(remote.tags),
       markdown: body,

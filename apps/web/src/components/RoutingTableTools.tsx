@@ -11,7 +11,7 @@ import { copyToNewPreset, switchPreset } from '../lib/routingPresets';
 import { allProviderModels } from '../lib/providers';
 import type { ThemeTokens } from '../theme';
 import type { ProviderEntry, ProviderId, RoutingConfig } from '../types';
-import { copyTextToClipboard } from '../XtermPane';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { Modal } from './Modal';
 
 export interface RoutingTableToolsProps {

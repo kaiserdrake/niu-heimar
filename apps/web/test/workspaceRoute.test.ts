@@ -1,0 +1,9 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { workspaceRoute } from '../src/lib/workspaceRoute';
+
+test('legacy tmux storage falls back to ADE and a legacy link preserves the saved workspace', () => {
+  assert.deepEqual(workspaceRoute('tmux'), { activeNav: 'tmux', activeView: 'chat' });
+  assert.deepEqual(workspaceRoute('tmux', 'tui'), { activeNav: 'tmux', activeView: 'tui' });
+  assert.deepEqual(workspaceRoute('diff', 'tui'), { activeNav: 'workspace', activeView: 'diff' });
+});

@@ -49,7 +49,7 @@ test('both save modes send the original base text, expose conflicts and preserve
   });
   for (const autosave of [true, false]) {
     await assert.rejects(saveNote('a', { version: 1, markdown: 'old', textHash: 'hash' }, 'new', autosave), NoteConflictError);
-    assert.deepEqual(calls.at(-1)?.[1], { baseVersion: 1, baseText: 'old', baseHash: 'hash', markdown: 'new', autosave, promote: false });
+    assert.deepEqual(calls.at(-1)?.[1], { baseVersion: 1, baseText: 'old', baseHash: 'hash', markdown: 'new', autosave });
   }
   await fetchRevision('a', '1.261210');
   assert.equal(calls.at(-1)?.[0], '/api/vault/notes/a/revisions/1.261210');
@@ -88,14 +88,14 @@ test('normalized save replies and echoes leave the controlled textarea unchanged
   assert.ok(isDirty(editText(freshDoc(saved), 'line \nnext')));
 });
 
-test('Restore and Keep mine wait for an edit, persist the hold and promote exactly once', async (t) => {
+test('Restore and Keep mine wait for an edit, persist the hold and resume daily autosaves', async (t) => {
   const newer = snapshot('today', 2);
   const incoming = applyServer(editText(freshDoc(snapshot('old', 1)), 'mine'), newer, null);
   const requests: Record<string, unknown>[] = [];
-  const promoted = { ...snapshot('edited', 3), version: 2, autosaveStamp: null };
+  const saved = snapshot('edited', 3);
   t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
     requests.push(JSON.parse(String(init.body)));
-    return Response.json({ note: promoted });
+    return Response.json({ note: saved });
   });
   for (const held of [restoreDraft(freshDoc(newer), 'old'), keepMine(incoming)]) {
     assert.ok(autosaveBlocked(held, false));
@@ -104,8 +104,10 @@ test('Restore and Keep mine wait for an edit, persist the hold and promote exact
     assert.equal(reopened.text, held.text);
     const edited = editText(reopened, 'edited');
     assert.equal(autosaveBlocked(edited, false), null);
-    const result = await saveNote('n', edited.base, edited.text, true, edited.replacement === 'ready');
-    assert.equal(requests.at(-1)?.promote, true);
+    const result = await saveNote('n', edited.base, edited.text, true);
+    assert.equal(requests.at(-1)?.autosave, true);
+    assert.equal(requests.at(-1)?.promote, undefined);
+    assert.equal(loadDraft(newer, { ...storedDraft(edited)!, replacement: 'ready' }).replacement, undefined);
     assert.equal(requests.at(-1)?.baseHash, newer.textHash);
     assert.equal(acknowledgeSave(edited, edited, result).replacement, undefined);
   }

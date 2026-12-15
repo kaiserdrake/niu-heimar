@@ -6,11 +6,11 @@ export type ProviderId = 'claude' | 'gemini-neon' | 'codex' | 'opencode' | 'olla
 export type DomainName = 'WORK' | 'PERSONAL' | 'EXTRAS';
 export type VcsType = 'github' | 'gitlab' | 'other';
 export type ProposalStatus = 'draft' | 'review' | 'approved' | 'changes_requested' | 'rejected' | 'evergreen';
-export type NavId = 'workspace' | 'notes' | 'skills' | 'research' | 'routing' | 'usage' | 'notifications' | 'providers' | 'settings';
+export type NavId = 'workspace' | 'tmux' | 'notes' | 'skills' | 'research' | 'routing' | 'usage' | 'notifications' | 'providers' | 'settings';
 /** "focus" hides both sidebars. */
 export type IdeLayout = 'default' | 'focus';
 
-export type ViewId = 'chat' | 'tui' | 'diff' | 'preview' | 'git' | 'tmux';
+export type ViewId = 'chat' | 'tui' | 'diff' | 'preview' | 'git';
 export type TuiLayoutId = 'single' | 'split-h' | 'split-v' | 'lead-stack' | 'grid-2x2';
 
 export interface TuiSessionPaneState {
@@ -57,6 +57,7 @@ export interface SessionRecord {
   worktree_branch: string | null;
   worktree_path: string | null;
   status: string;
+  created_at: string;
   updated_at: string;
   last_active_at?: string | null;
 }

@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../lib/clipboard';
 import { useEffect, useState } from 'react';
 import {
   AlertCircle,
@@ -197,6 +198,7 @@ export function ProviderCard({
                     </span>
                   ) : (
                     <span
+                      title={status.error ?? undefined}
                       className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono"
                       style={{
                         backgroundColor: provider.enabled ? `${t.red}18` : t.bgElevated,
@@ -204,7 +206,7 @@ export function ProviderCard({
                         border: `1px solid ${provider.enabled ? `${t.red}55` : t.borderSubtle}`,
                       }}
                     >
-                      {isHttp ? 'Unreachable' : 'Not installed'}
+                      {!isHttp ? 'Not installed' : status.error?.startsWith('API key') ? status.error.split(':')[0].replace(/ \(.*/, '') : 'Unreachable'}
                     </span>
                   )}
 
@@ -553,8 +555,8 @@ export function ProviderCard({
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(status.authHint || '');
+                onClick={async () => {
+                  if (!(await copyTextToClipboard(status.authHint || ''))) return;
                   setCopiedHint(true);
                   window.setTimeout(() => setCopiedHint(false), 1500);
                 }}

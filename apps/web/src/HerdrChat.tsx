@@ -1,3 +1,4 @@
+import { latestLeadRun, waitingFor } from '../../hub/src/sessionWaiting';
 import { tracePaths } from './lib/traceImages';
 import type { ChatAttachment } from './types';
 import React, { createContext, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
@@ -38,7 +39,8 @@ import { TerminalSearchBar } from './components/TerminalSearchBar';
 import { TRANSCRIPT_SEARCH_LIMIT, transcriptHighlightCss, useTranscriptSearch } from './hooks/useTranscriptSearch';
 import { SearchRevealContext } from './lib/transcriptSearch';
 import { isLightTheme, type ThemePalette } from './theme';
-import { copyTextToClipboard, isSearchHotkey } from './XtermPane';
+import { isSearchHotkey } from './XtermPane';
+import { copyTextToClipboard } from './lib/clipboard';
 
 // ============================================================================
 // Shared Types (subset matching App.tsx & apps/hub/src/types.ts)
@@ -565,11 +567,11 @@ export function InlineDiffBlock({
   const visibleLines = expanded ? diff.lines : diff.lines.slice(0, 10);
   const hiddenCount = Math.max(0, diff.lines.length - visibleLines.length);
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     const raw = diff.lines
       .map((l) => (l.kind === 'add' ? `+${l.text}` : l.kind === 'del' ? `-${l.text}` : l.kind === 'hunk' ? l.text : ` ${l.text}`))
       .join('\n');
-    void navigator.clipboard?.writeText(raw);
+    if (!(await copyTextToClipboard(raw))) return;
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1400);
   };
@@ -1580,7 +1582,8 @@ export function NiuWorkerCard({
       >
         <div className="flex items-center gap-2 min-w-0">
           <ProviderIcon provider={provider} model={model} size={15} t={t} />
-          <span className="shrink-0" style={{ color: t.textSecondary }}>
+          {/* Some labels are a whole task brief: they give way to the target and the time. */}
+          <span className="min-w-0 truncate" title={prefix} style={{ color: t.textSecondary }}>
             {prefix}
           </span>
           {onJump ? (
@@ -1590,14 +1593,14 @@ export function NiuWorkerCard({
                 e.stopPropagation();
                 onJump();
               }}
-              className="inline-flex items-center gap-1 font-semibold truncate hover:underline"
+              className="inline-flex items-center gap-1 font-semibold shrink-0 max-w-[40%] hover:underline"
               style={{ color: t.textPrimary }}
             >
               <span className="truncate">{targetLabel}</span>
               <ArrowUpRight className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />
             </button>
           ) : (
-            <span className="font-semibold truncate" style={{ color: t.textPrimary }}>
+            <span className="font-semibold shrink-0 max-w-[40%] truncate" style={{ color: t.textPrimary }}>
               {targetLabel}
             </span>
           )}
@@ -1798,7 +1801,6 @@ export function NiuTranscriptStream({
   coordinatorHerdrId,
   agentSummary,
   agentStatus,
-  waitingForSubagent = false,
   agents,
   activeBlockedPrompts,
   blockedResolutionsByHerdrId,
@@ -1818,7 +1820,6 @@ export function NiuTranscriptStream({
   coordinatorHerdrId?: string;
   agentSummary?: string;
   agentStatus?: string;
-  waitingForSubagent?: boolean;
   agents?: HerdrAgentBrief[];
   activeBlockedPrompts?: Array<{ herdrId: string }>;
   blockedResolutionsByHerdrId?: Record<string, BlockedResolutionRecord[]>;
@@ -1835,23 +1836,9 @@ export function NiuTranscriptStream({
     return map;
   }, [agents]);
   // "Done." and "Waiting for" belong to the latest turn only; a newer prompt supersedes it.
-  const latestRunId = useMemo(() => {
-    for (let i = blocks.length - 1; i >= 0; i--) {
-      if (blocks[i].kind === 'prompt') return null;
-      if (blocks[i].kind === 'run' && !blocks[i].workerHerdrId) return blocks[i].id;
-    }
-    return null;
-  }, [blocks]);
-  const waitingLabel = (b: NiuTranscriptBlock): string | undefined => {
-    if (b.id !== latestRunId) return undefined;
-    if (waitingForSubagent && !isWorker) {
-      const names = (agents || [])
-        .filter((a) => (a.status === 'working' || a.status === 'blocked') && a.role !== 'orchestrator')
-        .map((a) => a.name || a.herdr_id);
-      return names.join(', ') || 'sub-agent';
-    }
-    return b.pendingTasks?.join(', ') || undefined;
-  };
+  const latestRun = useMemo(() => latestLeadRun(blocks), [blocks]);
+  const latestRunId = latestRun?.id;
+  const waitingLabel = waitingFor(isWorker ? [] : agents ?? [], latestRun, coordinatorHerdrId);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
@@ -1907,7 +1894,8 @@ export function NiuTranscriptStream({
     setAtBottom(true);
   };
 
-  // Alt+/ from anywhere but a terminal or another text field (the message prompt counts as ours).
+  // Alt+/ (search) and Alt+J (jump to bottom), from anywhere but a terminal or another text field
+  // (the message prompt counts as ours).
   const keysRef = useRef({ open: search.open, openSearch, closeSearch });
   keysRef.current = { open: search.open, openSearch, closeSearch };
   useEffect(() => {
@@ -1918,11 +1906,13 @@ export function NiuTranscriptStream({
         keysRef.current.closeSearch();
         return;
       }
-      if (!isSearchHotkey(e)) return;
+      const jump = e.code === 'KeyJ' && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
+      if (!jump && !isSearchHotkey(e)) return;
       const field = target?.closest('input, textarea, select, [contenteditable="true"], .xterm');
       if (field && !field.matches('[data-hc-prompt="true"]')) return;
       e.preventDefault();
-      keysRef.current.openSearch();
+      if (jump) jumpToBottom();
+      else keysRef.current.openSearch();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -1984,6 +1974,7 @@ export function NiuTranscriptStream({
             id: 'scroll-bottom',
             label: 'Scroll to Bottom',
             icon: <ArrowDownToLine className={icon} />,
+            shortcut: 'Alt+J',
             dot: !atBottom,
             onSelect: jumpToBottom,
           },
@@ -2355,7 +2346,7 @@ export function NiuTranscriptStream({
               text={b.text}
               outputTokens={b.outputTokens}
               nowTick={nowTick}
-              waitingFor={waitingLabel(b)}
+              waitingFor={b.id === latestRunId ? waitingLabel : undefined}
               agentState={b.id === latestRunId ? agentStatus || 'idle' : undefined}
               onJumpToWorker={onJumpToAgent}
               t={t}
@@ -2409,11 +2400,14 @@ export function NiuTranscriptStream({
         <button
           type="button"
           onClick={jumpToBottom}
+          title="Jump to bottom (Alt+J)"
+          aria-keyshortcuts="Alt+J"
           className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[length:var(--niu-font-size)] shadow-lg hover:opacity-90"
           style={{ backgroundColor: t.bgElevated, border: `1px solid ${t.border}`, color: t.textPrimary }}
         >
           <ChevronDown className="w-3.5 h-3.5" />
           Jump to bottom
+          <kbd className="font-mono opacity-60">Alt+J</kbd>
         </button>
       )}
     </div>

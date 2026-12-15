@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../lib/clipboard';
 import { useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
 import type { ThemeTokens } from '../theme';
@@ -46,13 +47,9 @@ export function PluginSpecModal({ onClose, t }: { onClose: () => void; t: ThemeT
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(PLUGIN_SPEC_DOC);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Clipboard unavailable
-    }
+    if (!(await copyTextToClipboard(PLUGIN_SPEC_DOC))) return;
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
   };
 
   return (

@@ -24,7 +24,7 @@ async function env(t: TestContext, files?: Record<string, string>) {
     await app.close();
     e.cleanup();
   });
-  const call = async (method: 'GET' | 'POST' | 'PUT' | 'PATCH', url: string, payload?: object) => {
+  const call = async (method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: string, payload?: object) => {
     const res = await app.inject({ method, url: `/api/vault${url}`, payload });
     return { status: res.statusCode, body: res.json() };
   };
@@ -44,12 +44,12 @@ test('archive and restore keep id, status, version, history, links and the file'
   const file = e.read('PERSONAL/Proposals/plan.md');
   const history = e.vault.revisions(id);
 
-  const archived = await e.call('POST', `${one(id)}/archive`, { baseVersion: 3 });
+  const archived = await e.call('POST', `${one(id)}/archive`, { baseVersion: 2 });
   assert.equal(archived.status, 200);
   const a = archived.body.note;
   assert.deepEqual(
     [a.id, a.relPath, a.folder, a.status, a.version, a.isProposal, a.archived, a.sessionIds],
-    [id, 'PERSONAL/Archive/Proposals/plan.md', 'Proposals', 'approved', 3, true, true, ['s1']]
+    [id, 'PERSONAL/Archive/Proposals/plan.md', 'Proposals', 'approved', 2, true, true, ['s1']]
   );
   assert.ok(!e.has('PERSONAL/Proposals/plan.md'));
   assert.equal(e.read(a.relPath), file);
@@ -63,7 +63,7 @@ test('archive and restore keep id, status, version, history, links and the file'
   const r = restored.body.note;
   assert.deepEqual(
     [r.relPath, r.status, r.version, r.archived, r.sessionIds],
-    ['PERSONAL/Proposals/plan.md', 'approved', 3, false, ['s1']]
+    ['PERSONAL/Proposals/plan.md', 'approved', 2, false, ['s1']]
   );
   assert.equal(e.read(r.relPath), file);
   assert.deepEqual(e.vault.revisions(id), history);
@@ -220,4 +220,40 @@ test('CouchDB: moves send nothing new, never delete, and remote edits stay archi
   await couch.syncAll();
   assert.deepEqual(calls.filter((c) => /^(PUT|DELETE)/.test(c)), []);
   assert.equal(e.vault.detail(work).archived, true);
+});
+
+test('delete requires a current rejected proposal in the requested domain, including in archive', async (t) => {
+  const e = await env(t);
+  const note = e.propose('Retired');
+  const url = '/notes/' + encodeURIComponent(note.id);
+  const remove = (baseVersion?: number, domain = 'PERSONAL') => e.call('DELETE', url, { baseVersion, domain });
+  assert.equal((await remove()).status, 400);
+  assert.equal((await remove(note.version)).status, 409);
+  const rejected = e.vault.setStatus(note.id, 'rejected', note.version);
+  assert.equal((await remove(note.version + 1)).status, 409);
+  assert.equal((await remove(rejected.version, 'WORK')).status, 403);
+  const archived = e.vault.archive(note.id, rejected.version);
+  const original = e.read(archived.relPath);
+  const result = await remove(archived.version);
+  assert.equal(result.status, 200);
+  assert.ok(result.body.trashPath.startsWith('PERSONAL/.trash/'));
+  assert.ok(result.body.trashPath.endsWith(archived.relPath.slice('PERSONAL'.length)));
+  assert.equal(e.read(result.body.trashPath), original);
+  assert.ok(!e.has(archived.relPath));
+  assert.ok(e.sent.some(x => x.event === 'vault:deleted' && x.payload.id === note.id));
+  e.put(archived.relPath, original);
+  e.vault.reconcile();
+  const second = await remove(e.vault.detail(note.id).version);
+  assert.equal(second.status, 200);
+  assert.notEqual(second.body.trashPath, result.body.trashPath);
+  assert.equal(e.read(result.body.trashPath), original);
+  assert.equal(e.read(second.body.trashPath), original);
+});
+
+test('delete refuses a symlinked trash directory', async (t) => {
+  const e = await env(t);
+  const note = e.vault.setStatus(e.propose('Keep').id, 'rejected');
+  fs.symlinkSync(e.tmp, path.join(e.vaultDir, 'PERSONAL/.trash'));
+  assert.throws(() => e.vault.deleteRejected(note.id, 'PERSONAL', note.version), /trash/);
+  assert.ok(e.has(note.relPath));
 });

@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../../lib/clipboard';
 import React, { createContext, useContext, useMemo, useState } from 'react';
 import { Check, Copy, Terminal } from 'lucide-react';
 import type { ThemePalette } from '../../theme';
@@ -125,7 +126,7 @@ function highlightCode(code: string, lang: string, t: ThemePalette): React.React
 export const TerminalSendContext = createContext<((code: string) => void) | null>(null);
 
 export function CopyableCodeBlock({ lang, code, t, sourceLine }: { sourceLine?: number; lang: string; code: string; t: ThemePalette }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<boolean | 'failed'>(false);
   const [sent, setSent] = useState(false);
   const sendToTerminal = useContext(TerminalSendContext);
   const highlighted = useMemo(() => highlightCode(code, lang, t), [code, lang, t]);
@@ -158,16 +159,15 @@ export function CopyableCodeBlock({ lang, code, t, sourceLine }: { sourceLine?: 
           )}
           <button
             type="button"
-            onClick={() => {
-              void navigator.clipboard?.writeText(code);
-              setCopied(true);
+            onClick={async () => {
+              setCopied((await copyTextToClipboard(code)) || 'failed');
               window.setTimeout(() => setCopied(false), 1400);
             }}
             className="flex items-center gap-1 hover:opacity-80"
-            style={{ color: copied ? t.green : t.textSecondary }}
+            style={{ color: copied === 'failed' ? t.red : copied ? t.green : t.textSecondary }}
           >
-            {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-            <span>{copied ? 'Copied' : 'Copy'}</span>
+            {copied === true ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+            <span>{copied === 'failed' ? 'Copy failed' : copied ? 'Copied' : 'Copy'}</span>
           </button>
         </div>
       </div>

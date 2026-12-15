@@ -129,14 +129,19 @@ export const saveNote = (
   id: string,
   base: Pick<NoteDetail, 'version' | 'markdown' | 'textHash'>,
   markdown: string,
-  autosave = false,
-  promote = false
+  autosave = false
 ) => writeNote(notePath(id), 'PUT', {
-  baseVersion: base.version, baseText: base.markdown, baseHash: base.textHash, markdown, autosave, promote,
+  baseVersion: base.version, baseText: base.markdown, baseHash: base.textHash, markdown, autosave,
 });
 
 export const setNoteStatus = (id: string, baseVersion: number, status: ProposalStatus, baseHash?: string) =>
   writeNote(`${notePath(id)}/status`, 'PATCH', { baseVersion, status, baseHash });
+
+export const deleteRejectedProposal = (note: NoteSummary) =>
+  hubFetch<{ trashPath: string }>(notePath(note.id), {
+    method: 'DELETE',
+    body: JSON.stringify({ domain: note.domain, baseVersion: note.version, baseHash: note.textHash }),
+  });
 
 export const archiveNote = (id: string, baseVersion: number) =>
   writeNote(`${notePath(id)}/archive`, 'POST', { baseVersion });

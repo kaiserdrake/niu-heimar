@@ -305,39 +305,6 @@ async function runHealthcheck(opts) {
     }
   }
 
-  // 4. Ollama Endpoints (optional)
-  const ollamaPrimary = path.join(ROOT_DIR, 'config/ollama.json');
-  const ollamaFallback = path.join(ROOT_DIR, 'config/ollama.example.json');
-  const ollamaPath = fs.existsSync(ollamaPrimary) ? ollamaPrimary : ollamaFallback;
-  if (fs.existsSync(ollamaPath)) {
-    try {
-      const ollamaCfg = JSON.parse(fs.readFileSync(ollamaPath, 'utf8'));
-      const seenUrls = new Set();
-      for (const ep of ollamaCfg.endpoints || []) {
-        if (!ep.baseUrl || seenUrls.has(ep.baseUrl)) continue;
-        seenUrls.add(ep.baseUrl);
-        const tagsUrl = `${ep.baseUrl.replace(/\/$/, '')}/api/tags`;
-        const res = await fetchWithTimeout(tagsUrl, opts.timeoutMs);
-        if (res.res && res.res.ok) {
-          let detail = `${ep.baseUrl} (${res.ms}ms)`;
-          try {
-            const data = await res.res.json();
-            if (Array.isArray(data.models)) {
-              detail = `${ep.baseUrl} (${data.models.length} models, ${res.ms}ms)`;
-            }
-          } catch {
-            // ignore JSON parse issues
-          }
-          addCheck('integrations', `Ollama (${ep.name})`, 'ok', detail);
-        } else {
-          addCheck('integrations', `Ollama (${ep.name})`, 'warn', `${ep.baseUrl} unreachable`);
-        }
-      }
-    } catch (err) {
-      addCheck('integrations', 'Ollama config', 'warn', err instanceof Error ? err.message : String(err));
-    }
-  }
-
   const summary = {
     ok: checks.filter((c) => c.status === 'ok').length,
     warn: checks.filter((c) => c.status === 'warn').length,

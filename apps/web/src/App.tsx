@@ -1,3 +1,6 @@
+import { sessionDot } from './lib/sessionDot';
+import { byNewestSession } from './lib/sessionOrder';
+import type { SessionAttention } from '../../hub/src/sessionWaiting';
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -14,6 +17,7 @@ import {
   Cpu,
   Folder,
   GitBranch,
+  GitFork,
   Globe,
   LayoutGrid,
   Loader2,
@@ -37,7 +41,8 @@ import {
   Command,
 } from 'lucide-react';
 import { setTabStatus, type TabStatus } from './lib/tabStatus';
-import type { HealthcheckReport } from './HealthcheckPanel';
+import type { HealthcheckReport } from './components/HealthcheckPanel';
+import type { SettingsTabId } from './views/SettingsView';
 import { LiveSessionDiffDrawer, ProviderIcon, TerminalSendContext, parseUnifiedDiffFiles } from './HerdrChat';
 import { HerdrPtyGrid, resolvePtySlotWorkers } from './HerdrPtyGrid';
 import { XtermPane } from './XtermPane';
@@ -77,7 +82,8 @@ import { QuakeTerminalDrawer, type QuakeConnState } from './components/QuakeTerm
 import { SpawnModal } from './components/SpawnModal';
 import { ToastStack, type ToastItem } from './components/Toast';
 import { NoteWindowLayer } from './components/notes/NoteWindowLayer';
-import { openNoteEditor, publishNoteEvent, useNoteWindows } from './lib/noteWindows';
+import { openNoteEditor, publishNoteEvent, requestMinimizeVisibleNotes, useNoteWindows } from './lib/noteWindows';
+import { doubleEscapeDetector } from './lib/doubleEscape';
 import { getBookmarkedNote } from './lib/noteBookmark';
 import { fetchNote } from './lib/vaultApi';
 import type { NotesTarget } from './views/NotesVaultView';
@@ -92,7 +98,9 @@ import {
   saveAdeMuted,
 } from './lib/adeSuggest';
 import { LAYOUT_CAPACITY } from './components/TuiLayoutIcons';
+import { ProjectBadge } from './components/ProjectBadge';
 import { SubAgentsContextPanel } from './panes/SubAgentsContextPanel';
+import { workspaceRoute } from './lib/workspaceRoute';
 import { TuiView } from './views/TuiView';
 
 // Secondary views/panes are code-split: they load on first use instead of in the initial bundle.
@@ -116,7 +124,6 @@ const VIEW_TABS: Array<{ id: ViewId; label: string; title?: string; icon: typeof
   { id: 'diff', label: 'Diff', icon: FileDiff },
   { id: 'git', label: 'Git', icon: GitBranch },
   { id: 'preview', label: 'Preview', icon: Globe },
-  { id: 'tmux', label: 'tmux', icon: LayoutGrid },
 ];
 
 /** Keep long-running sessions from growing transcripts without bound. */
@@ -167,6 +174,7 @@ function mergeRichLeadTranscript(
 
 const VALID_NAV_IDS: ReadonlySet<NavId> = new Set([
   'workspace',
+  'tmux',
   'notes',
   'skills',
   'research',
@@ -176,13 +184,13 @@ const VALID_NAV_IDS: ReadonlySet<NavId> = new Set([
   'providers',
   'settings',
 ]);
-const VALID_VIEW_IDS: ReadonlySet<ViewId> = new Set(['chat', 'tui', 'diff', 'preview', 'git', 'tmux']);
-type SettingsTabId = 'look' | 'machines' | 'plugins' | 'alerts' | 'updates' | 'privacy' | 'security';
 const VALID_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set([
   'look',
   'machines',
   'plugins',
   'alerts',
+  'worktrees',
+  'health',
   'updates',
   'privacy',
   'security',
@@ -211,13 +219,17 @@ function loadInitialRoute(): {
 
   let activeNav: NavId = savedNavRaw && VALID_NAV_IDS.has(savedNavRaw) ? savedNavRaw : 'workspace';
   let initialQuakeOpen = savedViewRaw === 'terminal';
-  let activeView: ViewId =
-    savedViewRaw && VALID_VIEW_IDS.has(savedViewRaw as ViewId) ? (savedViewRaw as ViewId) : 'chat';
+  const savedRoute = workspaceRoute(savedViewRaw);
+  let activeView = savedRoute.activeView;
+  if (activeNav === 'workspace') activeNav = savedRoute.activeNav;
   let settingsOpen = localStorage.getItem('niu:settingsOpen') === '1';
   let settingsTab: SettingsTabId = savedTabRaw && VALID_SETTINGS_TABS.has(savedTabRaw) ? savedTabRaw : 'look';
 
   const hash = window.location.hash.replace(/^#\/?/, '').trim();
-  if (hash) {
+  if (!hash && new URLSearchParams(window.location.search).get('view') === 'tmux') {
+    activeNav = 'tmux';
+    settingsOpen = false;
+  } else if (hash) {
     const [head, sub] = hash.split('/');
     if (head === 'settings') {
       settingsOpen = true;
@@ -230,8 +242,8 @@ function loadInitialRoute(): {
       if (sub === 'terminal') {
         activeView = 'chat';
         initialQuakeOpen = true;
-      } else if (sub && VALID_VIEW_IDS.has(sub as ViewId)) {
-        activeView = sub as ViewId;
+      } else if (sub) {
+        ({ activeNav, activeView } = workspaceRoute(sub, activeView));
       }
     } else if (VALID_NAV_IDS.has(head as NavId)) {
       settingsOpen = false;
@@ -240,6 +252,22 @@ function loadInitialRoute(): {
   }
 
   return { activeNav, activeView, settingsOpen, settingsTab, initialQuakeOpen };
+}
+
+function SessionCheckoutIcon({ session, projectPath }: { session: SessionRecord; projectPath?: string }) {
+  // The bootstrap session can have worktrees enabled but still use the project root.
+  const worktree = session.worktree_path && (projectPath
+    ? session.worktree_path !== projectPath
+    : Boolean(session.worktree_enabled));
+  // Only worktrees are marked, so the icon's presence alone tells them apart.
+  if (!worktree) return null;
+  const label = ['Git worktree', session.worktree_branch, session.worktree_path]
+    .filter(Boolean).join(' · ');
+  return (
+    <span role="img" aria-label={label} title={label} className="shrink-0 opacity-75">
+      <GitFork aria-hidden="true" className="w-3 h-3" />
+    </span>
+  );
 }
 
 export default function App() {
@@ -288,6 +316,9 @@ export default function App() {
   const [activeView, setActiveView] = useState<ViewId>(initialRoute.activeView);
   const [quakeOpen, setQuakeOpen] = useState<boolean>(initialRoute.initialQuakeOpen);
   const [quakeFocusSeq, setQuakeFocusSeq] = useState(0);
+  const quakeOpenRef = useRef(quakeOpen);
+  quakeOpenRef.current = quakeOpen;
+  const doubleEscapeRef = useRef(doubleEscapeDetector());
   const [quakeConn, setQuakeConn] = useState<QuakeConnState>('idle');
   const toggleQuakeTerminal = () => {
     setQuakeOpen((prev) => {
@@ -387,6 +418,7 @@ export default function App() {
     }
   }, [activeSessionId]);
   const [agents, setAgents] = useState<AgentNode[]>([]);
+  const [sessionAttention, setSessionAttention] = useState<SessionAttention>({});
   const [blockedAgentsByKey, setBlockedAgentsByKey] = useState<Record<string, AgentNode>>({});
   const [blockedPromptsByKey, setBlockedPromptsByKey] = useState<Record<string, ActiveBlockedPrompt>>({});
   const [blockedResolutionsByKey, setBlockedResolutionsByKey] = useState<Record<string, BlockedResolutionRecord[]>>(() => {
@@ -542,17 +574,15 @@ export default function App() {
   const [healthBusy, setHealthBusy] = useState<'check' | 'fix' | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
 
-  const loadHealthcheck = async (opts: { silent?: boolean } = {}) => {
+  const loadHealthcheck = async () => {
     setHealthBusy('check');
-    if (!opts.silent) setHealthError(null);
+    setHealthError(null);
     try {
       const res = await hubFetch<HealthcheckReport>('/api/healthcheck');
       setHealthReport(res);
       setHealthError(null);
     } catch (err) {
-      if (!opts.silent) {
-        setHealthError((err as Error).message);
-      }
+      setHealthError((err as Error).message);
     } finally {
       setHealthBusy(null);
     }
@@ -911,14 +941,9 @@ export default function App() {
 
   useEffect(() => {
     void loadBootstrap();
-    loadHealthcheck({ silent: true });
+    // Drives the warning dot on Settings. A failure here stays quiet; Health Check reports its own.
+    hubFetch<HealthcheckReport>('/api/healthcheck').then(setHealthReport, () => {});
   }, []);
-
-  useEffect(() => {
-    if (settingsOpen) {
-      loadHealthcheck();
-    }
-  }, [settingsOpen]);
 
   // Global Ctrl+Space Command Palette, Quake Terminal (` / ~ / Ctrl+`), and Escape handler
   const quakeModalBlockedRef = useRef(false);
@@ -938,9 +963,16 @@ export default function App() {
   adePromptFocusAllowedRef.current =
     activeNav === 'workspace' && activeView === 'chat' && !quakeOpen && !quakeModalBlockedRef.current;
 
+  const [focusAdePrompt, setFocusAdePrompt] = useState(false);
+  useEffect(() => {
+    if (!adePromptFocusAllowedRef.current) setFocusAdePrompt(false);
+  }, [activeNav, activeView, quakeOpen, paletteOpen, settingsOpen]);
+
   /** Switch to ADE (suggestion pill button, or `>` in the command palette). */
   const acceptAdeSuggestion = () => {
     recordAdeAccept();
+    setPtyFocusRequest(null);
+    setFocusAdePrompt(true);
     setAdeSuggestion(null);
     setQuakeOpen(false);
     // The palette opens over Settings, which would otherwise stay on top of ADE.
@@ -960,6 +992,7 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const doubleEscape = doubleEscapeRef.current(e, e.timeStamp);
       if (e.isComposing) return;
       const isYenKey =
         e.code === 'IntlYen' || e.code === 'Backslash' || e.key === '¥' || e.key === '\\';
@@ -1030,6 +1063,16 @@ export default function App() {
         toggleQuakeTerminal();
         return;
       }
+      if (doubleEscape) {
+        const notesMinimized = requestMinimizeVisibleNotes();
+        if (notesMinimized || quakeOpenRef.current) {
+          // Swallowed, so it does not also reach the terminal behind the window just dismissed.
+          e.preventDefault();
+          e.stopPropagation();
+          setQuakeOpen(false);
+          return;
+        }
+      }
       if (e.key === 'Escape') {
         // Note editors handle their own Escape; it must not also close the Quake terminal.
         if (e.target instanceof Element && e.target.closest('[data-note-window]')) return;
@@ -1067,7 +1110,9 @@ export default function App() {
       ) {
         setFilesDirtySeq((n) => n + 1);
       }
-      if (event === 'agent:run:start') {
+      if (event === 'sessions:attention') {
+        setSessionAttention(p.attention as SessionAttention);
+      } else if (event === 'agent:run:start') {
         const sid = String(p.sessionId || '');
         const hid = String(p.herdrId || '');
         const runId = String(p.runId || '');
@@ -1335,11 +1380,14 @@ export default function App() {
   }, [sessionMenu, mcpMenuOpen]);
 
   const activeSessions = useMemo(() => sessions.filter((s) => s.status !== 'archived'), [sessions]);
-  const archivedSessions = useMemo(() => sessions.filter((s) => s.status === 'archived'), [sessions]);
+  const archivedSessions = useMemo(
+    () => sessions.filter((s) => s.status === 'archived').sort(byNewestSession),
+    [sessions]
+  );
   const tabSessions = useMemo(() => {
     const active = sessions.filter((s) => s.status !== 'archived');
     const selectedArchived = sessions.find((s) => s.id === activeSessionId && s.status === 'archived');
-    return selectedArchived ? [...active, selectedArchived] : active;
+    return (selectedArchived ? [...active, selectedArchived] : active).sort(byNewestSession);
   }, [sessions, activeSessionId]);
   const needsYouItems = useMemo(() => {
     const items: Array<{
@@ -2586,10 +2634,7 @@ export default function App() {
       id: 'v-ade',
       label: '/view ade',
       desc: 'ADE (Agentic Development Environment) — Main Lead conversation & workspace (Ctrl+Space, >)',
-      run: () => {
-        setPtyFocusRequest(null);
-        void switchView('chat');
-      },
+      run: acceptAdeSuggestion,
     },
     {
       id: 'v-tui',
@@ -2651,7 +2696,7 @@ export default function App() {
     { id: 'v-diff', label: '/view diff', desc: 'Live git diff of active worktree', run: () => switchView('diff') },
     { id: 'v-preview', label: '/view preview', desc: 'Live Browser Preview + UI Annotations', run: () => switchView('preview') },
     { id: 'v-git', label: '/view git', desc: 'GitHub / GitLab Commit, Push & Merge', run: () => switchView('git') },
-    { id: 'v-tmux', label: '/view tmux', desc: 'Global persistent tmux terminal', run: () => switchView('tmux') },
+    { id: 'v-tmux', label: '/view tmux', desc: 'Global persistent tmux terminal', run: () => setActiveNav('tmux') },
     { id: 'v-notes', label: '/view notes', desc: 'Notes & proposals vault', run: () => openNotesView() },
     {
       id: 'n-search',
@@ -2689,9 +2734,9 @@ export default function App() {
       label: '/healthcheck',
       desc: 'Open System Doctor (niu-healthcheck) & run diagnostics',
       run: () => {
-        setSettingsTab('updates');
+        if (settingsOpen && !healthBusy) void loadHealthcheck();
+        setSettingsTab('health');
         setSettingsOpen(true);
-        loadHealthcheck();
       },
     },
   ];
@@ -2705,12 +2750,13 @@ export default function App() {
       <div className="flex-1 min-h-0 w-full flex overflow-hidden relative">
       {/* Far-Left Activity Bar */}
       <aside
-        className="w-12 shrink-0 flex flex-col items-center justify-between py-2.5 z-50"
+        className="w-12 shrink-0 flex flex-col items-center justify-between py-2.5 z-50 overflow-y-auto [scrollbar-width:none]"
         style={{ backgroundColor: t.bgChrome, borderRight: `1px solid ${t.border}` }}
       >
         <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
           {[
             { id: 'workspace' as const, icon: Code2, label: 'Workspace' },
+            { id: 'tmux' as const, icon: LayoutGrid, label: 'Global tmux terminal' },
             { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
             { id: 'skills' as const, icon: Sparkles, label: 'Skills' },
             { id: 'research' as const, icon: FlaskConical, label: 'Research (Projectless · Antigravity)' },
@@ -3028,10 +3074,22 @@ export default function App() {
       )}
       </Suspense>
 
+      {activeNav === 'tmux' && (
+        <div className="flex-1 min-w-0 min-h-0 overflow-hidden px-3 py-2" style={{ backgroundColor: t.bgPty }}>
+          <XtermPane
+            wsPath="/ws/tmux"
+            fontSize={fontSize}
+            fontFamily={activeFontStack}
+            theme={getXtermTheme(t, { cursor: t.blue })}
+            autoFocus
+          />
+        </div>
+      )}
+
       {/* Primary Workspace View */}
       {activeNav === 'workspace' && (
         <div className="flex-1 flex min-w-0 overflow-hidden">
-          {leftOpen && activeView !== 'tmux' && (
+          {leftOpen && (
             <aside
               className="w-64 shrink-0 flex flex-col overflow-hidden select-none"
               style={{ backgroundColor: t.bgChrome, borderRight: `1px solid ${t.borderSubtle}` }}
@@ -3224,10 +3282,7 @@ export default function App() {
                                       }}
                                       title={`${dom.name} · ${p.name}`}
                                     >
-                                      <span
-                                        className="w-2 h-2 rounded-full shrink-0"
-                                        style={{ backgroundColor: domainColor }}
-                                      />
+                                      <ProjectBadge name={p.name} color={domainColor} />
                                       <span className="truncate">{p.name}</span>
                                     </button>
                                     <button
@@ -3378,13 +3433,14 @@ export default function App() {
                         .filter((s) => s.status !== 'archived')
                         .map((s) => {
                           const isAct = s.id === activeSessionId;
-                          const sessRunning =
-                            Object.keys(activeRunsByKey).some((k) => k.startsWith(`${s.id}:`)) ||
-                            (isAct && leadAgent?.status === 'working');
-                          const sessBlocked = Object.values(blockedAgentsByKey).some((a) => a.session_id === s.id);
-                          const sessError = isAct && agents.some((a) => a.status === 'error');
                           const recentDoneTs = recentDoneBySession[s.id] || 0;
-                          const sessRecentDone = !sessRunning && !sessBlocked && recentDoneTs > 0 && Date.now() - recentDoneTs < 180_000;
+                          const dot = sessionDot(sessionAttention[s.id], {
+                            error: isAct && agents.some((a) => a.status === 'error'),
+                            blocked: Object.values(blockedAgentsByKey).some((a) => a.session_id === s.id),
+                            running: Object.keys(activeRunsByKey).some((k) => k.startsWith(`${s.id}:`)) ||
+                              (isAct && leadAgent?.status === 'working'),
+                            recentDone: recentDoneTs > 0 && Date.now() - recentDoneTs < 180_000,
+                          });
                           const proj = projects.find((p) => p.id === s.project_id);
                           const iconProvider: ProviderId =
                             (isAct && leadAgent?.provider) ||
@@ -3396,24 +3452,8 @@ export default function App() {
                             s.lead_model ||
                             routing?.defaultOrchestrator?.model ||
                             'default';
-                          const dotColor = sessError
-                            ? t.red
-                            : sessBlocked
-                              ? t.yellow
-                              : sessRunning
-                                ? t.blue
-                                : sessRecentDone
-                                  ? t.green
-                                  : null;
-                          const statusLabel = sessError
-                            ? 'Error'
-                            : sessBlocked
-                              ? 'Waiting for input'
-                              : sessRunning
-                                ? 'Working'
-                                : sessRecentDone
-                                  ? 'Recently completed'
-                                  : 'Idle';
+                          const dotColor = dot.color && t[dot.color];
+                          const statusLabel = dot.label;
                           const vcsBadge = vcsBadgesBySession[s.id];
                           const relTime = formatRelativeShort(s.last_active_at || s.updated_at, nowTick);
                           return (
@@ -3451,6 +3491,7 @@ export default function App() {
                                   <span className="text-[11.5px] font-mono font-medium truncate">
                                     {s.id}
                                   </span>
+                                  <SessionCheckoutIcon session={s} projectPath={proj?.path} />
                                   {vcsBadge?.actionNeeded && (
                                     <button
                                       type="button"
@@ -3484,7 +3525,7 @@ export default function App() {
                                 )}
                                 <span
                                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                    dotColor && (sessRunning || sessBlocked) ? 'animate-pulse' : ''
+                                    dot.pulse ? 'animate-pulse' : ''
                                   }`}
                                   style={{ backgroundColor: dotColor || 'transparent' }}
                                   title={dotColor ? statusLabel : undefined}
@@ -3514,6 +3555,7 @@ export default function App() {
                       {archivedOpen && (
                         <div className="mt-1 space-y-1">
                           {archivedSessions.map((s) => {
+                            const proj = projects.find((p) => p.id === s.project_id);
                             const isAct = s.id === activeSessionId;
                             const busy = sessionActionBusyId === s.id;
                             return (
@@ -3531,6 +3573,7 @@ export default function App() {
                                   className="flex-1 min-w-0 text-left flex items-center gap-1.5"
                                   title={getSessionBrief(s) || s.title}
                                 >
+                                  <SessionCheckoutIcon session={s} projectPath={proj?.path} />
                                   <Archive className="w-3 h-3 shrink-0" style={{ color: t.textMuted }} />
                                   <span className="text-[11px] truncate" style={{ color: t.textSecondary }}>
                                     {s.title}
@@ -3703,6 +3746,7 @@ export default function App() {
                   paneGaps={paneGaps}
                   ptyFocusRequest={ptyFocusRequest}
                   leadMode="stream"
+                  onPromptReady={focusAdePrompt ? () => setFocusAdePrompt(false) : undefined}
                   ptySlots={ptySlots}
                   onUnpinSlot={(slotIdx) =>
                     setPtySlots((prev) => (slotIdx === 0 ? [null, prev[1]] : [prev[0], null]))
@@ -3924,18 +3968,6 @@ export default function App() {
               />
             )}
 
-            {activeView === 'tmux' && (
-              <div className="flex-1 min-h-0 overflow-hidden px-3 py-2" style={{ backgroundColor: t.bgPty }}>
-                <XtermPane
-                  wsPath="/ws/tmux"
-                  fontSize={fontSize}
-                  fontFamily={activeFontStack}
-                  theme={getXtermTheme(t, { cursor: t.blue })}
-                  autoFocus
-                />
-              </div>
-            )}
-
             <Suspense fallback={<ViewLoading t={t} />}>
             {activeView === 'diff' && (
               <DiffView
@@ -4004,7 +4036,7 @@ export default function App() {
             )}
           </main>
 
-          {rightOpen && activeView !== 'tmux' && (() => {
+          {rightOpen && (() => {
             const subWorkers = agents.filter((a) => a.role !== 'orchestrator');
             const resolvedSlots = resolvePtySlotWorkers(subWorkers, ptySlots);
             const resolvedSlotIds: [string | null, string | null] = [
@@ -4014,6 +4046,7 @@ export default function App() {
             return (
               <aside className="w-[360px] shrink-0 overflow-hidden">
                 <SubAgentsContextPanel
+                  leadWaiting={sessionAttention[activeSessionId]?.waiting}
                   ptySlots={ptySlots}
                   resolvedSlotIds={resolvedSlotIds}
                   onAssignSlot={(slotIdx, hid) => {
@@ -4378,7 +4411,8 @@ export default function App() {
           >
             <Suspense fallback={<ViewLoading t={t} />}>
               <SettingsView
-                initialTab={settingsTab}
+                activeTab={settingsTab}
+                setActiveTab={setSettingsTab}
                 initialAddMachineOpen={settingsOpenAddMachine}
                 onClose={() => {
                   setSettingsOpen(false);
@@ -4392,7 +4426,7 @@ export default function App() {
                 healthReport={healthReport}
                 healthBusy={healthBusy}
                 healthError={healthError}
-                onRunHealthcheck={() => loadHealthcheck()}
+                onRunHealthcheck={loadHealthcheck}
                 onRunHealthcheckFix={runHealthcheckFix}
                 worktreeByDefault={worktreeByDefault}
                 onWorktreeByDefaultChange={setWorktreeByDefault}
@@ -4454,8 +4488,7 @@ export default function App() {
         }}
         onOpenInTmux={() => {
           setQuakeOpen(false);
-          setActiveNav('workspace');
-          void switchView('tmux');
+          setActiveNav('tmux');
         }}
         onNotify={(msg, kind) => notify(msg, kind)}
         onConnChange={setQuakeConn}
@@ -4472,7 +4505,7 @@ export default function App() {
           setActiveNav('usage');
         }}
         leftSlot={
-          activeNav === 'workspace' && activeView !== 'tmux' && !leftOpen ? (
+          activeNav === 'workspace' && !leftOpen ? (
             <button
               type="button"
               onClick={() => setLeftOpen(true)}
@@ -4554,7 +4587,7 @@ export default function App() {
               </kbd>
             </button>
 
-            {activeNav === 'workspace' && activeView !== 'tmux' && (
+            {activeNav === 'workspace' && (
               <>
                 <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: t.borderSubtle }} />
                 <button

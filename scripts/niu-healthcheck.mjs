@@ -299,12 +299,6 @@ function inspectOnboardingState(fileEnv, deps, scaffoldedFiles) {
       missingLocalProjects,
     },
     {
-      area: 'config/ollama.json',
-      status: 'review',
-      summary: 'Local / LAN Ollama GPU endpoints for Explorer & WORK RAG',
-      guide: 'Edit `config/ollama.json` to set your Ollama `baseUrl` and default models (or start local Ollama with `ollama serve`).',
-    },
-    {
       area: 'config/routing.json',
       status: 'configured',
       summary: routingSummary ? `Default orchestrator: ${routingSummary}` : 'Agent role routing table',
@@ -420,13 +414,6 @@ function buildManualSteps(healthReport, deps, opts) {
           'journalctl --user -u niu-hub.service -n 50',
         ]);
       }
-      continue;
-    }
-
-    if (check.category === 'integrations' && check.name.startsWith('Ollama')) {
-      addStep('low', `Connect ${check.name}`, check.detail, [
-        'Start local Ollama (`ollama serve`) or update `baseUrl` in `config/ollama.json`.',
-      ]);
       continue;
     }
 

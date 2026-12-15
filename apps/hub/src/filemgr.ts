@@ -8,6 +8,7 @@ import type { FileEntry, FileStatusEntry, FileStatusKind } from './types.js';
 
 export const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024;
 export const MAX_UPLOAD_REQUEST_BYTES = 48 * 1024 * 1024;
+export const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 export const MAX_DIR_ENTRIES = 2000;
 export const PROTECTED_PATHS_FILE = '.protected-paths';
 

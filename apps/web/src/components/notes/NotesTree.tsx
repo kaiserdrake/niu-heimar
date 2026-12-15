@@ -14,6 +14,7 @@ import {
   archiveNote,
   createNote,
   createFolder,
+  deleteRejectedProposal,
   deleteFolder,
   renameFolder,
   moveNote,
@@ -26,10 +27,11 @@ import {
   type NoteSummary,
   type NoteTree,
 } from '../../lib/vaultApi';
-import { setBookmarkedNote, useBookmarkedNote } from '../../lib/noteBookmark';
-import { copyTextToClipboard } from '../../XtermPane';
+import { getBookmarkedNote, setBookmarkedNote, useBookmarkedNote } from '../../lib/noteBookmark';
+import { copyTextToClipboard } from '../../lib/clipboard';
 import { TerminalContextMenu, type TerminalContextMenuGroup } from '../TerminalContextMenu';
 import { Modal } from '../Modal';
+import { ConfirmDialog } from '../ConfirmDialog';
 import { buildRows, inScope, matchesFilter, noteFolder, type Filter, type Row, type Scope } from './noteRows';
 import type { ToastItem } from '../Toast';
 
@@ -331,11 +333,13 @@ export function NotesTree({
   const scope = sessionId ? preferredScope : 'all';
   const [folderEdit, setFolderEdit] = useState<{ parent: string; from?: string; name: string } | null>(null);
   const [moving, setMoving] = useState<NoteSummary | null>(null);
+  const [deleting, setDeleting] = useState<NoteSummary | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     setMenu(null);
     setFolderEdit(null);
     setMoving(null);
+    setDeleting(null);
   }, [domain, sessionId]);
 
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
@@ -518,6 +522,21 @@ export function NotesTree({
     }
   };
 
+  const confirmDelete = (note: NoteSummary) => {
+    setDeleting(null);
+    // A draft may have appeared while the dialog was open.
+    if (hasUnsavedDraft(note.id)) {
+      notify('Save or discard the unsaved draft before deleting.', 'error');
+      return;
+    }
+    void runMutation(async () => {
+      const { trashPath } = await deleteRejectedProposal(note);
+      if (!hasUnsavedDraft(note.id)) closeNoteWindow(note.id);
+      if (getBookmarkedNote(domain) === note.id) setBookmarkedNote(domain, null);
+      notify(`Moved to ${trashPath}`, 'success');
+    });
+  };
+
   const beginRename = (from: string) => {
     const parts = from.split('/');
     const name = parts.pop()!;
@@ -681,6 +700,19 @@ export function NotesTree({
           items: [{ id: 'archive', label: 'Archive', onSelect: () => void archiveProposal(note, notify).then(reload) }],
         });
       }
+    }
+    if (note.isProposal && note.status === 'rejected' && note.domain === domain) {
+      const unsaved = hasUnsavedDraft(note.id);
+      groups.push({
+        id: 'delete',
+        items: [{
+          id: 'delete',
+          label: unsaved ? 'Delete (unsaved draft)' : 'Delete',
+          accentColor: t.red,
+          disabled: busy || unsaved,
+          onSelect: () => setDeleting(note),
+        }],
+      });
     }
     return groups;
   };
@@ -1029,6 +1061,23 @@ export function NotesTree({
           );
         })}
       </div>
+
+      {deleting && (
+        <ConfirmDialog
+          title={`Delete proposal “${deleting.title}”?`}
+          t={t}
+          onClose={() => setDeleting(null)}
+          actions={[
+            { label: 'Cancel', onClick: () => setDeleting(null) },
+            { label: 'Delete', onClick: () => confirmDelete(deleting), color: t.red },
+          ]}
+        >
+          <div className="break-all" style={{ color: t.textSecondary }}>{deleting.relPath}</div>
+          <div style={{ color: t.textMuted }}>
+            The file moves to the vault trash, where you can restore it by hand. Any synced copy is removed.
+          </div>
+        </ConfirmDialog>
+      )}
 
       {moving && (
         <Modal ariaLabel="Move to folder" onClose={() => setMoving(null)}>

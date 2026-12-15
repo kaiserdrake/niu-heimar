@@ -201,6 +201,25 @@ export class VaultFileStore {
     }
   }
 
+  /** A fresh private directory reserves the entire destination before rename. */
+  public trash(rel: string): string {
+    const source = this.resolve(rel);
+    const [domain, ...parts] = rel.split('/');
+    if (!isDomain(domain) || !parts.length) throw new VaultPathError('Expected a domain note');
+    const root = path.join(this.vaultDir, domain, '.trash');
+    try {
+      fs.mkdirSync(root, { mode: 0o700 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      if (!fs.lstatSync(root).isDirectory()) throw new VaultPathError('Unsafe trash directory');
+    }
+    const batch = fs.mkdtempSync(path.join(root, 'deleted-'));
+    const target = path.join(batch, ...parts);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.renameSync(source, target);
+    return this.relFromAbsolute(target)!;
+  }
+
   /** Moves a note file without changing it. Returns false when `to` is already taken. */
   public move(from: string, to: string): boolean {
     const source = this.resolve(from);

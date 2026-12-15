@@ -1,3 +1,4 @@
+import { clampGeom, dragGeom, initialGeom, type Geom, type Size } from '../../lib/noteGeometry';
 import {
   acknowledgeSave, applyServer, canCloseAfterSave, editText, freshDoc, isDirty,
   keepMine, loadDraft, restoreDraft, storedDraft, type Doc,
@@ -51,10 +52,7 @@ const OPEN_KEY = 'niu:noteWindows';
 const draftKey = (id: string) => `niu:noteDraft:${id}`;
 const geomKey = (id: string) => `niu:noteGeom:${id}`;
 
-const MIN_W = 360;
-const MIN_H = 220;
-const DEFAULT_W = 560;
-const DEFAULT_H = 440;
+const LAST_GEOM_KEY = 'niu:lastNoteGeom';
 const FULLSCREEN_BELOW = 700;
 
 function readStored<T>(key: string): T | null {
@@ -108,19 +106,6 @@ const inNoteWindow = (el: Element | null) => Boolean(el?.closest('[data-note-win
 // Geometry
 // ---------------------------------------------------------------------------
 
-interface Geom {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  max: boolean;
-}
-
-interface Size {
-  w: number;
-  h: number;
-}
-
 /** The root is scaled with CSS zoom, so pointer and window sizes must be divided by it. */
 function getZoom(): number {
   const z = Number(getComputedStyle(document.documentElement).zoom);
@@ -128,30 +113,6 @@ function getZoom(): number {
 }
 
 const viewportSize = (): Size => ({ w: window.innerWidth / getZoom(), h: window.innerHeight / getZoom() });
-
-const between = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(n, hi));
-
-function clampGeom(g: Geom, vp: Size): Geom {
-  const w = between(g.w, MIN_W, Math.max(MIN_W, vp.w));
-  const h = between(g.h, MIN_H, Math.max(MIN_H, vp.h));
-  return { ...g, w, h, x: between(g.x, 0, Math.max(0, vp.w - w)), y: between(g.y, 0, Math.max(0, vp.h - h)) };
-}
-
-function initialGeom(id: string, cascade: number): Geom {
-  const saved = readStored<Geom>(geomKey(id));
-  if (saved && [saved.x, saved.y, saved.w, saved.h].every(Number.isFinite)) return saved;
-  const vp = viewportSize();
-  return clampGeom(
-    {
-      x: (vp.w - DEFAULT_W) / 2 + 24 * cascade,
-      y: (vp.h - DEFAULT_H) / 2 + 24 * cascade,
-      w: DEFAULT_W,
-      h: DEFAULT_H,
-      max: false,
-    },
-    vp
-  );
-}
 
 const HANDLES: Array<[string, CSSProperties]> = [
   ['n', { top: -3, left: 8, right: 8, height: 6, cursor: 'ns-resize' }],
@@ -163,24 +124,6 @@ const HANDLES: Array<[string, CSSProperties]> = [
   ['sw', { left: -4, bottom: -4, width: 12, height: 12, cursor: 'nesw-resize' }],
   ['se', { right: -4, bottom: -4, width: 14, height: 14, cursor: 'nwse-resize' }],
 ];
-
-function dragGeom(start: Geom, dir: string, dx: number, dy: number, vp: Size): Geom {
-  let { x, y, w, h } = start;
-  if (dir === 'move') return clampGeom({ ...start, x: x + dx, y: y + dy }, vp);
-  if (dir.includes('e')) w = between(w + dx, MIN_W, vp.w - x);
-  if (dir.includes('s')) h = between(h + dy, MIN_H, vp.h - y);
-  if (dir.includes('w')) {
-    const d = between(dx, -x, w - MIN_W);
-    x += d;
-    w -= d;
-  }
-  if (dir.includes('n')) {
-    const d = between(dy, -y, h - MIN_H);
-    y += d;
-    h -= d;
-  }
-  return { ...start, x, y, w, h };
-}
 
 // ---------------------------------------------------------------------------
 // Document state
@@ -285,7 +228,12 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
   const [tablePickerOpen, setTablePickerOpen] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const [pendingRestore, setPendingRestore] = useState<string | null>(null);
-  const [geom, setGeom] = useState<Geom>(() => initialGeom(id, cascade));
+  // A freshly opened first window goes where the user last put the editor, whichever note that was.
+  // Restored and additional windows keep their own place so they don't stack on each other.
+  const [geom, setGeom] = useState<Geom>(() => {
+    const last = !restoredProp && cascade === 0 ? readStored<Geom>(LAST_GEOM_KEY) : null;
+    return initialGeom(last ?? readStored<Geom>(geomKey(id)), cascade, vp);
+  });
   const sendingRef = useRef<string | null>(null);
   const closedRef = useRef(false);
   const focusedSeqRef = useRef(restored ? win.focusSeq : 0);
@@ -475,7 +423,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
         const base = d.incoming ?? d.base;
         let note: NoteDetail;
         try {
-          note = await saveNote(id, base, sent, automatic, d.replacement === 'ready');
+          note = await saveNote(id, base, sent, automatic);
         } catch (err) {
           // Only the status changed underneath us: not a content conflict, so try once more.
           if (automatic || !(err instanceof NoteConflictError) || err.current.markdown !== base.markdown) throw err;
@@ -561,6 +509,13 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
       window.requestAnimationFrame(restoreFocus);
     }
   };
+
+  const minimizeSeqRef = useRef(win.minimizeSeq);
+  useEffect(() => {
+    if (minimizeSeqRef.current === win.minimizeSeq) return;
+    minimizeSeqRef.current = win.minimizeSeq;
+    minimize();
+  }, [win.minimizeSeq]);
 
   const saveAndClose = async () => {
     if (uploads.current.size || sendingRef.current !== null) return;
@@ -705,15 +660,25 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
   const filled = fullscreen || geom.max;
   const shown = filled ? { ...geom, x: 0, y: 0, w: vp.w, h: vp.h } : clampGeom(geom, vp);
 
+  const toggleMax = () => {
+    const next = { ...geom, max: !geom.max };
+    writeStored(LAST_GEOM_KEY, next);
+    setGeom(next);
+  };
+
   const startDrag = (dir: string) => (e: ReactPointerEvent) => {
     if (e.button !== 0 || filled || (e.target as HTMLElement).closest('button')) return;
     e.preventDefault();
     const origin = { x: e.clientX, y: e.clientY };
     const start = shown;
     const zoom = getZoom();
-    const move = (ev: PointerEvent) =>
-      setGeom(dragGeom(start, dir, (ev.clientX - origin.x) / zoom, (ev.clientY - origin.y) / zoom, vp));
+    let moved: Geom | undefined;
+    const move = (ev: PointerEvent) => {
+      moved = dragGeom(start, dir, (ev.clientX - origin.x) / zoom, (ev.clientY - origin.y) / zoom, vp);
+      setGeom(moved);
+    };
     const stop = () => {
+      if (moved) writeStored(LAST_GEOM_KEY, moved);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', stop);
       window.removeEventListener('pointercancel', stop);
@@ -811,7 +776,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
           style={{ borderBottom: `1px solid ${t.border}`, touchAction: 'none' }}
           onPointerDown={startDrag('move')}
           onDoubleClick={(e) => {
-            if (!fullscreen && !(e.target as HTMLElement).closest('button')) setGeom((g) => ({ ...g, max: !g.max }));
+            if (!fullscreen && !(e.target as HTMLElement).closest('button')) toggleMax();
           }}
         >
           <SquarePen className="w-3.5 h-3.5 shrink-0" style={{ color: t.textSecondary }} />
@@ -852,7 +817,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
               style={{ color: t.textSecondary }}
               aria-label={geom.max ? 'Restore size' : 'Maximize'}
               title={geom.max ? 'Restore size' : 'Maximize'}
-              onClick={() => setGeom((g) => ({ ...g, max: !g.max }))}
+              onClick={toggleMax}
             >
               {geom.max ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             </button>

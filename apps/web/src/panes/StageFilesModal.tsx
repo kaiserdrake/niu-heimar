@@ -5,27 +5,36 @@ import type { ThemeTokens } from '../theme';
 export interface UnstagedFile {
   status: string;
   path: string;
+  /** Shown instead of `path`, which identifies the row. */
+  label?: string;
   /** Set when the hub refuses to stage this file (e.g. `.env`). */
   blocked?: string;
 }
 
-/** Lets the user pick which unstaged files to stage. Everything allowed starts selected. */
+/**
+ * Lets the user pick which files to stage or unstage. Staging starts with every allowed file
+ * selected; unstaging starts with none.
+ */
 export function StageFilesModal({
+  mode,
   files,
   busy,
-  onStage,
+  onConfirm,
   onClose,
   t,
 }: {
+  mode: 'stage' | 'unstage';
   files: UnstagedFile[];
   busy: boolean;
-  onStage: (paths: string[]) => void;
+  onConfirm: (paths: string[]) => void;
   onClose: () => void;
   t: ThemeTokens;
 }) {
-  // Tracking exclusions keeps the choice intact when the file list reloads.
-  const [excluded, setExcluded] = useState<Set<string>>(new Set());
-  const selected = files.filter((f) => !f.blocked && !excluded.has(f.path)).map((f) => f.path);
+  // Tracking clicks, not the selection, keeps the choice intact when the file list reloads.
+  const [toggled, setToggled] = useState<Set<string>>(new Set());
+  const isPicked = (f: UnstagedFile) => !f.blocked && toggled.has(f.path) !== (mode === 'stage');
+  const selected = files.filter(isPicked).map((f) => f.path);
+  const verb = mode === 'stage' ? 'Stage' : 'Unstage';
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -36,7 +45,7 @@ export function StageFilesModal({
   }, [busy, onClose]);
 
   const toggle = (path: string) =>
-    setExcluded((prev) => {
+    setToggled((prev) => {
       const next = new Set(prev);
       if (!next.delete(path)) next.add(path);
       return next;
@@ -58,14 +67,16 @@ export function StageFilesModal({
       >
         <div className="flex items-center justify-between gap-3">
           <h3 id="stage-title" className="text-sm font-semibold">
-            Stage files
+            {verb} files
           </h3>
           <button type="button" disabled={busy} onClick={onClose} aria-label="Close" style={{ color: t.textMuted }}>
             <X className="w-4 h-4" />
           </button>
         </div>
         <div className="text-[11px]" style={{ color: t.textSecondary }}>
-          Click a file to exclude it. This stages directly, without the /git-stage security audit.
+          {mode === 'stage'
+            ? 'Click a file to exclude it. This stages directly, without the /git-stage security audit.'
+            : 'Click the files to unstage. Your changes to them are kept.'}
         </div>
 
         <ul
@@ -73,7 +84,7 @@ export function StageFilesModal({
           style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}` }}
         >
           {files.map((f) => {
-            const on = !f.blocked && !excluded.has(f.path);
+            const on = isPicked(f);
             return (
               <li key={f.path}>
                 <button
@@ -82,7 +93,7 @@ export function StageFilesModal({
                   aria-checked={on}
                   disabled={busy || Boolean(f.blocked)}
                   onClick={() => toggle(f.path)}
-                  title={f.blocked || f.path}
+                  title={f.blocked || f.label || f.path}
                   className="w-full flex items-center gap-2 px-2.5 py-1 text-left text-[11.5px] niu-hover-surface disabled:opacity-50"
                 >
                   {on ? (
@@ -94,8 +105,8 @@ export function StageFilesModal({
                     {f.status}
                   </span>
                   <span className="break-all" style={{ color: on ? t.textPrimary : t.textMuted }}>
-                    {f.path}
-                    {f.blocked && <span style={{ color: t.red }}> · blocked</span>}
+                    {f.label ?? f.path}
+                    {f.blocked && <span style={{ color: t.red }}> · {mode === 'stage' ? 'blocked' : f.blocked}</span>}
                   </span>
                 </button>
               </li>
@@ -116,12 +127,12 @@ export function StageFilesModal({
           <button
             type="button"
             disabled={busy || selected.length === 0}
-            onClick={() => onStage(selected)}
+            onClick={() => onConfirm(selected)}
             className="px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
             style={{ backgroundColor: `${t.green}24`, color: t.green, border: `1px solid ${t.green}55` }}
           >
             {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            Stage {selected.length} file{selected.length === 1 ? '' : 's'}
+            {verb} {selected.length} file{selected.length === 1 ? '' : 's'}
           </button>
         </div>
       </div>

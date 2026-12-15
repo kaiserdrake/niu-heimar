@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { copyTextToClipboard } from '../lib/clipboard';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -12,9 +13,9 @@ import {
   ShieldAlert,
   Wrench,
 } from 'lucide-react';
-import type { ThemePalette } from './theme';
+import type { ThemePalette } from '../theme';
 
-/** Alias kept for existing imports; the palette lives in ./theme. */
+/** Alias kept for existing imports; the palette lives in ../theme. */
 export type HealthcheckThemeTokens = ThemePalette;
 
 export interface HealthcheckAction {
@@ -63,6 +64,7 @@ export interface HealthcheckReport {
 }
 
 interface HealthcheckPanelProps {
+  active: boolean;
   report: HealthcheckReport | null;
   busy: 'check' | 'fix' | null;
   error: string | null;
@@ -72,6 +74,7 @@ interface HealthcheckPanelProps {
 }
 
 export function HealthcheckPanel({
+  active,
   report,
   busy,
   error,
@@ -79,6 +82,13 @@ export function HealthcheckPanel({
   onRunFix,
   t,
 }: HealthcheckPanelProps) {
+  const opened = useRef(false);
+  useEffect(() => {
+    if (!active || opened.current) return;
+    opened.current = true;
+    if (!busy) void onRunCheck();
+  }, [active, busy, onRunCheck]);
+
   const [includeOptional, setIncludeOptional] = useState(false);
   const [checksFilter, setChecksFilter] = useState<'all' | 'issues'>('all');
   const [showChecks, setShowChecks] = useState(true);
@@ -95,15 +105,11 @@ export function HealthcheckPanel({
   };
 
   const handleCopy = async (cmd: string) => {
-    try {
-      await navigator.clipboard.writeText(cmd);
-      setCopiedCmd(cmd);
-      window.setTimeout(() => {
-        setCopiedCmd((cur) => (cur === cmd ? null : cur));
-      }, 1600);
-    } catch {
-      // Clipboard unavailable (non-HTTPS context)
-    }
+    if (!(await copyTextToClipboard(cmd))) return;
+    setCopiedCmd(cmd);
+    window.setTimeout(() => {
+      setCopiedCmd((cur) => (cur === cmd ? null : cur));
+    }, 1600);
   };
 
   const checks = report?.checks || [];
@@ -118,7 +124,8 @@ export function HealthcheckPanel({
   const overallColor = statusColor(report?.status);
 
   return (
-    <div className="space-y-3">
+    <div hidden={!active} className="space-y-3 max-w-3xl">
+      <h2 className="text-[15px] font-semibold" style={{ color: t.textPrimary }}>Health Check</h2>
       {/* Header & Controls */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div>
@@ -127,7 +134,7 @@ export function HealthcheckPanel({
             System Doctor (niu-healthcheck)
           </div>
           <div className="text-[11px]" style={{ color: t.textSecondary }}>
-            Verifies services, configs, storage, dependencies, and integrations; auto-fixes safe issues.
+            Verifies services, configs, storage, and dependencies. Auto-fixes safe issues.
           </div>
         </div>
         <div className="flex items-center gap-2 flex-wrap">

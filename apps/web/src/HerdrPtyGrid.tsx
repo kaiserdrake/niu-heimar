@@ -72,6 +72,7 @@ interface HerdrPtyGridProps {
   fontSize?: number;
   fontFamily?: string;
   paneGaps?: boolean;
+  onPromptReady?: () => void;
   /** Programmatic request to switch a specific agent pane to PTY mode and focus it. */
   ptyFocusRequest?: { herdrId: string; seq: number } | null;
   /** Controlled mode for the Main Lead pane ('pty' | 'stream'). Only the Lead has Stream mode. */
@@ -193,7 +194,6 @@ interface NiuPaneProps {
     optionLabel: string,
     optionKind?: 'approve' | 'deny' | 'neutral'
   ) => Promise<void>;
-  waitingForSubagent?: boolean;
   footerSlot?: React.ReactNode;
   t: ThemeTokens;
 }
@@ -243,7 +243,6 @@ function NiuAgentPane({
   blockedPrompts,
   blockedResolutionsByHerdrId,
   onSelectBlockedOption,
-  waitingForSubagent = false,
   footerSlot,
   t,
 }: NiuPaneProps) {
@@ -466,7 +465,7 @@ function NiuAgentPane({
               ...getXtermTheme(t, { cursor: meta.accent }),
               background: ptySurfaceBg,
             }}
-            autoFocus={isLead && isFocused}
+            autoFocus={isLead && isFocused && paneMode === 'pty'}
             focusSeq={forcePtySeq}
             onFocus={onFocus}
             active={isFocused && paneMode === 'pty'}
@@ -493,7 +492,6 @@ function NiuAgentPane({
                 coordinatorHerdrId={coordinatorAgent?.herdr_id}
                 agentSummary={agent.summary}
                 agentStatus={agent.status}
-                waitingForSubagent={isLead && waitingForSubagent}
                 agents={allAgents}
                 activeBlockedPrompts={blockedPrompts}
                 blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
@@ -623,6 +621,7 @@ export function HerdrPtyGrid({
   fontSize = 12,
   fontFamily,
   paneGaps = false,
+  onPromptReady,
   ptyFocusRequest = null,
   leadMode,
   onLeadModeChange,
@@ -648,7 +647,19 @@ export function HerdrPtyGrid({
 
   const lead = agents.find((a) => a.role === 'orchestrator' || !a.parent_agent_id) || agents[0];
   const workers = lead ? agents.filter((a) => a.id !== lead.id) : [];
-  const hasActiveSubagents = workers.some((w) => w.status === 'working' || w.status === 'blocked');
+
+  useEffect(() => {
+    if (!onPromptReady || !lead) return;
+    if (maximizedHerdrId && maximizedHerdrId !== lead.herdr_id) {
+      setMaximizedHerdrId(null);
+      return;
+    }
+    const prompt = document.querySelector<HTMLTextAreaElement>('[data-hc-lead="true"] [data-hc-prompt="true"]');
+    if (!prompt) return;
+    prompt.focus();
+    prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+    onPromptReady();
+  }, [onPromptReady, lead, maximizedHerdrId]);
 
   if (!lead) {
     return (
@@ -828,7 +839,6 @@ export function HerdrPtyGrid({
           blockedPrompts={blockedPrompts}
           blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
           onSelectBlockedOption={onSelectBlockedOption}
-          waitingForSubagent={hasActiveSubagents}
           footerSlot={leadFooter}
           t={t}
         />
@@ -899,7 +909,6 @@ export function HerdrPtyGrid({
           blockedPrompts={blockedPrompts}
           blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
           onSelectBlockedOption={onSelectBlockedOption}
-          waitingForSubagent={hasActiveSubagents}
           footerSlot={leadFooter}
           t={t}
         />

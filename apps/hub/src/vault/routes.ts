@@ -163,18 +163,17 @@ export function registerVaultRoutes(
   app.put<{
     Params: { id: string };
     Body: { baseVersion?: unknown; markdown?: unknown; baseText?: unknown; baseHash?: string;
-      autosave?: unknown; promote?: unknown } | undefined;
+      autosave?: unknown } | undefined;
   }>(
     '/api/vault/notes/:id',
     async (req, reply) =>
       run(reply, () => {
-        const { baseVersion, markdown, baseText, baseHash, autosave, promote } = req.body ?? {};
+        const { baseVersion, markdown, baseText, baseHash, autosave } = req.body ?? {};
         if (typeof baseVersion !== 'number') throw new VaultError(400, 'baseVersion is required');
         return { note: vault.save(req.params.id, baseVersion, str(markdown, 'markdown'), {
           baseText: baseText === undefined ? undefined : str(baseText, 'baseText'),
           baseHash,
           autosave: autosave === true,
-          promote: promote === true,
         }) };
       })
   );
@@ -197,6 +196,15 @@ export function registerVaultRoutes(
       const notice = await deps.onApproved(approved).catch(() => 'The session could not be told. Tell it to continue.');
       return { note: approved, notice };
     }
+  );
+
+  app.delete<{ Params: { id: string }; Body: { domain?: unknown; baseVersion?: number; baseHash?: string } }>(
+    '/api/vault/notes/:id',
+    async ({ params, body }, reply) => run(reply, () => {
+      const { domain, baseVersion, baseHash } = body ?? {};
+      if (typeof baseVersion !== 'number' || !Number.isInteger(baseVersion)) throw new VaultError(400, 'Invalid baseVersion');
+      return vault.deleteRejected(params.id, domainOf(domain), baseVersion, baseHash);
+    })
   );
 
   app.post<{ Params: { id: string }; Body: { baseVersion?: number } | undefined }>(

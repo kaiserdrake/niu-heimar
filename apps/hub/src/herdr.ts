@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expandHome } from './db.js';
 import type { AgentStatus, PermissionMode, ProviderId, RunActivityDiff, RunActivityDiffLine, RunActivityItem } from './types.js';
+import { codexApprovalPrompt } from './codexPrompt.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -20,6 +21,8 @@ export interface HcTerminalStatus {
 
 export interface HcTerminalInfo {
   address: string;
+  /** The agent CLI hc recognised in the terminal; only in `hc ls`. */
+  agent?: string | null;
   name?: string | null;
   parent?: string | null;
   labels: Record<string, string>;
@@ -672,13 +675,44 @@ export class HerdrCoreBridge {
       });
       const parsed = JSON.parse(stdout) as { terminals?: Array<HcTerminalInfo & { status?: HcTerminalStatus | string | null }> };
       if (!Array.isArray(parsed.terminals)) return [];
-      return parsed.terminals.map((t) => ({
-        ...t,
-        status: typeof t.status === 'string' ? { state: t.status } : t.status,
-      }));
+      return this.markCodexPrompts(
+        parsed.terminals.map((t) => ({
+          ...t,
+          status: typeof t.status === 'string' ? { state: t.status } : t.status,
+        }))
+      );
     } catch {
       return [];
     }
+  }
+
+  /** The last screen check of each Codex terminal, refreshed at most this often. */
+  private readonly codexPrompts = new Map<string, { at: number; title: string | null; read: Promise<void> }>();
+
+  /**
+   * Marks Codex terminals showing an approval menu as blocked. A list uses the last check and refreshes
+   * it behind, so polling never waits on screen reads; `fresh` waits, for callers about to type.
+   */
+  private async markCodexPrompts<T extends HcTerminalInfo>(terms: T[], fresh = false): Promise<T[]> {
+    return Promise.all(
+      terms.map(async (t) => {
+        const codex =
+          t.agent === 'codex' || t.labels?.provider === 'codex' || path.basename(t.argv?.[0] || '') === 'codex';
+        const status = typeof t.status === 'string' ? t.status : t.status?.state;
+        if (!codex || t.state !== 'live' || status === 'blocked') return t;
+        let seen = this.codexPrompts.get(t.address);
+        if (!seen || Date.now() - seen.at > 4_000) {
+          const next = { at: Date.now(), title: seen?.title ?? null, read: Promise.resolve() };
+          next.read = this.readTerminalText(t.address, 60).then((screen) => {
+            next.title = codexApprovalPrompt(screen);
+          });
+          this.codexPrompts.set(t.address, next);
+          seen = next;
+        }
+        if (fresh) await seen.read;
+        return seen.title ? { ...t, status: { state: 'blocked', msg: seen.title } } : t;
+      })
+    );
   }
 
   /** Terminals (finished ones included) carrying all of these labels. Null when hc failed. */
@@ -700,7 +734,8 @@ export class HerdrCoreBridge {
         timeout: 5_000,
         env: buildHcEnv(),
       });
-      return JSON.parse(stdout) as HcTerminalInfo;
+      const [term] = await this.markCodexPrompts([JSON.parse(stdout) as HcTerminalInfo], true);
+      return term;
     } catch {
       return null;
     }

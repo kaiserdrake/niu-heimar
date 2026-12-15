@@ -289,6 +289,12 @@ function createBlockBuilder(prefix: string) {
     note(key: number | string, ts: number, label: string, status: 'done' | 'error' = 'done') {
       add(key, ts, { id: `${prefix}-note-${key}`, kind: 'status', label, status, startedAt: ts });
     },
+    /** Notes something that is not a turn: it must not leave a new run open. */
+    aside(key: number | string, ts: number, label: string) {
+      const idle = !run;
+      this.note(key, ts, label);
+      if (idle) finish(ts);
+    },
     result(filePath: string, maxBlocks: number, pendingTasks: string[] = []) {
       const lastRun = [...blocks].reverse().find((b) => b.kind === 'run');
       if (lastRun && pendingTasks.length > 0) lastRun.pendingTasks = pendingTasks;
@@ -539,7 +545,7 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage)
 
     if (type === 'user') {
       if (rec.isCompactSummary) {
-        out.note(i, ts, 'Conversation compacted');
+        out.aside(i, ts, 'Conversation compacted');
       } else if (typeof content === 'string') {
         userText(i, ts, messageText(content, save));
       } else {

@@ -179,6 +179,7 @@ export interface SessionRecord {
   status: string;
   created_at: string;
   updated_at: string;
+  archived_at?: string | null;
   last_active_at?: string | null;
 }
 

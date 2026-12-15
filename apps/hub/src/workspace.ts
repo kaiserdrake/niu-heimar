@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expandHome } from './db.js';
 import {
+  MAX_DOWNLOAD_BYTES,
   FileMgrError,
   MAX_DIR_ENTRIES,
   PROTECTED_PATHS_FILE,
@@ -31,7 +32,7 @@ function shellQuote(arg: string): string {
  * Quotes a path for a remote shell while keeping a leading `~` expandable
  * (`'~/x'` would be taken literally and create a directory named `~`).
  */
-function shellQuotePath(p: string): string {
+export function shellQuotePath(p: string): string {
   if (p === '~') return '~';
   if (p.startsWith('~/')) return `~/${shellQuote(p.slice(2))}`;
   return shellQuote(p);
@@ -120,6 +121,46 @@ export interface WrittenFile {
   path: string;
   size: number;
   replaced: boolean;
+}
+
+export type GitInProgressOp = 'merge' | 'cherry-pick' | 'revert' | 'rebase';
+
+export interface VcsStagedFile {
+  status: string;
+  path: string;
+  origPath?: string;
+  /** True when the entry has unresolved merge conflict stages (DD/AU/UD/UA/DU/AA/UU). */
+  conflict?: boolean;
+}
+
+export class VcsError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    message: string
+  ) {
+    super(message);
+    this.name = 'VcsError';
+  }
+}
+
+const UNMERGED_STATUSES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
+function isUnmergedStatus(x: string, y: string): boolean {
+  return UNMERGED_STATUSES.has(`${x}${y}`);
+}
+
+const GIT_OP_PROBE =
+  'for f in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do ' +
+  'p=$(git rev-parse --git-path "$f" 2>/dev/null) || continue; ' +
+  '[ -e "$p" ] && printf \'%s\\n\' "$f"; ' +
+  'done';
+
+function parseInProgressOp(output: string): GitInProgressOp | null {
+  const markers = new Set(output.split('\n').map((s) => s.trim()).filter(Boolean));
+  if (markers.has('MERGE_HEAD')) return 'merge';
+  if (markers.has('CHERRY_PICK_HEAD')) return 'cherry-pick';
+  if (markers.has('REVERT_HEAD')) return 'revert';
+  if (markers.has('rebase-merge') || markers.has('rebase-apply')) return 'rebase';
+  return null;
 }
 
 /** A command that exits without reading its input raises EPIPE, which would crash the Hub if unhandled. */
@@ -248,7 +289,7 @@ export class WorkspaceService {
      * `rawStdout` skips redaction for NUL-delimited file listings, which it would corrupt.
      * `input` is fed to stdin: it is data, not shell text, so the command guard does not scan it.
      */
-    opts: { rawStdout?: boolean; maxBuffer?: number; input?: string } = {}
+    opts: { timeout?: number; rawStdout?: boolean; maxBuffer?: number; input?: string } = {}
   ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
     const clean = opts.rawStdout ? (s: string) => s : redactSecrets;
     const maxBuffer = opts.maxBuffer ?? 8 * 1024 * 1024;
@@ -264,6 +305,7 @@ export class WorkspaceService {
           return { stdout: '', stderr: `Project directory not found: ${cwd}`, exitCode: 1 };
         }
         const run = execFileAsync('zsh', ['-lc', command], {
+          timeout: opts.timeout,
           cwd,
           maxBuffer,
         });
@@ -277,7 +319,7 @@ export class WorkspaceService {
       const run = execFileAsync(
         'ssh',
         [...buildSshArgs(project.sshAlias || project.host), remoteCmd],
-        { maxBuffer }
+        { maxBuffer, timeout: opts.timeout }
       );
       feedStdin(run.child, opts.input);
       const { stdout, stderr } = await run;
@@ -446,7 +488,9 @@ export class WorkspaceService {
     defaultBranchHasCommits: boolean;
     defaultBranchPublished: boolean;
     currentBranchPublished: boolean;
-    stagedFiles: Array<{ status: string; path: string }>;
+    commitIdentity: { name: string; email: string; scope: string } | null;
+    inProgressOp: GitInProgressOp | null;
+    stagedFiles: VcsStagedFile[];
     unstagedFiles: Array<{ status: string; path: string; blocked?: string }>;
     unstagedCount: number;
     unpushedCommits: Array<{ hash: string; subject: string }>;
@@ -458,7 +502,7 @@ export class WorkspaceService {
       priority: 'high' | 'normal';
     }>;
   }> {
-    const [remoteRes, branchRes, defBranchRes, stagedRes, statusRes] = await Promise.all([
+    const [remoteRes, branchRes, defBranchRes, statusRes, opRes, identRes, scopeRes] = await Promise.all([
       this.runCommand(project, 'git remote get-url origin 2>/dev/null || true', cwdOverride),
       this.runCommand(project, 'git branch --show-current 2>/dev/null || true', cwdOverride),
       this.runCommand(
@@ -466,14 +510,27 @@ export class WorkspaceService {
         'if git show-ref --verify --quiet refs/heads/main; then echo main; elif git show-ref --verify --quiet refs/heads/master; then echo master; else echo main; fi',
         cwdOverride
       ),
-      this.runCommand(project, 'git diff --cached --name-status 2>/dev/null || true', cwdOverride),
-      this.runCommand(project, 'git status --porcelain -z --untracked-files=all 2>/dev/null || true', cwdOverride),
+      this.runCommand(project, 'git status --porcelain -z --untracked-files=all 2>/dev/null || true', cwdOverride, {
+        rawStdout: true,
+      }),
+      this.runCommand(project, `${GIT_OP_PROBE}`, cwdOverride),
+      // The same shell and directory as `git commit`, so includeIf and environment overrides apply.
+      // useConfigOnly: report nothing instead of an identity git would guess from the machine.
+      this.runCommand(project, 'git -c user.useConfigOnly=true var GIT_AUTHOR_IDENT 2>/dev/null || true', cwdOverride),
+      this.runCommand(project, 'git config --show-scope --get user.email 2>/dev/null || true', cwdOverride),
     ]);
+
+    const ident = /^(.*) <(.*)> \d+ [+-]\d{4}$/.exec(identRes.stdout.trim());
+    const [scope, scopedEmail] = scopeRes.stdout.trim().split('\t');
+    const commitIdentity = ident
+      ? { name: ident[1], email: ident[2], scope: scopedEmail === ident[2] ? scope : 'environment' }
+      : null;
 
     const rawRemoteUrl = remoteRes.stdout.trim() || null;
     const remoteUrl = rawRemoteUrl ? rawRemoteUrl.replace(/(https?:\/\/)[^@\s/]+@/i, '$1***@') : null;
     const currentBranch = branchRes.stdout.trim() || 'main';
     const defaultBranch = defBranchRes.stdout.trim() || 'main';
+    const inProgressOp = parseInProgressOp(opRes.stdout);
 
     const [defCommitRes, defRemoteRes, curRemoteRes] = await Promise.all([
       this.runCommand(
@@ -497,23 +554,26 @@ export class WorkspaceService {
     const defaultBranchPublished = defRemoteRes.stdout.trim() === 'yes';
     const currentBranchPublished = curRemoteRes.stdout.trim() === 'yes';
 
-    const stagedFiles: Array<{ status: string; path: string }> = [];
-    for (const line of stagedRes.stdout.split('\n')) {
-      // Renames and copies are `R100<tab>old<tab>new`; the new path is last.
-      const m = /^([A-Z?])\d*\t(?:.*\t)?(.+)$/.exec(line.replace(/\r$/, ''));
-      if (m) stagedFiles.push({ status: m[1], path: m[2] });
-    }
-
+    const stagedFiles: VcsStagedFile[] = [];
     const unstagedFiles: Array<{ status: string; path: string; blocked?: string }> = [];
     const records = statusRes.stdout.split('\0');
     for (let i = 0; i < records.length; i++) {
       const record = records[i];
       if (record.length < 4) continue;
       const [x, y] = record;
-      // Renames and copies carry their source path as the next record.
-      if ('RC'.includes(x) || 'RC'.includes(y)) i++;
-      if (y === ' ') continue;
       const file = record.slice(3);
+      // Renames and copies carry their source path as the next NUL-delimited record.
+      const origPath = 'RC'.includes(x) || 'RC'.includes(y) ? records[++i] : undefined;
+      if (isUnmergedStatus(x, y)) {
+        stagedFiles.push({ status: 'U', path: file, conflict: true });
+      } else if (x !== ' ' && x !== '?' && x !== '!') {
+        stagedFiles.push({
+          status: x,
+          path: file,
+          ...(origPath ? { origPath } : {}),
+        });
+      }
+      if (y === ' ') continue;
       const guard = checkFilePathGuard(file);
       unstagedFiles.push({
         status: x === '?' ? '??' : y,
@@ -588,6 +648,8 @@ export class WorkspaceService {
       defaultBranchHasCommits,
       defaultBranchPublished,
       currentBranchPublished,
+      commitIdentity,
+      inProgressOp,
       stagedFiles,
       unstagedFiles,
       unstagedCount,
@@ -610,6 +672,236 @@ export class WorkspaceService {
     return this.runCommand(project, 'git add --pathspec-from-file=- --pathspec-file-nul', cwdOverride, {
       input: paths.map((file) => `:(top,literal)${file}`).join('\0'),
     });
+  }
+
+  /**
+   * Unstages exactly the given repo-relative entries from the index without touching the
+   * working tree (and without matching directory prefixes). Refuses with 409 during an
+   * in-progress merge/cherry-pick/revert/rebase, on unmerged conflict entries, or when
+   * restoring an entry would silently evict a conflicting staged file/directory path.
+   */
+  async unstageFiles(
+    project: ProjectConfig,
+    paths: string[],
+    cwdOverride?: string
+  ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+    for (const file of paths) {
+      const normalized = path.posix.normalize(file.replace(/\\/g, '/'));
+      if (normalized.startsWith('/') || normalized === '..' || normalized.startsWith('../')) {
+        throw new VcsError(400, `Path escapes workspace root: ${file}`);
+      }
+    }
+
+    // Probe repo validity, in-progress merge/cherry-pick/revert/rebase, HEAD, object format, and porcelain status.
+    const probeCmd = [
+      'git rev-parse --show-toplevel >/dev/null || exit $?',
+      GIT_OP_PROBE,
+      'printf "__NIU_VCS_SEP__\\0"',
+      'git rev-parse --verify HEAD >/dev/null 2>&1 && printf "yes" || printf "no"',
+      'printf "__NIU_VCS_SEP__\\0"',
+      'git rev-parse --show-object-format 2>/dev/null || printf "sha1"',
+      'printf "__NIU_VCS_SEP__\\0"',
+      'git status --porcelain -z',
+    ].join('\n');
+    const probe = await this.runCommand(project, probeCmd, cwdOverride, { rawStdout: true });
+    if (probe.exitCode !== 0) return probe;
+
+    const [opPart = '', headPart = '', formatPart = '', statusPart = ''] = probe.stdout.split('__NIU_VCS_SEP__\0');
+    const inProgressOp = parseInProgressOp(opPart);
+    if (inProgressOp) {
+      throw new VcsError(
+        409,
+        `Cannot unstage while a ${inProgressOp} is in progress; finish or abort it first`
+      );
+    }
+
+    const hasHead = headPart.trim() === 'yes';
+    const zeroOid = formatPart.trim() === 'sha256' ? '0'.repeat(64) : '0'.repeat(40);
+    const expanded = new Set(paths);
+    const unmergedPaths = new Set<string>();
+    // Any index entry that can D/F-collide with a HEAD blob/commit cannot itself exist in HEAD,
+    // so it must appear in `git status --porcelain -z` as staged-in-index or unmerged.
+    const stagedInIndex = new Set<string>();
+    const records = statusPart.split('\0');
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      if (record.length < 4) continue;
+      const [x, y] = record;
+      const file = record.slice(3);
+      if (isUnmergedStatus(x, y)) {
+        unmergedPaths.add(file);
+        stagedInIndex.add(file);
+        continue;
+      }
+      if (x !== ' ' && x !== '?' && x !== '!' && x !== 'D') {
+        stagedInIndex.add(file);
+      }
+      if ('RC'.includes(x) || 'RC'.includes(y)) {
+        const orig = records[++i];
+        if (x === 'R' && orig && (expanded.has(file) || expanded.has(orig))) {
+          expanded.add(file);
+          expanded.add(orig);
+        }
+      }
+    }
+
+    for (const file of expanded) {
+      if (unmergedPaths.has(file)) {
+        throw new VcsError(409, `Cannot unstage conflicted (unmerged) file: ${file}`);
+      }
+    }
+
+    const expandedPaths = Array.from(expanded);
+
+    // Look up exact non-tree entries in HEAD (directories are trees and must not match).
+    const headEntries = new Map<string, { mode: string; oid: string }>();
+    if (hasHead) {
+      const lsTreeRes = await this.runCommand(
+        project,
+        'top=$(git rev-parse --show-toplevel) && xargs -0 git -C "$top" ls-tree -z HEAD --',
+        cwdOverride,
+        {
+          rawStdout: true,
+          input: expandedPaths.map((p) => `:(top,literal)${p}\0`).join(''),
+        }
+      );
+      if (lsTreeRes.exitCode !== 0) return lsTreeRes;
+      for (const entry of lsTreeRes.stdout.split('\0')) {
+        if (!entry) continue;
+        const tab = entry.indexOf('\t');
+        if (tab < 0) continue;
+        const [mode, type, oid] = entry.slice(0, tab).split(' ');
+        const entryPath = entry.slice(tab + 1);
+        if (mode && oid && type && type !== 'tree' && expanded.has(entryPath)) {
+          headEntries.set(entryPath, { mode, oid });
+        }
+      }
+    }
+
+    const restorePaths = expandedPaths.filter((p) => headEntries.has(p));
+    const removePaths = expandedPaths.filter((p) => !headEntries.has(p));
+
+    // Guard against file/directory index collisions without scanning parent subtrees:
+    // any colliding entry in the index must differ from HEAD and is already in `stagedInIndex`.
+    if (restorePaths.length > 0) {
+      for (const existing of stagedInIndex) {
+        if (expanded.has(existing)) continue;
+        for (const p of restorePaths) {
+          if (existing.startsWith(`${p}/`) || p.startsWith(`${existing}/`)) {
+            throw new VcsError(
+              409,
+              `Cannot unstage '${p}' while '${existing}' is staged (file/directory conflict); unstage '${existing}' first`
+            );
+          }
+        }
+      }
+    }
+
+    // Record skip-worktree (`S`/`s`) and assume-unchanged (`h`/`s`) flags on restored entries
+    // before `--index-info` clears them. Because D/F collisions are already ruled out, each
+    // restorePath matches at most one exact index entry.
+    const skipWorktreePaths: string[] = [];
+    const assumeUnchangedPaths: string[] = [];
+    if (restorePaths.length > 0) {
+      const restoreSet = new Set(restorePaths);
+      const flagsRes = await this.runCommand(
+        project,
+        'top=$(git rev-parse --show-toplevel) && xargs -0 git -C "$top" ls-files -v -z --',
+        cwdOverride,
+        {
+          rawStdout: true,
+          input: restorePaths.map((p) => `:(top,literal)${p}\0`).join(''),
+        }
+      );
+      if (flagsRes.exitCode !== 0) return flagsRes;
+      for (const entry of flagsRes.stdout.split('\0')) {
+        if (entry.length < 3 || entry[1] !== ' ') continue;
+        const tag = entry[0];
+        const entryPath = entry.slice(2);
+        if (!restoreSet.has(entryPath)) continue;
+        if (tag === 'S' || tag === 's') skipWorktreePaths.push(entryPath);
+        if (tag === 'h' || tag === 's') assumeUnchangedPaths.push(entryPath);
+      }
+    }
+
+    // Apply all removals and restores in one atomic `--index-info` call so a failure can never
+    // leave a rename or batch half-unstaged, and never touch the working tree.
+    const infoLines: string[] = [];
+    for (const p of removePaths) {
+      infoLines.push(`0 ${zeroOid}\t${p}\0`);
+    }
+    for (const p of restorePaths) {
+      const e = headEntries.get(p)!;
+      infoLines.push(`${e.mode} ${e.oid}\t${p}\0`);
+    }
+    if (infoLines.length > 0) {
+      const updateRes = await this.runCommand(
+        project,
+        'top=$(git rev-parse --show-toplevel) && git -C "$top" update-index -z --index-info',
+        cwdOverride,
+        { input: infoLines.join('') }
+      );
+      if (updateRes.exitCode !== 0) return updateRes;
+    }
+
+    // Re-apply preserved index flags so sparse-checkout / assume-unchanged entries stay clean.
+    if (skipWorktreePaths.length > 0) {
+      const swRes = await this.runCommand(
+        project,
+        'top=$(git rev-parse --show-toplevel) && git -C "$top" update-index -z --skip-worktree --stdin',
+        cwdOverride,
+        { input: skipWorktreePaths.map((p) => `${p}\0`).join('') }
+      );
+      if (swRes.exitCode !== 0) return swRes;
+    }
+    if (assumeUnchangedPaths.length > 0) {
+      const auRes = await this.runCommand(
+        project,
+        'top=$(git rev-parse --show-toplevel) && git -C "$top" update-index -z --assume-unchanged --stdin',
+        cwdOverride,
+        { input: assumeUnchangedPaths.map((p) => `${p}\0`).join('') }
+      );
+      if (auRes.exitCode !== 0) return auRes;
+    }
+
+    return { stdout: '', stderr: '', exitCode: 0 };
+  }
+
+  /**
+   * Unstages all staged entries from the index without touching the working tree.
+   * Refuses with 409 while a merge/cherry-pick/revert/rebase is in progress or unmerged
+   * entries exist, since path-less `git reset --mixed` would delete MERGE_HEAD and conflict stages.
+   */
+  async unstageAll(
+    project: ProjectConfig,
+    cwdOverride?: string
+  ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+    const checkCmd = [
+      'git rev-parse --git-dir >/dev/null || exit $?',
+      GIT_OP_PROBE,
+      'printf "__NIU_VCS_SEP__\\0"',
+      'git ls-files -u -z',
+    ].join('\n');
+    const check = await this.runCommand(project, checkCmd, cwdOverride, { rawStdout: true });
+    if (check.exitCode !== 0) return check;
+
+    const [opPart = '', unmergedPart = ''] = check.stdout.split('__NIU_VCS_SEP__\0');
+    const inProgressOp = parseInProgressOp(opPart);
+    if (inProgressOp) {
+      throw new VcsError(
+        409,
+        `Cannot unstage all while a ${inProgressOp} is in progress; finish or abort it first`
+      );
+    }
+    if (unmergedPart.length > 0) {
+      throw new VcsError(409, 'Cannot unstage all while unresolved merge conflicts exist');
+    }
+
+    return this.runCommand(
+      project,
+      'if git rev-parse --verify HEAD >/dev/null 2>&1; then git reset -q --mixed; else git read-tree --empty; fi',
+      cwdOverride
+    );
   }
 
   async runVcsAction(
@@ -763,6 +1055,34 @@ export class WorkspaceService {
       [...preamble, type === 'dir' ? `[ -L ${q} ] && exit 43\n${removeDir}` : `rm -f -- ${q}`].join('\n')
     );
     return { deleted: rel, count: children.length + 1 };
+  }
+
+  /**
+   * Reads one regular file for download. It goes through the same shell as the other file
+   * actions, so it behaves alike for local and SSH projects; base64 keeps binary data intact.
+   */
+  async readFile(project: ProjectConfig, root: string, relInput: string): Promise<{ name: string; data: Buffer }> {
+    const globs = await this.loadProtectedGlobs(project, root);
+    const rel = resolveSpacePath(relInput, globs);
+    if (!rel) throw new FileMgrError(400, 'path is required');
+    const q = spaceArg(rel);
+    const out = await this.runFileScript(
+      project,
+      root,
+      [
+        requireRealDir(parentOf(rel)),
+        `[ -L ${q} ] && exit 43`,
+        `[ -e ${q} ] || exit 44`,
+        // A pipe or device would block or never end.
+        `if [ ! -f ${q} ]; then printf 'other\\0'`,
+        `elif [ "$(wc -c < ${q})" -gt ${MAX_DOWNLOAD_BYTES} ]; then printf 'big\\0'`,
+        `else printf 'file\\0'; base64 < ${q} || exit 46; fi`,
+      ].join('\n')
+    );
+    const [kind, body = ''] = out.split('\0');
+    if (kind === 'other') throw new FileMgrError(400, 'Only regular files can be downloaded');
+    if (kind === 'big') throw new FileMgrError(413, 'The file is over the 25 MB download limit');
+    return { name: path.posix.basename(rel), data: Buffer.from(body, 'base64') };
   }
 
   /**

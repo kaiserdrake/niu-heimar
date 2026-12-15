@@ -16,6 +16,8 @@ export interface NoteWindowState {
   dirty: boolean;
   /** Bumped each time the note is opened again, so the layer can raise and focus it. */
   focusSeq: number;
+  /** Bumped to ask the editor to minimize. */
+  minimizeSeq?: number;
   /** Text to load as an unsaved draft, used to restore an old revision. */
   restoreText?: string;
 }
@@ -38,19 +40,25 @@ export function updateNoteWindow(id: string, patch: Partial<Omit<NoteWindowState
   set(windows.map((w) => (w.id === id ? { ...w, ...patch } : w)));
 }
 
+/** Asks every editor on screen to minimize. Returns false when there was none. */
+export function requestMinimizeVisibleNotes(): boolean {
+  if (!windows.some((w) => !w.minimized)) return false;
+  set(windows.map((w) => (w.minimized ? w : { ...w, minimizeSeq: (w.minimizeSeq ?? 0) + 1 })));
+  return true;
+}
+
 export function closeNoteWindow(id: string): void {
   set(windows.filter((w) => w.id !== id));
 }
 
-/** An open editor, minimized or not, holding text that has not been saved. */
+/** Include persisted drafts even before their editor is reopened. */
 export function hasUnsavedDraft(id: string): boolean {
   const open = windows.find((w) => w.id === id);
-  if (!open) return false;
+  if (open?.dirty) return true;
   try {
-    // A window that has not loaded yet only has its stored draft to show for it.
-    return open.dirty || parseStoredDraft(localStorage.getItem(draftStorageKey(id))) !== null;
+    return parseStoredDraft(localStorage.getItem(draftStorageKey(id))) !== null;
   } catch {
-    return open.dirty;
+    return false;
   }
 }
 

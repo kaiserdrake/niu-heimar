@@ -54,6 +54,7 @@ export class HubDatabase {
         worktree_branch TEXT,
         worktree_path TEXT,
         status TEXT NOT NULL DEFAULT 'active',
+        archived_at TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
@@ -160,6 +161,15 @@ export class HubDatabase {
     }
     if (!sessionColNames.has('description_locked')) {
       this.db.exec('ALTER TABLE sessions ADD COLUMN description_locked INTEGER NOT NULL DEFAULT 0;');
+    }
+
+    if (!sessionColNames.has('archived_at')) {
+      this.db.exec(`
+        BEGIN;
+        ALTER TABLE sessions ADD COLUMN archived_at TEXT;
+        UPDATE sessions SET archived_at = updated_at WHERE status = 'archived';
+        COMMIT;
+      `);
     }
 
     const vaultCols = this.db
@@ -366,8 +376,10 @@ export class HubDatabase {
 
   updateSessionStatus(id: string, status: 'active' | 'archived'): SessionRecord | undefined {
     this.db
-      .prepare(`UPDATE sessions SET status = ?, updated_at = datetime('now') WHERE id = ?`)
-      .run(status, id);
+      .prepare(`UPDATE sessions SET status = ?, updated_at = datetime('now'),
+        archived_at = CASE WHEN ? = 'archived' THEN COALESCE(archived_at, datetime('now')) END
+        WHERE id = ?`)
+      .run(status, status, id);
     return this.getSession(id);
   }
 
@@ -419,7 +431,13 @@ export class HubDatabase {
            model = excluded.model,
            status = excluded.status,
            summary = excluded.summary,
-           updated_at = datetime('now')`
+           -- Drives "last activity": re-syncs (e.g. opening a session) must not count. idle/done can
+           -- flip between status sources, so only entering or leaving a busy or failed state does.
+           updated_at = CASE
+             WHEN agent_runs.status <> excluded.status
+              AND (agent_runs.status IN ('working', 'blocked', 'error')
+                OR excluded.status IN ('working', 'blocked', 'error'))
+             THEN datetime('now') ELSE agent_runs.updated_at END`
       )
       .run(
         input.id,

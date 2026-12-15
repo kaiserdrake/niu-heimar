@@ -72,6 +72,20 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
     }))
   );
 
+  app.get<IdRoute & { Querystring: { path?: string } }>('/api/sessions/:id/files/download', (req, reply) =>
+    handle(req, reply, null, async ({ project, root }) => {
+      const file = await workspace.readFile(project, root, req.query.path as string);
+      // Always an attachment, so a file from a repo is never rendered as a page on this origin.
+      const name = encodeURIComponent(file.name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`);
+      reply
+        .header('Content-Type', 'application/octet-stream')
+        .header('Content-Disposition', `attachment; filename*=UTF-8''${name}`)
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('Cache-Control', 'no-store');
+      return file.data;
+    })
+  );
+
   app.get<IdRoute>('/api/sessions/:id/files/status', (req, reply) =>
     handle(req, reply, null, ({ project, root }) => workspace.getFileStatus(project, root))
   );

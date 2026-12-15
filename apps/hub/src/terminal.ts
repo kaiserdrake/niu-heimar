@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import type { WebSocket } from 'ws';
 import { expandHome } from './db.js';
@@ -143,13 +144,58 @@ export class TerminalManager {
   }
 
   async attachGlobalTmux(ws: WebSocket): Promise<void> {
-    const key = 'global:tmux';
-    let entry = this.ptys.get(key);
-    if (!entry) {
-      entry = await this.spawnTmuxPty(key);
-      this.ptys.set(key, entry);
-    }
-    this.wireSocket(entry, ws);
+    // Share the session through tmux itself. Each viewer needs a complete initial
+    // frame at its fitted size, even when another viewer has identical dimensions.
+    let client: import('node-pty').IPty | undefined;
+    const cleanup = () => {
+      const proc = client;
+      client = undefined;
+      proc?.kill();
+    };
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+    ws.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+      if (msg?.type === 'input' && typeof msg.data === 'string') {
+        client?.write(msg.data);
+        return;
+      }
+      if (msg?.type !== 'resize') return;
+      const { cols, rows } = msg;
+      if (![cols, rows].every(n => Number.isInteger(n) && n > 0 && n <= 65535)) return;
+      try {
+        if (client) {
+          client.resize(cols, rows);
+          return;
+        }
+        // Load lazily and synchronously so subsequent frames cannot race startup.
+        const nodePty: typeof import('node-pty') = createRequire(import.meta.url)('node-pty');
+        client = nodePty.spawn('tmux', ['new-session', '-A', '-s', 'niu-hub'], {
+          name: 'xterm-256color',
+          cols,
+          rows,
+          cwd: os.homedir(),
+          env: { ...process.env, TERM: 'xterm-256color' },
+        });
+        client.onData((data) => {
+          if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'data', data }));
+        });
+        client.onExit(({ exitCode }) => {
+          client = undefined;
+          if (ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'exit', exitCode }));
+            ws.close(1000, 'Tmux client exited');
+          }
+        });
+      } catch {
+        ws.close(1011, 'Tmux PTY failed');
+      }
+    });
   }
 
   private wireSocket(entry: ActivePty, ws: WebSocket): void {
@@ -179,10 +225,6 @@ export class TerminalManager {
         ? ['-l', '-i']
         : ['-tt', ...buildSshArgs(project.sshAlias || project.host), `cd ${targetPath} && exec zsh -l -i`];
     return this.createProcessPty(key, cmd, args, cwd);
-  }
-
-  private async spawnTmuxPty(key: string): Promise<ActivePty> {
-    return this.createProcessPty(key, 'tmux', ['new-session', '-A', '-s', 'niu-hub'], os.homedir());
   }
 
   private async createProcessPty(key: string, cmd: string, args: string[], cwd: string): Promise<ActivePty> {

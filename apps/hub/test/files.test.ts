@@ -145,6 +145,23 @@ for (const type of ['local', 'ssh'] as const) {
       assert.deepEqual(sub.entries.map((e: { path: string }) => e.path), ['keep.ts']);
     });
 
+    test('download keeps bytes intact and refuses protected, linked and non-regular paths', async () => {
+      const bytes = Buffer.from([0, 255, 10, 13, 0, 128]);
+      fs.writeFileSync(path.join(root, "bin 'x'.dat"), bytes);
+      fs.writeFileSync(path.join(root, '.env'), 'X=1');
+      fs.symlinkSync(path.join(outside, 'precious'), path.join(root, 'sneaky'));
+      const get = (p: string, sid = 's') => app.inject({ url: url('/download', sid) + q(p) });
+      const res = await get("bin 'x'.dat");
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.rawPayload, bytes);
+      assert.match(String(res.headers['content-disposition']), /^attachment; filename\*=UTF-8''bin%20%27x%27\.dat$/);
+      assert.equal((await get('src/keep.ts', 'old')).statusCode, 200);
+      for (const [p, code] of [['.env', 403], ['.git/HEAD', 403], ['sneaky', 403], ['src', 400], ['nope', 404], ['../x', 400]] as const) {
+        assert.equal((await get(p)).statusCode, code, p);
+      }
+      for (const p of ["bin 'x'.dat", '.env', 'sneaky']) fs.rmSync(path.join(root, p));
+    });
+
     test('mkdir', async () => {
       const res = await mkdir('src/new dir');
       assert.equal(res.statusCode, 201, res.body);

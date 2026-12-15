@@ -48,6 +48,22 @@ export const listDir = (sessionId: string, path: string) =>
     `${base(sessionId)}?path=${encodeURIComponent(path)}`
   );
 
+/** Saves one file through the browser; a refusal is thrown instead of being saved as the file. */
+export async function downloadFile(sessionId: string, path: string, name: string): Promise<void> {
+  const res = await fetch(`${base(sessionId)}/download?path=${encodeURIComponent(path)}`);
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  const url = URL.createObjectURL(await res.blob());
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.click();
+  // Some browsers read the blob only after the click returns.
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
 export const fileStatus = (sessionId: string) =>
   request<{ isRepo: boolean; entries: FileStatusEntry[] }>(`${base(sessionId)}/status`);
 
