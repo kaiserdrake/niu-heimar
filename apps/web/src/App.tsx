@@ -18,7 +18,6 @@ import {
   Folder,
   GitBranch,
   GitFork,
-  Globe,
   LayoutGrid,
   Loader2,
   Lock,
@@ -72,6 +71,8 @@ import type { AgentEdge, AgentNode, ChatAttachment, DomainName, McpServerConfig,
 import { ArcSpinner } from './components/ArcSpinner';
 import { CommandPalette, filterPaletteCommands, type PaletteCommand, type PaletteMode } from './components/CommandPalette';
 import { LeadModelSelector } from './components/LeadModelSelector';
+import { AnnotateDialog } from './components/AnnotateDialog';
+import { ANNOTATION_PREFIX, annotationTargets, isAnnotationShortcut } from './lib/annotation';
 import { Modal } from './components/Modal';
 import { ModernTooltip } from './components/ModernTooltip';
 import { NewSessionModal, type NewSessionPayload } from './components/NewSessionModal';
@@ -105,9 +106,6 @@ import { TuiView } from './views/TuiView';
 
 // Secondary views/panes are code-split: they load on first use instead of in the initial bundle.
 const GitVcsPluginPane = lazy(() => import('./panes/GitVcsPluginPane').then((m) => ({ default: m.GitVcsPluginPane })));
-const LiveBrowserPreviewPane = lazy(() =>
-  import('./panes/LiveBrowserPreviewPane').then((m) => ({ default: m.LiveBrowserPreviewPane }))
-);
 const DiffView = lazy(() => import('./views/DiffView').then((m) => ({ default: m.DiffView })));
 const NotesVaultView = lazy(() => import('./views/NotesVaultView').then((m) => ({ default: m.NotesVaultView })));
 const NotificationsView = lazy(() => import('./views/NotificationsView').then((m) => ({ default: m.NotificationsView })));
@@ -123,7 +121,6 @@ const VIEW_TABS: Array<{ id: ViewId; label: string; title?: string; icon: typeof
   { id: 'tui', label: 'TUI', title: 'TUI — Multi-pane live agent terminals', icon: SquareTerminal },
   { id: 'diff', label: 'Diff', icon: FileDiff },
   { id: 'git', label: 'Git', icon: GitBranch },
-  { id: 'preview', label: 'Preview', icon: Globe },
 ];
 
 /** Keep long-running sessions from growing transcripts without bound. */
@@ -540,6 +537,12 @@ export default function App() {
   const [ptyFocusRequest, setPtyFocusRequest] = useState<{ herdrId: string; seq: number } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
+  const [annotation, setAnnotation] = useState<{
+    target?: string;
+    image?: File;
+    onSent?: () => void;
+  } | null>(null);
+  const canAnnotate = Boolean(activeSessionId) && activeNav !== 'research';
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteMode, setPaletteMode] = useState<PaletteMode>('commands');
   const [paletteQuery, setPaletteQuery] = useState('');
@@ -574,7 +577,11 @@ export default function App() {
   const [healthBusy, setHealthBusy] = useState<'check' | 'fix' | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
 
+  const [healthOptional, setHealthOptional] = useState(false);
+  const healthRunning = useRef(false);
   const loadHealthcheck = async () => {
+    if (healthRunning.current) return;
+    healthRunning.current = true;
     setHealthBusy('check');
     setHealthError(null);
     try {
@@ -584,11 +591,14 @@ export default function App() {
     } catch (err) {
       setHealthError((err as Error).message);
     } finally {
+      healthRunning.current = false;
       setHealthBusy(null);
     }
   };
 
   const runHealthcheckFix = async (opts: { installDeps: boolean; includeOptional: boolean }) => {
+    if (healthRunning.current) return;
+    healthRunning.current = true;
     setHealthBusy('fix');
     setHealthError(null);
     try {
@@ -612,6 +622,7 @@ export default function App() {
       setHealthError(msg);
       notifyError(`Healthcheck failed: ${msg}`);
     } finally {
+      healthRunning.current = false;
       setHealthBusy(null);
     }
   };
@@ -942,13 +953,20 @@ export default function App() {
   useEffect(() => {
     void loadBootstrap();
     // Drives the warning dot on Settings. A failure here stays quiet; Health Check reports its own.
-    hubFetch<HealthcheckReport>('/api/healthcheck').then(setHealthReport, () => {});
+    void loadHealthcheck();
   }, []);
+
+  // Agent events may omit hc_state. Refresh on open and when a new agent lacks it.
+  const needsTerminalState = Boolean(annotation && agents.some(a => !a.hc_state));
+  useEffect(() => {
+    if (annotation && activeSessionId) void loadSessionAgents(activeSessionId, false);
+  }, [annotation, activeSessionId, needsTerminalState]);
 
   // Global Ctrl+Space Command Palette, Quake Terminal (` / ~ / Ctrl+`), and Escape handler
   const quakeModalBlockedRef = useRef(false);
   quakeModalBlockedRef.current = Boolean(
-    paletteOpen ||
+    annotation ||
+      paletteOpen ||
       spawnModalOpen ||
       pluginSpecOpen ||
       settingsOpen ||
@@ -992,6 +1010,17 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (annotation) return;
+      if (canAnnotate && isAnnotationShortcut(e) && !quakeModalBlockedRef.current &&
+          !document.querySelector('dialog[open], [role="dialog"]:not([data-note-window]), [role="alertdialog"]') &&
+          !(e.target instanceof Element && e.target.closest('.xterm, [data-note-window]')) &&
+          (!isEditableEventTarget(e.target) ||
+            (e.target instanceof Element && e.target.matches('[data-hc-prompt="true"]')))) {
+        e.preventDefault();
+        e.stopPropagation();
+        setAnnotation({});
+        return;
+      }
       const doubleEscape = doubleEscapeRef.current(e, e.timeStamp);
       if (e.isComposing) return;
       const isYenKey =
@@ -1090,7 +1119,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [mcpMenuOpen, sessionMenu]);
+  }, [mcpMenuOpen, sessionMenu, annotation, canAnnotate]);
 
   // 1-second live elapsed timer while any agent is running
   const hasAnyActiveRun = Object.keys(activeRunsByKey).length > 0;
@@ -1283,7 +1312,9 @@ export default function App() {
         if (sid && sid === activeSessionIdRef.current && node && node.role !== 'orchestrator-parked') {
           setAgents((prev) => {
             const exists = prev.some((a) => a.id === node.id);
-            return exists ? prev.map((a) => (a.id === node.id ? node : a)) : [...prev, node];
+            return exists ? prev.map(a => a.id === node.id
+              ? { ...node, hc_state: node.hc_state ?? a.hc_state }
+              : a) : [...prev, node];
           });
         }
       } else if (event === 'agent:spawned') {
@@ -2294,7 +2325,7 @@ export default function App() {
     // Expand registered /skill slugs (at start OR inline mid-sentence) into their full
     // prompt_template for the agent while keeping the user's clean bubble in Stream view.
     let outboundMessage = message;
-    if (!isRetryApproval) {
+    if (!isRetryApproval && !message.startsWith(ANNOTATION_PREFIX)) {
       const enabledSkills = skills.filter((sk) => sk.enabled !== 0);
       const slugRegex = /(?:^|[\s(])(\/[a-z0-9-]+)(?=$|[\s),.;:!?])/gi;
       const matchedSkills: SkillRecord[] = [];
@@ -2629,7 +2660,14 @@ export default function App() {
     setPtyFocusRequest((prev) => ({ herdrId, seq: (prev?.seq ?? 0) + 1 }));
   };
 
+  const annotateChip = canAnnotate
+    ? (target: string, image: File, onSent: () => void) => setAnnotation({ target, image, onSent })
+    : undefined;
   const allPaletteCommands: PaletteCommand[] = [
+    ...(canAnnotate ? [{
+      id: 'annotate', label: '/annotate', desc: 'Mark up a screenshot and send to an agent (Alt+A)',
+      run: () => setAnnotation({}),
+    }] : []),
     {
       id: 'v-ade',
       label: '/view ade',
@@ -2694,7 +2732,6 @@ export default function App() {
       run: () => toggleQuakeTerminal(),
     },
     { id: 'v-diff', label: '/view diff', desc: 'Live git diff of active worktree', run: () => switchView('diff') },
-    { id: 'v-preview', label: '/view preview', desc: 'Live Browser Preview + UI Annotations', run: () => switchView('preview') },
     { id: 'v-git', label: '/view git', desc: 'GitHub / GitLab Commit, Push & Merge', run: () => switchView('git') },
     { id: 'v-tmux', label: '/view tmux', desc: 'Global persistent tmux terminal', run: () => setActiveNav('tmux') },
     { id: 'v-notes', label: '/view notes', desc: 'Notes & proposals vault', run: () => openNotesView() },
@@ -2734,7 +2771,7 @@ export default function App() {
       label: '/healthcheck',
       desc: 'Open System Doctor (niu-healthcheck) & run diagnostics',
       run: () => {
-        if (settingsOpen && !healthBusy) void loadHealthcheck();
+        if (!healthBusy) void loadHealthcheck();
         setSettingsTab('health');
         setSettingsOpen(true);
       },
@@ -3727,6 +3764,7 @@ export default function App() {
                   nowTick={nowTick}
                   leadPromptValue={promptValue}
                   onLeadPromptChange={setPromptValue}
+                  onAnnotate={annotateChip}
                   onSendToAgent={(hid, text, atts) => handleSteerAgent(hid, text, false, atts)}
                   onInterruptAgent={handleInterruptAgent}
                   onOpenPalette={() => {
@@ -3984,22 +4022,6 @@ export default function App() {
               />
             )}
 
-            {activeView === 'preview' && (
-              <LiveBrowserPreviewPane
-                onSendAnnotationsToAgent={(url, pins) => {
-                  const summary = pins.map((p) => `#${p.id} (${p.selector}): ${p.note}`).join('\n');
-                  const targetHerdrId = currentAgent?.herdr_id || activeHerdrId;
-                  setActiveView('chat');
-                  if (activeSessionId && targetHerdrId) {
-                    void handleSteerAgent(targetHerdrId, `@preview ${url}\n${summary}`).then((ok) => {
-                      if (ok) flashPill(`Sent ${pins.length} UI pins to ${targetHerdrId}`);
-                    });
-                  }
-                }}
-                t={t}
-              />
-            )}
-
             {activeView === 'git' && activeSessionId && (
               <GitVcsPluginPane
                 sessionId={activeSessionId}
@@ -4066,7 +4088,9 @@ export default function App() {
                   activeHerdrId={currentAgent?.herdr_id || 't1'}
                   onSelectNode={setSelectedNodeId}
                   onFocusAgentTui={(hid) => openAgentInTui(hid)}
-                  onSteerAgent={handleSteerAgent}
+                  onSteerAgent={(id, text, attachments) => handleSteerAgent(id, text, false, attachments)}
+                  onAnnotate={annotateChip}
+                  slashCommands={allPaletteCommands.filter(cmd => cmd.id === 'annotate')}
                   onOpenSpawn={() => setSpawnModalOpen(true)}
                   plugins={plugins}
                   titleAlert={titleAlert}
@@ -4141,6 +4165,23 @@ export default function App() {
       />
       {activeNav !== 'workspace' && (
         <ToastStack toasts={toasts} onDismiss={dismissToast} t={t} />
+      )}
+
+      {annotation && (
+        <AnnotateDialog
+          t={t}
+          sessionId={activeSessionId || null}
+          targets={annotationTargets(agents, activeSessionId)}
+          defaultTarget={annotation.target ?? leadAgent?.herdr_id ?? ''}
+          initialImage={annotation.image}
+          onSend={async (id, message, attachments) => {
+            if (!await handleSteerAgent(id, message, false, attachments)) {
+              throw new Error('Could not send annotation. Check the agent and retry.');
+            }
+            annotation.onSent?.();
+          }}
+          onClose={() => setAnnotation(null)}
+        />
       )}
 
       {paletteOpen && (
@@ -4426,6 +4467,8 @@ export default function App() {
                 healthReport={healthReport}
                 healthBusy={healthBusy}
                 healthError={healthError}
+                healthOptional={healthOptional}
+                setHealthOptional={setHealthOptional}
                 onRunHealthcheck={loadHealthcheck}
                 onRunHealthcheckFix={runHealthcheckFix}
                 worktreeByDefault={worktreeByDefault}

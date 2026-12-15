@@ -10,7 +10,7 @@ export type NavId = 'workspace' | 'tmux' | 'notes' | 'skills' | 'research' | 'ro
 /** "focus" hides both sidebars. */
 export type IdeLayout = 'default' | 'focus';
 
-export type ViewId = 'chat' | 'tui' | 'diff' | 'preview' | 'git';
+export type ViewId = 'chat' | 'tui' | 'diff' | 'git';
 export type TuiLayoutId = 'single' | 'split-h' | 'split-v' | 'lead-stack' | 'grid-2x2';
 
 export interface TuiSessionPaneState {
@@ -137,6 +137,8 @@ export interface DepStatusItem {
   authHint?: string;
   canInstall: boolean;
   canUpdate: boolean;
+  updateAvailable: boolean | null;
+  latestVersion?: string;
 }
 
 export interface McpServerConfig {

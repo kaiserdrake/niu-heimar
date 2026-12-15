@@ -10,10 +10,12 @@ export function AttachmentList({
   attachments,
   t,
   onRemove,
+  onAnnotate,
   compact = false,
 }: {
   attachments?: ChatAttachment[];
   t: ThemeTokens;
+  onAnnotate?: (id: string) => void;
   onRemove?: (id: string) => void;
   compact?: boolean;
 }) {
@@ -67,6 +69,12 @@ export function AttachmentList({
                 {formatAttachmentSize(att.size)}
               </span>
             </a>
+          )}
+          {att.isImage && onAnnotate && (
+            <button type="button" className="text-[11px] hover:underline" style={{ color: t.cyan }}
+              onClick={() => onAnnotate(att.id)}>
+              Annotate
+            </button>
           )}
           {onRemove && (
             <button

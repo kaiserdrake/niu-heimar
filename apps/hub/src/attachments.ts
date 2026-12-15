@@ -79,6 +79,7 @@ export class AttachmentStore {
 
     const id = `att-${crypto.randomUUID().slice(0, 10)}`;
     const safeName = sanitizeFilename(input.name);
+    if (safeName === '.trace-owner') throw new Error('Reserved attachment filename');
     const mimeType = guessMimeType(safeName, input.mimeType);
     const dir = path.join(this.rootDir, id);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -96,6 +97,62 @@ export class AttachmentStore {
       url: `/api/attachments/${encodeURIComponent(id)}/${encodeURIComponent(safeName)}`,
       isImage: mimeType.startsWith('image/'),
     };
+  }
+
+  deleteSessionAttachments(sessionId: string): void {
+    const root = path.resolve(this.rootDir);
+    if (!sessionId || fs.realpathSync.native(root) !== root) return;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^att-[a-f0-9-]+$/i.test(entry.name)) continue;
+      const dir = path.join(root, entry.name);
+      const owner = path.join(dir, '.trace-owner');
+      if (!fs.lstatSync(owner, { throwIfNoEntry: false })?.isFile()) continue;
+      if (fs.realpathSync.native(owner) !== owner) continue;
+      // The project may no longer be configured. Session IDs are globally unique.
+      const record = fs.readFileSync(owner, 'utf8');
+      let scope: unknown;
+      try { scope = JSON.parse(record); } catch { continue; }
+      if (!Array.isArray(scope) || scope.length !== 2 || typeof scope[0] !== 'string' || scope[1] !== sessionId) continue;
+      // Uploads are flat. Unlink only direct children, never traverse a nested directory.
+      for (const file of fs.readdirSync(dir)) {
+        if (file !== '.trace-owner') fs.unlinkSync(path.join(dir, file));
+      }
+      fs.unlinkSync(owner);
+      fs.rmdirSync(dir);
+    }
+  }
+
+  async prepareForSend(
+    list: ChatAttachment[],
+    scope: string,
+    remote: boolean,
+    put: (file: string) => Promise<{ ok: boolean; path?: string }>,
+  ) {
+    if (!Array.isArray(list)) return { status: 400, error: 'Malformed attachment list' };
+    const files = [];
+    for (const att of list) {
+      if (!att || typeof att.id !== 'string' || typeof att.name !== 'string') {
+        return { status: 400, error: 'Malformed attachment' };
+      }
+      const resolved = this.resolveFile(att.id, att.name, scope);
+      if (!resolved) return { status: 404, error: `Attachment "${att.name}" not found or belongs to another session` };
+      files.push({ att, ...resolved });
+    }
+    const attached: ChatAttachment[] = [];
+    for (const { att, filePath, mimeType } of files) {
+      const staged = await put(filePath);
+      const target = staged.ok && staged.path;
+      if (remote && (!target || target === filePath)) {
+        return { status: 502, error: `hc put failed to copy attachment "${att.name}" to the SSH agent` };
+      }
+      attached.push({
+        ...att,
+        path: target || filePath,
+        mimeType: att.mimeType || mimeType,
+        isImage: (att.mimeType || mimeType).startsWith('image/'),
+      });
+    }
+    return { attached };
   }
 
   resolveFile(id: string, name: string, scope?: string): { filePath: string; mimeType: string } | null {

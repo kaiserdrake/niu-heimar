@@ -27,6 +27,7 @@ import { TranscriptLinker, type LinkableSession } from './vault/transcriptLinks.
 import { HubDatabase, expandHome } from './db.js';
 import { getMergeRequestStatus, submitMergeRequest } from './mergeRequest.js';
 import { DependencyManager } from './deps.js';
+import { selfUpdateStatus } from './selfUpdate.js';
 import {
   HerdrCoreBridge,
   extractPtyTurnOutput,
@@ -929,7 +930,12 @@ await app.register(cors, {
 await app.register(websocket);
 registerAuthRoutes(app);
 
-app.get('/api/deps/status', async () => depsManager.checkAll());
+app.get('/api/deps/status', async () => {
+  const [status, checkout] = await Promise.all([
+    depsManager.checkAll({ checkUpdates: true }), selfUpdateStatus(ROOT_DIR),
+  ]);
+  return { ...status, ...checkout };
+});
 app.post<{ Body: { id?: string; upgrade?: boolean; includeOptional?: boolean } }>(
   '/api/deps/install',
   async (req, reply) => {
@@ -1770,6 +1776,11 @@ app.delete<{
     }
   }
 
+  try {
+    attachments.deleteSessionAttachments(sess.id);
+  } catch (err) {
+    app.log.warn({ err, sessionId: sess.id }, 'Could not clean up session attachments');
+  }
   db.deleteSession(sess.id);
   emitEvent('session:deleted', { id: sess.id });
   return { ok: true, id: sess.id, worktreeRemoved, worktreeError };
@@ -2447,7 +2458,7 @@ app.post<{
     }
     const sess = req.body.sessionId && db.getSession(req.body.sessionId);
     const project = sess && projectsById.get(sess.project_id);
-    if (req.body.sessionId && !project) return reply.code(404).send();
+    if (req.body.sessionId && !project) return reply.code(404).send({ error: 'Attachment session or project not found' });
     const scope = sess && project ? imageScope(sess.id, project.domain) : undefined;
     const saved = list.map((f) => attachments.saveBase64File(f, scope));
     return reply.code(201).send({ attachments: saved });
@@ -2507,22 +2518,15 @@ app.post<{
     const { nodes } = db.listSessionAgents(sess.id);
     const agent = nodes.find((n) => n.herdr_id === req.params.herdrId) || nodes[0];
 
-    const rawAttached = Array.isArray(req.body.attachments) ? req.body.attachments : [];
-    const attached: ChatAttachment[] = [];
-    for (const att of rawAttached) {
-      if (!att || typeof att.id !== 'string' || typeof att.name !== 'string') continue;
-      const resolved = attachments.resolveFile(att.id, att.name, imageScope(sess.id, project.domain));
-      if (!resolved) continue;
-      // Stage file beside the target PTY via `hc put` (supports remote SSH machines & sandboxed CLIs)
-      const staged = await herdr.putFile(req.params.herdrId, resolved.filePath);
-      const effectivePath = staged.ok && staged.path ? staged.path : resolved.filePath;
-      attached.push({
-        ...att,
-        path: effectivePath,
-        mimeType: att.mimeType || resolved.mimeType,
-        isImage: (att.mimeType || resolved.mimeType).startsWith('image/'),
-      });
-    }
+    if (!project) return reply.code(404).send({ error: 'Session project not found' });
+    const prepared = await attachments.prepareForSend(
+      req.body.attachments ?? [],
+      imageScope(sess.id, project.domain),
+      project.type === 'ssh',
+      file => herdr.putFile(req.params.herdrId, file),
+    );
+    if (!prepared.attached) return reply.code(prepared.status).send({ error: prepared.error });
+    const attached = prepared.attached;
     let promptText = formatPromptWithAttachments(req.body.message || '', attached);
     // Brief the Main Lead on delegation once per lead process, so routing actually gets used.
     if (agent?.role === 'orchestrator' && !req.body.btw) {

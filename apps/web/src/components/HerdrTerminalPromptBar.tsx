@@ -31,6 +31,7 @@ type SlashSuggestion =
 
 export function HerdrTerminalPromptBar({
   sessionId,
+  compact = false,
   promptLabel = '❯',
   accentColor,
   value,
@@ -41,6 +42,7 @@ export function HerdrTerminalPromptBar({
   routing,
   slashCommands = [],
   onSelectSkill,
+  onAnnotate,
   onOpenPalette,
   leftHint,
   rightHint,
@@ -54,16 +56,18 @@ export function HerdrTerminalPromptBar({
   t,
 }: {
   sessionId?: string;
+  compact?: boolean;
   promptLabel?: string;
   accentColor?: string;
   value: string;
   onChange: (v: string) => void;
-  onSubmit: (e?: React.FormEvent, val?: string, attachments?: ChatAttachment[]) => void;
+  onSubmit: (e?: React.FormEvent, val?: string, attachments?: ChatAttachment[]) => void | Promise<boolean | void>;
   placeholder: string;
   skills?: SkillRecord[];
   routing?: RoutingConfig | null;
   slashCommands?: PromptSlashCommand[];
   onSelectSkill?: (sk: SkillRecord) => void;
+  onAnnotate?: (file: File, onSent: () => void) => void;
   onOpenPalette?: () => void;
   leftHint?: React.ReactNode;
   rightHint?: React.ReactNode;
@@ -79,9 +83,9 @@ export function HerdrTerminalPromptBar({
 }) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [attachments, setAttachments] = useState<{ attachment: ChatAttachment; file: File }[]>([]);
   const [uploading, setUploading] = useState(false);
-  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [promptError, setPromptError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [selectedSuggestIdx, setSelectedSuggestIdx] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -283,7 +287,7 @@ export function HerdrTerminalPromptBar({
     const files = Array.from(fileList);
     if (files.length === 0) return;
     setUploading(true);
-    setUploadError(null);
+    setPromptError(null);
     try {
       const payload = await Promise.all(
         files.map(async (file) => ({
@@ -296,27 +300,49 @@ export function HerdrTerminalPromptBar({
         method: 'POST',
         body: JSON.stringify({ sessionId, files: payload }),
       });
-      setAttachments((prev) => [...prev, ...res.attachments]);
+      const uploaded = res.attachments.map((attachment, i) => ({ attachment, file: files[i] }));
+      setAttachments((prev) => [...prev, ...uploaded]);
     } catch (err: unknown) {
-      setUploadError(err instanceof Error ? err.message : String(err));
+      setPromptError(`Upload failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
+  const removeAttachment = (id: string) =>
+    setAttachments(prev => prev.filter(item => item.attachment.id !== id));
   const canSend = (value.trim().length > 0 || attachments.length > 0) && !uploading;
 
-  const triggerSubmit = (e?: React.FormEvent) => {
+  const triggerSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!canSend) return;
-    const toSend = attachments;
+    const command = slashCommands.find(cmd => cmd.id === 'annotate' && cmd.label === value.trim());
+    if (command) {
+      onChange('');
+      command.run();
+      return;
+    }
+    const toSend = attachments.map(item => item.attachment);
     setAttachments([]);
-    setUploadError(null);
-    onSubmit(e, value, toSend);
+    setPromptError(null);
+    // Session prompts clear optimistically. Research manages its own draft.
+    if (sessionId) onChange('');
+    try {
+      if (await onSubmit(e, value, toSend) !== false) return;
+    } catch (err) {
+      setPromptError(err instanceof Error ? err.message : String(err));
+    }
+    setAttachments(current => [...attachments, ...current]);
+    const input = textareaRef.current;
+    if (sessionId && input && value) {
+      // A slow failure must not overwrite a new draft.
+      onChange(input.value ? `${value}\n${input.value}` : value);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (slashSuggestions.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -342,7 +368,7 @@ export function HerdrTerminalPromptBar({
         }
       }
     }
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    if ((e.ctrlKey || e.metaKey || (compact && !e.shiftKey && !e.altKey)) && e.key === 'Enter') {
       e.preventDefault();
       if (canSend) triggerSubmit();
     }
@@ -381,12 +407,12 @@ export function HerdrTerminalPromptBar({
 
   return (
     <div
-      className="relative px-4 py-2.5 shrink-0 font-mono text-xs"
+      className={`relative shrink-0 font-mono text-xs ${compact ? 'p-1.5' : 'px-4 py-2.5'}`}
       style={{ backgroundColor: t.bgChrome, borderTop: `1px solid ${t.border}` }}
     >
       {slashSuggestions.length > 0 && (
         <div
-          className="absolute bottom-full left-4 right-4 mb-1.5 rounded-xl overflow-hidden shadow-2xl z-30"
+          className={`mb-1.5 rounded-xl overflow-hidden shadow-2xl z-30 ${compact ? '' : 'absolute bottom-full left-4 right-4'}`}
           style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
         >
           <div
@@ -535,13 +561,17 @@ export function HerdrTerminalPromptBar({
             border: `1px solid ${isDragging ? accentColor || t.blue : t.border}`,
           }}
         >
-          {(attachments.length > 0 || uploading || uploadError) && (
+          {(attachments.length > 0 || uploading || promptError) && (
             <div className="space-y-1.5 pb-1" style={{ borderBottom: `1px solid ${t.borderSubtle}` }}>
               <AttachmentList
-                attachments={attachments}
+                attachments={attachments.map(item => item.attachment)}
                 t={t}
                 compact
-                onRemove={(id) => setAttachments((prev) => prev.filter((a) => a.id !== id))}
+                onRemove={removeAttachment}
+                onAnnotate={onAnnotate && (id => {
+                  const item = attachments.find(entry => entry.attachment.id === id);
+                  if (item) onAnnotate(item.file, () => removeAttachment(id));
+                })}
               />
               {uploading && (
                 <div className="flex items-center gap-1.5 text-[11px]" style={{ color: t.cyan }}>
@@ -549,9 +579,9 @@ export function HerdrTerminalPromptBar({
                   <span>Uploading attachment(s)...</span>
                 </div>
               )}
-              {uploadError && (
+              {promptError && (
                 <div className="text-[11px]" style={{ color: t.red }}>
-                  Upload failed: {uploadError}
+                  {promptError}
                 </div>
               )}
             </div>
@@ -579,7 +609,7 @@ export function HerdrTerminalPromptBar({
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
               placeholder={placeholder}
-              className="flex-1 bg-transparent outline-none resize-none leading-relaxed overflow-y-auto"
+              className="flex-1 min-w-0 bg-transparent outline-none resize-none leading-relaxed overflow-y-auto"
               style={{
                 color: t.textPrimary,
                 fontSize: fontSize ? `${fontSize}px` : 'var(--niu-font-size, 12px)',

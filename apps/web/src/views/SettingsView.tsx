@@ -54,6 +54,8 @@ export interface SettingsViewProps {
   healthReport: HealthcheckReport | null;
   healthBusy: 'check' | 'fix' | null;
   healthError: string | null;
+  healthOptional: boolean;
+  setHealthOptional: (value: boolean) => void;
   onRunHealthcheck: () => void;
   onRunHealthcheckFix: (opts: HealthcheckFixOptions) => Promise<void>;
   worktreeByDefault: boolean;
@@ -156,6 +158,8 @@ export function SettingsView({
   healthReport,
   healthBusy,
   healthError,
+  healthOptional,
+  setHealthOptional,
   onRunHealthcheck,
   onRunHealthcheckFix,
   worktreeByDefault,
@@ -1155,6 +1159,8 @@ export function SettingsView({
             report={healthReport}
             busy={healthBusy}
             error={healthError}
+            includeOptional={healthOptional}
+            setIncludeOptional={setHealthOptional}
             onRunCheck={onRunHealthcheck}
             onRunFix={onRunHealthcheckFix}
             t={t}

@@ -1,8 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { AlertCircle, Download, RefreshCw } from 'lucide-react';
 import { hubFetch } from '../api';
 import type { ThemeTokens } from '../theme';
-import type { DepStatusItem } from '../types';
+import { createUpdatesStore, updateActions } from '../lib/updates';
+
+const store = createUpdatesStore(hubFetch);
+
+const HEADER_BUTTON =
+  'h-7 px-3 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50';
 
 interface UpdatesSettingsProps {
   active: boolean;
@@ -11,53 +16,15 @@ interface UpdatesSettingsProps {
 }
 
 export function UpdatesSettings({ active, t, onNotify }: UpdatesSettingsProps) {
-  const [depsStatus, setDepsStatus] = useState<DepStatusItem[]>([]);
-  const [depsBusy, setDepsBusy] = useState<string | null>(null);
-  const [depsLog, setDepsLog] = useState('');
-  const [depsError, setDepsError] = useState<string | null>(null);
-
-  const loadDepsStatus = async () => {
-    try {
-      const res = await hubFetch<{ dependencies: DepStatusItem[] }>('/api/deps/status');
-      setDepsStatus(res.dependencies);
-      setDepsError(null);
-    } catch (err: unknown) {
-      setDepsError(err instanceof Error ? err.message : String(err));
-    }
-  };
+  const { status, busy: depsBusy, log: depsLog, error, loadError, progress, checking } =
+    useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const depsError = [error, loadError].filter(Boolean).join(' · ');
+  const actions = updateActions(status);
+  const unknown = status?.selfUpdateAvailable == null;
 
   useEffect(() => {
-    if (active && !depsBusy) {
-      void loadDepsStatus();
-    }
-  }, [active, depsBusy]);
-
-  const runDepsMutation = async (
-    busyKey: string,
-    initialLog: string,
-    url: string,
-    body: Record<string, unknown>,
-    successMsg: (ok: boolean) => string
-  ) => {
-    setDepsBusy(busyKey);
-    setDepsError(null);
-    setDepsLog(initialLog);
-    try {
-      const res = await hubFetch<{ ok: boolean; output: string }>(url, {
-        method: 'POST',
-        body: JSON.stringify(body),
-      });
-      setDepsLog(res.output);
-      onNotify(successMsg(res.ok));
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setDepsError(msg);
-      setDepsLog((prev) => `${prev}\nError: ${msg}`);
-      onNotify(`Operation failed: ${msg}`);
-    } finally {
-      setDepsBusy(null);
-    }
-  };
+    if (active) void store.refresh();
+  }, [active]);
 
   return (
     <div hidden={!active} className="space-y-6 max-w-3xl">
@@ -78,50 +45,54 @@ export function UpdatesSettings({ active, t, onNotify }: UpdatesSettingsProps) {
           <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
-              disabled={Boolean(depsBusy)}
-              onClick={() => void loadDepsStatus()}
-              className="px-2.5 py-1 rounded-lg text-xs flex items-center gap-1 disabled:opacity-50"
+              disabled={Boolean(depsBusy) || checking}
+              onClick={() => void store.refresh()}
+              className={HEADER_BUTTON}
               style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}`, color: t.cyan }}
             >
-              <RefreshCw className={`w-3 h-3 ${depsBusy ? 'animate-spin' : ''}`} /> Recheck
+              <RefreshCw className={`w-3 h-3 ${depsBusy || checking ? 'animate-spin' : ''}`} />
+              {checking ? 'Checking...' : 'Recheck'}
             </button>
-            <button
-              type="button"
-              disabled={Boolean(depsBusy)}
-              onClick={() =>
-                void runDepsMutation(
-                  'all',
-                  'Installing missing required dependencies...',
-                  '/api/deps/install',
-                  { upgrade: false, includeOptional: false },
-                  (ok) => (ok ? 'Dependencies installed' : 'Install finished with warnings')
-                )
-              }
-              className="px-2.5 py-1 rounded-lg text-xs font-semibold disabled:opacity-50"
-              style={{ backgroundColor: `${t.green}24`, color: t.green, border: `1px solid ${t.green}55` }}
-            >
-              Install Missing
-            </button>
-            <button
-              type="button"
-              disabled={Boolean(depsBusy)}
-              onClick={() =>
-                void runDepsMutation(
-                  'self-update',
-                  'Running self-update (git pull + deps + npm install + build)...',
-                  '/api/deps/self-update',
-                  {},
-                  (ok) => (ok ? 'Self-update complete' : 'Self-update reported issues')
-                )
-              }
-              className="px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
-              style={{ backgroundColor: t.blue, color: '#fff' }}
-            >
-              <Download className="w-3 h-3" /> Self-Update
-            </button>
+            {actions.installMissing && (
+              <button
+                type="button"
+                disabled={Boolean(depsBusy)}
+                onClick={() => void store.run('missing', onNotify)}
+                className={HEADER_BUTTON}
+                style={{ backgroundColor: `${t.green}24`, color: t.green, border: `1px solid ${t.green}55` }}
+              >
+                Install Missing
+              </button>
+            )}
+            {actions.updates.length > 0 && (
+              <button
+                type="button"
+                disabled={Boolean(depsBusy)}
+                onClick={() => void store.run('updates', onNotify)}
+                className={HEADER_BUTTON}
+                style={{ backgroundColor: `${t.green}24`, color: t.green, border: `1px solid ${t.green}55` }}
+              >
+                Update All
+              </button>
+            )}
+            {actions.selfUpdate && (
+              <button
+                type="button"
+                disabled={Boolean(depsBusy)}
+                onClick={() => void store.run('self', onNotify)}
+                className={HEADER_BUTTON}
+                title={unknown ? 'Could not determine whether upstream has new commits'
+                  : status?.checkoutDirty ? 'Local edits will cause self-update to skip git pull' : undefined}
+                style={unknown ? { backgroundColor: t.bgChrome, color: t.textSecondary, border: `1px solid ${t.border}` }
+                  : { backgroundColor: t.blue, color: '#fff', border: `1px solid ${t.blue}` }}
+              >
+                <Download className="w-3 h-3" /> Self-Update
+              </button>
+            )}
           </div>
         </div>
 
+        {progress && <div role="status" className="text-xs" style={{ color: t.cyan }}>{progress}</div>}
         {depsError && (
           <div
             role="alert"
@@ -134,7 +105,7 @@ export function UpdatesSettings({ active, t, onNotify }: UpdatesSettingsProps) {
         )}
 
         <div className="space-y-1.5">
-          {depsStatus.map((dep) => (
+          {status?.dependencies.map((dep) => (
             <div
               key={dep.id}
               className="rounded-xl p-3 flex items-center justify-between gap-3 flex-wrap text-xs"
@@ -162,24 +133,24 @@ export function UpdatesSettings({ active, t, onNotify }: UpdatesSettingsProps) {
                 </div>
                 <div className="text-[11px] truncate mt-0.5" style={{ color: t.textSecondary }}>
                   {dep.version}
+                  {dep.updateAvailable && dep.latestVersion && ` → ${dep.latestVersion}`}
                   {dep.authHint && (!dep.installed || dep.authOk === false) ? ` · ${dep.authHint}` : ''}
                 </div>
               </div>
-              {(dep.canInstall || dep.canUpdate) && (
+              {dep.installed && dep.updateAvailable === false ? (
+                <span className="text-[11px]" style={{ color: t.textSecondary }}>up to date</span>
+              ) : (dep.installed ? dep.canUpdate : dep.canInstall) && (
                 <button
                   type="button"
                   disabled={Boolean(depsBusy)}
-                  onClick={() =>
-                    void runDepsMutation(
-                      dep.id,
-                      `${dep.installed ? 'Updating' : 'Installing'} ${dep.id}...`,
-                      '/api/deps/install',
-                      { id: dep.id, upgrade: dep.installed },
-                      (ok) => `${dep.id}: ${ok ? 'done' : 'failed'}`
-                    )
-                  }
+                  onClick={() => void store.run(dep, onNotify)}
                   className="px-2.5 py-1 rounded text-[11px] shrink-0 disabled:opacity-40"
-                  style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.cyan }}
+                  title={dep.installed && dep.updateAvailable == null ? 'Latest version cannot be checked' : undefined}
+                  style={{
+                    backgroundColor: t.bgMain,
+                    border: `1px solid ${t.border}`,
+                    color: dep.installed && dep.updateAvailable == null ? t.textSecondary : t.cyan,
+                  }}
                 >
                   {depsBusy === dep.id ? 'Running...' : dep.installed ? 'Update' : 'Install'}
                 </button>

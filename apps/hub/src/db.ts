@@ -247,6 +247,15 @@ export class HubDatabase {
         'Proposals/{{slug}}.md under the vault path given in the <niu-vault> brief')
       WHERE prompt_template LIKE '%Vault/Proposals/{{slug}}.md%';
     `);
+    const uiAuditName = 'Screenshot UI Audit';
+    const uiAuditPrompt = 'Address each numbered mark in the attached annotated screenshot.';
+    // Only upgrade the original built-in skill. Preserve user edits on subsequent starts.
+    this.db.prepare(`
+      UPDATE skills SET name = ?, prompt_template = ?
+      WHERE id = 'skill-ui-audit' AND slug = '/ui-audit' AND name = 'Live Preview UI Audit'
+        AND prompt_template = 'Inspect annotated DOM pins from Live Browser Preview and propose One Dark Pro refinements.'
+    `).run(uiAuditName, uiAuditPrompt);
+
     const skillCount = (
       this.db.prepare('SELECT COUNT(*) AS c FROM skills').get() as unknown as { c: number }
     ).c;
@@ -284,13 +293,13 @@ export class HubDatabase {
       insert.run(
         'skill-ui-audit',
         '/ui-audit',
-        'Live Preview UI Audit',
+        uiAuditName,
         '0.9.0',
         'hub/core',
         'ui-design',
         JSON.stringify(['PERSONAL', 'EXTRAS']),
         JSON.stringify(['herdr-core']),
-        'Inspect annotated DOM pins from Live Browser Preview and propose One Dark Pro refinements.',
+        uiAuditPrompt,
         '95/100',
         'Scoped to Gemini Pro UI design.'
       );

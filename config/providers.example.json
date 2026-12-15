@@ -86,7 +86,6 @@
       "builtIn": true,
       "enabled": false,
       "transport": "ollama-http",
-      "depId": "ollama",
       "command": "ollama",
       "baseUrl": "http://127.0.0.1:11434",
       "allowInWorkDomain": true,

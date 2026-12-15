@@ -1,5 +1,5 @@
 import { copyTextToClipboard } from '../lib/clipboard';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -63,11 +63,17 @@ export interface HealthcheckReport {
   error?: string;
 }
 
+// One box for the checkbox and both buttons, so their height and type match.
+const CONTROL =
+  'h-7 px-3 rounded-lg text-xs font-mono font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50';
+
 interface HealthcheckPanelProps {
   active: boolean;
   report: HealthcheckReport | null;
   busy: 'check' | 'fix' | null;
   error: string | null;
+  includeOptional: boolean;
+  setIncludeOptional: (value: boolean) => void;
   onRunCheck: () => Promise<void> | void;
   onRunFix: (opts: { installDeps: boolean; includeOptional: boolean }) => Promise<void> | void;
   t: HealthcheckThemeTokens;
@@ -78,18 +84,16 @@ export function HealthcheckPanel({
   report,
   busy,
   error,
+  includeOptional,
+  setIncludeOptional,
   onRunCheck,
   onRunFix,
   t,
 }: HealthcheckPanelProps) {
-  const opened = useRef(false);
   useEffect(() => {
-    if (!active || opened.current) return;
-    opened.current = true;
-    if (!busy) void onRunCheck();
-  }, [active, busy, onRunCheck]);
+    if (active && !report && !busy && !error) void onRunCheck();
+  }, [active, report, busy, error, onRunCheck]);
 
-  const [includeOptional, setIncludeOptional] = useState(false);
   const [checksFilter, setChecksFilter] = useState<'all' | 'issues'>('all');
   const [showChecks, setShowChecks] = useState(true);
   const [showOnboarding, setShowOnboarding] = useState<boolean | null>(null);
@@ -137,26 +141,12 @@ export function HealthcheckPanel({
             Verifies services, configs, storage, and dependencies. Auto-fixes safe issues.
           </div>
         </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          <label
-            className="flex items-center gap-1.5 text-[11px] font-mono cursor-pointer select-none px-2 py-1 rounded-lg"
-            style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.borderSubtle}`, color: t.textSecondary }}
-            title="Also install optional CLIs when running Auto-Fix"
-          >
-            <input
-              type="checkbox"
-              checked={includeOptional}
-              onChange={(e) => setIncludeOptional(e.target.checked)}
-              disabled={Boolean(busy)}
-              className="accent-current"
-            />
-            optional CLIs
-          </label>
+        <div className="ml-auto flex items-center justify-end gap-2 flex-wrap">
           <button
             type="button"
             disabled={Boolean(busy)}
             onClick={() => onRunCheck()}
-            className="px-2.5 py-1 rounded-lg text-xs font-mono flex items-center gap-1 disabled:opacity-50"
+            className={CONTROL}
             style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}`, color: t.cyan }}
           >
             <RefreshCw className={`w-3 h-3 ${busy === 'check' ? 'animate-spin' : ''}`} />
@@ -166,12 +156,26 @@ export function HealthcheckPanel({
             type="button"
             disabled={Boolean(busy)}
             onClick={() => onRunFix({ installDeps: true, includeOptional })}
-            className="px-2.5 py-1 rounded-lg text-xs font-mono font-semibold flex items-center gap-1 disabled:opacity-50"
+            className={CONTROL}
             style={{ backgroundColor: `${t.green}24`, color: t.green, border: `1px solid ${t.green}55` }}
           >
             {busy === 'fix' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wrench className="w-3 h-3" />}
             {busy === 'fix' ? 'Fixing...' : 'Auto-Fix Safe Issues'}
           </button>
+          <label
+            className={`${CONTROL} cursor-pointer select-none`}
+            style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}`, color: t.textSecondary }}
+            title="Auto-Fix then also installs missing tmux, Claude Code, Codex, OpenCode, gh and glab"
+          >
+            <input
+              type="checkbox"
+              checked={includeOptional}
+              onChange={(e) => setIncludeOptional(e.target.checked)}
+              disabled={Boolean(busy)}
+              className="accent-current"
+            />
+            Also install optional tools
+          </label>
         </div>
       </div>
 

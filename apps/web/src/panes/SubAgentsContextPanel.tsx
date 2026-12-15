@@ -13,7 +13,8 @@ import {
 } from 'lucide-react';
 import { agentDot } from '../lib/sessionDot';
 import { isLightTheme, getAgentStatusColor, getProviderColor, type ThemeTokens } from '../theme';
-import type { AgentEdge, AgentNode, UiPluginConfig } from '../types';
+import { HerdrTerminalPromptBar, type PromptSlashCommand } from '../components/HerdrTerminalPromptBar';
+import type { ChatAttachment, AgentEdge, AgentNode, UiPluginConfig } from '../types';
 import { CustomPluginPane } from '../panes/CustomPluginPane';
 import { FileManagerPane } from './FileManagerPane';
 import type { ToastItem } from '../components/Toast';
@@ -69,6 +70,8 @@ export function SubAgentsContextPanel({
   onSelectNode,
   onFocusAgentTui,
   onSteerAgent,
+  onAnnotate,
+  slashCommands,
   onOpenSpawn,
   plugins,
   titleAlert,
@@ -99,7 +102,9 @@ export function SubAgentsContextPanel({
   activeHerdrId: string;
   onSelectNode: (id: string) => void;
   onFocusAgentTui: (herdrId: string) => void;
-  onSteerAgent: (herdrId: string, msg: string) => void;
+  onSteerAgent: (herdrId: string, msg: string, attachments: ChatAttachment[]) => Promise<boolean>;
+  onAnnotate?: (target: string, image: File, onSent: () => void) => void;
+  slashCommands: PromptSlashCommand[];
   onOpenSpawn: () => void;
   plugins: UiPluginConfig[];
   titleAlert: string | null;
@@ -469,27 +474,20 @@ export function SubAgentsContextPanel({
                     </div>
                     {ag.summary}
                   </div>
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const text = (steerMap[ag.herdr_id] || '').trim();
-                      if (!text) return;
-                      onSteerAgent(ag.herdr_id, text);
-                      setSteerMap((prev) => ({ ...prev, [ag.herdr_id]: '' }));
-                    }}
-                    className="px-2.5 py-1.5 flex items-center gap-1.5 font-mono text-[11px]"
-                    style={{ borderTop: `1px solid ${t.borderSubtle}` }}
-                  >
-                    <span style={{ color: t.cyan }}>❯</span>
-                    <input
-                      type="text"
-                      value={steerMap[ag.herdr_id] || ''}
-                      onChange={(e) => setSteerMap((prev) => ({ ...prev, [ag.herdr_id]: e.target.value }))}
-                      placeholder={`Message ${ag.name || ag.herdr_id}…`}
-                      className="flex-1 bg-transparent outline-none"
-                      style={{ color: t.textPrimary }}
-                    />
-                  </form>
+                  <HerdrTerminalPromptBar
+                    compact
+                    sessionId={sessionId}
+                    accentColor={pColor}
+                    fontSize={11}
+                    value={steerMap[ag.herdr_id] || ''}
+                    onChange={value => setSteerMap(prev => ({ ...prev, [ag.herdr_id]: value }))}
+                    placeholder={`Message ${ag.name || ag.herdr_id}…`}
+                    slashCommands={slashCommands}
+                    onAnnotate={onAnnotate && ((file, onSent) => onAnnotate(ag.herdr_id, file, onSent))}
+                    onSubmit={(_, value, attachments = []) =>
+                      onSteerAgent(ag.herdr_id, value?.trim() || '', attachments)}
+                    t={t}
+                  />
                 </div>
               );
             })

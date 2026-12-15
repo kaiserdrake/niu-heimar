@@ -7,7 +7,7 @@
 #   ./scripts/setup-deps.sh                  # Install missing required deps + sync configs + npm install
 #   ./scripts/setup-deps.sh --check          # Health check table only (no changes)
 #   ./scripts/setup-deps.sh --upgrade        # Install missing & update installed deps
-#   ./scripts/setup-deps.sh --include-optional  # Also install optional CLIs (claude, opencode, gh, glab, tmux, ollama)
+#   ./scripts/setup-deps.sh --include-optional  # Also install optional CLIs (claude, opencode, gh, glab, tmux)
 #   ./scripts/setup-deps.sh --only agy       # Install/update a single dependency ID
 #   ./scripts/setup-deps.sh --self-update    # git pull --ff-only + sync configs + upgrade deps + npm install + build + restart service
 # ==============================================================================
@@ -179,6 +179,7 @@ for (const dep of deps) {
     if (cmd) {
       console.log(`==> ${shouldUpgrade ? 'Updating' : 'Installing'} ${dep.id}: ${dep.name}`);
       const res = spawnSync('bash', ['-lc', cmd], { env, stdio: 'inherit' });
+      if (onlyId) statusLabel = 'FAILED';
       if (res.status === 0) {
         const rechk = runShell(dep.checkCmd);
         if (rechk.status === 0) {
@@ -193,6 +194,7 @@ for (const dep of deps) {
     }
   }
 
+  if (onlyId && statusLabel === 'FAILED') process.exitCode = 1;
   if (statusLabel === 'MISSING' || statusLabel === 'FAILED') {
     if (dep.required) missingRequired++;
   }

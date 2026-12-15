@@ -71,7 +71,7 @@ Usage:
 Options:
   --check, --no-fix   Diagnostic-only mode (do not modify files or install deps)
   --no-install        Auto-fix configs/dirs/perms, but skip npm/CLI installs
-  --include-optional  Also install optional CLIs (claude, opencode, ollama, tmux, gh, glab)
+  --include-optional  Also install optional CLIs (claude, opencode, tmux, gh, glab)
   --onboard           Always display the full first-time onboarding settings guide
   --json              Output machine-readable JSON
   --timeout <ms>      HTTP healthcheck timeout in ms (default: 3000)

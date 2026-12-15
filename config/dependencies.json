@@ -20,6 +20,7 @@
       "name": "Disk usage (du)",
       "category": "runtime",
       "required": true,
+      "updateCheck": { "linux": { "apt": "coreutils", "bin": "du" } },
       "checkCmd": "command -v du",
       "install": {
         "linux": "sudo apt-get update && sudo apt-get install -y coreutils",
@@ -33,6 +34,7 @@
       "category": "runtime",
       "required": true,
       "minVersion": "22.5.0",
+      "updateCheck": { "linux": false },
       "checkCmd": "node -v",
       "install": {
         "linux": "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash && . \"$HOME/.nvm/nvm.sh\" && nvm install 22 && nvm alias default 22",
@@ -48,6 +50,7 @@
       "name": "Git (worktree support)",
       "category": "runtime",
       "required": true,
+      "updateCheck": { "linux": { "apt": "git", "bin": "git" } },
       "checkCmd": "git --version",
       "install": {
         "linux": "sudo apt-get update && sudo apt-get install -y git",
@@ -59,6 +62,7 @@
       "name": "Zsh (session PTY shell)",
       "category": "shell",
       "required": true,
+      "updateCheck": { "linux": { "apt": "zsh", "bin": "zsh" } },
       "checkCmd": "zsh --version",
       "install": {
         "linux": "sudo apt-get update && sudo apt-get install -y zsh",
@@ -70,6 +74,7 @@
       "name": "tmux (/view tmux global terminal)",
       "category": "shell",
       "required": false,
+      "updateCheck": { "linux": { "apt": "tmux", "bin": "tmux" } },
       "checkCmd": "tmux -V",
       "install": {
         "linux": "sudo apt-get update && sudo apt-get install -y tmux",
@@ -126,6 +131,7 @@
       "name": "OpenAI Codex CLI (Lead / Reviewer)",
       "category": "ai-cli",
       "required": false,
+      "updateCheck": { "any": { "npm": "@openai/codex", "bin": "codex" } },
       "checkCmd": "codex --version",
       "install": {
         "any": "npm install -g @openai/codex@latest"
@@ -153,22 +159,11 @@
       "authHint": "Use Sign in on the Providers page, or run `opencode auth login`."
     },
     {
-      "id": "ollama",
-      "name": "Ollama (Local / LAN Explorer & WORK RAG)",
-      "category": "ai-cli",
-      "required": false,
-      "checkCmd": "ollama --version",
-      "install": {
-        "linux": "curl -fsSL https://ollama.com/install.sh | sh",
-        "darwin": "brew install ollama"
-      },
-      "authHint": "Configure remote LAN GPU endpoint in config/ollama.json if running Ollama on another host."
-    },
-    {
       "id": "gh",
       "name": "GitHub CLI (PERSONAL VCS)",
       "category": "vcs",
       "required": false,
+      "updateCheck": { "linux": { "apt": "gh", "bin": "gh" } },
       "checkCmd": "gh --version",
       "authCheckCmd": "gh auth status",
       "install": {
@@ -182,8 +177,9 @@
       "name": "GitLab CLI (WORK VCS)",
       "category": "vcs",
       "required": false,
+      "updateCheck": { "linux": { "apt": "glab", "bin": "glab" } },
       "checkCmd": "glab --version",
-      "authCheckCmd": "glab auth status",
+      "authCheckCmd": "f=\"${GLAB_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/glab-cli}/config.yml\"; hosts=$(awk '/^    [^ #].*:[ \\t]*$/{h=$1; sub(/:$/,\"\",h)} /^        token:[ \\t]*[^ \\t\"\\047]/ || /^        use_keyring:[ \\t]*\"?true/{if(h!=\"\")print h}' \"$f\" 2>/dev/null | sort -u); if [ -z \"$hosts\" ]; then glab auth status; else for h in $hosts; do glab auth status --hostname \"$h\" || exit 1; done; fi",
       "install": {
         "linux": "sudo apt-get update && sudo apt-get install -y glab || curl -fsSL https://gitlab.com/gitlab-org/cli/-/raw/main/scripts/install.sh | sh",
         "darwin": "brew install glab"

@@ -61,6 +61,7 @@ interface HerdrPtyGridProps {
   onLeadPromptChange?: (value: string) => void;
   onSendToAgent?: (herdrId: string, text: string, attachments: ChatAttachment[]) => Promise<boolean>;
   onApproveBlock?: (herdrId: string, block: NiuTranscriptBlock, decision: 'approved' | 'denied') => void;
+  onAnnotate?: (target: string, image: File, onSent: () => void) => void;
   onOpenPalette?: () => void;
   skills?: SkillRecord[];
   routing?: RoutingConfig | null;
@@ -179,6 +180,7 @@ interface NiuPaneProps {
   onOpenPalette?: () => void;
   skills: SkillRecord[];
   routing?: RoutingConfig | null;
+  onAnnotate?: HerdrPtyGridProps['onAnnotate'];
   slashCommands?: PromptSlashCommand[];
   fontSize?: number;
   fontFamily?: string;
@@ -230,6 +232,7 @@ function NiuAgentPane({
   diffStats,
   onToggleDiff,
   diffDrawer,
+  onAnnotate,
   onOpenPalette,
   skills,
   routing,
@@ -543,11 +546,13 @@ function NiuAgentPane({
               </div>
             )}
             <HerdrTerminalPromptBar
+              key={`${sessionId}:${agent.herdr_id}`}
+              onAnnotate={onAnnotate && ((file, onSent) => onAnnotate(agent.herdr_id, file, onSent))}
               sessionId={sessionId}
               accentColor={meta.accent}
               value={promptValue}
               onChange={onPromptChange}
-              onSubmit={(_e, val, atts) => void handleSubmit(val ?? promptValue, atts ?? [])}
+              onSubmit={(_e, val, atts) => handleSubmit(val ?? promptValue, atts ?? [])}
               placeholder={isLead ? `Message ${tabTitle}… (type / for commands · Ctrl+Enter to send)` : `Steer ${tabTitle}… (Ctrl+Enter to send)`}
               skills={skills}
               routing={routing}
@@ -611,6 +616,7 @@ export function HerdrPtyGrid({
   onLeadPromptChange = noop,
   onSendToAgent = sendUnavailable,
   onApproveBlock,
+  onAnnotate,
   onOpenPalette,
   skills = EMPTY_SKILLS,
   routing = null,
@@ -677,23 +683,11 @@ export function HerdrPtyGrid({
   const setWorkerDraft = (hid: string, val: string) =>
     setWorkerDrafts((prev) => ({ ...prev, [hid]: val }));
 
-  const handleSubmitWorker = async (hid: string, text: string, attachments: ChatAttachment[]) => {
-    const trimmed = text.trim();
-    if (!trimmed && attachments.length === 0) return false;
-    setWorkerDraft(hid, '');
-    const ok = await onSendToAgent(hid, trimmed, attachments);
-    if (!ok) setWorkerDraft(hid, text);
-    return ok;
-  };
+  const handleSubmitWorker = (hid: string, text: string, attachments: ChatAttachment[]) =>
+    onSendToAgent(hid, text.trim(), attachments);
 
-  const handleSubmitLead = async (text: string, attachments: ChatAttachment[]) => {
-    const trimmed = text.trim();
-    if (!trimmed && attachments.length === 0) return false;
-    onLeadPromptChange('');
-    const ok = await onSendToAgent(lead.herdr_id, trimmed, attachments);
-    if (!ok) onLeadPromptChange(text);
-    return ok;
-  };
+  const handleSubmitLead = (text: string, attachments: ChatAttachment[]) =>
+    onSendToAgent(lead.herdr_id, text.trim(), attachments);
 
   const zoomedAgent = maximizedHerdrId ? agents.find((a) => a.herdr_id === maximizedHerdrId) : null;
   const visibleSlots = resolvePtySlotWorkers(workers, ptySlots);
@@ -759,6 +753,7 @@ export function HerdrPtyGrid({
           diffStats={isLead ? diffStats : null}
           onToggleDiff={isLead ? onToggleDiff : undefined}
           diffDrawer={isLead ? diffDrawer : undefined}
+          onAnnotate={onAnnotate}
           onOpenPalette={onOpenPalette}
           skills={skills}
           routing={routing}
@@ -827,6 +822,7 @@ export function HerdrPtyGrid({
           diffStats={diffStats}
           onToggleDiff={onToggleDiff}
           diffDrawer={diffDrawer}
+          onAnnotate={onAnnotate}
           onOpenPalette={onOpenPalette}
           skills={skills}
           routing={routing}
@@ -897,6 +893,7 @@ export function HerdrPtyGrid({
           diffStats={diffStats}
           onToggleDiff={onToggleDiff}
           diffDrawer={diffDrawer}
+          onAnnotate={onAnnotate}
           onOpenPalette={onOpenPalette}
           skills={skills}
           routing={routing}
@@ -952,6 +949,8 @@ export function HerdrPtyGrid({
                 onInterrupt={onInterruptAgent ? () => onInterruptAgent(worker.herdr_id) : undefined}
                 onClose={() => onCloseAgent(worker.herdr_id)}
                 onSpawnClick={onSpawnClick}
+                slashCommands={slashCommands.filter(cmd => cmd.id === 'annotate')}
+                onAnnotate={onAnnotate}
                 onOpenPalette={onOpenPalette}
                 skills={skills}
                 fontSize={fontSize}

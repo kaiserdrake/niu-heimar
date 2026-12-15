@@ -18,6 +18,8 @@ export interface DependencySpec {
   loginCmd?: string;
   authHint?: string;
   install?: Partial<Record<'linux' | 'darwin' | 'any', string>>;
+  /** false disables the action. Omitted checks leave availability unknown. */
+  updateCheck?: Partial<Record<'linux' | 'darwin' | 'any', UpdateCheck | false>>;
   update?: Partial<Record<'linux' | 'darwin' | 'any', string>>;
 }
 
@@ -40,6 +42,60 @@ export interface DependencyStatusItem {
   canLogin: boolean;
   canInstall: boolean;
   canUpdate: boolean;
+  updateAvailable: boolean | null;
+  latestVersion?: string;
+}
+
+type UpdateCheck = { bin: string } & ({ apt: string } | { npm: string });
+type UpdateResult = Pick<DependencyStatusItem, 'updateAvailable' | 'latestVersion'>;
+
+// Only compare stable npm releases. Debian revisions use dpkg's ordering below.
+export function compareRelease(current: string, latest: string): UpdateResult {
+  const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+  if (!stable.test(current) || !stable.test(latest)) return { updateAvailable: null };
+  const installed = current.split('.').map(BigInt);
+  const candidate = latest.split('.').map(BigInt);
+  const index = candidate.findIndex((part, i) => part !== installed[i]);
+  return { updateAvailable: index >= 0 && candidate[index] > installed[index], latestVersion: latest };
+}
+
+export async function checkUpdate(
+  check: UpdateCheck, version: string, env: NodeJS.ProcessEnv
+): Promise<UpdateResult> {
+  const unknown = { updateAvailable: null };
+  const signal = AbortSignal.timeout(3000);
+  const run = async (cmd: string, ...args: string[]) => {
+    const { stdout } = await execFileAsync(cmd, args, { env: { ...env, LC_ALL: 'C' }, signal });
+    return stdout.trim();
+  };
+  try {
+    // Resolve the same login-shell executable used by checkCmd, including PATH overrides.
+    const binary = await fs.promises.realpath(await run('bash', '-lc', 'type -P -- "$1"', '_', check.bin));
+    if ('apt' in check) {
+      if (await run('dpkg-query', '-S', binary) !== `${check.apt}: ${binary}`) return unknown;
+      const policy = await run('apt-cache', 'policy', check.apt);
+      const installed = policy.match(/^\s*Installed: (\S+)$/m)?.[1];
+      const candidate = policy.match(/^\s*Candidate: (\S+)$/m)?.[1];
+      if (!installed || !candidate || installed === '(none)' || candidate === '(none)') return unknown;
+      if (installed === candidate) return { updateAvailable: false, latestVersion: candidate };
+      await run('dpkg', '--compare-versions', candidate, 'gt', installed);
+      return { updateAvailable: true, latestVersion: candidate };
+    }
+
+    const prefix = await run('bash', '-lc', 'exec npm prefix -g --logs-max=0 --no-update-notifier');
+    const root = path.join(prefix, 'lib/node_modules', check.npm);
+    const pkg = JSON.parse(await fs.promises.readFile(path.join(root, 'package.json'), 'utf8'));
+    if (pkg.name !== check.npm || !version.split(/\s+/).includes(pkg.version)) return unknown;
+    const entry = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin[check.bin];
+    if (await fs.promises.realpath(path.join(root, entry)) !== binary) return unknown;
+    // Read the public dist-tag directly to avoid writing npm's cache or logs.
+    const response = await fetch(`https://registry.npmjs.org/${check.npm.replace('/', '%2f')}/latest`, { signal });
+    if (!response.ok) return unknown;
+    const latest = await response.json() as { name: string; version: string };
+    return latest.name === check.npm ? compareRelease(pkg.version, latest.version) : unknown;
+  } catch {
+    return unknown;
+  }
 }
 
 export class DependencyManager {
@@ -78,7 +134,7 @@ export class DependencyManager {
     return { ...process.env, PATH: merged };
   }
 
-  async checkAll(): Promise<{
+  async checkAll({ checkUpdates = false } = {}): Promise<{
     platform: string;
     dependencies: DependencyStatusItem[];
     missingRequired: number;
@@ -103,6 +159,14 @@ export class DependencyManager {
           installed = false;
         }
 
+        const check = dep.updateCheck?.[plat] ?? dep.updateCheck?.any;
+        const canInstall = Boolean(dep.install?.[plat] || dep.install?.any);
+        const action = dep.update ?? dep.install;
+        const canUpdate = check !== false && Boolean(action?.[plat] || action?.any);
+        const availability = checkUpdates && installed && canUpdate && check
+          ? checkUpdate(check, version, env)
+          : { updateAvailable: null };
+
         let authOk: boolean | null = null;
         if (installed && dep.authCheckCmd) {
           try {
@@ -113,9 +177,6 @@ export class DependencyManager {
             authOk = (err as { killed?: boolean }).killed ? null : false;
           }
         }
-
-        const canInstall = Boolean(dep.install?.[plat] || dep.install?.any);
-        const canUpdate = Boolean(dep.update?.[plat] || dep.update?.any || canInstall);
 
         return {
           id: dep.id,
@@ -129,6 +190,7 @@ export class DependencyManager {
           canLogin: installed && Boolean(dep.loginCmd),
           canInstall,
           canUpdate,
+          ...await availability,
         };
       })
     );

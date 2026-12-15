@@ -13,7 +13,7 @@ When a user explicitly switches Space (project) or session and the remembered vi
 
 - **Zero focus theft & zero layout shift:** Rendered as an `absolute`-positioned overlay inside `<main>` (`pointer-events-none` wrapper, `pointer-events-auto` pill). It never steals focus from xterm/diff/git and never changes `<main>`'s dimensions (avoiding `ResizeObserver` PTY `SIGWINCH` churn in `XtermPane`).
 - **Ignore-friendly:** Keeping the current view requires zero action; the pill fades out automatically after **6 seconds** (pausing on hover/focus).
-- **Consistent muscle memory:** `Alt+>` is promoted as a global "Switch to ADE" shortcut (works in `tui`, `tmux`, `diff`, `git`, `preview`, and while xterm has focus), so pressing it still works even after the pill disappears.
+- **Consistent muscle memory:** `Alt+>` is promoted as a global "Switch to ADE" shortcut (works in `tui`, `tmux`, `diff`, `git`, and while xterm has focus), so pressing it still works even after the pill disappears.
 
 ---
 
@@ -49,10 +49,10 @@ Keep copy short, neutral, and scannable (no exclamation marks, no scolding):
 
 | Context | Prompt text | Action button | Dismiss `aria-label` |
 | --- | --- | --- | --- |
-| Desktop (`tui`, `diff`, `git`, `preview`, `tmux`) | `Viewing {ViewLabel} · Switch to ADE?` | `ADE` + `<kbd>Alt+A</kbd>` (or `<kbd>⌥A</kbd>` on macOS) | `Dismiss ADE suggestion` |
+| Desktop (`tui`, `diff`, `git`, `tmux`) | `Viewing {ViewLabel} · Switch to ADE?` | `ADE` + `<kbd>Alt+A</kbd>` (or `<kbd>⌥A</kbd>` on macOS) | `Dismiss ADE suggestion` |
 | Mobile / Touch (`< md` or coarse pointer) | `Viewing {ViewLabel}` | `Switch to ADE` (no `<kbd>`) | `Dismiss ADE suggestion` |
 
-`{ViewLabel}` comes directly from `VIEW_TABS` (`apps/web/src/App.tsx:96-103`): `TUI`, `Diff`, `Git`, `Preview`, `tmux`.
+`{ViewLabel}` comes directly from `VIEW_TABS` (`apps/web/src/App.tsx:96-103`): `TUI`, `Diff`, `Git`, `tmux`.
 
 ---
 
@@ -84,7 +84,7 @@ Keep copy short, neutral, and scannable (no exclamation marks, no scolding):
 ## 5. When to Show & When NOT to Show
 
 ### Trigger B: returning to Workspace from the toolbar
-Example: Usage Monitor → **Workspace** toolbar button, while the Workspace view is TUI, Diff, Git, Preview or tmux.
+Example: Usage Monitor → **Workspace** toolbar button, while the Workspace view is TUI, Diff, Git or tmux.
 
 - Show when the Workspace button is clicked, `activeNav !== 'workspace'` before the click (Usage Monitor, Notifications, Providers, Routing, Skills, Research, Proposals), and `activeView !== 'chat'`.
 - Conditions 1–2 below do not apply (no session switch is needed, and none need be active). Conditions 3–5 apply.
@@ -227,5 +227,5 @@ To stay helpful without nagging terminal-first workflows:
 
 4. **Verification (once implemented):**
    - Run `npm run typecheck`.
-   - Manually verify `Alt+>` switches to ADE while focus is inside: (a) `TuiView` xterm pane, (b) `tmux` xterm pane, (c) `DiffView`, (d) `GitVcsPluginPane`, (e) `LiveBrowserPreviewPane` — and does **not** emit `\x1ba` into the PTY or hijack typing inside a `<textarea>`/`<input>`.
+   - Manually verify `Alt+>` switches to ADE while focus is inside: (a) `TuiView` xterm pane, (b) `tmux` xterm pane, (c) `DiffView`, (d) `GitVcsPluginPane` — and does **not** emit `\x1ba` into the PTY or hijack typing inside a `<textarea>`/`<input>`.
    - Verify no PTY `resize` storm occurs when the pill appears/dismisses, and verify cooldown/backoff + mobile viewport layout.
