@@ -569,3 +569,19 @@ test('editing a restored draft at v3 autosaves twice under v3 before manual v4',
   assert.equal(e.vault.revision(id, '3.261214').markdown, 'second edited again');
   assert.deepEqual(await save('second edited again', false), [4, null]);
 });
+
+test('a decision given in chat updates the proposal, only for the version seen and the same domain', async (t) => {
+  const e = await env(t);
+  const { id, version } = e.vault.create({ title: 'plan', folder: '', domain: 'PERSONAL', isProposal: true });
+  const decide = (body: object, note = id) => e.call('POST', `${one(note)}/decision`, body);
+  const ok = { sessionId: 's1', decision: 'approved', baseVersion: version };
+  assert.equal((await decide({ ...ok, decision: 'draft' })).status, 400);
+  assert.equal((await decide({ ...ok, baseVersion: undefined })).status, 400);
+  assert.equal((await decide({ ...ok, baseVersion: version + 1 })).status, 409);
+  assert.equal((await decide({ ...ok, sessionId: 'w1' })).status, 404);
+  assert.equal((await decide({ ...ok, sessionId: 'nope' })).status, 404);
+  assert.equal((await decide(ok)).body.note.status, 'approved');
+  assert.equal((await decide({ ...ok, decision: 'rejected' })).body.note.status, 'rejected');
+  const plain = e.vault.create({ title: 'memo', folder: '', domain: 'PERSONAL', isProposal: false });
+  assert.equal((await decide({ ...ok, baseVersion: plain.version }, plain.id)).status, 409);
+});

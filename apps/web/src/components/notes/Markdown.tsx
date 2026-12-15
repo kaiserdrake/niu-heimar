@@ -190,6 +190,7 @@ const SAFE_HREF = /^(https?:\/\/|mailto:)/i;
 /** How `[[wikilinks]]` behave. Without it (chat), they stay plain text. */
 export interface WikilinkHandler {
   open: (target: string) => void;
+  canCreate?: boolean;
   isMissing?: (target: string) => boolean;
 }
 
@@ -199,10 +200,11 @@ function renderWikilink(target: string, label: string, t: ThemePalette, wl: Wiki
     <button
       key={key}
       type="button"
+      disabled={missing && !wl.canCreate}
       onClick={() => wl.open(target)}
       className="underline underline-offset-2 hover:opacity-80 text-left"
       style={{ color: missing ? t.textMuted : t.purple, textDecorationStyle: missing ? 'dashed' : 'solid' }}
-      title={missing ? `Create note “${target}”` : `Open ${target}`}
+      title={!missing ? `Open ${target}` : wl.canCreate ? `Create note “${target}”` : `Missing note “${target}”`}
     >
       {label}
     </button>
@@ -559,12 +561,14 @@ export function Markdown({
   t,
   onWikilink,
   isMissingLink,
+  canCreateLink = true,
   resolveImage,
   allowExternalImages,
 }: ImageOptions & {
   text: string;
   t: ThemePalette;
   onWikilink?: (target: string) => void;
+  canCreateLink?: boolean;
   isMissingLink?: (target: string) => boolean;
 }) {
   const segments = useMemo(() => {
@@ -598,7 +602,7 @@ export function Markdown({
     return out;
   }, [text]);
 
-  const wikilinks = onWikilink ? { open: onWikilink, isMissing: isMissingLink } : undefined;
+  const wikilinks = onWikilink ? { open: onWikilink, isMissing: isMissingLink, canCreate: canCreateLink } : undefined;
 
   return (
     <ImageContext.Provider value={{ resolveImage, allowExternalImages }}>

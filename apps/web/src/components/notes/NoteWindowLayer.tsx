@@ -1,3 +1,5 @@
+import type { DomainName } from '../../types';
+import { isLocal } from './noteRows';
 import { clampGeom, dragGeom, initialGeom, type Geom, type Size } from '../../lib/noteGeometry';
 import {
   acknowledgeSave, applyServer, canCloseAfterSave, editText, freshDoc, isDirty,
@@ -198,6 +200,7 @@ function applyEditToTextarea(
 // ---------------------------------------------------------------------------
 
 interface WindowProps {
+  activeDomain: DomainName;
   notifyError: (message: string) => void;
   win: NoteWindowState;
   t: ThemeTokens;
@@ -212,7 +215,7 @@ interface WindowProps {
   onRaise: (id: string) => void;
 }
 
-function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade, restored: restoredProp, dock, onRaise }: WindowProps) {
+function NoteWindow({ activeDomain, notifyError, win, t, fontSize, fontFamily, vp, z, cascade, restored: restoredProp, dock, onRaise }: WindowProps) {
   const { id } = win;
   const [restored] = useState(restoredProp);
   const [doc, setDocState] = useState<Doc | null>(null);
@@ -751,6 +754,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
     <>
       <div
         ref={rootRef}
+        onDragStartCapture={(e) => { if (!isLocal(doc?.note.domain, activeDomain)) e.preventDefault(); }}
         data-note-window={id}
         role="dialog"
         aria-label={`Editing ${title}`}
@@ -1112,7 +1116,7 @@ function NoteWindow({ notifyError, win, t, fontSize, fontFamily, vp, z, cascade,
 // ---------------------------------------------------------------------------
 
 /** Floating note editors. Mounted at the App root so they survive view, session and nav switches. */
-export function NoteWindowLayer({ notifyError, t, fontSize, fontFamily }: { notifyError: WindowProps['notifyError']; t: ThemeTokens; fontSize: number; fontFamily: string }) {
+export function NoteWindowLayer({ activeDomain, notifyError, t, fontSize, fontFamily }: { activeDomain: DomainName; notifyError: WindowProps['notifyError']; t: ThemeTokens; fontSize: number; fontFamily: string }) {
   const windows = useNoteWindows();
   const [vp, setVp] = useState<Size>(viewportSize);
   const [stack, setStack] = useState<string[]>([]);
@@ -1196,6 +1200,7 @@ export function NoteWindowLayer({ notifyError, t, fontSize, fontFamily }: { noti
         {windows.map((w, i) => (
           <NoteWindow
             key={w.id}
+            activeDomain={activeDomain}
             win={w}
             t={t}
             fontSize={fontSize}

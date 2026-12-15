@@ -138,6 +138,18 @@ function position(e: PointerEvent<HTMLCanvasElement>) {
   };
 }
 
+// The dialog sits inside the app's main (chat) area with a margin around it. Viewport units would be wrong here: View Scale
+// zooms them too, which pushes the dialog past the window edges.
+function mainArea() {
+  const rect = document.querySelector('[data-app-main]')?.getBoundingClientRect();
+  if (!rect) return undefined;
+  const zoom = Number(getComputedStyle(document.documentElement).zoom) || 1;
+  const width = rect.width / zoom;
+  const height = rect.height / zoom;
+  const gap = Math.min(32, width * 0.04, height * 0.04);
+  return { left: rect.left / zoom + gap, top: rect.top / zoom + gap, width: width - 2 * gap, height: height - 2 * gap };
+}
+
 export function AnnotateDialog(props: AnnotateDialogProps) {
   const { t, sessionId, targets, defaultTarget, onClose } = props;
   const [owner] = useState(sessionId);
@@ -167,6 +179,15 @@ export function AnnotateDialog(props: AnnotateDialogProps) {
     latest.current = props;
     return () => { latest.current = null; };
   }, [props]);
+
+  const [area, setArea] = useState(mainArea);
+  useLayoutEffect(() => {
+    const main = document.querySelector('[data-app-main]');
+    if (!main) return;
+    const observer = new ResizeObserver(() => setArea(mainArea()));
+    observer.observe(main);
+    return () => observer.disconnect();
+  }, []);
 
   useLayoutEffect(() => {
     // Modal handles Escape and Tab at window capture. Give IME first refusal.
@@ -372,8 +393,8 @@ export function AnnotateDialog(props: AnnotateDialogProps) {
 
   return (
     <Modal ariaLabel="Annotate screenshot" onClose={close}>
-      <div className="flex flex-col w-full max-w-screen-2xl rounded-2xl p-4 gap-3 text-[length:var(--niu-font-size)] font-mono shadow-2xl"
-        style={{ height: '90dvh', backgroundColor: t.bgMain, color: t.textPrimary, border: `1px solid ${t.border}` }}
+      <div className="flex flex-col overflow-hidden rounded-2xl p-4 gap-3 text-[length:var(--niu-font-size)] font-mono shadow-2xl"
+        style={{ ...(area ? { position: 'fixed', ...area } : { width: '100%', height: '100%' }), backgroundColor: t.bgMain, color: t.textPrimary, border: `1px solid ${t.border}` }}
         onDragOver={e => { e.preventDefault(); e.stopPropagation(); }}
         onDrop={e => { e.preventDefault(); e.stopPropagation(); accept(e.dataTransfer.files); }}>
         <header className="flex items-center justify-between gap-2">

@@ -1285,7 +1285,7 @@ export default function App() {
           triggerHcFlight(direction, agentHerdrId, label, direction === 'to-agent' ? 80 : 0);
         }
       } else if (event === 'vault:folders') {
-        if (p.domain === activeDomainRef.current) publishNoteEvent({ type: 'resync' });
+        publishNoteEvent({ type: 'resync' });
       } else if (event === 'vault:updated' || event === 'vault:deleted') {
         const id = String(p.id || '');
         if (id) {
@@ -3649,7 +3649,7 @@ export default function App() {
           )}
 
           {/* Center Pane */}
-          <main className="relative flex-1 flex flex-col min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
+          <main data-app-main className="relative flex-1 flex flex-col min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
             {sessionMenu && (() => {
               const target = sessions.find((x) => x.id === sessionMenu.sessionId);
               if (!target) return null;
@@ -4125,7 +4125,7 @@ export default function App() {
         </div>
       )}
 
-      <NoteWindowLayer notifyError={notifyError} t={t} fontSize={fontSize} fontFamily={activeFontStack} />
+      <NoteWindowLayer activeDomain={activeDomain} notifyError={notifyError} t={t} fontSize={fontSize} fontFamily={activeFontStack} />
       {proposalToast && (
         <div
           role="status"

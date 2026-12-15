@@ -19,6 +19,7 @@ import { TerminalContextMenu } from '../TerminalContextMenu';
 import type { ToastItem } from '../Toast';
 import { Markdown } from './Markdown';
 import { archiveProposal, markNoteSeen, NoteStatusChip, restoreProposal } from './NotesTree';
+import { isLocal } from './noteRows';
 
 /** Cap on candidates fetched to confirm backlinks. */
 const MAX_BACKLINK_CANDIDATES = 30;
@@ -44,7 +45,7 @@ const linkTargets = (markdown: string) =>
     .map((raw) => raw.split('|')[0].split('#')[0].trim())
     .filter(Boolean);
 
-function useBacklinks(note: NoteDetail | null, domain: DomainName, notes: NoteSummary[]): NoteSummary[] {
+function useBacklinks(note: NoteDetail | null, domain: DomainName | undefined, notes: NoteSummary[]): NoteSummary[] {
   const [ids, setIds] = useState<string[]>([]);
   const notesRef = useRef(notes);
   notesRef.current = notes;
@@ -52,7 +53,7 @@ function useBacklinks(note: NoteDetail | null, domain: DomainName, notes: NoteSu
 
   useEffect(() => {
     setIds([]);
-    if (!note || !hasNotes) return;
+    if (!note || !domain || !hasNotes) return;
     let cancelled = false;
     void (async () => {
       const found = await Promise.all(
@@ -63,7 +64,7 @@ function useBacklinks(note: NoteDetail | null, domain: DomainName, notes: NoteSu
         candidates.map((id) =>
           fetchNote(id)
             .then((other) =>
-              linkTargets(other.markdown).some((x) => resolveWikilink(x, notesRef.current)?.id === note.id) ? id : null
+              isLocal(other.domain, domain) && linkTargets(other.markdown).some((x) => resolveWikilink(x, notesRef.current)?.id === note.id) ? id : null
             )
             .catch(() => null)
         )
@@ -80,9 +81,9 @@ function useBacklinks(note: NoteDetail | null, domain: DomainName, notes: NoteSu
 
 export function NoteReader({
   noteId,
-  domain,
+  domain: activeDomain,
   sessionId,
-  notes,
+  notes: allNotes,
   highlightLine,
   onNavigate,
   onBack,
@@ -239,13 +240,18 @@ export function NoteReader({
     }
   }, [linksOpen]);
 
-  const backlinks = useBacklinks(current, domain, notes);
+  const domain = current?.domain;
+  const local = isLocal(domain, activeDomain);
+  // Links resolve among the note's own section only.
+  const linkDomain = local ? activeDomain : domain === 'UNASSIGNED' ? undefined : domain;
+  const notes = allNotes.filter((n) => (linkDomain ? isLocal(n.domain, linkDomain) : n.domain === domain));
+  const backlinks = useBacklinks(current, linkDomain, notes);
   const outgoing = useMemo(() => [...new Set(linkTargets(current?.markdown || ''))], [current?.markdown]);
 
   const follow = (target: string) => {
     const hit = resolveWikilink(target, notes);
     if (hit) onNavigate(hit.id);
-    else onCreateNote(target);
+    else if (local) onCreateNote(target);
   };
 
   if (!current) {
@@ -302,7 +308,7 @@ export function NoteReader({
   const toggleArchive = async () => {
     setBusy(true);
     const next = archived
-      ? await restoreProposal(current, sessionId, notify)
+      ? await restoreProposal(current, local ? sessionId : undefined, notify)
       : await archiveProposal(current, notify);
     setBusy(false);
     // The reader may have moved on to another note while this was out.
@@ -344,8 +350,8 @@ export function NoteReader({
               <ArrowLeft className="w-3.5 h-3.5" />
             </button>
           )}
-          <span className="min-w-0 truncate" style={{ color: t.textPrimary }}>
-            {current.relPath}
+          <span className="min-w-0 truncate" title={current.projectId ?? undefined} style={{ color: t.textPrimary }}>
+            {current.projectId && `${current.projectId} · `}{current.relPath}
           </span>
           <span
             className="text-[10px] px-1.5 py-0.5 rounded"
@@ -511,7 +517,8 @@ export function NoteReader({
             text={displayMarkdown} {...noteImages(current.domain)}
             t={t}
             onWikilink={follow}
-            isMissingLink={(target) => notes.length > 0 && !resolveWikilink(target, notes)}
+            canCreateLink={local}
+            isMissingLink={(target) => !resolveWikilink(target, notes)}
           />
         </article>
       </div>
@@ -552,7 +559,8 @@ export function NoteReader({
                   onClick={() => follow(target)}
                   className="hover:underline"
                   style={{ color: hit ? t.cyan : t.textMuted }}
-                  title={hit ? undefined : 'Create note'}
+                  disabled={!hit && !local}
+                  title={hit || !local ? undefined : 'Create note'}
                 >
                   → {hit?.title ?? target}
                 </button>

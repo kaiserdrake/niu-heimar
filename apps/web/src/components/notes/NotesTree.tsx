@@ -32,7 +32,7 @@ import { copyTextToClipboard } from '../../lib/clipboard';
 import { TerminalContextMenu, type TerminalContextMenuGroup } from '../TerminalContextMenu';
 import { Modal } from '../Modal';
 import { ConfirmDialog } from '../ConfirmDialog';
-import { buildRows, inScope, matchesFilter, noteFolder, type Filter, type Row, type Scope } from './noteRows';
+import { buildRows, domains, isLocal, mergeTrees, type MergedTree, inScope, matchesFilter, noteFolder, type Filter, type Row, type Scope } from './noteRows';
 import type { ToastItem } from '../Toast';
 
 // ----------------------------------------------------------------------------
@@ -186,16 +186,16 @@ export function allTreeNotes(tree: NoteTree | null): NoteSummary[] {
 }
 
 export interface NoteTreeData {
-  tree: NoteTree | null;
+  tree: MergedTree | null;
   error: string | null;
   reload: () => void;
   unseenIds: Set<string>;
 }
 
-/** The note tree for one domain + session, refreshed on vault events. */
+/** The note tree across domains, with session flags only in the active domain, refreshed on vault events. */
 export function useNoteTree(domain: DomainName, sessionId?: string): NoteTreeData {
   const key = `${domain}\n${sessionId || ''}`;
-  const [state, setState] = useState<{ key: string; tree: NoteTree | null; error: string | null }>({
+  const [state, setState] = useState<{ key: string; tree: MergedTree | null; error: string | null }>({
     key,
     tree: null,
     error: null,
@@ -207,14 +207,16 @@ export function useNoteTree(domain: DomainName, sessionId?: string): NoteTreeDat
   const reload = useCallback(() => {
     if (currentKey.current !== key) return;
     const seq = ++seqRef.current;
-    fetchNoteTree(domain, sessionId || undefined)
-      .then((tree) => {
-        if (seq === seqRef.current) setState({ key, tree, error: null });
-      })
-      .catch((err: unknown) => {
+    void Promise.allSettled(domains.map((d) => fetchNoteTree(d, d === domain ? sessionId || undefined : undefined)))
+      .then((results) => {
         if (seq !== seqRef.current) return;
-        const error = err instanceof Error ? err.message : String(err);
-        setState((prev) => ({ key, tree: prev.key === key ? prev.tree : null, error }));
+        const trees = new Map<DomainName, NoteTree>();
+        const errors: string[] = [];
+        results.forEach((result, i) => {
+          if (result.status === 'fulfilled') trees.set(domains[i], result.value);
+          else errors.push(`${domains[i]}: ${String(result.reason)}`);
+        });
+        setState({ key, tree: mergeTrees(domain, trees), error: errors.join(', ') || null });
       });
   }, [domain, sessionId, key]);
 
@@ -323,7 +325,7 @@ export function NotesTree({
   const windows = useNoteWindows();
   const bookmarkedId = useBookmarkedNote(domain);
   const [query, setQuery] = useState('');
-  const [hits, setHits] = useState<{ q: string; ids: Set<string> }>({ q: '', ids: new Set() });
+  const [hits, setHits] = useState<{ tree: MergedTree; key: string; ids: Set<string> }>();
   const [showArchive, setShowArchive] = useState(false);
   const [filter, setFilter] = useState<Filter>('all');
   const [openMap, setOpenMap] = useState<Record<string, boolean>>(loadOpenMap);
@@ -337,6 +339,7 @@ export function NotesTree({
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     setMenu(null);
+    setDraft(null);
     setFolderEdit(null);
     setMoving(null);
     setDeleting(null);
@@ -349,21 +352,22 @@ export function NotesTree({
 
   const q = query.trim().toLowerCase();
 
+  const searchKey = JSON.stringify([scope, showArchive, q]);
   useEffect(() => {
-    if (!q) return;
+    if (!q || !tree) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      searchNotes(domain, q, showArchive)
+      const sources = scope === 'all' ? domains : [domain];
+      void Promise.all(sources.map((d) => searchNotes(d, q, showArchive).catch(() => [])))
         .then((ids) => {
-          if (!cancelled) setHits({ q, ids: new Set(ids) });
-        })
-        .catch(() => undefined); // title matches still work
+          if (!cancelled) setHits({ tree, key: searchKey, ids: new Set(ids.flat()) });
+        });
     }, 200);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [q, domain, tree, showArchive]);
+  }, [q, domain, tree, showArchive, scope, searchKey]);
 
   useEffect(() => {
     if (!draftRequest) return;
@@ -389,14 +393,15 @@ export function NotesTree({
     }
   };
 
-  const scoped = useMemo(() => tree?.notes.filter((n) => inScope(n, scope)) ?? [], [tree, scope]);
+  const counted = tree ? (showArchive ? [...tree.notes, ...tree.archived] : tree.notes) : [];
+  const scoped = counted.filter((n) => inScope(n, scope));
   const narrowed = Boolean(q) || filter !== 'all';
   const [resultOpen, setResultOpen] = useState<Record<string, boolean>>({});
   useEffect(() => setResultOpen({}), [q, filter, scope]);
   const expansion = narrowed ? resultOpen : openMap;
   const rows = useMemo(
-    () => tree ? buildRows(tree, scope, filter, q, hits.q === q ? hits.ids : undefined, showArchive, expansion) : [],
-    [tree, scope, filter, q, hits, showArchive, expansion]
+    () => tree ? buildRows(tree, scope, filter, q, hits?.tree === tree && hits.key === searchKey ? hits.ids : undefined, showArchive, expansion) : [],
+    [tree, scope, filter, q, hits, searchKey, showArchive, expansion]
   );
 
   const setOpen = (key: string, open: boolean) => {
@@ -446,9 +451,9 @@ export function NotesTree({
       }
     } else if (row.type === 'note' && e.key === 'Enter') onRead(row.note.id);
     else if (row.type === 'note' && e.code === 'KeyE') edit(row.note);
-    else if (row.type === 'folder' && !row.archived && e.key === 'F2' && !protectedFolder(row.path)) {
+    else if (row.type === 'folder' && row.editable && e.key === 'F2' && !protectedFolder(row.path)) {
       beginRename(row.path);
-    } else if (e.shiftKey && e.key === 'F10' && (row.type === 'note' || (row.type === 'folder' && !row.archived))) {
+    } else if (e.shiftKey && e.key === 'F10' && (row.type === 'note' || (row.type === 'folder' && row.editable))) {
       const rect = e.currentTarget.getBoundingClientRect();
       const position = { x: rect.left + 24, y: rect.bottom };
       setMenu(row.type === 'note' ? { ...position, note: row.note } : { ...position, path: row.path });
@@ -558,13 +563,13 @@ export function NotesTree({
       else await createFolder(domain, path);
       setFolderEdit(null);
       if (!from && (scope !== 'all' || narrowed)) notify(`Created ${path}. Empty folders appear in All.`, 'success');
-      if (parent) setOpen(`folder/${parent}`, true);
+      if (parent) setOpen(`${domain}/folder/${parent}`, true);
     });
   };
 
   const folderGroups = (path: string): TerminalContextMenuGroup[] => {
     const locked = protectedFolder(path);
-    const populated = tree?.notes.some((n) => {
+    const populated = tree?.sections.get(domain)?.notes.some((n) => {
       const folder = noteFolder(n);
       return folder === path || folder.startsWith(path + '/');
     }) ||
@@ -609,6 +614,7 @@ export function NotesTree({
   );
 
   const menuGroups = (note: NoteSummary): TerminalContextMenuGroup[] => {
+    const local = isLocal(note.domain, domain);
     const dirty = windows.some((w) => w.id === note.id && w.dirty);
     const groups: TerminalContextMenuGroup[] = [
       {
@@ -623,7 +629,7 @@ export function NotesTree({
           },
           { id: 'read', label: 'Open in Notes view', onSelect: () => onOpenInNotes(note.id) },
           {
-            id: 'bookmark',
+            id: 'bookmark', disabled: !local,
             label: note.id === bookmarkedId ? 'Remove bookmark' : 'Bookmark',
             onSelect: () => {
               const remove = note.id === bookmarkedId;
@@ -643,7 +649,7 @@ export function NotesTree({
         id: 'ref',
         items: [
           {
-            id: 'insert',
+            id: 'insert', disabled: !local,
             label: 'Insert reference in prompt',
             onSelect: () => onInsertReference(`[[${note.id}]] (vault file: ${note.relPath})`),
           },
@@ -652,13 +658,13 @@ export function NotesTree({
           {
             id: 'move',
             label: 'Move to folder...',
-            disabled: note.archived,
+            disabled: !local || note.archived,
             onSelect: () => setMoving(note),
           },
           {
             id: 'new',
             label: 'New note in folder',
-            disabled: !noteFolder(note),
+            disabled: !local || !noteFolder(note),
             onSelect: () => startDraft(note.isProposal, noteFolder(note)),
           },
         ],
@@ -671,7 +677,7 @@ export function NotesTree({
           {
             id: 'restore',
             label: 'Restore',
-            onSelect: () => void restoreProposal(note, sessionId, notify).then(reload),
+            onSelect: () => void restoreProposal(note, local ? sessionId : undefined, notify).then(reload),
           },
         ],
       });
@@ -846,7 +852,7 @@ export function NotesTree({
                 color: id === scope ? t.textPrimary : t.textSecondary,
               }}
             >
-              {id[0].toUpperCase() + id.slice(1)} {tree?.notes.filter((n) => inScope(n, id)).length ?? 0}
+              {id[0].toUpperCase() + id.slice(1)} {counted.filter((n) => inScope(n, id)).length}
             </button>
           ))}
         </div>
@@ -952,7 +958,7 @@ export function NotesTree({
           if (row.type !== 'note') {
             const Chevron = row.open ? ChevronDown : ChevronRight;
             const group = row.type === 'group';
-            const path = !group && !row.archived ? row.path : undefined;
+            const path = !group && row.editable ? row.path : undefined;
             if (path && folderEdit?.from === path) {
               return <React.Fragment key={row.key}>{folderInput(row.level)}</React.Fragment>;
             }
@@ -1018,7 +1024,7 @@ export function NotesTree({
               }}
               className="w-full flex items-center gap-1.5 py-1 pr-2 text-left niu-hover-surface"
               style={{ paddingLeft: 6 + row.level * 12, backgroundColor: selected ? t.bgElevated : undefined }}
-              title={`${n.title}\n${n.author} · ${new Date(n.updatedAt).toLocaleString()}\n${n.relPath}`}
+              title={`${n.domain} · ${n.title}\n${n.author} · ${new Date(n.updatedAt).toLocaleString()}\n${n.relPath}`}
             >
               <span className="w-3 shrink-0 flex justify-center">
                 {open ? (
@@ -1043,7 +1049,7 @@ export function NotesTree({
               {scope !== 'session' && n.inSession && (
                 <span title="Current session" className="text-[10px] shrink-0" style={{ color: t.cyan }}>S</span>
               )}
-              {n.id === bookmarkedId && (
+              {isLocal(n.domain, domain) && n.id === bookmarkedId && (
                 <Bookmark className="w-3 h-3 shrink-0" style={{ color: t.cyan }} aria-label="Bookmarked" />
               )}
               {(n.conflict || n.domain === 'UNASSIGNED') && (
@@ -1079,7 +1085,7 @@ export function NotesTree({
         </ConfirmDialog>
       )}
 
-      {moving && (
+      {moving && isLocal(moving.domain, domain) && (
         <Modal ariaLabel="Move to folder" onClose={() => setMoving(null)}>
           <div
             className="w-80 max-w-full rounded-lg shadow-xl p-3 text-xs"

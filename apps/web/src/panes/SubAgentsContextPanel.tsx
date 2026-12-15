@@ -1,16 +1,15 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useRef } from 'react';
 import {
-  CheckCircle2,
   GitFork,
   List,
-  Loader2,
   Play,
-  ShieldAlert,
   SquareTerminal,
   X,
   ZoomIn,
   ZoomOut,
+  LocateFixed,
 } from 'lucide-react';
+import { buildAgentGraph, type AgentBranch } from '../lib/agentGraph';
 import { agentDot } from '../lib/sessionDot';
 import { isLightTheme, getAgentStatusColor, getProviderColor, type ThemeTokens } from '../theme';
 import { HerdrTerminalPromptBar, type PromptSlashCommand } from '../components/HerdrTerminalPromptBar';
@@ -136,6 +135,15 @@ export function SubAgentsContextPanel({
   const [selectedNoteId, setSelectedNoteId] = useState('');
   const [steerMap, setSteerMap] = useState<Record<string, string>>({});
   const [zoom, setZoom] = useState(1);
+  // Graph canvas offset, moved by dragging anywhere on it (including over agent cards).
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const panDrag = useRef<{ id: number; x: number; y: number; from: { x: number; y: number }; moved: boolean } | null>(null);
+  const [panning, setPanning] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    setPan({ x: 0, y: 0 });
+    setExpanded(false);
+  }, [sessionId]);
   const [graphMenu, setGraphMenu] = useState<{
     herdrId: string;
     name: string;
@@ -185,17 +193,124 @@ export function SubAgentsContextPanel({
     ? plugins.find((p) => `plugin:${p.id}` === mode)
     : undefined;
 
-  const positionedAgents = useMemo(
-    () =>
-      agents.map((ag, idx) => {
-        if (ag.role === 'orchestrator' || idx === 0) {
-          return { ...ag, x: 100, y: 26 };
-        }
-        const subIdx = idx - 1;
-        return { ...ag, x: 16 + (subIdx % 2) * 168, y: 158 + Math.floor(subIdx / 2) * 108 };
-      }),
-    [agents]
+  const { root, finished } = useMemo(
+    () => agentsView === 'graph' ? buildAgentGraph(agents, edges) : { root: null, finished: 0 },
+    [agentsView, agents, edges]
   );
+
+  function renderBranch(node: AgentBranch, last = true): React.ReactNode {
+    const { agent: ag, folded: compact } = node;
+    const lead = node === root;
+    const children = node.children.filter(child => !child.folded || (expanded && !lead));
+    const completed = lead && expanded ? node.children.filter(child => child.folded) : [];
+    const dot = agentDot(displayedStatus(ag), lead ? leadWaiting : undefined);
+    const color = dot.color === 'gray' ? t.textSecondary : t[dot.color];
+    const pColor = getProviderColor(ag.provider, t);
+    const returning = ag.status === 'done' || ag.status === 'idle' || ag.status === 'error';
+    const symbol = ag.status === 'error' ? '✕' : ag.status === 'blocked' ? '▲' : ag.status === 'done' || compact ? '✓' : '●';
+    const label = ag.status === 'blocked' ? 'needs input' : ag.status === 'idle' && lead && leadWaiting ? 'waiting' : ag.status;
+    const isWorker = ag.role !== 'orchestrator';
+    const inSlot1 = isWorker && resolvedSlotIds[0] === ag.herdr_id;
+    const inSlot2 = isWorker && resolvedSlotIds[1] === ag.herdr_id;
+    const pinned1 = isWorker && ptySlots[0] === ag.herdr_id;
+    const pinned2 = isWorker && ptySlots[1] === ag.herdr_id;
+
+    return (
+      <div key={ag.id} className={lead ? '' : 'relative pl-5 pt-1.5 min-w-[210px]'}>
+        {!lead && (
+          <>
+            <span className="absolute top-0 left-2 w-px" style={{ background: t.textMuted, height: last ? (compact ? 20 : 29) : '100%' }} />
+            <span aria-hidden className={`absolute left-2 w-3 flex items-center text-[9px] leading-none ${ag.status === 'working' ? 'motion-safe:animate-pulse' : ''}`}
+              style={{ top: compact ? 16 : 25, color }}>
+              <span className="flex-1 h-px bg-current" />{returning ? '◄' : '►'}
+            </span>
+          </>
+        )}
+        <div
+          title={ag.summary || ag.name}
+          data-hc-sidebar-agent={ag.herdr_id}
+          onClick={() => {
+            onSelectNode(ag.herdr_id);
+          }}
+          onDoubleClick={() => onFocusAgentTui(ag.herdr_id)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onSelectNode(ag.herdr_id);
+            const z = Number(getComputedStyle(document.documentElement).zoom) || 1;
+            const vw = window.innerWidth / z;
+            const vh = window.innerHeight / z;
+            const menuWidth = 176;
+            const menuHeight = 44;
+            setGraphMenu({
+              herdrId: ag.herdr_id,
+              name: ag.name || ag.role,
+              left: Math.max(8, Math.min(e.clientX / z, vw - menuWidth - 8)),
+              top: Math.max(8, Math.min(e.clientY / z, vh - menuHeight - 8)),
+            });
+          }}
+          style={{
+            height: compact ? 28 : 46,
+            backgroundColor: selectedNodeId === ag.herdr_id ? t.bgElevated : t.bgChrome,
+            border: `1.5px solid ${borderColor(ag)}`,
+            transition: DONE_FADE,
+          }}
+          className="flex flex-col justify-center rounded-lg px-2 cursor-pointer"
+        >
+          <div className="flex items-center gap-1.5 text-xs font-semibold">
+            <span className="truncate" style={{ color: t.textPrimary }}>
+              {ag.herdr_id} · {ag.name || ag.role}
+            </span>
+            {compact && <span className="truncate text-[10px] font-mono" style={{ color: pColor }}>{ag.model || ag.provider}</span>}
+            <div className="ml-auto flex items-center gap-1 shrink-0">
+              {(inSlot1 || inSlot2) && (
+                <span
+                  className="px-1 py-0.5 rounded text-[9px] font-mono leading-none"
+                  style={{
+                    backgroundColor: pinned1 || pinned2 ? `${t.cyan}26` : t.bgElevated,
+                    color: pinned1 || pinned2 ? t.cyan : t.textMuted,
+                    border: `1px solid ${pinned1 || pinned2 ? `${t.cyan}66` : t.borderSubtle}`,
+                  }}
+                  title={
+                    inSlot1
+                      ? pinned1
+                        ? 'Pinned to View 1'
+                        : 'Auto-assigned to View 1'
+                      : pinned2
+                        ? 'Pinned to View 2'
+                        : 'Auto-assigned to View 2'
+                  }
+                >
+                  V{inSlot1 ? '1' : '2'}
+                </span>
+              )}
+              <span className="text-[10px]" style={{ color }} aria-label={label}>
+                {symbol}{!compact && ' ' + label}
+              </span>
+            </div>
+          </div>
+          {!compact && (
+            <div className="text-[10px] font-mono truncate" style={{ color: pColor }}>
+              {ag.provider}{ag.model && '/' + ag.model}
+            </div>
+          )}
+        </div>
+        {children.map((child, index) => renderBranch(child, index === children.length - 1 && !(lead && finished)))}
+        {lead && finished > 0 && (
+          <div className="relative pl-5 pt-1.5">
+            {completed.length > 0 && <span className="absolute top-0 left-2 h-full w-px" style={{ background: t.textMuted }} />}
+            <span className="absolute top-0 left-2 h-5 w-3 border-l border-b" style={{ borderColor: t.textMuted }} />
+            <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
+              className="w-full text-left rounded-lg h-7 px-2 text-xs"
+              style={{ backgroundColor: t.bgChrome, color: t.textSecondary, border: `1px solid ${t.border}` }}>
+              {expanded ? '▾' : '▸'} {finished} finished
+            </button>
+          </div>
+        )}
+        {completed.map((child, index) => renderBranch(child, index === completed.length - 1))}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -495,8 +610,34 @@ export function SubAgentsContextPanel({
         </div>
       ) : (
         <div
-          className="flex-1 relative overflow-hidden"
+          className={`flex-1 relative overflow-hidden select-none touch-none ${panning ? 'cursor-grabbing [&_*]:cursor-grabbing' : 'cursor-grab'}`}
+          onPointerDown={(e) => {
+            panDrag.current = null;
+            if (e.button !== 0 || (e.target as Element).closest('button, [role="menu"]')) return;
+            panDrag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, from: pan, moved: false };
+          }}
+          onPointerMove={(e) => {
+            const d = panDrag.current;
+            if (!d || d.id !== e.pointerId || !(e.buttons & 1)) return;
+            // A small threshold keeps plain clicks and double clicks on cards working.
+            if (!d.moved) {
+              if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 4) return;
+              d.moved = true;
+              setPanning(true);
+              setGraphMenu(null);
+              e.currentTarget.setPointerCapture(e.pointerId);
+            }
+            const z = Number(getComputedStyle(document.documentElement).zoom) || 1;
+            setPan({ x: d.from.x + (e.clientX - d.x) / z, y: d.from.y + (e.clientY - d.y) / z });
+          }}
+          onLostPointerCapture={() => setPanning(false)}
+          onClickCapture={(e) => {
+            if (!panDrag.current?.moved) return;
+            panDrag.current = null;
+            e.stopPropagation();
+          }}
           style={{
+            backgroundPosition: `${pan.x}px ${pan.y}px`,
             backgroundColor: t.bgMain,
             backgroundImage: `radial-gradient(circle, ${t.canvasDot} 1px, transparent 1px)`,
             backgroundSize: '18px 18px',
@@ -519,115 +660,21 @@ export function SubAgentsContextPanel({
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
+            <button
+              type="button"
+              onClick={() => { setPan({ x: 0, y: 0 }); setZoom(1); }}
+              title="Reset view"
+              aria-label="Reset view"
+              className="p-1 rounded"
+              style={{ backgroundColor: t.bgChrome, color: t.textSecondary, border: `1px solid ${t.border}` }}
+            >
+              <LocateFixed className="w-3.5 h-3.5" />
+            </button>
           </div>
-          <div className="absolute inset-0 origin-top-left" style={{ transform: `scale(${zoom})` }}>
-            <svg className="absolute inset-0 w-full h-full pointer-events-none overflow-visible">
-              {edges.map((ed) => {
-                const src = positionedAgents.find((a) => a.id === ed.from_agent_id);
-                const dst = positionedAgents.find((a) => a.id === ed.to_agent_id);
-                if (!src || !dst) return null;
-                const x1 = src.x + 76;
-                const y1 = src.y + 68;
-                const x2 = dst.x + 76;
-                const y2 = dst.y;
-                return (
-                  <path
-                    key={ed.id}
-                    d={`M ${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}`}
-                    fill="none"
-                    stroke={t.cyan}
-                    strokeWidth={1.6}
-                    strokeDasharray={ed.edge_type === 'message' ? '4 4' : undefined}
-                  />
-                );
-              })}
-            </svg>
-            {positionedAgents.map((ag) => {
-              const pColor = getProviderColor(ag.provider, t);
-              const isBlocked = ag.status === 'blocked';
-              const isWorker = ag.role !== 'orchestrator';
-              const inSlot1 = isWorker && resolvedSlotIds[0] === ag.herdr_id;
-              const inSlot2 = isWorker && resolvedSlotIds[1] === ag.herdr_id;
-              const pinned1 = isWorker && ptySlots[0] === ag.herdr_id;
-              const pinned2 = isWorker && ptySlots[1] === ag.herdr_id;
-              return (
-                <div
-                  key={ag.id}
-                  data-hc-sidebar-agent={ag.herdr_id}
-                  onClick={() => {
-                    onSelectNode(ag.herdr_id);
-                  }}
-                  onDoubleClick={() => onFocusAgentTui(ag.herdr_id)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onSelectNode(ag.herdr_id);
-                    const z = Number(getComputedStyle(document.documentElement).zoom) || 1;
-                    const vw = window.innerWidth / z;
-                    const vh = window.innerHeight / z;
-                    const menuWidth = 176;
-                    const menuHeight = 44;
-                    setGraphMenu({
-                      herdrId: ag.herdr_id,
-                      name: ag.name || ag.role,
-                      left: Math.max(8, Math.min(e.clientX / z, vw - menuWidth - 8)),
-                      top: Math.max(8, Math.min(e.clientY / z, vh - menuHeight - 8)),
-                    });
-                  }}
-                  style={{
-                    left: ag.x,
-                    top: ag.y,
-                    width: 158,
-                    backgroundColor: selectedNodeId === ag.herdr_id ? t.bgElevated : t.bgChrome,
-                    border: `1.5px solid ${borderColor(ag)}`,
-                    transition: DONE_FADE,
-                  }}
-                  className="absolute rounded-xl p-2.5 cursor-pointer"
-                >
-                  <div className="flex items-center justify-between gap-1 text-xs font-semibold">
-                    <span className="truncate" style={{ color: t.textPrimary }}>
-                      {ag.herdr_id} · {ag.name}
-                    </span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {(inSlot1 || inSlot2) && (
-                        <span
-                          className="px-1 py-0.5 rounded text-[9px] font-mono leading-none"
-                          style={{
-                            backgroundColor: pinned1 || pinned2 ? `${t.cyan}26` : t.bgElevated,
-                            color: pinned1 || pinned2 ? t.cyan : t.textMuted,
-                            border: `1px solid ${pinned1 || pinned2 ? `${t.cyan}66` : t.borderSubtle}`,
-                          }}
-                          title={
-                            inSlot1
-                              ? pinned1
-                                ? 'Pinned to View 1'
-                                : 'Auto-assigned to View 1'
-                              : pinned2
-                                ? 'Pinned to View 2'
-                                : 'Auto-assigned to View 2'
-                          }
-                        >
-                          V{inSlot1 ? '1' : '2'}
-                        </span>
-                      )}
-                      {isBlocked ? (
-                        <ShieldAlert className="w-3.5 h-3.5 animate-pulse shrink-0" style={{ color: t.yellow }} />
-                      ) : ag.status === 'working' ? (
-                        <Loader2 className="w-3 h-3 animate-spin shrink-0" style={{ color: t.blue }} />
-                      ) : (
-                        <CheckCircle2 className="w-3 h-3 shrink-0" style={{ color: t.green }} />
-                      )}
-                    </div>
-                  </div>
-                  <div className="text-[10px] font-mono mt-1 truncate" style={{ color: pColor }}>
-                    {ag.provider}/{ag.model}
-                  </div>
-                  <div className="text-[10px] font-mono mt-1" style={{ color: t.textMuted }}>
-                    {ag.role} · {ag.status}
-                  </div>
-                </div>
-              );
-            })}
+          <div className="absolute inset-0 origin-top-left" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}>
+            <div className="px-2 pt-10 min-w-[220px]">
+              {root && renderBranch(root)}
+            </div>
           </div>
           {graphMenu && (
             <div

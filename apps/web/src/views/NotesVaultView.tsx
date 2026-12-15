@@ -140,7 +140,13 @@ export function NotesVaultView({
 
   return (
     <div className="flex-1 flex min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
-      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+      <div
+        className="flex-1 flex flex-col min-w-0 overflow-hidden"
+        onDragStartCapture={(e) => {
+          const section = data.tree?.sections.get(activeDomain);
+          if (!section || ![...section.notes, ...section.archived].some(n => n.id === selectedId)) e.preventDefault();
+        }}
+      >
         {!selectedId ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-3 font-mono text-xs" style={{ color: t.textMuted }}>
             <BookOpen className="w-6 h-6" />

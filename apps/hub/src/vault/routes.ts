@@ -5,7 +5,7 @@ import type { HubDatabase } from '../db.js';
 import type { DomainName, ProposalStatus } from '../types.js';
 import { isArchivedPath, isDomain, VaultPathError } from '../vaultfs.js';
 import { buildVaultBrief } from './brief.js';
-import { VaultConflictError, VaultError, type SessionInfo, type VaultService, type NoteDetail } from './service.js';
+import { domainsCompatible, VaultConflictError, VaultError, type SessionInfo, type VaultService, type NoteDetail } from './service.js';
 
 /** Forward vault changes without broadcasting note bodies. */
 export function forwardVaultEvents(vault: VaultService, emit: (event: string, payload: unknown) => void): void {
@@ -196,6 +196,23 @@ export function registerVaultRoutes(
       const notice = await deps.onApproved(approved).catch(() => 'The session could not be told. Tell it to continue.');
       return { note: approved, notice };
     }
+  );
+
+  // A decision the user gave in chat, recorded by the session's lead. It does not message the lead back.
+  app.post<{ Params: { id: string }; Body: { sessionId?: unknown; decision?: unknown; baseVersion?: unknown } | undefined }>(
+    '/api/vault/notes/:id/decision',
+    async (req, reply) => run(reply, () => {
+      const { sessionId, decision, baseVersion } = req.body ?? {};
+      if (decision !== 'approved' && decision !== 'rejected') throw new VaultError(400, 'decision must be approved or rejected');
+      // Required, so an approval cannot land on a version the user never saw.
+      if (typeof baseVersion !== 'number' || !Number.isInteger(baseVersion)) throw new VaultError(400, 'Invalid baseVersion');
+      const session = deps.sessionInfo?.(str(sessionId, 'sessionId'));
+      if (!session) throw new VaultError(404, 'Session not found');
+      const current = vault.detail(req.params.id);
+      if (!domainsCompatible(current.domain, session.domain)) throw new VaultError(404, 'Note not found');
+      if (!current.isProposal) throw new VaultError(409, 'Not a proposal');
+      return { note: vault.setStatus(req.params.id, decision, baseVersion) };
+    })
   );
 
   app.delete<{ Params: { id: string }; Body: { domain?: unknown; baseVersion?: number; baseHash?: string } }>(
