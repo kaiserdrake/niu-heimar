@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { AlertCircle, ArrowLeftRight, CheckCircle2, Layers, Loader2, Play, ShieldCheck, Wrench } from 'lucide-react';
 import { hubFetch } from '../api';
 import { displayModelName, getLeadProviderPreset, mergeProviderModels } from '../lib/providers';
-import { syncActivePreset } from '../lib/routingPresets';
+import { commitView, syncActivePreset, viewConfig } from '../lib/routingPresets';
 import { RoutingPresetBar } from '../components/RoutingPresetBar';
 import { RoutingTableTools } from '../components/RoutingTableTools';
 import { getProviderColor, type ThemeTokens } from '../theme';
@@ -128,7 +128,11 @@ function SwapButton({ label, onClick, t }: { label: string; onClick: () => void;
   );
 }
 
-export function RoutingView({ routing, providers, onChange, t }: RoutingViewProps) {
+export function RoutingView({ routing: live, providers, onChange, t }: RoutingViewProps) {
+  // The dropdown only chooses which preset is shown; "Activate" is what changes the one in use.
+  const [viewedId, setViewedId] = useState<string | undefined>();
+  const viewId = live.presets?.some((p) => p.id === viewedId) ? viewedId : live.activePresetId;
+  const routing = viewConfig(live, viewId);
   const [activeSection, setActiveSection] = useState<'workflow' | 'tasks'>(() =>
     localStorage.getItem('niu:routingSection') === 'tasks' ? 'tasks' : 'workflow'
   );
@@ -177,12 +181,13 @@ export function RoutingView({ routing, providers, onChange, t }: RoutingViewProp
     }
   }
 
-  const save = async (next: RoutingConfig) => {
+  /** `whole` saves `next` as it is (used when a change already picks the active preset). */
+  const save = async (next: RoutingConfig, whole = false) => {
     setSaving(true);
     setSaveError(null);
     setSavedOk(false);
     try {
-      await onChange(syncActivePreset(next));
+      await onChange(whole ? syncActivePreset(next) : commitView(live, viewId, next));
       setSavedOk(true);
       window.setTimeout(() => setSavedOk(false), 2000);
     } catch (err: unknown) {
@@ -227,7 +232,6 @@ export function RoutingView({ routing, providers, onChange, t }: RoutingViewProp
     });
   };
 
-  const activePresetName = routing.presets?.find((p) => p.id === routing.activePresetId)?.name;
   const workflowEntries = Object.entries(routing.roles || {});
   const taskEntries = Object.entries(routing.taskRoutes || {});
   const visibleEntries = activeSection === 'workflow' ? workflowEntries : taskEntries;
@@ -390,22 +394,26 @@ export function RoutingView({ routing, providers, onChange, t }: RoutingViewProp
 
         {/* Presets cover the two route tables below, not the lead orchestrator */}
         <div className="flex items-center justify-between gap-3 flex-wrap">
-          <RoutingPresetBar routing={routing} onChange={(next) => void save(next)} t={t} />
+          <RoutingPresetBar
+            routing={live}
+            viewId={viewId}
+            onView={setViewedId}
+            onChange={(next) => void save(next, true)}
+            t={t}
+          />
           <RoutingTableTools
             routing={routing}
             providers={providers}
             liveModels={mergedLiveModels}
-            onApply={(next) => void save(next)}
+            onApply={(next) => {
+              // Importing into another preset or a new one also activates it (the import dialog says so).
+              const other = Boolean(next.activePresetId && next.activePresetId !== viewId);
+              if (other) setViewedId(next.activePresetId);
+              void save(next, other);
+            }}
             t={t}
           />
         </div>
-
-        {activePresetName && (
-          <p className="text-xs" style={{ color: t.textSecondary }}>
-            The tables below show the active preset, <strong style={{ color: t.green }}>{activePresetName}</strong>. It is
-            used for new delegations, and your edits are saved into it.
-          </p>
-        )}
 
         {/* Route Mode Tabs */}
         <div className="flex items-center gap-2">

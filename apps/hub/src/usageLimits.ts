@@ -366,6 +366,7 @@ async function fetchOpenCodeSummary(): Promise<ProviderUsageLimitSnapshot> {
 }
 
 export class UsageLimitsMonitor {
+  onRefresh?: (snapshots: ProviderUsageLimitSnapshot[]) => void;
   private cache: { fetchedAt: number; snapshots: ProviderUsageLimitSnapshot[] } | null = null;
   private inflight: Promise<ProviderUsageLimitSnapshot[]> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -416,6 +417,7 @@ export class UsageLimitsMonitor {
         const entry = { fetchedAt: Date.now(), snapshots };
         this.cache = entry;
         this.saveDiskCache(entry);
+        this.onRefresh?.(snapshots);
         return snapshots;
       } finally {
         this.inflight = null;

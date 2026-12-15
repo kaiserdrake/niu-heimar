@@ -63,6 +63,7 @@ export interface SessionRecord {
 }
 
 export interface AgentNode {
+  error_acked_at?: string | null;
   id: string;
   session_id: string;
   herdr_id: string;

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { isUnackedError } from '../../hub/src/sessionWaiting.js';
 import { agentDot, sessionDot } from '../src/lib/sessionDot.js';
 
 test('background card pulses for either wait without selected agents or active runs', () => {
@@ -25,4 +26,12 @@ test('agent dots share session signals and only idle leads take a waiting reason
     if (status !== 'idle') assert.deepEqual(agentDot(status, 'lint'), dot);
   }
   assert.deepEqual(agentDot('idle', 'lint'), { color: 'blue', pulse: true, label: 'Waiting for lint...' });
+});
+
+test('known errors keep the agent dot red without escalating to the session', () => {
+  const known = { status: 'error', error_acked_at: '2026-12-15' } as const;
+  assert.equal(agentDot(known.status).color, 'red');
+  assert.equal(isUnackedError(known), false);
+  assert.equal(isUnackedError({ status: 'idle' }), false);
+  assert.equal([known, { status: 'error' }].filter(isUnackedError).length, 1);
 });

@@ -1,0 +1,18 @@
+{
+  "name": "@9hub/plugin-sdk",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "exports": {
+    ".": { "types": "./dist/lib/index.d.ts", "import": "./dist/lib/index.js" },
+    "./testing": { "types": "./dist/lib/testing.d.ts", "import": "./dist/lib/testing.js" }
+  },
+  "files": ["src", "dist/lib"],
+  "peerDependencies": { "react": "^18.3.1" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "pack": "tsc && npm pack --pack-destination dist"
+  }
+}

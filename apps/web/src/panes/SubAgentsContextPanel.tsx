@@ -1,3 +1,4 @@
+import { usePlugins } from '../plugins/PluginProvider';
 import { useEffect, useState, useMemo, useRef } from 'react';
 import {
   GitFork,
@@ -10,10 +11,12 @@ import {
   LocateFixed,
 } from 'lucide-react';
 import { buildAgentGraph, type AgentBranch } from '../lib/agentGraph';
+import { hubFetch } from '../api';
+import { isUnackedError } from '../../../hub/src/sessionWaiting';
 import { agentDot } from '../lib/sessionDot';
 import { isLightTheme, getAgentStatusColor, getProviderColor, type ThemeTokens } from '../theme';
-import { HerdrTerminalPromptBar, type PromptSlashCommand } from '../components/HerdrTerminalPromptBar';
-import type { ChatAttachment, AgentEdge, AgentNode, UiPluginConfig } from '../types';
+import { HerdrTerminalPromptBar } from '../components/HerdrTerminalPromptBar';
+import type { ChatAttachment, AgentEdge, AgentNode } from '../types';
 import { CustomPluginPane } from '../panes/CustomPluginPane';
 import { FileManagerPane } from './FileManagerPane';
 import type { ToastItem } from '../components/Toast';
@@ -69,14 +72,11 @@ export function SubAgentsContextPanel({
   onSelectNode,
   onFocusAgentTui,
   onSteerAgent,
-  onAnnotate,
-  slashCommands,
   onOpenSpawn,
-  plugins,
+  alertPanel,
   titleAlert,
   onTriggerTitleAlert,
   onClearTitleAlert,
-  onOpenPluginSpec,
   onClose,
   sessionId,
   leadWaiting,
@@ -102,14 +102,11 @@ export function SubAgentsContextPanel({
   onSelectNode: (id: string) => void;
   onFocusAgentTui: (herdrId: string) => void;
   onSteerAgent: (herdrId: string, msg: string, attachments: ChatAttachment[]) => Promise<boolean>;
-  onAnnotate?: (target: string, image: File, onSent: () => void) => void;
-  slashCommands: PromptSlashCommand[];
   onOpenSpawn: () => void;
-  plugins: UiPluginConfig[];
+  alertPanel?: string;
   titleAlert: string | null;
-  onTriggerTitleAlert: (msg: string) => void;
+  onTriggerTitleAlert: (panel: string, msg: string) => void;
   onClearTitleAlert: () => void;
-  onOpenPluginSpec: () => void;
   onClose: () => void;
   sessionId: string;
   leadWaiting?: string;
@@ -143,23 +140,64 @@ export function SubAgentsContextPanel({
   useEffect(() => {
     setPan({ x: 0, y: 0 });
     setExpanded(false);
+    setAgentMenu(null);
   }, [sessionId]);
-  const [graphMenu, setGraphMenu] = useState<{
-    herdrId: string;
-    name: string;
+  const [agentMenu, setAgentMenu] = useState<{
+    id: string;
     top: number;
     left: number;
   } | null>(null);
 
+  const menuAgent = agents.find(a => a.id === agentMenu?.id);
+
+  function openAgentMenu(e: React.MouseEvent | React.KeyboardEvent, ag: AgentNode) {
+    e.preventDefault();
+    e.stopPropagation();
+    onSelectNode(ag.herdr_id);
+    const z = Number(getComputedStyle(document.documentElement).zoom) || 1;
+    const rect = e.currentTarget.getBoundingClientRect();
+    setAgentMenu({
+      id: ag.id,
+      left: Math.max(8, Math.min(('clientX' in e ? e.clientX : rect.left) / z, window.innerWidth / z - 208)),
+      top: Math.max(8, Math.min(('clientY' in e ? e.clientY : rect.top) / z, window.innerHeight / z - 88)),
+    });
+  }
+
+  function errorAction(ag: AgentNode, menu = false) {
+    if (ag.status !== 'error') return null;
+    return (
+      <button
+        type="button"
+        role={menu ? 'menuitem' : undefined}
+        autoFocus={menu}
+        className={menu ? 'w-full px-3 py-1.5 text-left niu-hover-surface' : 'rounded px-2 py-1 text-xs niu-hover-surface'}
+        style={{ color: t.cyan, backgroundColor: menu ? undefined : t.bgElevated }}
+        onClick={async e => {
+          e.stopPropagation();
+          setAgentMenu(null);
+          try {
+            await hubFetch(`/api/sessions/${encodeURIComponent(sessionId)}/agents/${encodeURIComponent(ag.herdr_id)}/error-ack`, {
+              method: ag.error_acked_at ? 'DELETE' : 'POST', body: '{}',
+            });
+          } catch (err) {
+            notify(err instanceof Error ? err.message : 'Could not update error acknowledgement', 'error');
+          }
+        }}
+      >
+        {ag.error_acked_at ? 'Show error again' : 'Mark error as known'}
+      </button>
+    );
+  }
+
   useEffect(() => {
-    if (!graphMenu) return;
+    if (!agentMenu) return;
     const onMouseDown = (e: MouseEvent) => {
-      if (!(e.target as Element)?.closest('[data-graph-node-menu]')) {
-        setGraphMenu(null);
+      if (!(e.target as Element)?.closest('[data-agent-menu]')) {
+        setAgentMenu(null);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setGraphMenu(null);
+      if (e.key === 'Escape') setAgentMenu(null);
     };
     document.addEventListener('mousedown', onMouseDown);
     window.addEventListener('keydown', onKeyDown);
@@ -167,7 +205,7 @@ export function SubAgentsContextPanel({
       document.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [graphMenu]);
+  }, [agentMenu]);
 
   useEffect(() => {
     try {
@@ -183,12 +221,13 @@ export function SubAgentsContextPanel({
     .slice()
     .reverse();
   const rosterAgents = leadAgent ? [leadAgent, ...subagents] : subagents;
-  const errors = agents.filter(a => a.status === 'error').length;
+  const errors = agents.filter(isUnackedError).length;
   const blocked = agents.filter(a => a.status === 'blocked').length;
   const attentionSummary = [
     errors && `${errors} error${errors === 1 ? '' : 's'}`,
     blocked && `Needs input (${blocked})`,
   ].filter(Boolean).join(' · ');
+  const { panels: plugins } = usePlugins();
   const activePlugin = mode.startsWith('plugin:')
     ? plugins.find((p) => `plugin:${p.id}` === mode)
     : undefined;
@@ -233,22 +272,12 @@ export function SubAgentsContextPanel({
             onSelectNode(ag.herdr_id);
           }}
           onDoubleClick={() => onFocusAgentTui(ag.herdr_id)}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            onSelectNode(ag.herdr_id);
-            const z = Number(getComputedStyle(document.documentElement).zoom) || 1;
-            const vw = window.innerWidth / z;
-            const vh = window.innerHeight / z;
-            const menuWidth = 176;
-            const menuHeight = 44;
-            setGraphMenu({
-              herdrId: ag.herdr_id,
-              name: ag.name || ag.role,
-              left: Math.max(8, Math.min(e.clientX / z, vw - menuWidth - 8)),
-              top: Math.max(8, Math.min(e.clientY / z, vh - menuHeight - 8)),
-            });
+          tabIndex={0}
+          aria-haspopup="menu"
+          onKeyDown={e => {
+            if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) openAgentMenu(e, ag);
           }}
+          onContextMenu={e => openAgentMenu(e, ag)}
           style={{
             height: compact ? 28 : 46,
             backgroundColor: selectedNodeId === ag.herdr_id ? t.bgElevated : t.bgChrome,
@@ -285,7 +314,7 @@ export function SubAgentsContextPanel({
                 </span>
               )}
               <span className="text-[10px]" style={{ color }} aria-label={label}>
-                {symbol}{!compact && ' ' + label}
+                {symbol}{!compact && ' ' + label}{ag.status === 'error' && ag.error_acked_at && ' · known'}
               </span>
             </div>
           </div>
@@ -383,11 +412,11 @@ export function SubAgentsContextPanel({
                 className="px-2 py-0.5 rounded-md font-medium shrink-0 flex items-center gap-1"
                 style={{
                   backgroundColor: isAct ? t.bgElevated : 'transparent',
-                  color: titleAlert ? t.yellow : isAct ? t.purple : t.textSecondary,
+                  color: alertPanel === pl.id && titleAlert ? t.yellow : isAct ? t.purple : t.textSecondary,
                 }}
               >
                 <span>{pl.title}</span>
-                {titleAlert && (
+                {alertPanel === pl.id && titleAlert && (
                   <span className="w-1.5 h-1.5 rounded-full animate-ping" style={{ backgroundColor: t.yellow }} />
                 )}
               </button>
@@ -396,15 +425,6 @@ export function SubAgentsContextPanel({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={onOpenPluginSpec}
-            className="px-1.5 py-1 rounded text-[10px] font-mono"
-            style={{ backgroundColor: `${t.purple}22`, color: t.purple }}
-            title="Custom UI Plugin Developer Specification"
-          >
-            +Plugin
-          </button>
           <button
             type="button"
             onClick={onOpenSpawn}
@@ -452,11 +472,11 @@ export function SubAgentsContextPanel({
         />
       ) : activePlugin ? (
         <CustomPluginPane
+          key={domain + ':' + sessionId + ':' + activePlugin.id}
           plugin={activePlugin}
-          titleAlert={titleAlert}
-          onTriggerTitleAlert={onTriggerTitleAlert}
-          onClearTitleAlert={onClearTitleAlert}
-          onOpenPluginSpec={onOpenPluginSpec}
+          titleAlert={alertPanel === activePlugin.id ? titleAlert : null}
+          onTriggerTitleAlert={title => onTriggerTitleAlert(activePlugin.id, title)}
+          onClearTitleAlert={() => { if (alertPanel === activePlugin.id) onClearTitleAlert(); }}
           t={t}
         />
       ) : (
@@ -525,6 +545,10 @@ export function SubAgentsContextPanel({
                 <div
                   key={ag.id}
                   data-hc-sidebar-agent={ag.herdr_id}
+                  tabIndex={0}
+                  onContextMenu={e => {
+                    if (ag.status === 'error' && !(e.target as Element).closest('textarea, input, [contenteditable]')) openAgentMenu(e, ag);
+                  }}
                   onClick={() => onSelectNode(ag.herdr_id)}
                   className="rounded-xl overflow-hidden cursor-pointer"
                   style={{
@@ -582,14 +606,16 @@ export function SubAgentsContextPanel({
                     <div className="text-[10px] mb-1" style={{ color: pColor }}>
                       {alert && (
                         <strong className="mr-1.5 rounded px-1 py-0.5" style={{ color: t.textPrimary, backgroundColor: `${color}33` }}>
-                          {alert}
+                          {alert}{ag.status === 'error' && ag.error_acked_at && ' · known'}
                         </strong>
                       )}
                       {ag.provider}/{ag.model}{!alert && ` · ${ag.status}`}
                     </div>
+                    {ag.status === 'error' && <div className="mb-1">{errorAction(ag)}</div>}
                     {ag.summary}
                   </div>
                   <HerdrTerminalPromptBar
+                    key={sessionId + ':' + ag.herdr_id}
                     compact
                     sessionId={sessionId}
                     accentColor={pColor}
@@ -597,8 +623,7 @@ export function SubAgentsContextPanel({
                     value={steerMap[ag.herdr_id] || ''}
                     onChange={value => setSteerMap(prev => ({ ...prev, [ag.herdr_id]: value }))}
                     placeholder={`Message ${ag.name || ag.herdr_id}…`}
-                    slashCommands={slashCommands}
-                    onAnnotate={onAnnotate && ((file, onSent) => onAnnotate(ag.herdr_id, file, onSent))}
+                    imageTarget={ag.herdr_id}
                     onSubmit={(_, value, attachments = []) =>
                       onSteerAgent(ag.herdr_id, value?.trim() || '', attachments)}
                     t={t}
@@ -624,7 +649,7 @@ export function SubAgentsContextPanel({
               if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 4) return;
               d.moved = true;
               setPanning(true);
-              setGraphMenu(null);
+              setAgentMenu(null);
               e.currentTarget.setPointerCapture(e.pointerId);
             }
             const z = Number(getComputedStyle(document.documentElement).zoom) || 1;
@@ -676,24 +701,27 @@ export function SubAgentsContextPanel({
               {root && renderBranch(root)}
             </div>
           </div>
-          {graphMenu && (
+        </div>
+          )}
+          {agentMenu && menuAgent && (
             <div
-              data-graph-node-menu
+              data-agent-menu
               role="menu"
-              className="fixed w-44 rounded-lg shadow-2xl py-1 z-50 text-[11.5px] font-mono"
+              className="fixed w-[200px] rounded-lg shadow-2xl py-1 z-50 text-[11.5px] font-mono"
               style={{
-                top: graphMenu.top,
-                left: graphMenu.left,
+                top: agentMenu.top,
+                left: agentMenu.left,
                 backgroundColor: t.bgElevated,
                 border: `1px solid ${t.border}`,
               }}
             >
+              {errorAction(menuAgent, true)}
               <button
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  const targetId = graphMenu.herdrId;
-                  setGraphMenu(null);
+                  const targetId = menuAgent.herdr_id;
+                  setAgentMenu(null);
                   onFocusAgentTui(targetId);
                 }}
                 className="w-full px-3 py-1.5 text-left flex items-center gap-2 niu-hover-surface"
@@ -703,8 +731,6 @@ export function SubAgentsContextPanel({
                 <span>Open TUI</span>
               </button>
             </div>
-          )}
-        </div>
           )}
         </div>
       )}

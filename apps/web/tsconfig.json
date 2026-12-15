@@ -4,6 +4,10 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "paths": {
+      "@9hub/plugin-sdk": ["../../packages/plugin-sdk/src/index.ts"],
+      "@9hub/plugin-sdk/testing": ["../../packages/plugin-sdk/src/testing.ts"]
+    },
     "jsx": "react-jsx",
     "strict": true,
     "skipLibCheck": true,

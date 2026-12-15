@@ -14,6 +14,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { hubFetch } from '../api';
+import { BarList, ProviderDonut, type BreakdownRow } from '../components/UsageBreakdown';
 import {
   readHiddenStatusBarProviders,
   setStatusBarProviderVisible,
@@ -73,6 +74,9 @@ interface UsageApiResponse {
     inputTokens: number;
     outputTokens: number;
   }>;
+  byModel?: BreakdownRow[];
+  byRole?: BreakdownRow[];
+  bySession?: BreakdownRow[];
   recent: Array<{
     id: number;
     session_id: string | null;
@@ -491,17 +495,21 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
             Daily Token Activity
           </div>
           {data && data.daily.length > 0 ? (
-            <div className="h-28 flex items-end gap-1.5 pt-2">
+            <div className="h-32 flex gap-1.5 pt-2">
               {data.daily.slice(-14).map((d) => {
                 const tok = d.inputTokens + d.outputTokens;
-                const heightPct = Math.max(8, Math.round((tok / maxDailyTokens) * 100));
+                const heightPct = Math.max(4, Math.round((tok / maxDailyTokens) * 100));
                 return (
-                  <div key={d.day} className="flex-1 flex flex-col items-center gap-1 min-w-0">
-                    <div
-                      className="w-full rounded-t transition-all"
-                      style={{ height: `${heightPct}%`, backgroundColor: `${t.cyan}cc` }}
-                      title={`${d.day}: ${fmtTokens(tok)} tokens (${d.requests} turns)`}
-                    />
+                  <div key={d.day} className="flex-1 min-w-0 h-full flex flex-col items-center gap-1">
+                    <span className="text-[9px] font-mono" style={{ color: t.textSecondary }}>{fmtTokens(tok)}</span>
+                    {/* The bar needs a parent with a definite height for the percentage to resolve. */}
+                    <div className="flex-1 min-h-0 w-full flex items-end">
+                      <div
+                        className="w-full rounded-t"
+                        style={{ height: `${heightPct}%`, backgroundColor: `${t.cyan}cc` }}
+                        title={`${d.day}: ${fmtTokens(tok)} tokens (${d.requests} turns)`}
+                      />
+                    </div>
                     <span className="text-[9px] font-mono truncate w-full text-center" style={{ color: t.textMuted }}>
                       {d.day.slice(5)}
                     </span>
@@ -517,69 +525,33 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
         </div>
       </div>
 
-      {/* Recent Turns */}
-      <div
-        className="rounded-xl overflow-hidden"
-        style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
-      >
-        <div
-          className="px-4 py-2.5 flex items-center justify-between"
-          style={{ borderBottom: `1px solid ${t.borderSubtle}` }}
-        >
-          <span className="text-xs font-semibold uppercase tracking-wider" style={{ color: t.textMuted }}>
-            Recent Agent Turns
-          </span>
-          {data && data.recent.length > 0 && (
-            <button
-              type="button"
-              onClick={() => void handleResetUsage()}
-              className="text-[11px] inline-flex items-center gap-1 hover:opacity-80"
-              style={{ color: t.textMuted }}
-              title="Clear local turn history"
-            >
-              <Trash2 className="w-3 h-3" />
-              Clear log
-            </button>
-          )}
+      {/* Token breakdowns, highest first */}
+      {data && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <ProviderDonut
+            rows={data.byProvider.map((p) => ({ key: p.provider, label: p.provider, requests: p.requests, inputTokens: p.inputTokens, outputTokens: p.outputTokens }))}
+            t={t}
+          />
+          <BarList title="Tokens by Agent Type" rows={data.byRole ?? []} color={() => t.purple} t={t} />
+          <BarList title="Tokens by Model" rows={data.byModel ?? []} color={(r) => getProviderColor(r.provider ?? '', t)} t={t} />
+          <BarList title="Tokens by Session (top 8)" rows={data.bySession ?? []} color={() => t.cyan} t={t} />
         </div>
+      )}
 
-        {data && data.recent.length > 0 ? (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-[11px] font-mono">
-              <thead>
-                <tr style={{ color: t.textMuted, borderBottom: `1px solid ${t.borderSubtle}` }}>
-                  <th className="px-3 py-2 font-medium">Time</th>
-                  <th className="px-3 py-2 font-medium">Provider / Model</th>
-                  <th className="px-3 py-2 font-medium">Domain</th>
-                  <th className="px-3 py-2 font-medium text-right">Tokens (In/Out)</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.recent.map((ev) => (
-                  <tr key={ev.id} style={{ borderBottom: `1px solid ${t.borderSubtle}` }}>
-                    <td className="px-3 py-2 whitespace-nowrap" style={{ color: t.textMuted }}>
-                      {ev.created_at.slice(5, 16)}
-                    </td>
-                    <td className="px-3 py-2" style={{ color: t.textPrimary }}>
-                      <span style={{ color: getProviderColor(ev.provider, t) }}>{ev.provider}</span>/{ev.model}
-                    </td>
-                    <td className="px-3 py-2" style={{ color: t.textSecondary }}>
-                      {ev.domain}
-                    </td>
-                    <td className="px-3 py-2 text-right whitespace-nowrap" style={{ color: t.textSecondary }}>
-                      {fmtTokens(ev.input_tokens)} / {fmtTokens(ev.output_tokens)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="px-4 py-6 text-center text-xs" style={{ color: t.textMuted }}>
-            No turns logged yet.
-          </div>
-        )}
-      </div>
+      {data && data.summary.totalRequests > 0 && (
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={() => void handleResetUsage()}
+            className="text-[11px] inline-flex items-center gap-1 hover:opacity-80"
+            style={{ color: t.textMuted }}
+            title="Clear local turn history"
+          >
+            <Trash2 className="w-3 h-3" />
+            Clear log
+          </button>
+        </div>
+      )}
     </div>
   );
 }

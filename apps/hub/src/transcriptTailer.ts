@@ -595,7 +595,8 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage)
       });
       // Each content block is its own record, so only the stop reason tells that the turn is over.
       // A thinking-only record can carry the stop reason ahead of the reply itself.
-      if (msg.stop_reason === 'end_turn' && (typeof content === 'string' || items.some((c) => c.type === 'text' || c.type === 'image'))) out.finish(ts);
+      // An API error (usage limit, overload) also ends the turn, with another stop reason.
+      if (rec.isApiErrorMessage || (msg.stop_reason === 'end_turn' && (typeof content === 'string' || items.some((c) => c.type === 'text' || c.type === 'image')))) out.finish(ts);
     }
   });
 

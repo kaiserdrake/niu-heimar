@@ -1,3 +1,4 @@
+import { latestLeadRun } from '../../hub/src/sessionWaiting';
 import { ImageContext } from './components/notes/Markdown';
 import { traceImageUrl } from './lib/traceImages';
 import React, { useEffect, useRef, useState } from 'react';
@@ -61,7 +62,6 @@ interface HerdrPtyGridProps {
   onLeadPromptChange?: (value: string) => void;
   onSendToAgent?: (herdrId: string, text: string, attachments: ChatAttachment[]) => Promise<boolean>;
   onApproveBlock?: (herdrId: string, block: NiuTranscriptBlock, decision: 'approved' | 'denied') => void;
-  onAnnotate?: (target: string, image: File, onSent: () => void) => void;
   onOpenPalette?: () => void;
   skills?: SkillRecord[];
   routing?: RoutingConfig | null;
@@ -180,7 +180,6 @@ interface NiuPaneProps {
   onOpenPalette?: () => void;
   skills: SkillRecord[];
   routing?: RoutingConfig | null;
-  onAnnotate?: HerdrPtyGridProps['onAnnotate'];
   slashCommands?: PromptSlashCommand[];
   fontSize?: number;
   fontFamily?: string;
@@ -232,7 +231,6 @@ function NiuAgentPane({
   diffStats,
   onToggleDiff,
   diffDrawer,
-  onAnnotate,
   onOpenPalette,
   skills,
   routing,
@@ -547,7 +545,7 @@ function NiuAgentPane({
             )}
             <HerdrTerminalPromptBar
               key={`${sessionId}:${agent.herdr_id}`}
-              onAnnotate={onAnnotate && ((file, onSent) => onAnnotate(agent.herdr_id, file, onSent))}
+              imageTarget={agent.herdr_id}
               sessionId={sessionId}
               accentColor={meta.accent}
               value={promptValue}
@@ -558,10 +556,9 @@ function NiuAgentPane({
               routing={routing}
               slashCommands={slashCommands}
               onSelectSkill={(sk) => onPromptChange(`${sk.slug} `)}
-              working={
-                agent.status === 'working' ||
-                transcript.some((b) => b.kind === 'run' && b.status === 'running')
-              }
+              // Only the newest turn's own run counts. An older or worker run block that never got
+              // its "done" would otherwise keep the spinner on after everything finished.
+              working={agent.status === 'working' || latestLeadRun(transcript)?.status === 'running'}
               leadAgent={isLead}
               workingProvider={agent.provider}
               workingModel={agent.model}
@@ -616,7 +613,6 @@ export function HerdrPtyGrid({
   onLeadPromptChange = noop,
   onSendToAgent = sendUnavailable,
   onApproveBlock,
-  onAnnotate,
   onOpenPalette,
   skills = EMPTY_SKILLS,
   routing = null,
@@ -753,7 +749,6 @@ export function HerdrPtyGrid({
           diffStats={isLead ? diffStats : null}
           onToggleDiff={isLead ? onToggleDiff : undefined}
           diffDrawer={isLead ? diffDrawer : undefined}
-          onAnnotate={onAnnotate}
           onOpenPalette={onOpenPalette}
           skills={skills}
           routing={routing}
@@ -822,7 +817,6 @@ export function HerdrPtyGrid({
           diffStats={diffStats}
           onToggleDiff={onToggleDiff}
           diffDrawer={diffDrawer}
-          onAnnotate={onAnnotate}
           onOpenPalette={onOpenPalette}
           skills={skills}
           routing={routing}
@@ -893,7 +887,6 @@ export function HerdrPtyGrid({
           diffStats={diffStats}
           onToggleDiff={onToggleDiff}
           diffDrawer={diffDrawer}
-          onAnnotate={onAnnotate}
           onOpenPalette={onOpenPalette}
           skills={skills}
           routing={routing}
@@ -949,8 +942,6 @@ export function HerdrPtyGrid({
                 onInterrupt={onInterruptAgent ? () => onInterruptAgent(worker.herdr_id) : undefined}
                 onClose={() => onCloseAgent(worker.herdr_id)}
                 onSpawnClick={onSpawnClick}
-                slashCommands={slashCommands.filter(cmd => cmd.id === 'annotate')}
-                onAnnotate={onAnnotate}
                 onOpenPalette={onOpenPalette}
                 skills={skills}
                 fontSize={fontSize}

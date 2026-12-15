@@ -21,24 +21,52 @@ export function approvalMessage(note: NoteDetail, file: string): string {
   );
 }
 
+export type Verdict = 'rejected' | 'changes_requested';
+export const FEEDBACK_MAX = 2000;
+
+/** Feedback is user text typed into a terminal: one line, no control characters. */
+export function cleanFeedback(text: unknown): string {
+  return typeof text === 'string' ? text.replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, ' ').trim().slice(0, FEEDBACK_MAX) : '';
+}
+
+export function feedbackMessage(note: NoteDetail, file: string, verdict: Verdict, feedback: string): string {
+  const title = note.title.replace(/[\p{Cc}\s]+/gu, ' ').trim().slice(0, 120);
+  const what = verdict === 'rejected'
+    ? `rejected the proposal "${title}" (v${note.version}). Do not implement it`
+    : `requested changes to the proposal "${title}" (v${note.version})`;
+  const next = verdict === 'rejected'
+    ? 'If a replacement is wanted, pass this reason to the planner worker that wrote it (hc send, or delegate a new planner).'
+    : 'Pass this feedback to the planner worker that wrote the proposal (hc send, or delegate a new planner) so it revises the same file and bumps the version. Do not implement until the user approves the new version.';
+  return `[niu] The user ${what}. File: ${file}. ` +
+    (feedback ? `User feedback: ${feedback} ` : 'No details were given. ') + next;
+}
+
+async function reachLead(note: NoteDetail, deps: ApprovalDeps, done: string, build: (file: string) => string) {
+  const owner = deps.sessions(note.id)[0];
+  if (!owner) return `${done}. No active session to tell.`;
+  const file = path.join(deps.vaultDir, note.relPath);
+  // A file name with control characters would be typed into the terminal as extra input.
+  if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(file)) {
+    return `${done}, but the file name has control characters, so "${owner.title}" was not told. Rename it.`;
+  }
+  const lead = await deps.lead(owner.id);
+  if (!lead) return `${done}. "${owner.title}" has no running lead; tell it once it is open.`;
+  // Typing into a permission prompt could answer it.
+  if (lead.blocked) return `${done}. The lead of "${owner.title}" is waiting on a prompt, so answer it, then tell it.`;
+  if (await deps.send(lead.address, build(file))) return `${done}. Told the lead of "${owner.title}".`;
+  return `${done}, but the message to "${owner.title}" may not have arrived. Check its terminal.`;
+}
+
 /**
  * Returns what to tell the user. Only the owning session is messaged: handing the work to another one
  * because the owner is busy could have the wrong session, or two sessions, implement the proposal.
  */
 export async function notifyApproval(note: NoteDetail, deps: ApprovalDeps): Promise<string> {
-  const owner = deps.sessions(note.id)[0];
-  if (!owner) return 'Approved. No active session to tell.';
-  const file = path.join(deps.vaultDir, note.relPath);
-  // A file name with control characters would be typed into the terminal as extra input.
-  if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(file)) {
-    return `Approved, but the file name has control characters, so "${owner.title}" was not told. Rename it.`;
-  }
-  const lead = await deps.lead(owner.id);
-  if (!lead) return `Approved. "${owner.title}" has no running lead; tell it to continue once it is open.`;
-  // Typing into a permission prompt could answer it.
-  if (lead.blocked) {
-    return `Approved. The lead of "${owner.title}" is waiting on a prompt, so answer it, then tell it to continue.`;
-  }
-  if (await deps.send(lead.address, approvalMessage(note, file))) return `Told the lead of "${owner.title}" to continue.`;
-  return `Approved, but the message to "${owner.title}" may not have arrived. Check its terminal.`;
+  const msg = await reachLead(note, deps, 'Approved', file => approvalMessage(note, file));
+  return msg.replace(/^Approved\. Told the lead of (".*")\.$/, 'Told the lead of $1 to continue.');
+}
+
+export function notifyFeedback(note: NoteDetail, verdict: Verdict, feedback: string, deps: ApprovalDeps): Promise<string> {
+  return reachLead(note, deps, verdict === 'rejected' ? 'Rejected' : 'Changes requested',
+    file => feedbackMessage(note, file, verdict, feedback));
 }

@@ -1,21 +1,25 @@
 import { useState } from 'react';
 import { Check, Copy, Pencil, Trash2, X } from 'lucide-react';
-import { copyToNewPreset, deleteActivePreset, renamePreset, switchPreset } from '../lib/routingPresets';
+import { copyPreset, deletePreset, renamePreset, switchPreset } from '../lib/routingPresets';
 import type { ThemeTokens } from '../theme';
 import type { RoutingConfig } from '../types';
 import { RoutingPresetSelect } from './RoutingPresetSelect';
 
 export interface RoutingPresetBarProps {
+  /** The live config, not the viewed preset. */
   routing: RoutingConfig;
+  viewId?: string;
+  onView: (id: string) => void;
   onChange: (next: RoutingConfig) => void;
   t: ThemeTokens;
 }
 
-export function RoutingPresetBar({ routing, onChange, t }: RoutingPresetBarProps) {
+export function RoutingPresetBar({ routing, viewId, onView, onChange, t }: RoutingPresetBarProps) {
   const [mode, setMode] = useState<'idle' | 'copy' | 'rename' | 'delete'>('idle');
   const [name, setName] = useState('');
   const presets = routing.presets ?? [];
-  const active = presets.find((p) => p.id === routing.activePresetId);
+  const active = presets.find((p) => p.id === viewId) ?? presets.find((p) => p.id === routing.activePresetId);
+  const isLive = active?.id === routing.activePresetId;
 
   const trimmed = name.trim();
   const duplicate = presets.some(
@@ -26,7 +30,11 @@ export function RoutingPresetBar({ routing, onChange, t }: RoutingPresetBarProps
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSubmit) return;
-    if (mode === 'copy') onChange(copyToNewPreset(routing, trimmed));
+    if (mode === 'copy') {
+      const copy = copyPreset(routing, active?.id, trimmed);
+      onChange(copy.routing);
+      onView(copy.id);
+    }
     else if (mode === 'rename' && active) onChange(renamePreset(routing, active.id, trimmed));
     setMode('idle');
   };
@@ -73,13 +81,30 @@ export function RoutingPresetBar({ routing, onChange, t }: RoutingPresetBarProps
         <>
           <RoutingPresetSelect
             presets={presets}
-            activeId={active?.id}
-            onActivate={(id) => {
+            viewId={active?.id}
+            activeId={routing.activePresetId}
+            onView={(id) => {
               setMode('idle');
-              onChange(switchPreset(routing, id));
+              onView(id);
             }}
             t={t}
           />
+          {active && (
+            <button
+              type="button"
+              onClick={() => onChange(switchPreset(routing, active.id))}
+              disabled={isLive}
+              title={isLive ? 'This preset is already active' : `Use "${active.name}" for new delegations`}
+              className={`${buttonClass} font-semibold`}
+              style={
+                isLive
+                  ? { color: t.green, border: `1px solid ${t.green}55` }
+                  : { backgroundColor: `${t.green}22`, color: t.green, border: `1px solid ${t.green}` }
+              }
+            >
+              <Check className="w-3.5 h-3.5" /> {isLive ? 'Active' : 'Activate'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -109,14 +134,16 @@ export function RoutingPresetBar({ routing, onChange, t }: RoutingPresetBarProps
               type="button"
               onClick={() => {
                 if (mode !== 'delete') return setMode('delete');
-                onChange(deleteActivePreset(routing));
+                const rest = presets.find((p) => p.id !== active.id);
+                onChange(deletePreset(routing, active.id));
+                if (rest) onView(isLive ? rest.id : routing.activePresetId ?? rest.id);
                 setMode('idle');
               }}
               onBlur={() => setMode('idle')}
               className={buttonClass}
               style={mode === 'delete' ? { color: t.red, border: `1px solid ${t.red}55` } : buttonStyle}
             >
-              <Trash2 className="w-3.5 h-3.5" /> {mode === 'delete' ? `Confirm delete "${active.name}"` : 'Delete'}
+              <Trash2 className="w-3.5 h-3.5" /> {mode === 'delete' ? `Confirm delete "${active.name}"${isLive ? ' (active)' : ''}` : 'Delete'}
             </button>
           )}
         </>

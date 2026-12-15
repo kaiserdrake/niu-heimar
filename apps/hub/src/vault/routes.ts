@@ -4,6 +4,7 @@ import type { CouchVaultSync } from '../couchdb.js';
 import type { HubDatabase } from '../db.js';
 import type { DomainName, ProposalStatus } from '../types.js';
 import { isArchivedPath, isDomain, VaultPathError } from '../vaultfs.js';
+import { cleanFeedback } from './approval.js';
 import { buildVaultBrief } from './brief.js';
 import { domainsCompatible, VaultConflictError, VaultError, type SessionInfo, type VaultService, type NoteDetail } from './service.js';
 
@@ -37,6 +38,8 @@ export function registerVaultRoutes(
     sessionInfo: (id: string) => SessionInfo | undefined;
     /** Called after a proposal becomes approved; returns what to tell the user. */
     onApproved?: (note: NoteDetail) => Promise<string>;
+    /** Called when the user rejects or asks for changes, with their typed details (may be empty). */
+    onFeedback?: (note: NoteDetail, verdict: 'rejected' | 'changes_requested', feedback: string) => Promise<string>;
   }
 ): void {
   const { db, vault, couch } = deps;
@@ -178,10 +181,11 @@ export function registerVaultRoutes(
       })
   );
 
-  app.patch<{ Params: { id: string }; Body: { status?: ProposalStatus; baseVersion?: number; baseHash?: string } | undefined }>(
+  app.patch<{ Params: { id: string }; Body: { status?: ProposalStatus; baseVersion?: number; baseHash?: string; feedback?: unknown } | undefined }>(
     '/api/vault/notes/:id/status',
     async (req, reply) => {
       let approved: NoteDetail | undefined;
+      let verdict: { note: NoteDetail; status: 'rejected' | 'changes_requested' } | undefined;
       const result = await run(reply, () => {
         const current = vault.detail(req.params.id);
         const approving = req.body?.status === 'approved' && current.isProposal && current.status !== 'approved';
@@ -189,8 +193,18 @@ export function registerVaultRoutes(
         if (approving && !current.hasSession) throw new VaultError(409, 'No active session to approve for');
         const note = vault.setStatus(req.params.id, req.body?.status as ProposalStatus, req.body?.baseVersion, req.body?.baseHash);
         if (approving) approved = note;
+        const status = req.body?.status;
+        if ((status === 'rejected' || status === 'changes_requested') && current.isProposal && current.status !== status) {
+          verdict = { note, status };
+        }
         return { note };
       });
+      if (verdict && deps.onFeedback) {
+        const feedback = cleanFeedback(req.body?.feedback);
+        const notice = await deps.onFeedback(verdict.note, verdict.status, feedback)
+          .catch(() => 'The session could not be told. Tell its lead yourself.');
+        return { note: verdict.note, notice };
+      }
       if (!approved || !deps.onApproved) return result;
       // The approval is already saved, so a failed notice must not turn into a failed request.
       const notice = await deps.onApproved(approved).catch(() => 'The session could not be told. Tell it to continue.');

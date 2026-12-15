@@ -1,0 +1,10 @@
+Licensing and redistribution terms for this editor and the bundled SDK are pending owner confirmation.
+Keep private until rights and destination visibility are approved. No license is selected here.
+
+Adapted from the niu-heimar (9hub) working tree on 2026-12-15.
+Base history reference 31140f61f9a782d3dc77ab75b46b52664106445a
+  apps/web/src/components/AnnotateDialog.tsx
+  apps/web/src/lib/annotation.ts
+  apps/web/test/annotation.test.ts
+Original authorship and history remain in that repository.
+SDK archive supplied by 9hub packages/plugin-sdk, version 1.0.0.

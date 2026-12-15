@@ -1,3 +1,4 @@
+import type { FastifyInstance } from 'fastify';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -100,26 +101,37 @@ export class AttachmentStore {
   }
 
   deleteSessionAttachments(sessionId: string): void {
-    const root = path.resolve(this.rootDir);
-    if (!sessionId || fs.realpathSync.native(root) !== root) return;
-    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !/^att-[a-f0-9-]+$/i.test(entry.name)) continue;
-      const dir = path.join(root, entry.name);
-      const owner = path.join(dir, '.trace-owner');
-      if (!fs.lstatSync(owner, { throwIfNoEntry: false })?.isFile()) continue;
-      if (fs.realpathSync.native(owner) !== owner) continue;
-      // The project may no longer be configured. Session IDs are globally unique.
-      const record = fs.readFileSync(owner, 'utf8');
-      let scope: unknown;
-      try { scope = JSON.parse(record); } catch { continue; }
-      if (!Array.isArray(scope) || scope.length !== 2 || typeof scope[0] !== 'string' || scope[1] !== sessionId) continue;
-      // Uploads are flat. Unlink only direct children, never traverse a nested directory.
-      for (const file of fs.readdirSync(dir)) {
-        if (file !== '.trace-owner') fs.unlinkSync(path.join(dir, file));
-      }
-      fs.unlinkSync(owner);
-      fs.rmdirSync(dir);
+    if (!sessionId) return;
+    for (const id of fs.readdirSync(this.rootDir)) {
+      this.removeOwned(id, record => {
+        // Session IDs are globally unique even if the project is no longer configured.
+        let scope: unknown;
+        try { scope = JSON.parse(record); } catch { return false; }
+        return Array.isArray(scope) && scope.length === 2 && typeof scope[0] === 'string' && scope[1] === sessionId;
+      });
     }
+  }
+
+  deleteAttachment(id: string, scope: string): boolean {
+    return !!scope && this.removeOwned(id, record => record === scope);
+  }
+
+  private removeOwned(id: string, matches: (record: string) => boolean): boolean {
+    if (!/^att-[a-f0-9-]+$/i.test(id)) return false;
+    const dir = path.resolve(this.rootDir, id);
+    const owner = path.join(dir, '.trace-owner');
+    if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ||
+        !fs.lstatSync(owner, { throwIfNoEntry: false })?.isFile() ||
+        fs.realpathSync.native(owner) !== owner || !matches(fs.readFileSync(owner, 'utf8'))) return false;
+    // Uploads are flat. Never traverse links or nested directories.
+    const files = fs.readdirSync(dir, { withFileTypes: true });
+    if (files.some(file => file.isDirectory())) return false;
+    for (const file of files) {
+      if (file.name !== '.trace-owner') fs.unlinkSync(path.join(dir, file.name));
+    }
+    fs.unlinkSync(owner);
+    fs.rmdirSync(dir);
+    return true;
   }
 
   async prepareForSend(
@@ -168,4 +180,16 @@ export class AttachmentStore {
       mimeType: guessMimeType(safeName),
     };
   }
+}
+
+export function registerAttachmentDelete(app: FastifyInstance, store: AttachmentStore,
+  scopeFor: (sessionId: string) => string | undefined) {
+  app.delete<{ Params: { id: string }; Body: { sessionId?: string } }>('/api/attachments/:id', async (req, reply) => {
+    const id = req.body?.sessionId;
+    const scope = typeof id === 'string' && id && scopeFor(id);
+    if (!scope || !store.deleteAttachment(req.params.id, scope)) {
+      return reply.code(404).send({ error: 'Attachment not found in this session' });
+    }
+    return { ok: true };
+  });
 }

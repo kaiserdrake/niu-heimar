@@ -1,3 +1,4 @@
+import { useImageActions } from '../plugins/PluginProvider';
 import {
   FileText,
   X,
@@ -10,15 +11,18 @@ export function AttachmentList({
   attachments,
   t,
   onRemove,
-  onAnnotate,
+  imageTarget,
+  imageFile,
   compact = false,
 }: {
   attachments?: ChatAttachment[];
   t: ThemeTokens;
-  onAnnotate?: (id: string) => void;
+  imageTarget?: string;
+  imageFile?: (id: string) => File | undefined;
   onRemove?: (id: string) => void;
   compact?: boolean;
 }) {
+  const actions = useImageActions();
   if (!attachments || attachments.length === 0) return null;
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -70,12 +74,15 @@ export function AttachmentList({
               </span>
             </a>
           )}
-          {att.isImage && onAnnotate && (
+          {att.isImage && imageTarget && imageFile && actions.map(action => (
             <button type="button" className="text-[11px] hover:underline" style={{ color: t.cyan }}
-              onClick={() => onAnnotate(att.id)}>
-              Annotate
+              key={action.id} onClick={() => {
+                const file = imageFile(att.id);
+                if (file) action.run({ file, name: att.name, attachmentId: att.id }, imageTarget, onRemove);
+              }}>
+              {action.label}
             </button>
-          )}
+          ))}
           {onRemove && (
             <button
               type="button"

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { expandHome } from './db.js';
-import type { AgentStatus, PermissionMode, ProviderId, RunActivityDiff, RunActivityDiffLine, RunActivityItem } from './types.js';
+import type { AgentRunRecord, DomainName, SkillRecord, AgentStatus, PermissionMode, ProviderId, RunActivityDiff, RunActivityDiffLine, RunActivityItem } from './types.js';
 import { codexApprovalPrompt } from './codexPrompt.js';
 
 const execFileAsync = promisify(execFile);
@@ -93,6 +93,24 @@ export function inferProviderFromArgv(argv: string[] = [], labels: Record<string
   const role = labelRole || (bin === 'sh' || bin === 'bash' || bin === 'zsh' ? 'shell' : 'worker');
   const name = labelName || (role === 'orchestrator' ? 'Main Lead' : role);
   return { provider, model, role, name };
+}
+
+export function sessionSendTarget(nodes: AgentRunRecord[], sessionId: string, domain: DomainName,
+  address: string, terminal: HcTerminalInfo | null) {
+  if (!terminal || terminal.address !== address || terminal.labels?.session !== sessionId ||
+      (terminal.labels.domain !== undefined && terminal.labels.domain !== domain)) return;
+  return nodes.find(node => node.session_id === sessionId && node.herdr_id === address);
+}
+
+// The web composer already expands normal slash commands. Never scan annotation text here.
+export function withPickedSkill(message: string, slug: unknown, domain: DomainName, skills: SkillRecord[]) {
+  if (slug === undefined) return message;
+  const skill = skills.find(sk => sk.slug === slug && sk.enabled === 1);
+  if (!skill) return null;
+  let domains: unknown;
+  try { domains = JSON.parse(skill.domains_json); } catch { return null; }
+  if (!Array.isArray(domains) || !domains.includes(domain)) return null;
+  return `${message}\n\n---\n[Skill ${skill.slug} — ${skill.name}]\n${skill.prompt_template}`;
 }
 
 export function mapHcTerminalStatus(term: Partial<HcTerminalInfo>): AgentStatus {
@@ -666,7 +684,7 @@ export class HerdrCoreBridge {
     this.bin = bin;
   }
 
-  async listTerminals(includeAll = true): Promise<HcTerminalInfo[]> {
+  async listTerminals(includeAll = true, strict = false): Promise<HcTerminalInfo[]> {
     try {
       const args = includeAll ? ['ls', '--all', '--json'] : ['ls', '--json'];
       const { stdout } = await execFileAsync(this.bin, args, {
@@ -674,14 +692,15 @@ export class HerdrCoreBridge {
         env: buildHcEnv(),
       });
       const parsed = JSON.parse(stdout) as { terminals?: Array<HcTerminalInfo & { status?: HcTerminalStatus | string | null }> };
-      if (!Array.isArray(parsed.terminals)) return [];
+      if (!Array.isArray(parsed.terminals)) throw new Error('Invalid terminal snapshot');
       return this.markCodexPrompts(
         parsed.terminals.map((t) => ({
           ...t,
           status: typeof t.status === 'string' ? { state: t.status } : t.status,
         }))
       );
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       return [];
     }
   }
@@ -1124,6 +1143,17 @@ export class HerdrCoreBridge {
         hcStatus,
       };
     } catch {
+      // A timeout or refusal is not evidence that the PTY disappeared.
+      const snapshot = await this.listTerminals(true, true).catch(() => null);
+      if (!snapshot || snapshot.some(t => !t?.address)) {
+        throw new Error('hc send failed. Could not verify terminal status. Check the terminal before retrying.');
+      }
+      const terminal = snapshot.find(t => t.address === herdrId);
+      if (terminal && terminal.state !== 'finished') {
+        throw new Error(mapHcTerminalStatus(terminal) === 'blocked'
+          ? 'hc send failed. The agent is waiting for your answer in the terminal.'
+          : 'hc send failed or timed out. Check the live terminal for a permission prompt or unfinished draft.');
+      }
       if (!fallback) {
         return {
           simulated: true,

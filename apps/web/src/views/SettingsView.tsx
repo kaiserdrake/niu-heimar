@@ -4,6 +4,7 @@ import {
   Bell,
   Check,
   Activity,
+  BookOpen,
   ExternalLink,
   HardDrive,
   Lock,
@@ -18,6 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { PluginSettings } from '../components/PluginSettings';
 import { WorktreeUsage } from '../components/WorktreeUsage';
 import { SecuritySettings } from '../components/SecuritySettings';
 import { HealthcheckPanel, type HealthcheckReport } from '../components/HealthcheckPanel';
@@ -34,7 +36,6 @@ import {
 import type {
   DomainName,
   ProjectConfig,
-  UiPluginConfig,
   WorkspaceMachine, IdeLayout } from '../types';
 
 export interface HealthcheckFixOptions {
@@ -60,9 +61,6 @@ export interface SettingsViewProps {
   onRunHealthcheckFix: (opts: HealthcheckFixOptions) => Promise<void>;
   worktreeByDefault: boolean;
   onWorktreeByDefaultChange: (value: boolean) => void;
-  plugins: UiPluginConfig[];
-  onPluginsChange: (plugins: UiPluginConfig[]) => void;
-  onOpenPluginSpec: () => void;
   onOpenNotifications?: () => void;
   themeId: string;
   onThemeChange: (themeId: string) => void;
@@ -81,6 +79,9 @@ export interface SettingsViewProps {
   onNotify: (message: string) => void;
   t: ThemeTokens;
 }
+
+/** Help is not a tab: it opens the static pages in a browser tab. */
+const HELP_URL = `${import.meta.env.BASE_URL}help/`;
 
 const SETTINGS_NAV: Array<{ id: SettingsTabId; label: string; icon: typeof Palette }> = [
   { id: 'look', label: 'Look', icon: Palette },
@@ -164,9 +165,6 @@ export function SettingsView({
   onRunHealthcheckFix,
   worktreeByDefault,
   onWorktreeByDefaultChange,
-  plugins,
-  onPluginsChange,
-  onOpenPluginSpec,
   onOpenNotifications,
   themeId,
   onThemeChange,
@@ -187,9 +185,6 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [worktreeBusy, setWorktreeBusy] = useState(false);
-  const [pluginBusy, setPluginBusy] = useState(false);
-  const [newPluginTitle, setNewPluginTitle] = useState('');
-  const [newPluginUrl, setNewPluginUrl] = useState('');
   const [addMachineOpen, setAddMachineOpen] = useState(initialAddMachineOpen);
   const [newMachineName, setNewMachineName] = useState('');
   const [newMachineSsh, setNewMachineSsh] = useState('');
@@ -254,6 +249,18 @@ export function SettingsView({
               </button>
             );
           })}
+          <a
+            href={HELP_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="w-full px-3 py-2 rounded-xl flex items-center gap-3 text-[13px] transition-colors niu-hover-surface"
+            style={{ color: t.textSecondary }}
+            title="Open the help pages in a new tab"
+          >
+            <BookOpen className="w-4 h-4 shrink-0" style={{ color: t.textMuted }} />
+            <span className="truncate font-medium">Help</span>
+            <ExternalLink className="w-3 h-3 ml-auto shrink-0" style={{ color: t.textMuted }} />
+          </a>
         </nav>
       </aside>
 
@@ -1007,119 +1014,7 @@ export function SettingsView({
           )}
 
           {/* ======================== PLUGINS TAB ======================== */}
-          {activeTab === 'plugins' && (
-            <div className="space-y-5 max-w-2xl">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-[15px] font-semibold" style={{ color: t.textPrimary }}>
-                    Right-Sidebar UI Plugins ({plugins.length})
-                  </h2>
-                  <div className="text-[11px] mt-0.5" style={{ color: t.textMuted }}>
-                    Embed external tools and dashboards inside the workspace right panel.
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onOpenPluginSpec()}
-                  className="text-xs underline shrink-0"
-                  style={{ color: t.cyan }}
-                >
-                  Read Plugin Spec
-                </button>
-              </div>
-
-              {plugins.length > 0 && (
-                <div className="space-y-1.5">
-                  {plugins.map((pl) => (
-                    <div
-                      key={pl.id}
-                      className="rounded-xl p-3 flex items-center justify-between gap-3 text-xs"
-                      style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.borderSubtle}` }}
-                    >
-                      <div className="min-w-0">
-                        <div className="font-semibold flex items-center gap-2" style={{ color: t.purple }}>
-                          <span>{pl.title}</span>
-                          <span className="text-[10px]" style={{ color: pl.allowInWorkDomain ? t.green : t.yellow }}>
-                            [{pl.allowInWorkDomain ? 'WORK ok' : 'no-WORK'}]
-                          </span>
-                        </div>
-                        <div className="text-[11px] truncate" style={{ color: t.textSecondary }}>
-                          {pl.url}
-                        </div>
-                      </div>
-                      <a
-                        href={pl.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="p-1.5 rounded-md niu-hover-surface shrink-0"
-                        style={{ color: t.textMuted }}
-                        aria-label={`Open ${pl.title} in new tab`}
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!newPluginTitle.trim() || !newPluginUrl.trim() || pluginBusy) return;
-                  setPluginBusy(true);
-                  setSettingsError(null);
-                  try {
-                    const res = await hubFetch<{ plugins: UiPluginConfig[] }>('/api/plugins', {
-                      method: 'POST',
-                      body: JSON.stringify({
-                        id: `pl-${Date.now().toString().slice(-4)}`,
-                        title: newPluginTitle.trim(),
-                        kind: 'iframe',
-                        url: newPluginUrl.trim(),
-                        observeTitleAlerts: true,
-                        allowInWorkDomain: true,
-                      }),
-                    });
-                    onPluginsChange(res.plugins);
-                    setNewPluginTitle('');
-                    setNewPluginUrl('');
-                    onNotify('Registered UI plugin');
-                  } catch (err: unknown) {
-                    setSettingsError(err instanceof Error ? err.message : String(err));
-                  } finally {
-                    setPluginBusy(false);
-                  }
-                }}
-                className="rounded-xl p-3 flex items-center gap-2 flex-wrap text-xs"
-                style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.borderSubtle}` }}
-              >
-                <input
-                  aria-label="Plugin tab title"
-                  value={newPluginTitle}
-                  onChange={(e) => setNewPluginTitle(e.target.value)}
-                  placeholder="Plugin tab title"
-                  className="rounded-lg px-2.5 py-1.5 w-44 outline-none niu-composer-textarea"
-                  style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
-                />
-                <input
-                  aria-label="Plugin URL"
-                  value={newPluginUrl}
-                  onChange={(e) => setNewPluginUrl(e.target.value)}
-                  placeholder="https://... or http://127.0.0.1:..."
-                  className="rounded-lg px-2.5 py-1.5 flex-1 outline-none niu-composer-textarea"
-                  style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
-                />
-                <button
-                  type="submit"
-                  disabled={pluginBusy}
-                  className="px-3 py-1.5 rounded-lg font-semibold disabled:opacity-50"
-                  style={{ backgroundColor: t.purple, color: '#fff' }}
-                >
-                  {pluginBusy ? 'Saving...' : '+ Register Plugin'}
-                </button>
-              </form>
-            </div>
-          )}
+          {activeTab === 'plugins' && <PluginSettings t={t} />}
 
           {/* ======================== ALERTS TAB ======================== */}
           {activeTab === 'alerts' && (

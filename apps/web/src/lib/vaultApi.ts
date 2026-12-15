@@ -134,8 +134,8 @@ export const saveNote = (
   baseVersion: base.version, baseText: base.markdown, baseHash: base.textHash, markdown, autosave,
 });
 
-export const setNoteStatus = (id: string, baseVersion: number, status: ProposalStatus, baseHash?: string) =>
-  writeNote(`${notePath(id)}/status`, 'PATCH', { baseVersion, status, baseHash });
+export const setNoteStatus = (id: string, baseVersion: number, status: ProposalStatus, baseHash?: string, feedback?: string) =>
+  writeNote(`${notePath(id)}/status`, 'PATCH', { baseVersion, status, baseHash, ...(feedback ? { feedback } : {}) });
 
 export const deleteRejectedProposal = (note: NoteSummary) =>
   hubFetch<{ trashPath: string }>(notePath(note.id), {

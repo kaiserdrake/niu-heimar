@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { notifyApproval, type ApprovalDeps } from '../src/vault/approval.js';
+import { cleanFeedback, notifyApproval, notifyFeedback, type ApprovalDeps } from '../src/vault/approval.js';
 
 const note: any = { id: 'p', title: 'Plan\nrm -rf', version: 3, relPath: 'PERSONAL/Proposals/p.md' };
 
@@ -36,4 +36,25 @@ test('a file name with control characters is not typed into a terminal', async (
   const bad = { ...note, relPath: 'PERSONAL/Proposals/p\nrm.md' };
   assert.match(await notifyApproval(bad, deps({ a: { address: 't1', blocked: false } }, sent)), /control characters/);
   assert.equal(sent.length, 0);
+});
+
+test('rejection and change requests carry the typed details to the owner lead on one line', async () => {
+  const sent: string[][] = [];
+  const d = deps({ a: { address: 't1', blocked: false } }, sent);
+  const text = cleanFeedback('Too big.\n\nSplit phase 1\r\n and drop the \u0007iframe part');
+  assert.equal(text, 'Too big. Split phase 1 and drop the iframe part');
+  assert.match(await notifyFeedback(note, 'changes_requested', text, d), /Told the lead of "a"/);
+  assert.match(await notifyFeedback(note, 'rejected', '', d), /Rejected\. Told the lead/);
+  assert.equal(sent.length, 2);
+  assert.ok(sent.every(([, m]) => !m.includes('\n')));
+  assert.match(sent[0][1], /requested changes.*User feedback: Too big\. Split phase 1.*planner worker/);
+  assert.match(sent[1][1], /rejected the proposal.*Do not implement.*No details were given/);
+});
+
+test('feedback is not typed into a blocked lead and is capped', async () => {
+  const sent: string[][] = [];
+  assert.match(await notifyFeedback(note, 'rejected', 'x', deps({ a: { address: 't1', blocked: true } }, sent)), /waiting on a prompt/);
+  assert.equal(sent.length, 0);
+  assert.equal(cleanFeedback('y'.repeat(5000)).length, 2000);
+  assert.equal(cleanFeedback(42), '');
 });

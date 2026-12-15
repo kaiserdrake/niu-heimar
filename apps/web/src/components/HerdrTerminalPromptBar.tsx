@@ -1,3 +1,4 @@
+import { useSlashCommands } from '../plugins/PluginProvider';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Loader2,
@@ -42,7 +43,7 @@ export function HerdrTerminalPromptBar({
   routing,
   slashCommands = [],
   onSelectSkill,
-  onAnnotate,
+  imageTarget,
   onOpenPalette,
   leftHint,
   rightHint,
@@ -67,7 +68,7 @@ export function HerdrTerminalPromptBar({
   routing?: RoutingConfig | null;
   slashCommands?: PromptSlashCommand[];
   onSelectSkill?: (sk: SkillRecord) => void;
-  onAnnotate?: (file: File, onSent: () => void) => void;
+  imageTarget?: string;
   onOpenPalette?: () => void;
   leftHint?: React.ReactNode;
   rightHint?: React.ReactNode;
@@ -81,6 +82,7 @@ export function HerdrTerminalPromptBar({
   fontSize?: number;
   t: ThemeTokens;
 }) {
+  const pluginCommands = useSlashCommands();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [attachments, setAttachments] = useState<{ attachment: ChatAttachment; file: File }[]>([]);
@@ -178,7 +180,7 @@ export function HerdrTerminalPromptBar({
 
     // CMD suggestions only when "/" is at the start of the prompt
     if (isStart) {
-      for (const cmd of slashCommands) {
+      for (const cmd of [...pluginCommands, ...slashCommands]) {
         const hay = `${cmd.label} ${cmd.desc}`.toLowerCase();
         if (matchesQuery(hay, qNoSlash) || cmd.label.toLowerCase().startsWith(q)) {
           items.push({
@@ -232,7 +234,7 @@ export function HerdrTerminalPromptBar({
     // Entries that start with what was typed come first, so Enter picks them.
     const startsWithQuery = (item: SlashSuggestion) => Number(item.label.toLowerCase().startsWith(q));
     return items.sort((a, b) => startsWithQuery(b) - startsWithQuery(a)).slice(0, 14);
-  }, [slashContext, slashCommands, routing, skills]);
+  }, [slashContext, pluginCommands, slashCommands, routing, skills]);
 
   const applySuggestion = (item: SlashSuggestion) => {
     if (item.kind === 'command') {
@@ -317,7 +319,7 @@ export function HerdrTerminalPromptBar({
   const triggerSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!canSend) return;
-    const command = slashCommands.find(cmd => cmd.id === 'annotate' && cmd.label === value.trim());
+    const command = pluginCommands.find(cmd => cmd.label.toLowerCase() === value.trim().toLowerCase());
     if (command) {
       onChange('');
       command.run();
@@ -568,10 +570,8 @@ export function HerdrTerminalPromptBar({
                 t={t}
                 compact
                 onRemove={removeAttachment}
-                onAnnotate={onAnnotate && (id => {
-                  const item = attachments.find(entry => entry.attachment.id === id);
-                  if (item) onAnnotate(item.file, () => removeAttachment(id));
-                })}
+                imageTarget={imageTarget}
+                imageFile={id => attachments.find(item => item.attachment.id === id)?.file}
               />
               {uploading && (
                 <div className="flex items-center gap-1.5 text-[11px]" style={{ color: t.cyan }}>

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { latestLeadRun, sessionAttention, waitingFor } from '../src/sessionWaiting.js';
+import { latestLeadRun, sessionAttention, statusDrifted, waitingFor, workerRunStatus } from '../src/sessionWaiting.js';
 
 const lead = { session_id: 'background', herdr_id: 't2', role: 'orchestrator', parent_agent_id: null, hc_state: 'live', status: 'idle' };
 const worker = { ...lead, herdr_id: 't3', name: 'Reviewer', role: 'worker', parent_agent_id: 'lead', status: 'working' };
@@ -34,4 +34,34 @@ test('errors and input requests take priority over waiting', () => {
   const blocked = { ...worker, status: 'blocked' };
   assert.deepEqual(sessionAttention([lead, blocked], runs), { background: { blocked: true } });
   assert.deepEqual(sessionAttention([{ ...lead, status: 'error' }, blocked], runs), { background: { error: true } });
+});
+
+test('a lead whose terminal reports working while it waits for a worker still marks the session', () => {
+  assert.deepEqual(sessionAttention([{ ...lead, status: 'working' }, worker], new Map()), { background: { waiting: 'Reviewer' } });
+});
+
+test('a working lead with nothing to wait for marks its session without any run event', () => {
+  const working = { ...lead, status: 'working' };
+  assert.deepEqual(sessionAttention([working, { ...worker, status: 'idle' }], new Map()), { background: { working: true } });
+  assert.deepEqual(sessionAttention([lead, { ...worker, status: 'idle' }], new Map()), {});
+});
+
+test('a recorded status is repaired only when the terminal reports a really different one', () => {
+  assert.equal(statusDrifted('working', 'idle', true), true);
+  assert.equal(statusDrifted('idle', 'working', true), true);
+  assert.equal(statusDrifted('done', 'idle', true), false);
+  assert.equal(statusDrifted('working', 'working', true), false);
+  // opencode reports no status: "idle" is only the default there.
+  assert.equal(statusDrifted('working', 'idle', false), false);
+});
+
+test('a worker card whose done event was lost follows the worker', () => {
+  const card = { status: 'running', startedAt: 0 };
+  assert.equal(workerRunStatus(card, { status: 'working' }, 60_000), 'running');
+  assert.equal(workerRunStatus(card, { status: 'blocked' }, 60_000), 'running');
+  assert.equal(workerRunStatus(card, { status: 'idle' }, 60_000), 'done');
+  assert.equal(workerRunStatus(card, { status: 'error' }, 60_000), 'error');
+  assert.equal(workerRunStatus(card, undefined, 60_000), 'done');
+  assert.equal(workerRunStatus(card, { status: 'idle' }, 5_000), 'running');
+  assert.equal(workerRunStatus({ status: 'error', startedAt: 0 }, { status: 'working' }, 60_000), 'error');
 });

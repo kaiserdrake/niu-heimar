@@ -1,4 +1,4 @@
-import { latestLeadRun, waitingFor } from '../../hub/src/sessionWaiting';
+import { latestLeadRun, waitingFor, workerRunStatus } from '../../hub/src/sessionWaiting';
 import { tracePaths } from './lib/traceImages';
 import type { ChatAttachment } from './types';
 import React, { createContext, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
@@ -2261,7 +2261,9 @@ export function NiuTranscriptStream({
         if (b.kind === 'run') {
           if (b.workerHerdrId) {
             const wMeta = getProviderMeta(b.workerProvider, t, b.workerModel, b.workerName);
-            const isRunning = b.status === 'running';
+            // No agents at all means the list is still loading, not that the worker is gone.
+            const workerStatus = (agentsById.size ? workerRunStatus(b, agentsById.get(b.workerHerdrId)) : b.status) as typeof b.status;
+            const isRunning = workerStatus === 'running';
             return (
               <div
                 key={b.id}
@@ -2299,11 +2301,11 @@ export function NiuTranscriptStream({
                     <span
                       className="text-[length:calc(var(--niu-font-size)*0.9)] font-mono px-1.5 py-0.5 rounded"
                       style={{
-                        backgroundColor: isRunning ? `${t.blue}22` : b.status === 'error' ? `${t.red}22` : `${t.green}22`,
-                        color: isRunning ? t.blue : b.status === 'error' ? t.red : t.green,
+                        backgroundColor: isRunning ? `${t.blue}22` : workerStatus === 'error' ? `${t.red}22` : `${t.green}22`,
+                        color: isRunning ? t.blue : workerStatus === 'error' ? t.red : t.green,
                       }}
                     >
-                      {isRunning ? 'working' : b.status || 'done'}
+                      {isRunning ? 'working' : workerStatus || 'done'}
                     </span>
                     {onJumpToAgent && (
                       <button
@@ -2320,7 +2322,7 @@ export function NiuTranscriptStream({
                 </div>
                 <div className="p-3.5">
                   <HerdrRunBlock
-                    status={b.status}
+                    status={workerStatus}
                     startedAt={b.startedAt}
                     finishedAt={b.finishedAt}
                     durationMs={b.durationMs}

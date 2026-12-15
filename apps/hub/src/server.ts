@@ -1,4 +1,5 @@
-import { latestLeadRun, sessionAttention } from './sessionWaiting.js';
+import { registerPluginRoutes } from './pluginRoutes.js';
+import { latestLeadRun, sessionAttention, statusDrifted } from './sessionWaiting.js';
 import { missingWorktreeError } from './sessionWorktree.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -6,11 +7,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
+import { createDiscord, nearQuota, quotaDetail } from './discord.js';
 import dotenv from 'dotenv';
 import Fastify from 'fastify';
 import type { WebSocket } from 'ws';
 import { TraceImages, registerTraceImages, compactImages } from './traceImages.js';
-import { AttachmentStore, formatPromptWithAttachments } from './attachments.js';
+import { AttachmentStore, registerAttachmentDelete, formatPromptWithAttachments } from './attachments.js';
 import { registerAuthRoutes } from './auth.js';
 import { registerFileRoutes } from './fileRoutes.js';
 import { registerWorktreeRoutes } from './worktreeRoutes.js';
@@ -19,7 +21,7 @@ import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
 import { INTERNAL_PROMPT_MARKER, readClaudePermissionMode, readRichAgentTranscript } from './transcriptTailer.js';
 import { TranscriptResolver } from './transcriptResolver.js';
 import { CouchVaultSync } from './couchdb.js';
-import { notifyApproval } from './vault/approval.js';
+import { notifyApproval, notifyFeedback, type ApprovalDeps } from './vault/approval.js';
 import { buildVaultBrief } from './vault/brief.js';
 import { forwardVaultEvents, registerVaultRoutes } from './vault/routes.js';
 import { VaultService, type SessionInfo } from './vault/service.js';
@@ -30,6 +32,8 @@ import { DependencyManager } from './deps.js';
 import { selfUpdateStatus } from './selfUpdate.js';
 import {
   HerdrCoreBridge,
+  sessionSendTarget,
+  withPickedSkill,
   extractPtyTurnOutput,
   formatBlockedStreamNotice,
   inferProviderFromArgv,
@@ -53,7 +57,6 @@ import type {
   RouteTarget,
   RoutingConfigFile,
   TaskComplexity,
-  UiPluginConfig,
   WorkspaceConfigFile,
 } from './types.js';
 import { WorkspaceService, isValidSshTarget } from './workspace.js';
@@ -75,7 +78,6 @@ function loadJson<T>(relPrimary: string, relFallback: string): T {
 }
 
 let mcpServers = loadJson<{ servers: McpServerConfig[] }>('config/mcps.json', 'config/mcps.example.json').servers;
-let uiPlugins = loadJson<{ plugins: UiPluginConfig[] }>('config/plugins.json', 'config/plugins.example.json').plugins;
 let worktreeByDefault = process.env.NIU_WORKTREE_DEFAULT !== 'false';
 
 const projectsById = new Map<string, ProjectConfig>();
@@ -161,9 +163,9 @@ const attachments = new AttachmentStore();
 const traceImages = new TraceImages();
 const imageScope = (id: string, domain: string) => JSON.stringify([domain, id]);
 const saveImage = (id: string, domain: string) => (data: string) => traceImages.store(imageScope(id, domain), data);
-const router = new AgentRouter(ROOT_DIR);
 const usageLimits = new UsageLimitsMonitor();
-usageLimits.startBackgroundPolling();
+const discord = createDiscord(expandHome(process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide'));
+const router = new AgentRouter(ROOT_DIR, provider => discord.limit(provider, true));
 const depsManager = new DependencyManager(ROOT_DIR);
 const herdr = new HerdrCoreBridge();
 const workspace = new WorkspaceService();
@@ -309,7 +311,7 @@ function classifyServerPromptResolution(
   }
   return 'resolved';
 }
-const lastTranscriptMtime = new Map<string, number>();
+const lastTranscriptSync = new Map<string, string>();
 
 const transcriptResolver = new TranscriptResolver({
   getTerminal: (address) => herdr.getTerminal(address),
@@ -339,15 +341,43 @@ function sessionStartMs(sess?: { created_at: string }): number {
 
 // Keep Lead Stream transcripts continuously synced even when the user works directly in PTY mode.
 let lastAttention: string | undefined;
+let refreshAttention: (() => void) | undefined;
 let pollingLeads = false;
 const leadPtyStreamPoller = setInterval(() => {
-  if (eventClients.size === 0 || pollingLeads) return;
+  if (pollingLeads) return;
+  if (!discord.watchAgents && !eventClients.size) return;
   pollingLeads = true;
   void (async () => {
     try {
-      const liveTerms = await herdr.listTerminals(false);
+      const liveTerms = await herdr.listTerminals(false, discord.watchAgents);
       const byAddr = new Map(liveTerms.map((t) => [t.address, t]));
       const allActiveAgents = db.listAllActiveAgents();
+      if (discord.watchAgents) {
+        discord.blocked(allActiveAgents.flatMap(agent => {
+          const term = byAddr.get(agent.herdr_id);
+          if (term?.state !== 'live' || mapHcTerminalStatus(term) !== 'blocked'
+            || (term.labels?.session && term.labels.session !== agent.session_id)) return [];
+          const session = db.getSession(agent.session_id);
+          const project = session && projectsById.get(session.project_id);
+          return [{
+            id: agent.id, domain: project?.domain ?? 'WORK',
+            session: session?.title, project: project?.name,
+            agent: agent.name, role: agent.role, provider: agent.provider,
+            prompt: extractTerminalStatusSummary(term),
+          }];
+        }));
+        void discord.flush();
+      }
+      if (!eventClients.size) return;
+      // Status events are handled by separate `hc get` calls that can fail or finish out of order, which
+      // left "working" recorded (and shown) for good. This snapshot is the truth: repair any difference.
+      for (const agent of allActiveAgents) {
+        const term = byAddr.get(agent.herdr_id);
+        if (term?.state === 'live' && (!term.labels?.session || term.labels.session === agent.session_id)
+          && statusDrifted(agent.status, mapHcTerminalStatus(term), Boolean(term.status?.state))) {
+          await syncHcTerminalToSession(term);
+        }
+      }
       const activeLeads = allActiveAgents.filter((a) => a.role === 'orchestrator' || !a.parent_agent_id);
 
       // Watch all active agents for blocked approval/selection prompts so Stream view can answer inline
@@ -403,8 +433,10 @@ const leadPtyStreamPoller = setInterval(() => {
           if (rich.filePath && rich.blocks.length > 0) {
             const run = latestLeadRun(rich.blocks);
             if (run) latestRuns.set(key, run);
-            if (lastTranscriptMtime.get(key) !== rich.mtimeMs) {
-              lastTranscriptMtime.set(key, rich.mtimeMs);
+            // A quiet run is closed by its age, with no write to the file: sync on that change too.
+            const version = `${rich.mtimeMs}:${run?.status}`;
+            if (lastTranscriptSync.get(key) !== version) {
+              lastTranscriptSync.set(key, version);
               emitEvent('agent:transcript:sync', {
                 sessionId: lead.session_id,
                 herdrId: lead.herdr_id,
@@ -494,15 +526,22 @@ const leadPtyStreamPoller = setInterval(() => {
           });
         }
       }
-      const attention = sessionAttention(allActiveAgents.map(agent => {
-        const term = byAddr.get(agent.herdr_id);
-        return { ...agent, hc_state: term?.state ?? 'missing', status: term ? mapHcTerminalStatus(term) : 'idle' };
-      }), latestRuns);
-      const signature = JSON.stringify(attention);
-      if (signature !== lastAttention) {
-        emitEvent('sessions:attention', { attention });
-        lastAttention = signature;
-      }
+      // Reuse the latest terminal snapshot for immediate acknowledgement updates.
+      refreshAttention = () => {
+        const agents = db.listAllActiveAgents();
+        const attention = sessionAttention(agents.map(agent => {
+          const term = byAddr.get(agent.herdr_id);
+          return { ...agent, hc_state: term?.state ?? 'missing', status: term ? mapHcTerminalStatus(term) : 'idle' };
+        }), latestRuns);
+        // Statuses go along because an agent list fetched just before a change can reach the browser after it.
+        const statuses = Object.fromEntries(agents.map(agent => [agent.id, agent.status]).sort());
+        const signature = JSON.stringify({ attention, statuses });
+        if (signature !== lastAttention) {
+          emitEvent('sessions:attention', { attention, statuses });
+          lastAttention = signature;
+        }
+      };
+      refreshAttention();
     } catch {
       // best-effort background sync
     } finally {
@@ -511,6 +550,9 @@ const leadPtyStreamPoller = setInterval(() => {
   })();
 }, 2000);
 leadPtyStreamPoller.unref?.();
+// Quota and health summaries do not depend on terminal availability.
+const discordSummaryTimer = setInterval(() => void discord.flush(false), 15_000);
+discordSummaryTimer.unref();
 
 function emitEvent(event: string, payload: unknown): void {
   const msg = JSON.stringify({ event, payload, ts: Date.now() });
@@ -884,6 +926,13 @@ async function ensureSessionLeadTerminal(sessionId: string): Promise<string | nu
 
 const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSessions().length > 0, OLLAMA_API_KEY);
 
+usageLimits.onRefresh = snapshots => {
+  for (const snap of filterLimitsByEnabledProviders(snapshots)) {
+    if (nearQuota(snap)) discord.limit(snap.provider, false, quotaDetail(snap));
+  }
+};
+usageLimits.startBackgroundPolling();
+
 if (db.listSessions().length === 0) {
   const firstProj = Array.from(projectsById.values())[0];
   if (firstProj) {
@@ -933,6 +982,9 @@ await app.register(cors, {
 await app.register(websocket);
 registerAuthRoutes(app);
 
+app.get('/api/notifications', async () => ({ quietHours: discord.quietHours }));
+app.post('/api/notifications/test', async () => discord.test());
+
 app.get('/api/deps/status', async () => {
   const [status, checkout] = await Promise.all([
     depsManager.checkAll({ checkUpdates: true }), selfUpdateStatus(ROOT_DIR),
@@ -955,7 +1007,7 @@ app.post<{ Body: { id?: string; upgrade?: boolean; includeOptional?: boolean } }
 );
 app.post('/api/deps/self-update', async () => depsManager.runSetup({ selfUpdate: true }));
 
-app.get('/api/healthcheck', async () => depsManager.runHealthcheck({ fix: false, onboard: true }));
+app.get('/api/healthcheck', async () => depsManager.runHealthcheck({ fix: false, onboard: true }).then(discord.health));
 app.post<{ Body: { installDeps?: boolean; includeOptional?: boolean; onboard?: boolean } }>(
   '/api/healthcheck/fix',
   async (req) =>
@@ -964,7 +1016,7 @@ app.post<{ Body: { installDeps?: boolean; includeOptional?: boolean; onboard?: b
       installDeps: req.body?.installDeps !== false,
       includeOptional: Boolean(req.body?.includeOptional),
       onboard: Boolean(req.body?.onboard),
-    })
+    }).then(discord.health)
 );
 
 app.get('/api/health', async () => ({
@@ -1361,8 +1413,7 @@ async function getExhaustedProviders(): Promise<Set<ProviderId>> {
   try {
     const snapshots = await usageLimits.getLimits(false);
     for (const snap of snapshots) {
-      if (!snap.available) continue;
-      if (snap.limits.some((l) => l.window !== 'monthly' && l.usedPct >= 95)) {
+      if (nearQuota(snap)) {
         exhausted.add(snap.provider);
       }
     }
@@ -1598,6 +1649,12 @@ app.get<{ Querystring: { days?: string; refresh?: string } }>('/api/usage', asyn
     byDomain: report.byDomain,
     daily: report.daily,
     recent: report.recent,
+    byModel: report.byModel,
+    byRole: report.byRole,
+    bySession: report.bySession.map(row => ({
+      ...row,
+      label: row.key === 'none' ? 'No session' : db.getSession(row.key)?.title || row.key,
+    })),
   };
 });
 
@@ -1636,12 +1693,7 @@ app.patch<{ Params: { id: string }; Body: { enabled?: boolean; workAllowed?: boo
   }
 );
 
-app.get('/api/plugins', async () => ({ plugins: uiPlugins }));
-app.post<{ Body: UiPluginConfig }>('/api/plugins', async (req) => {
-  uiPlugins = [...uiPlugins, req.body];
-  fs.writeFileSync(path.join(ROOT_DIR, 'config/plugins.json'), JSON.stringify({ plugins: uiPlugins }, null, 2));
-  return { plugins: uiPlugins };
-});
+registerPluginRoutes(app, path.join(ROOT_DIR, 'config'));
 
 app.get('/api/sessions', async () => ({ sessions: db.listSessions() }));
 
@@ -1792,6 +1844,22 @@ app.delete<{
 app.get('/api/hc/terminals', async () => ({
   terminals: await herdr.listTerminals(true),
 }));
+
+app.route<{ Params: { id: string; herdrId: string } }>({
+  method: ['POST', 'DELETE'],
+  url: '/api/sessions/:id/agents/:herdrId/error-ack',
+  async handler(req, reply) {
+    const { id, herdrId } = req.params;
+    if (!db.getSession(id)) return reply.code(404).send({ error: 'Session not found' });
+    const agent = db.listSessionAgents(id).nodes.find(n => n.herdr_id === herdrId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const node = db.setErrorAck(agent.id, req.method === 'POST');
+    if (!node) return reply.code(409).send({ error: 'Agent is no longer in error' });
+    emitEvent('agent:updated', { sessionId: id, node });
+    refreshAttention?.();
+    return { node };
+  },
+});
 
 app.get('/api/agents/attention', async () => {
   const allNodes = db.listAllActiveAgents();
@@ -2104,7 +2172,8 @@ function watchSpawnedSubagentForStream(params: {
           st === 'error' ||
           (sawWorking && st === 'idle' && Date.now() - startedAt > 4000) ||
           untrackedFinished ||
-          polls >= maxPolls;
+          // A long task is not finished: giving up on it marked working agents as done after 10 minutes.
+          (polls >= maxPolls && st !== 'working' && st !== 'blocked');
 
         if (finished) {
           clearInterval(timer);
@@ -2430,6 +2499,12 @@ app.delete<{ Params: { id: string; herdrId: string } }>(
   }
 );
 
+registerAttachmentDelete(app, attachments, id => {
+  const sess = db.getSession(id);
+  const project = sess && projectsById.get(sess.project_id);
+  return sess && project ? imageScope(sess.id, project.domain) : undefined;
+});
+
 registerTraceImages(app, traceImages, attachments.rootDir, id => {
   const sess = db.getSession(id);
   const project = sess && projectsById.get(sess.project_id);
@@ -2511,7 +2586,7 @@ app.get<{ Params: { id: string; name: string } }>('/api/attachments/:id/:name', 
 
 app.post<{
   Params: { id: string; herdrId: string };
-  Body: { message?: string; approveOnce?: boolean; attachments?: ChatAttachment[]; runId?: string; btw?: boolean };
+  Body: { message?: string; approveOnce?: boolean; attachments?: ChatAttachment[]; runId?: string; btw?: boolean; skillSlug?: string };
 }>(
   '/api/sessions/:id/agents/:herdrId/send',
   async (req, reply) => {
@@ -2519,9 +2594,17 @@ app.post<{
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
     const project = projectsById.get(sess.project_id)!;
     const { nodes } = db.listSessionAgents(sess.id);
-    const agent = nodes.find((n) => n.herdr_id === req.params.herdrId) || nodes[0];
-
     if (!project) return reply.code(404).send({ error: 'Session project not found' });
+    const target = req.params.herdrId;
+    const terminal = nodes.some(n => n.herdr_id === target) ? await herdr.getTerminal(target) : null;
+    const agent = sessionSendTarget(nodes, sess.id, project.domain, target, terminal);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found in this session' });
+    if (terminal && mapHcTerminalStatus(terminal) === 'blocked') {
+      return reply.code(409).send({ error: 'Cannot send. The agent is waiting for your answer in the terminal.' });
+    }
+    const message = withPickedSkill(req.body.message || '', req.body.skillSlug, project.domain,
+      req.body.skillSlug === undefined ? [] : db.listSkills());
+    if (message === null) return reply.code(404).send({ error: 'Skill unavailable in this domain' });
     const prepared = await attachments.prepareForSend(
       req.body.attachments ?? [],
       imageScope(sess.id, project.domain),
@@ -2530,35 +2613,18 @@ app.post<{
     );
     if (!prepared.attached) return reply.code(prepared.status).send({ error: prepared.error });
     const attached = prepared.attached;
-    let promptText = formatPromptWithAttachments(req.body.message || '', attached);
+    let promptText = formatPromptWithAttachments(message, attached);
     // Brief the Main Lead on delegation once per lead process, so routing actually gets used.
     if (agent?.role === 'orchestrator' && !req.body.btw) {
       const briefKey = `${sess.id}:${agent.herdr_id}`;
       if (!briefedLeads.has(briefKey)) {
-        briefedLeads.add(briefKey);
         promptText = `${buildLeadDelegationBrief(sess.id)}\n\n${promptText}`;
       }
     }
     const runId = req.body.runId || `run-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
     const startedAt = Date.now();
-    const resolvedProvider = agent?.provider || router.getConfig().defaultOrchestrator.provider;
-    const resolvedModel = agent?.model || router.getConfig().defaultOrchestrator.model;
-
-    if (agent) {
-      const workingNode = db.upsertAgentRun({
-        id: agent.id,
-        sessionId: sess.id,
-        herdrId: agent.herdr_id,
-        parentAgentId: agent.parent_agent_id,
-        name: agent.name,
-        role: agent.role,
-        provider: resolvedProvider,
-        model: resolvedModel,
-        status: 'working',
-        summary: agent.summary,
-      });
-      emitEvent('agent:updated', { sessionId: sess.id, node: workingNode });
-    }
+    const resolvedProvider = agent.provider || router.getConfig().defaultOrchestrator.provider;
+    const resolvedModel = agent.model || router.getConfig().defaultOrchestrator.model;
 
     const composerKey = `${sess.id}:${req.params.herdrId}`;
     const isBtwWhileWorking = Boolean(req.body.btw) && activeComposerRuns.has(composerKey);
@@ -2569,7 +2635,9 @@ app.post<{
         model: resolvedModel,
         cwd: sess.worktree_path || project.path,
         allowPermissions: Boolean(req.body.approveOnce),
-      });
+      }).catch((err: Error) => err);
+      if (btwRes instanceof Error) return reply.code(502).send({ error: btwRes.message });
+      if (req.body.skillSlug) db.recordSkillRun(req.body.skillSlug, true);
       return {
         output: btwRes.output || 'Queued additional message.',
         pending: true,
@@ -2615,7 +2683,30 @@ app.post<{
           activity,
         });
       },
+    }).catch((err: Error) => err);
+    if (res instanceof Error) {
+      activeComposerRuns.delete(composerKey);
+      emitEvent('agent:run:done', {
+        sessionId: sess.id, herdrId: target, runId, durationMs: Date.now() - startedAt,
+        activities: [], output: res.message, status: 'error', deliveredVia: 'hc-pty',
+      });
+      return reply.code(502).send({ error: res.message });
+    }
+    if (agent.role === 'orchestrator' && !req.body.btw) briefedLeads.add(composerKey);
+    if (req.body.skillSlug) db.recordSkillRun(req.body.skillSlug, true);
+    const workingNode = db.upsertAgentRun({
+      id: agent.id,
+      sessionId: sess.id,
+      herdrId: agent.herdr_id,
+      parentAgentId: agent.parent_agent_id,
+      name: agent.name,
+      role: agent.role,
+      provider: resolvedProvider,
+      model: resolvedModel,
+      status: 'working',
+      summary: agent.summary,
     });
+    emitEvent('agent:updated', { sessionId: sess.id, node: workingNode });
 
     if (res.deliveredVia === 'hc-pty') {
       const targetHerdrId = req.params.herdrId;
@@ -3203,13 +3294,7 @@ app.post<{ Params: { id: string }; Body: { title?: string; body?: string } }>(
   }
 );
 
-registerVaultRoutes(app, {
-  db,
-  vault,
-  couch: couchVault,
-  sessionInfo: vaultSessionInfo,
-  onApproved: (note) =>
-    notifyApproval(note, {
+const approvalDeps = (_note: { id: string }): ApprovalDeps => ({
       vaultDir: vault.store.getVaultDir(),
       sessions: (noteId) =>
         vault.activeSessions(noteId).map((id) => ({ id, title: db.getSession(id)?.title || id })),
@@ -3221,7 +3306,15 @@ registerVaultRoutes(app, {
         return { address: lead.herdr_id, blocked: mapHcTerminalStatus(term) === 'blocked' };
       },
       send: async (address, message) => !(await herdr.sendMessage(address, message)).simulated,
-    }),
+});
+
+registerVaultRoutes(app, {
+  db,
+  vault,
+  couch: couchVault,
+  sessionInfo: vaultSessionInfo,
+  onApproved: (note) => notifyApproval(note, approvalDeps(note)),
+  onFeedback: (note, verdict, feedback) => notifyFeedback(note, verdict, feedback, approvalDeps(note)),
 });
 
 app.get('/api/skills', async () => ({ skills: db.listSkills() }));
@@ -3423,7 +3516,10 @@ const stopHcEvents = herdr.startEventStream((ev) => {
   }
   if (ev.type === 'removed' && ev.terminal) {
     const existing = db.findAgentByHerdrId(ev.terminal);
-    if (existing && existing.role !== 'orchestrator') {
+    // Lead records survive external terminal removal, but their acknowledgement must not.
+    if (existing?.role === 'orchestrator' && existing.error_acked_at) {
+      db.setErrorAck(existing.id, false);
+    } else if (existing && existing.role !== 'orchestrator') {
       db.deleteAgentRun(existing.id);
       emitEvent('session:agents:refresh', { sessionId: existing.session_id });
     }
@@ -3433,6 +3529,9 @@ const stopHcEvents = herdr.startEventStream((ev) => {
 let transcriptLinkTimer: ReturnType<typeof setInterval>;
 
 app.addHook('onClose', async () => {
+  clearInterval(discordSummaryTimer);
+  clearInterval(leadPtyStreamPoller);
+  usageLimits.stopBackgroundPolling();
   stopHcEvents();
   clearInterval(transcriptLinkTimer);
   vault.stop();

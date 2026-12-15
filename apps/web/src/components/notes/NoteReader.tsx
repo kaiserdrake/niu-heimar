@@ -116,6 +116,13 @@ export function NoteReader({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [deleted, setDeleted] = useState(false);
   const [busy, setBusy] = useState(false);
+  /** Which verdict is being written up, and the details typed so far. */
+  const [verdict, setVerdict] = useState<'rejected' | 'changes_requested' | null>(null);
+  const [feedback, setFeedback] = useState('');
+  useEffect(() => {
+    setVerdict(null);
+    setFeedback('');
+  }, [noteId]);
   const [linksOpen, setLinksOpen] = useState(() => localStorage.getItem('niu:notes:linksOpen') === '1');
   const [showSaved, setShowSaved] = useState(false);
   const [draftMenuPos, setDraftMenuPos] = useState<{ x: number; y: number } | null>(null);
@@ -289,10 +296,12 @@ export function NoteReader({
           : undefined;
   const noSessionHint = current.hasSession ? undefined : 'No active session to approve for';
 
-  const act = async (status: ProposalStatus) => {
+  const act = async (status: ProposalStatus, details?: string) => {
     setBusy(true);
     try {
-      const next = await setNoteStatus(current.id, current.version, status, current.textHash);
+      const next = await setNoteStatus(current.id, current.version, status, current.textHash, details);
+      setVerdict(null);
+      setFeedback('');
       noteRef.current = next;
       setNote(next);
       markNoteSeen(next.id, next.version);
@@ -462,7 +471,7 @@ export function NoteReader({
               </button>
               <button
                 type="button"
-                onClick={() => void act('changes_requested')}
+                onClick={() => setVerdict(verdict === 'changes_requested' ? null : 'changes_requested')}
                 disabled={blocked || current.status === 'changes_requested'}
                 className={button}
                 style={{ backgroundColor: `${t.yellow}20`, color: t.yellow }}
@@ -471,7 +480,7 @@ export function NoteReader({
               </button>
               <button
                 type="button"
-                onClick={() => void act('rejected')}
+                onClick={() => setVerdict(verdict === 'rejected' ? null : 'rejected')}
                 disabled={blocked || current.status === 'rejected'}
                 className={button}
                 style={{ backgroundColor: `${t.red}20`, color: t.red }}
@@ -482,6 +491,46 @@ export function NoteReader({
           )}
         </div>
       </div>
+
+      {current.isProposal && verdict && (
+        <div className="px-4 py-2 shrink-0 space-y-1.5" style={{ borderBottom: `1px solid ${t.border}`, backgroundColor: t.bgElevated }}>
+          <label className="block text-[11px] font-mono" style={{ color: t.textSecondary }} htmlFor="proposal-feedback">
+            {verdict === 'rejected' ? 'Why is it rejected? (optional)' : 'What should change?'} Sent to the session lead, who passes it to the planner.
+          </label>
+          <textarea
+            id="proposal-feedback"
+            autoFocus
+            rows={4}
+            value={feedback}
+            onChange={(e) => setFeedback(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setVerdict(null);
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && (verdict === 'rejected' || feedback.trim())) {
+                e.preventDefault();
+                void act(verdict, feedback.trim());
+              }
+            }}
+            maxLength={2000}
+            className="w-full rounded px-2 py-1.5 text-[12px] font-mono resize-y outline-none"
+            style={{ backgroundColor: t.bgPty, color: t.textPrimary, border: `1px solid ${t.border}` }}
+          />
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void act(verdict, feedback.trim())}
+              disabled={blocked || (verdict === 'changes_requested' && !feedback.trim())}
+              className={`${button} font-semibold`}
+              style={verdict === 'rejected' ? { backgroundColor: `${t.red}20`, color: t.red } : { backgroundColor: `${t.yellow}20`, color: t.yellow }}
+            >
+              {verdict === 'rejected' ? 'Reject' : 'Request changes'}
+            </button>
+            <button type="button" onClick={() => setVerdict(null)} className={button} style={{ color: t.textSecondary }}>
+              Cancel
+            </button>
+            <span className="ml-auto text-[10.5px] font-mono" style={{ color: t.textMuted }}>Ctrl+Enter to send · {feedback.length}/2000</span>
+          </div>
+        </div>
+      )}
 
       {(pending || deleted) && (
         <div

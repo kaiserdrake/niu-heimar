@@ -7,7 +7,7 @@ import { CouchVaultSync } from '../src/couchdb.js';
 import { forwardVaultEvents, registerVaultRoutes } from '../src/vault/routes.js';
 import { SESSIONS, doc, setup } from './vaultHelpers.js';
 
-async function env(t: TestContext) {
+async function env(t: TestContext, extra: Partial<Parameters<typeof registerVaultRoutes>[1]> = {}) {
   const e = setup();
   const app = Fastify({ routerOptions: { maxParamLength: 1024 } });
   const sent: Array<{ event: string; payload: Record<string, unknown> }> = [];
@@ -17,6 +17,7 @@ async function env(t: TestContext) {
     vault: e.vault,
     couch: new CouchVaultSync(e.db, e.vault, { url: '' }),
     sessionInfo: (id) => SESSIONS[id],
+    ...extra,
   });
   t.after(async () => {
     await app.close();
@@ -584,4 +585,18 @@ test('a decision given in chat updates the proposal, only for the version seen a
   assert.equal((await decide({ ...ok, decision: 'rejected' })).body.note.status, 'rejected');
   const plain = e.vault.create({ title: 'memo', folder: '', domain: 'PERSONAL', isProposal: false });
   assert.equal((await decide({ ...ok, baseVersion: plain.version }, plain.id)).status, 409);
+});
+
+test('request changes and reject pass the typed details to the session once per change', async (t) => {
+  const calls: unknown[][] = [];
+  const e = await env(t, { onFeedback: async (n, verdict, text) => (calls.push([n.id, verdict, text]), 'Told the lead.') });
+  const created = await e.call('POST', '/notes', { title: 'Plan', folder: 'Proposals', domain: 'PERSONAL', isProposal: true, sessionId: 's1' });
+  const id = created.body.note.id;
+  const url = `/notes/${encodeURIComponent(id)}/status`;
+  const first = await e.call('PATCH', url, { baseVersion: 1, status: 'changes_requested', feedback: 'Split\nphase 1' });
+  assert.equal(first.status, 200);
+  assert.equal(first.body.notice, 'Told the lead.');
+  await e.call('PATCH', url, { baseVersion: 1, status: 'changes_requested', feedback: 'again' });
+  await e.call('PATCH', url, { baseVersion: 1, status: 'rejected' });
+  assert.deepEqual(calls, [[id, 'changes_requested', 'Split phase 1'], [id, 'rejected', '']]);
 });

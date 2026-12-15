@@ -20,6 +20,7 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [react(), tailwindcss()],
+    resolve: { alias: { "@9hub/plugin-sdk": path.resolve(rootDir, "packages/plugin-sdk/src") } },
     server: {
       host: webHost,
       port: webPort,

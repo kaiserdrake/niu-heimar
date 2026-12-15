@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react';
+import { hubFetch } from '../api';
 import { Bell, ShieldAlert, Gauge, MessageCircleWarning } from 'lucide-react';
 import type { ThemeTokens } from '../theme';
 
@@ -5,39 +7,75 @@ const WEBHOOK_CHANNELS = [
   {
     envVar: 'DISCORD_WEBHOOK_NEEDS_YOU',
     title: 'Interactive / Needs Input Alerts',
-    desc: 'Fires when an agent enters a blocked state waiting for permission or user input.',
+    desc: 'Reports agents still waiting for permission or input after the configured delay.',
     icon: MessageCircleWarning,
   },
   {
     envVar: 'DISCORD_WEBHOOK_LIMITS',
     title: 'Quota & Rate-Limit Warnings',
-    desc: 'Notifies when a provider approaches rate limits or requires switching routes.',
+    desc: 'Reports providers at 95% or more of a non-monthly quota, at most once per provider per hour.',
     icon: Gauge,
   },
   {
     envVar: 'DISCORD_WEBHOOK_ALERTS',
-    title: 'System & Plugin Alerts',
-    desc: 'Forwards urgent plugin title alerts and Hub healthcheck degradation notices.',
+    title: 'Hub Health Alerts',
+    desc: 'Reports degraded or unhealthy Hub checks. Plugin title alerts stay in the browser.',
     icon: ShieldAlert,
   },
 ];
 
-export function NotificationsView({ t }: { t: ThemeTokens }) {
+type Results = Record<string, { ok: boolean; status: number }>;
+
+export function NotificationsView({ t, fontSize }: { t: ThemeTokens; fontSize: number }) {
+  const [hours, setHours] = useState('Loading…');
+  const [results, setResults] = useState<Results>({});
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    void hubFetch<{ quietHours: string }>('/api/notifications')
+      .then(data => setHours(data.quietHours || 'Off'), () => setHours('Unavailable'));
+  }, []);
+
+  async function sendTest() {
+    setBusy(true);
+    setFailed(false);
+    setResults({});
+    try {
+      setResults(await hubFetch<Results>('/api/notifications/test', { method: 'POST', body: '{}' }));
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
-    <div className="flex-1 overflow-y-auto p-6 space-y-5 max-w-3xl" style={{ backgroundColor: t.bgMain }}>
+    <div className="flex-1 overflow-y-auto p-6 space-y-5 max-w-3xl" style={{ fontSize, backgroundColor: t.bgMain }}>
       <div>
-        <h1 className="text-lg font-semibold flex items-center gap-2" style={{ color: t.textPrimary }}>
+        <h1 className="text-[1.2em] font-semibold flex items-center gap-2" style={{ color: t.textPrimary }}>
           <Bell className="w-4 h-4" style={{ color: t.blue }} />
           Discord Notifications (Outbound Webhooks)
         </h1>
-        <p className="text-xs mt-1" style={{ color: t.textSecondary }}>
+        <p className="mt-1" style={{ color: t.textSecondary }}>
           Configure outbound webhook URLs in <code className="font-mono" style={{ color: t.cyan }}>.env</code> on Midgard and restart the Hub to activate delivery.
         </p>
       </div>
 
-      <div className="space-y-3">
+      <div className="space-y-2" style={{ color: t.textSecondary }}>
+        <p>Quiet hours (Hub local time) · {hours}</p>
+        <p>Tests bypass quiet hours and send one message to each configured channel.</p>
+        <button type="button" disabled={busy} onClick={sendTest}
+          className="rounded-lg px-3 py-2 font-semibold disabled:opacity-60"
+          style={{ backgroundColor: t.bgElevated, color: t.blue, border: `1px solid ${t.border}` }}>
+          {busy ? 'Sending…' : 'Send test'}
+        </button>
+        {failed && <p role="alert">Could not run the test. Check the Hub connection.</p>}
+      </div>
+      <div className="space-y-3" aria-live="polite">
         {WEBHOOK_CHANNELS.map((ch) => {
           const Icon = ch.icon;
+          const result = results[ch.envVar.slice('DISCORD_WEBHOOK_'.length).toLowerCase()];
           return (
             <div
               key={ch.envVar}
@@ -51,15 +89,20 @@ export function NotificationsView({ t }: { t: ThemeTokens }) {
                 <Icon className="w-4 h-4" />
               </div>
               <div className="min-w-0 space-y-1">
-                <div className="text-xs font-semibold" style={{ color: t.textPrimary }}>
+                <div className="font-semibold" style={{ color: t.textPrimary }}>
                   {ch.title}
                 </div>
-                <div className="text-[11px] font-mono" style={{ color: t.cyan }}>
+                <div className="text-[0.9em] font-mono" style={{ color: t.cyan }}>
                   {ch.envVar}
                 </div>
-                <div className="text-[11.5px]" style={{ color: t.textSecondary }}>
+                <div className="text-[1em]" style={{ color: t.textSecondary }}>
                   {ch.desc}
                 </div>
+                {result && (
+                  <p style={{ color: result.ok ? t.cyan : t.yellow }}>
+                    {result.ok ? 'Sent' : result.status ? `Failed (HTTP ${result.status})` : 'Not configured or unreachable'}
+                  </p>
+                )}
               </div>
             </div>
           );

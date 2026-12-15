@@ -8,7 +8,7 @@ export function sessionDot(
   if (attention?.error || local.error) return { color: 'red', label: 'Error', pulse: false } as const;
   if (attention?.blocked || local.blocked) return { color: 'yellow', label: 'Waiting for input', pulse: true } as const;
   if (attention?.waiting) return { color: 'blue', label: `Waiting for ${attention.waiting}...`, pulse: true } as const;
-  if (local.running) return { color: 'blue', label: 'Working', pulse: true } as const;
+  if (attention?.working || local.running) return { color: 'blue', label: 'Working', pulse: true } as const;
   if (local.recentDone) return { color: 'green', label: 'Recently completed', pulse: false } as const;
   return { color: null, label: 'Idle', pulse: false } as const;
 }

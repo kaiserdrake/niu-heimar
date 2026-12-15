@@ -1,13 +1,13 @@
 import { sessionDot } from './lib/sessionDot';
+import { applyStatuses, endRun, mergeFetchedAgents, startRun, type ActiveRuns, type StatusSnapshot } from './lib/runState';
 import { byNewestSession } from './lib/sessionOrder';
-import type { SessionAttention } from '../../hub/src/sessionWaiting';
+import { isUnackedError, type SessionAttention } from '../../hub/src/sessionWaiting';
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
   ArchiveRestore,
   BarChart3,
-  Bell,
   BookOpen,
   ChevronDown,
   ChevronRight,
@@ -26,6 +26,7 @@ import {
   PanelLeft,
   PanelRight,
   Pencil,
+  Network,
   Plug,
   Plus,
   RefreshCw,
@@ -67,18 +68,18 @@ import {
   syncViewScale,
 } from './theme';
 import { classifyBlockedOptionResolution, type BlockedResolutionRecord, type NiuTranscriptBlock } from './HerdrChat';
-import type { AgentEdge, AgentNode, ChatAttachment, DomainName, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchSessionRecord, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, UiPluginConfig, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
+import type { AgentEdge, AgentNode, ChatAttachment, DomainName, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchSessionRecord, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
 import { ArcSpinner } from './components/ArcSpinner';
 import { CommandPalette, filterPaletteCommands, type PaletteCommand, type PaletteMode } from './components/CommandPalette';
 import { LeadModelSelector } from './components/LeadModelSelector';
-import { AnnotateDialog } from './components/AnnotateDialog';
-import { ANNOTATION_PREFIX, annotationTargets, isAnnotationShortcut } from './lib/annotation';
+import { shortcutBlocked } from './plugins/registry';
+import { PluginProvider, usePluginRuntime } from './plugins/PluginProvider';
 import { Modal } from './components/Modal';
 import { ModernTooltip } from './components/ModernTooltip';
 import { NewSessionModal, type NewSessionPayload } from './components/NewSessionModal';
 import { lockNow } from './lib/pinLock';
 import { OnboardingModal } from './components/OnboardingModal';
-import { PluginSpecModal } from './components/PluginSpecModal';
+import { parseSettingsHash, settingsHash, VALID_SETTINGS_TABS } from './components/pluginSettingsModel';
 import { QuakeTerminalDrawer, type QuakeConnState } from './components/QuakeTerminalDrawer';
 import { SpawnModal } from './components/SpawnModal';
 import { ToastStack, type ToastItem } from './components/Toast';
@@ -181,18 +182,6 @@ const VALID_NAV_IDS: ReadonlySet<NavId> = new Set([
   'providers',
   'settings',
 ]);
-const VALID_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set([
-  'look',
-  'machines',
-  'plugins',
-  'alerts',
-  'worktrees',
-  'health',
-  'updates',
-  'privacy',
-  'security',
-]);
-
 function isEditableEventTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
@@ -228,11 +217,10 @@ function loadInitialRoute(): {
     settingsOpen = false;
   } else if (hash) {
     const [head, sub] = hash.split('/');
-    if (head === 'settings') {
+    const settings = parseSettingsHash(hash, settingsTab);
+    if (settings) {
       settingsOpen = true;
-      if (sub && VALID_SETTINGS_TABS.has(sub as SettingsTabId)) {
-        settingsTab = sub as SettingsTabId;
-      }
+      settingsTab = settings.tab;
     } else if (head === 'workspace') {
       settingsOpen = false;
       activeNav = 'workspace';
@@ -395,17 +383,36 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState<string>(() => localStorage.getItem('niu:activeSessionId') || '');
 
   useEffect(() => {
+    function onHashChange() {
+      const route = parseSettingsHash(window.location.hash);
+      if (route) {
+        setSettingsTab(route.tab);
+        setSettingsOpen(true);
+      } else {
+        setSettingsOpen(false);
+      }
+    }
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
     localStorage.setItem('niu:activeNav', activeNav);
     localStorage.setItem('niu:activeView', activeView);
     localStorage.setItem('niu:settingsOpen', settingsOpen ? '1' : '0');
     localStorage.setItem('niu:settingsTab', settingsTab);
+    const previous = parseSettingsHash(window.location.hash);
     const nextHash = settingsOpen
-      ? `#/settings/${settingsTab}`
+      ? settingsHash(settingsTab)
       : activeNav === 'workspace'
         ? `#/workspace/${activeView}`
         : `#/${activeNav}`;
     if (window.location.hash !== nextHash) {
-      window.history.replaceState(null, '', nextHash);
+      if (settingsOpen && previous && previous.tab !== settingsTab) {
+        window.history.pushState(null, '', nextHash);
+      } else {
+        window.history.replaceState(null, '', nextHash);
+      }
     }
   }, [activeNav, activeView, settingsOpen, settingsTab]);
 
@@ -416,6 +423,7 @@ export default function App() {
   }, [activeSessionId]);
   const [agents, setAgents] = useState<AgentNode[]>([]);
   const [sessionAttention, setSessionAttention] = useState<SessionAttention>({});
+  const statusSnapshotRef = useRef<StatusSnapshot>({ at: 0, statuses: {} });
   const [blockedAgentsByKey, setBlockedAgentsByKey] = useState<Record<string, AgentNode>>({});
   const [blockedPromptsByKey, setBlockedPromptsByKey] = useState<Record<string, ActiveBlockedPrompt>>({});
   const [blockedResolutionsByKey, setBlockedResolutionsByKey] = useState<Record<string, BlockedResolutionRecord[]>>(() => {
@@ -460,7 +468,6 @@ export default function App() {
 
   const [routing, setRouting] = useState<RoutingConfig | null>(null);
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
-  const [plugins, setPlugins] = useState<UiPluginConfig[]>([]);
   const [worktreeByDefault, setWorktreeByDefault] = useState(true);
   const [vaultNotes, setVaultNotes] = useState<VaultNoteRecord[]>([]);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
@@ -468,7 +475,7 @@ export default function App() {
   const [researchSessions, setResearchSessions] = useState<ResearchSessionRecord[]>([]);
 
   const [transcriptsByKey, setTranscriptsByKey] = useState<Record<string, TranscriptBlock[]>>(loadPersistedTranscripts);
-  const [activeRunsByKey, setActiveRunsByKey] = useState<Record<string, { runId: string; startedAt: number }>>({});
+  const [activeRunsByKey, setActiveRunsByKey] = useState<ActiveRuns>({});
   const [recentDoneBySession, setRecentDoneBySession] = useState<Record<string, number>>({});
 
   useEffect(() => {
@@ -533,23 +540,16 @@ export default function App() {
   } | null>(null);
   const [chatDiffOpen, setChatDiffOpen] = useState(false);
   const [chatDiffLoading, setChatDiffLoading] = useState(false);
-  const [titleAlert, setTitleAlert] = useState<string | null>(null);
+  const [alert, setTitleAlert] = useState<{ panel: string; title: string; session: string } | null>(null);
   const [ptyFocusRequest, setPtyFocusRequest] = useState<{ herdrId: string; seq: number } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const [annotation, setAnnotation] = useState<{
-    target?: string;
-    image?: File;
-    onSent?: () => void;
-  } | null>(null);
-  const canAnnotate = Boolean(activeSessionId) && activeNav !== 'research';
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteMode, setPaletteMode] = useState<PaletteMode>('commands');
   const [paletteQuery, setPaletteQuery] = useState('');
   const paletteStateRef = useRef({ open: false, mode: 'commands' as PaletteMode });
   paletteStateRef.current = { open: paletteOpen, mode: paletteMode };
   const [spawnModalOpen, setSpawnModalOpen] = useState(false);
-  const [pluginSpecOpen, setPluginSpecOpen] = useState(false);
   const [spawnRole, setSpawnRole] = useState('ui-design');
   const [spawnTask, setSpawnTask] = useState('');
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -720,6 +720,7 @@ export default function App() {
   const loadSessionAgents = async (sid: string, ensureLead = true) => {
     if (!sid) return;
     if (ensureLead) setLoadingLead(true);
+    const requestedAt = Date.now();
     try {
       const data = ensureLead
         ? await hubFetch<{ nodes: AgentNode[]; edges: AgentEdge[]; leadHerdrId?: string }>(
@@ -732,7 +733,7 @@ export default function App() {
       syncBlockedSessionNodes(sid, data.nodes);
       // Drop responses for a session the user has already switched away from.
       if (sid !== activeSessionIdRef.current) return;
-      setAgents(data.nodes);
+      setAgents(mergeFetchedAgents(data.nodes, requestedAt, statusSnapshotRef.current));
       setEdges(data.edges);
       const fallback = (data.nodes.find(isLeadNode) || data.nodes[0])?.herdr_id;
       if (fallback) {
@@ -853,12 +854,11 @@ export default function App() {
    */
   const loadBootstrap = async () => {
     setBootState('loading');
-    const [ws, sess, rt, mcps, pls, wt, notes, sk, res, prov] = await Promise.allSettled([
+    const [ws, sess, rt, mcps, wt, notes, sk, res, prov] = await Promise.allSettled([
       hubFetch<{ machines: WorkspaceMachine[]; projects: ProjectConfig[] }>('/api/workspaces'),
       hubFetch<{ sessions: SessionRecord[] }>('/api/sessions'),
       hubFetch<{ routing: RoutingConfig }>('/api/routing'),
       hubFetch<{ servers: McpServerConfig[] }>('/api/mcps'),
-      hubFetch<{ plugins: UiPluginConfig[] }>('/api/plugins'),
       hubFetch<{ worktreeByDefault: boolean }>('/api/settings/worktree'),
       hubFetch<{ notes: VaultNoteRecord[] }>('/api/vault/notes'),
       hubFetch<{ skills: SkillRecord[] }>('/api/skills'),
@@ -872,7 +872,6 @@ export default function App() {
     if (sess.status === 'fulfilled') setSessions(sess.value.sessions);
     if (rt.status === 'fulfilled') setRouting(rt.value.routing);
     if (mcps.status === 'fulfilled') setMcpServers(mcps.value.servers);
-    if (pls.status === 'fulfilled') setPlugins(pls.value.plugins);
     if (wt.status === 'fulfilled') setWorktreeByDefault(wt.value.worktreeByDefault);
     if (notes.status === 'fulfilled') {
       setVaultNotes(notes.value.notes);
@@ -894,7 +893,7 @@ export default function App() {
       setBootState('error');
       return;
     }
-    const failedCount = [rt, mcps, pls, wt, notes, sk, res, prov].filter((r) => r.status === 'rejected').length;
+    const failedCount = [rt, mcps, wt, notes, sk, res, prov].filter((r) => r.status === 'rejected').length;
     if (failedCount > 0) notifyError(`Hub: ${failedCount} panel${failedCount === 1 ? '' : 's'} failed to load`);
     setBootError(null);
     setBootState('ready');
@@ -956,19 +955,38 @@ export default function App() {
     void loadHealthcheck();
   }, []);
 
+  const pluginSession = sessions.find(s => s.id === activeSessionId);
+  const pluginDomain = projects.find(p => p.id === pluginSession?.project_id)?.domain;
+  const runtime = usePluginRuntime({
+    session: pluginSession && pluginDomain && activeNav !== 'research'
+      ? { id: pluginSession.id, domain: pluginDomain } : null,
+    agents, skills, theme: { tokens: t, fontSize, viewScale },
+    notify: (message, kind) => notify(message, kind === 'warning' ? 'info' : kind),
+    async send(id, input) {
+      if (!await handleSteerAgent(id, input.message, false, input.attachments, { skillSlug: input.skillSlug })) {
+        throw new Error('Could not send. Check the agent and retry.');
+      }
+    },
+  }, agents.find(a => a.session_id === activeSessionId && isLeadNode(a))?.herdr_id);
+  const pluginDialog = runtime.dialog;
+  const pluginDispatch = useRef(runtime.dispatch);
+  pluginDispatch.current = runtime.dispatch;
+  const titleAlert = alert?.session === activeSessionId && runtime.panels.some(p => p.id === alert.panel)
+    ? alert.title : null;
+  useEffect(() => { if (!titleAlert) setTitleAlert(null); }, [titleAlert]);
+
   // Agent events may omit hc_state. Refresh on open and when a new agent lacks it.
-  const needsTerminalState = Boolean(annotation && agents.some(a => !a.hc_state));
+  const needsTerminalState = Boolean(pluginDialog && agents.some(a => !a.hc_state));
   useEffect(() => {
-    if (annotation && activeSessionId) void loadSessionAgents(activeSessionId, false);
-  }, [annotation, activeSessionId, needsTerminalState]);
+    if (pluginDialog && activeSessionId) void loadSessionAgents(activeSessionId, false);
+  }, [pluginDialog, activeSessionId, needsTerminalState]);
 
   // Global Ctrl+Space Command Palette, Quake Terminal (` / ~ / Ctrl+`), and Escape handler
   const quakeModalBlockedRef = useRef(false);
   quakeModalBlockedRef.current = Boolean(
-    annotation ||
+    pluginDialog ||
       paletteOpen ||
       spawnModalOpen ||
-      pluginSpecOpen ||
       settingsOpen ||
       onboardingOpen ||
       newSessionModalProjectId ||
@@ -1010,17 +1028,15 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (annotation) return;
-      if (canAnnotate && isAnnotationShortcut(e) && !quakeModalBlockedRef.current &&
-          !document.querySelector('dialog[open], [role="dialog"]:not([data-note-window]), [role="alertdialog"]') &&
-          !(e.target instanceof Element && e.target.closest('.xterm, [data-note-window]')) &&
-          (!isEditableEventTarget(e.target) ||
-            (e.target instanceof Element && e.target.matches('[data-hc-prompt="true"]')))) {
-        e.preventDefault();
-        e.stopPropagation();
-        setAnnotation({});
-        return;
-      }
+      if (pluginDialog) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (pluginDispatch.current(e, () => shortcutBlocked({
+        modal: quakeModalBlockedRef.current || Boolean(document.querySelector(
+          'dialog[open], [role="dialog"]:not([data-note-window]), [role="alertdialog"]')),
+        terminalOrNote: Boolean(target?.closest('.xterm, [data-note-window]')),
+        editable: isEditableEventTarget(e.target),
+        prompt: Boolean(target?.matches('[data-hc-prompt="true"]')),
+      }))) return;
       const doubleEscape = doubleEscapeRef.current(e, e.timeStamp);
       if (e.isComposing) return;
       const isYenKey =
@@ -1108,7 +1124,6 @@ export default function App() {
         if (quakeModalBlockedRef.current || mcpMenuOpen || sessionMenu) {
           setPaletteOpen(false);
           setSpawnModalOpen(false);
-          setPluginSpecOpen(false);
           setSettingsOpen(false);
           setMcpMenuOpen(false);
           setSessionMenu(null);
@@ -1119,7 +1134,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [mcpMenuOpen, sessionMenu, annotation, canAnnotate]);
+  }, [mcpMenuOpen, sessionMenu, pluginDialog]);
 
   // 1-second live elapsed timer while any agent is running
   const hasAnyActiveRun = Object.keys(activeRunsByKey).length > 0;
@@ -1141,6 +1156,12 @@ export default function App() {
       }
       if (event === 'sessions:attention') {
         setSessionAttention(p.attention as SessionAttention);
+        // Repairs a status whose own update was missed or overtaken by a slower agent list request.
+        const statuses = p.statuses as StatusSnapshot['statuses'] | undefined;
+        if (statuses) {
+          statusSnapshotRef.current = { at: Date.now(), statuses };
+          setAgents((prev) => applyStatuses(prev, statuses));
+        }
       } else if (event === 'agent:run:start') {
         const sid = String(p.sessionId || '');
         const hid = String(p.herdrId || '');
@@ -1148,7 +1169,7 @@ export default function App() {
         const startedAt = typeof p.startedAt === 'number' ? p.startedAt : Date.now();
         if (!sid || !hid) return;
         const key = `${sid}:${hid}`;
-        setActiveRunsByKey((prev) => ({ ...prev, [key]: { runId, startedAt } }));
+        setActiveRunsByKey((prev) => startRun(prev, sid, hid, runId, startedAt));
         if (runId) {
           const workerHerdrId = typeof p.workerHerdrId === 'string' && p.workerHerdrId ? p.workerHerdrId : undefined;
           const workerName = typeof p.workerName === 'string' ? p.workerName : workerHerdrId;
@@ -1200,12 +1221,7 @@ export default function App() {
         const runStatus: 'done' | 'error' = p.status === 'error' ? 'error' : 'done';
         if (!sid || !hid) return;
         const key = `${sid}:${hid}`;
-        setActiveRunsByKey((prev) => {
-          if (!prev[key]) return prev;
-          const next = { ...prev };
-          delete next[key];
-          return next;
-        });
+        setActiveRunsByKey((prev) => endRun(prev, sid, hid, runId));
         setRecentDoneBySession((prev) => ({ ...prev, [sid]: Date.now() }));
         if (runId) {
           const finishedAt = Date.now();
@@ -1384,6 +1400,9 @@ export default function App() {
     },
     () => {
       // Events were missed while disconnected: refetch sessions and the active session's agents.
+      // A run whose "done" was missed (or whose hub restarted) would stay active for good; the hub's
+      // attention snapshot marks the ones still working.
+      setActiveRunsByKey({});
       setFilesDirtySeq((n) => n + 1);
       publishNoteEvent({ type: 'resync' });
       scheduleVaultReload();
@@ -1557,7 +1576,7 @@ export default function App() {
   const tabStatus: TabStatus =
     needsYouItems.length > 0 || titleAlert
       ? 'attention'
-      : bootState === 'error' || agents.some((a) => a.status === 'error')
+      : bootState === 'error' || agents.some(isUnackedError)
         ? 'error'
         : anyRunning
           ? 'working'
@@ -2270,7 +2289,8 @@ export default function App() {
     herdrId: string,
     message: string,
     isRetryApproval = false,
-    attached: ChatAttachment[] = []
+    attached: ChatAttachment[] = [],
+    pluginInput?: { skillSlug?: string }
   ): Promise<boolean> => {
     if (!activeSessionId) return false;
     const allowPermissions = isRetryApproval || autoApprove;
@@ -2278,7 +2298,7 @@ export default function App() {
     const startedAt = Date.now();
 
     // Handle /btw <message>: send additional context without interrupting the active run
-    const btwMatch = !isRetryApproval ? /^\/btw(?:\s+([\s\S]+))?$/i.exec(message.trim()) : null;
+    const btwMatch = !pluginInput && !isRetryApproval ? /^\/btw(?:\s+([\s\S]+))?$/i.exec(message.trim()) : null;
     if (btwMatch) {
       const btwNote = (btwMatch[1] || '').trim();
       if (!btwNote && attached.length === 0) {
@@ -2325,7 +2345,7 @@ export default function App() {
     // Expand registered /skill slugs (at start OR inline mid-sentence) into their full
     // prompt_template for the agent while keeping the user's clean bubble in Stream view.
     let outboundMessage = message;
-    if (!isRetryApproval && !message.startsWith(ANNOTATION_PREFIX)) {
+    if (!isRetryApproval && !pluginInput) {
       const enabledSkills = skills.filter((sk) => sk.enabled !== 0);
       const slugRegex = /(?:^|[\s(])(\/[a-z0-9-]+)(?=$|[\s),.;:!?])/gi;
       const matchedSkills: SkillRecord[] = [];
@@ -2391,6 +2411,7 @@ export default function App() {
           method: 'POST',
           body: JSON.stringify({
             message: outboundMessage,
+            skillSlug: pluginInput?.skillSlug,
             approveOnce: allowPermissions,
             attachments: attached.length > 0 ? attached : undefined,
             runId,
@@ -2660,14 +2681,7 @@ export default function App() {
     setPtyFocusRequest((prev) => ({ herdrId, seq: (prev?.seq ?? 0) + 1 }));
   };
 
-  const annotateChip = canAnnotate
-    ? (target: string, image: File, onSent: () => void) => setAnnotation({ target, image, onSent })
-    : undefined;
   const allPaletteCommands: PaletteCommand[] = [
-    ...(canAnnotate ? [{
-      id: 'annotate', label: '/annotate', desc: 'Mark up a screenshot and send to an agent (Alt+A)',
-      run: () => setAnnotation({}),
-    }] : []),
     {
       id: 'v-ade',
       label: '/view ade',
@@ -2777,9 +2791,10 @@ export default function App() {
       },
     },
   ];
-  const paletteCommands = filterPaletteCommands(allPaletteCommands, paletteQuery);
+  const paletteCommands = filterPaletteCommands([...runtime.commands, ...allPaletteCommands], paletteQuery);
 
   return (
+    <PluginProvider runtime={runtime}>
     <div
       className="h-full w-full overflow-hidden flex flex-col text-sm relative"
       style={{ backgroundColor: t.bgMain, color: t.textPrimary }}
@@ -2873,7 +2888,7 @@ export default function App() {
                 {mcpMenuOpen && (
                   <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r" style={{ backgroundColor: t.cyan }} />
                 )}
-                <Plug className="w-4 h-4" />
+                <Network className="w-4 h-4" />
                 {hasMcpFailure && (
                   <span
                     className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full"
@@ -2884,9 +2899,36 @@ export default function App() {
             );
           })()}
 
+          {/* Plugins live in Settings -> Plugins; this is the shortcut to them. */}
+          {(() => {
+            const pluginsOpen = settingsOpen && settingsTab === 'plugins';
+            return (
+              <button
+                type="button"
+                onClick={() => {
+                  setMcpMenuOpen(false);
+                  setSettingsTab('plugins');
+                  setSettingsOpen(true);
+                }}
+                aria-pressed={pluginsOpen}
+                title="Plugins"
+                aria-label="Plugins"
+                className="w-9 h-9 rounded-lg flex items-center justify-center relative transition-colors"
+                style={{
+                  backgroundColor: pluginsOpen ? t.bgElevated : 'transparent',
+                  color: pluginsOpen ? t.cyan : t.textSecondary,
+                }}
+              >
+                {pluginsOpen && (
+                  <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r" style={{ backgroundColor: t.cyan }} />
+                )}
+                <Plug className="w-4 h-4" />
+              </button>
+            );
+          })()}
+
           {[
             { id: 'usage' as const, icon: BarChart3, label: 'Usage Monitor' },
-            { id: 'notifications' as const, icon: Bell, label: 'Discord Notifications' },
           ].map((item) => {
             const Icon = item.icon;
             const active = !settingsOpen && !mcpMenuOpen && activeNav === item.id;
@@ -2975,7 +3017,7 @@ export default function App() {
             style={{ borderBottom: `1px solid ${t.borderSubtle}` }}
           >
             <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: t.textPrimary }}>
-              <Plug className="w-3.5 h-3.5" style={{ color: t.cyan }} />
+              <Network className="w-3.5 h-3.5" style={{ color: t.cyan }} />
               <span>MCP Servers</span>
             </div>
             <span className="text-[10.5px]" style={{ color: t.textMuted }}>
@@ -3095,7 +3137,7 @@ export default function App() {
         <UsageView sessions={sessions} agents={agents} skills={skills} notes={vaultNotes} t={t} />
       )}
 
-      {activeNav === 'notifications' && <NotificationsView t={t} />}
+      {activeNav === 'notifications' && <NotificationsView t={t} fontSize={fontSize} />}
 
       {activeNav === 'providers' && (
         <ProvidersView
@@ -3472,7 +3514,7 @@ export default function App() {
                           const isAct = s.id === activeSessionId;
                           const recentDoneTs = recentDoneBySession[s.id] || 0;
                           const dot = sessionDot(sessionAttention[s.id], {
-                            error: isAct && agents.some((a) => a.status === 'error'),
+                            error: isAct && agents.some(isUnackedError),
                             blocked: Object.values(blockedAgentsByKey).some((a) => a.session_id === s.id),
                             running: Object.keys(activeRunsByKey).some((k) => k.startsWith(`${s.id}:`)) ||
                               (isAct && leadAgent?.status === 'working'),
@@ -3764,7 +3806,6 @@ export default function App() {
                   nowTick={nowTick}
                   leadPromptValue={promptValue}
                   onLeadPromptChange={setPromptValue}
-                  onAnnotate={annotateChip}
                   onSendToAgent={(hid, text, atts) => handleSteerAgent(hid, text, false, atts)}
                   onInterruptAgent={handleInterruptAgent}
                   onOpenPalette={() => {
@@ -4089,14 +4130,11 @@ export default function App() {
                   onSelectNode={setSelectedNodeId}
                   onFocusAgentTui={(hid) => openAgentInTui(hid)}
                   onSteerAgent={(id, text, attachments) => handleSteerAgent(id, text, false, attachments)}
-                  onAnnotate={annotateChip}
-                  slashCommands={allPaletteCommands.filter(cmd => cmd.id === 'annotate')}
                   onOpenSpawn={() => setSpawnModalOpen(true)}
-                  plugins={plugins}
                   titleAlert={titleAlert}
-                  onTriggerTitleAlert={setTitleAlert}
+                  alertPanel={alert?.panel}
+                  onTriggerTitleAlert={(panel, title) => setTitleAlert({ panel, title, session: activeSessionId })}
                   onClearTitleAlert={() => setTitleAlert(null)}
-                  onOpenPluginSpec={() => setPluginSpecOpen(true)}
                   onClose={() => setRightOpen(false)}
                   sessionId={activeSessionId}
                   notify={notify}
@@ -4165,23 +4203,6 @@ export default function App() {
       />
       {activeNav !== 'workspace' && (
         <ToastStack toasts={toasts} onDismiss={dismissToast} t={t} />
-      )}
-
-      {annotation && (
-        <AnnotateDialog
-          t={t}
-          sessionId={activeSessionId || null}
-          targets={annotationTargets(agents, activeSessionId)}
-          defaultTarget={annotation.target ?? leadAgent?.herdr_id ?? ''}
-          initialImage={annotation.image}
-          onSend={async (id, message, attachments) => {
-            if (!await handleSteerAgent(id, message, false, attachments)) {
-              throw new Error('Could not send annotation. Check the agent and retry.');
-            }
-            annotation.onSent?.();
-          }}
-          onClose={() => setAnnotation(null)}
-        />
       )}
 
       {paletteOpen && (
@@ -4273,7 +4294,6 @@ export default function App() {
         />
       )}
 
-      {pluginSpecOpen && <PluginSpecModal onClose={() => setPluginSpecOpen(false)} t={t} />}
 
       {editSummaryTarget && (
         <Modal
@@ -4473,9 +4493,6 @@ export default function App() {
                 onRunHealthcheckFix={runHealthcheckFix}
                 worktreeByDefault={worktreeByDefault}
                 onWorktreeByDefaultChange={setWorktreeByDefault}
-                plugins={plugins}
-                onPluginsChange={setPlugins}
-                onOpenPluginSpec={() => setPluginSpecOpen(true)}
                 onOpenNotifications={() => setActiveNav('notifications')}
                 themeId={themeId}
                 onThemeChange={setThemeId}
@@ -4651,6 +4668,7 @@ export default function App() {
         t={t}
       />
     </div>
+    </PluginProvider>
   );
 }
 

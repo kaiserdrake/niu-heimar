@@ -58,6 +58,18 @@
       }
     },
     {
+      "id": "annotateimg",
+      "name": "AnnotateImg (built in)",
+      "category": "runtime",
+      "required": true,
+      "updateCheck": { "linux": false },
+      "checkCmd": "if [ -f scripts/verify-vendor.mjs ]; then node scripts/verify-vendor.mjs; else node ../../scripts/verify-vendor.mjs; fi",
+      "install": {
+        "any": "if node scripts/verify-vendor.mjs; then exit 0; elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then git checkout -- vendor/annotateimg vendor/annotateimg.lock.json && node scripts/verify-vendor.mjs; else echo 'Restore vendor/annotateimg and vendor/annotateimg.lock.json from the deployed 9hub release.' >&2; exit 1; fi"
+      },
+      "authHint": "No upstream credentials needed. AnnotateImg updates ship only with 9hub releases."
+    },
+    {
       "id": "zsh",
       "name": "Zsh (session PTY shell)",
       "category": "shell",

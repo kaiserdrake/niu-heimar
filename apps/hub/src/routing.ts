@@ -75,7 +75,7 @@ export class AgentRouter {
   private readonly primaryPath: string;
   private readonly fallbackPath: string;
 
-  constructor(rootDir: string) {
+  constructor(rootDir: string, private readonly onQuotaFallback?: (provider: ProviderId) => void) {
     this.primaryPath = path.join(rootDir, 'config/routing.json');
     this.fallbackPath = path.join(rootDir, 'config/routing.example.json');
     const target = fs.existsSync(this.primaryPath) ? this.primaryPath : this.fallbackPath;
@@ -164,6 +164,7 @@ export class AgentRouter {
     ) {
       return route;
     }
+    this.onQuotaFallback?.(route.provider);
     return {
       ...route,
       provider: route.fallback.provider,

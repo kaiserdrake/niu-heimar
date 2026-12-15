@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { AttachmentStore } from '../src/attachments.js';
+import Fastify from 'fastify';
+import { AttachmentStore, registerAttachmentDelete } from '../src/attachments.js';
 
 const scope = JSON.stringify(['PERSONAL', 'sess-a']);
 const other = JSON.stringify(['PERSONAL', 'sess-b']);
@@ -57,4 +58,31 @@ test('session cleanup removes owned directories and records, preserving unowned 
   assert.equal(fs.readFileSync(path.join(outside, '.trace-owner'), 'utf8'), scope);
   assert.ok(store.resolveFile(foreign.id, foreign.name, other));
   assert.ok(store.resolveFile(unowned.id, unowned.name, scope));
+});
+
+
+test('DELETE requires exact ownership, removes file and record and cannot follow an escape', async t => {
+  const store = fixture(t);
+  const app = Fastify();
+  t.after(() => app.close());
+  registerAttachmentDelete(app, store, id => id === 'sess-b' ? other : id === 'sess-a' ? scope : undefined);
+  const remove = async (id: string, sessionId = 'sess-a') => (await app.inject({
+    method: 'DELETE', url: '/api/attachments/' + encodeURIComponent(id), payload: { sessionId },
+  })).statusCode;
+  const owned = store.saveBase64File(input, scope);
+  assert.equal(await remove(owned.id, 'sess-b'), 404);
+  assert.equal(await remove(owned.id, 'unknown'), 404);
+  assert.equal(await remove(store.saveBase64File(input).id), 404);
+  assert.equal(await remove(store.saveBase64File(input, '["WORK","sess-a"]').id), 404);
+  assert.ok(fs.existsSync(owned.path));
+  assert.equal(await remove(owned.id), 200);
+  assert.ok(!fs.existsSync(path.dirname(owned.path)));
+  assert.equal(await remove(owned.id), 404);
+  const outside = path.resolve(store.rootDir, '../att-abc');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, '.trace-owner'), scope);
+  fs.symlinkSync(outside, path.join(store.rootDir, 'att-bad'));
+  assert.equal(await remove('att-bad'), 404);
+  assert.equal(await remove('../att-abc'), 404);
+  assert.ok(fs.existsSync(path.join(outside, '.trace-owner')));
 });

@@ -1,0 +1,22 @@
+{
+  "repository": "https://github.com/kaiserdrake/9hub-plugins-AnnotateImg.git",
+  "commit": "08907caf75e82872d5d80518213f5a84de4791af",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "sdk": {
+    "version": "1.0.0",
+    "peer": "^1.0.0",
+    "sha256": "95527c1e2d24e7c345fc7c7b81b474d587f86de0a2314266171be7117b4cc589"
+  },
+  "files": {
+    "NOTICE": "f5ba28286ddd516b9ea528923cf0aeb44d38c1100ce32a764588d332fdad565c",
+    "src/Editor.tsx": "d27e61d88a0582ae6b7267a2ab96e9bb2585f43af1075c0c1cd736cfe5bf81e5",
+    "src/Settings.tsx": "6a62409606067b8ef4b4173346077033508c000198ca01edf74c613fcba52704",
+    "src/image.ts": "a770bb574869c7b97a9b81a93650e20bebfaf268cc6d467732c3fc57e17f4fef",
+    "src/index.ts": "2359e6a5318fa9862906b3c5728481bfcc847fd09d83274167ba56e2630f489e",
+    "src/message.ts": "50aed1583823905c30d443d09218d93f7415c7af79b53297f34beedbaef8e4b0",
+    "src/presets.ts": "787948ce841a60d0316537cccbec23a2b7570d2974f2f5831c27ac60d935fbe3",
+    "src/render.ts": "45097d5e336abe782ba3ff1833d33da6641df097d2c25172aa76b1e1179fef77",
+    "src/shapes.ts": "5fb6927e3802884a79c23d0c799abfbfd0fdff582986c669f5348132538eaac9"
+  }
+}

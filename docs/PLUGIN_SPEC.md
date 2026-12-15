@@ -1,63 +1,109 @@
-# niu-heimar Custom UI Plugin Specification (v1)
+## Add a plugin
 
-## 1. Overview
+Open **Plugins** in the left toolbar (or **Settings → Plugins**). Enter a name and an external HTTP(S) URL without credentials. Use a different hostname from the hub, even if the port differs.
 
-Right-sidebar UI plugins mount as tabs alongside **Agents** and **Graph** in the right sidepanel.
-Plugins remain mounted in the background while you switch tabs so timers, dashboards, or
-notifications keep running without losing state.
+Choose the domains where the tab should appear. PERSONAL and EXTRAS start selected. Select **Allow in WORK** only if the site is appropriate for work. Leave site storage off unless you trust the site. Press **+Plugin** to save, then open its sidebar tab to load the page.
 
-## 2. Registering a Plugin (`config/plugins.json`)
+Changes to enabled state and domains apply across browsers using this hub. Clear **Enabled** to keep the configuration but stop the plugin. **Remove** deletes an Installed entry. Built in plugins ship with the app and can be disabled.
 
-    {
-      "plugins": [
-        {
-          "id": "my-tool",
-          "title": "My Tool",
-          "kind": "iframe",
-          "url": "http://127.0.0.1:5179",
-          "allowInWorkDomain": true,
-          "observeTitleAlerts": true,
-          "sandbox": "allow-scripts allow-same-origin allow-forms"
-        }
-      ]
-    }
+## Create an iframe page
 
-### Supported Plugin Kinds
-- `iframe`: Embeds any local, LAN, or external web app URL (e.g., a Pomodoro site, Grafana panel, or local dev tool).
-- `react`: Drop an ESM bundle into `~/.config/niu-heimar/plugins/<id>/index.js` exporting `default function PluginView({ ctx, theme, bridge })`.
+Host a page that permits embedding by your hub. Replace the example parent origin with your hub's exact scheme, hostname and port.
 
-## 3. Forwarding Browser Tab Title Alerts (`document.title`)
+```html
+<!doctype html>
+<title>Team board</title>
+<button id="ready">Flag this tab</button>
+<button id="clear">Clear</button>
+<script>
+  const hub = 'https://hub.example.org:8443';
+  document.querySelector('#ready').onclick = () =>
+    parent.postMessage({ type: 'niu:title-alert', title: 'Ready' }, hub);
+  document.querySelector('#clear').onclick = () =>
+    parent.postMessage({ type: 'niu:clear-alert' }, hub);
+</script>
+```
 
-When an embedded web app updates its title bar for an alert (for example, a Pomodoro web app
-changing its Chrome tab title), forward it to `niu-heimar` via `window.postMessage`:
+For **Team board**, the hub assigns a unique ID and generates a manifest like this in the plugins array of `config/plugins.json`. The version describes the saved definition. The website can change independently.
 
-    window.parent.postMessage({
-      type: "niu:title-alert",
-      pluginId: "my-tool",
-      title: "Break Time!",
-      urgent: true
-    }, "*");
+```json
+{
+  "id": "team-board", "name": "Team board",
+  "version": "1.0.0", "apiVersion": 1,
+  "domains": ["PERSONAL", "EXTRAS"],
+  "capabilities": ["panels:alert"],
+  "panels": [
+    { "id": "team-board", "type": "iframe", "url": "https://board.example.org/" }
+  ]
+}
+```
 
-    // Clear once acknowledged:
-    window.parent.postMessage({
-      type: "niu:clear-alert",
-      pluginId: "my-tool"
-    }, "*");
+The sandbox permits scripts, forms and popups. By default the frame has an opaque origin to isolate it from site storage. **Allow site storage and sign-in** adds `allow-same-origin`. The site may then share data and sign-in across WORK and PERSONAL. Browser privacy settings may still restrict cookies.
 
-For third-party sites you do not control, you can inject a small userscript or local reverse-proxy
-shim that attaches a `MutationObserver` to `document.querySelector('title')` and posts
-`niu:title-alert` whenever `document.title` changes.
+Frames receive no host object, even inside a framework plugin. They cannot call host methods or read session data through the SDK. The host checks the active frame window, origin, message format and capability before updating that tab. **Planned for Phase 4** are `niu:theme` and `niu:send-prompt` (draft only, the user sends it).
 
-## 4. Bridge Message Protocol
+## Create a framework plugin
 
-| Direction | `type` | Payload | Effect |
-| --- | --- | --- | --- |
-| Plugin -> Hub | `niu:title-alert` | `{ title, urgent? }` | Mirrors alert onto `niu-heimar` browser tab title & header badge |
-| Plugin -> Hub | `niu:clear-alert` | `{}` | Clears active tab title alert |
-| Plugin -> Hub | `niu:send-prompt` | `{ text }` | Inserts text into the active agent's prompt |
-| Hub -> Plugin | `niu:theme` | `{ themeId, tokens }` | Syncs One Dark Pro color tokens into the plugin |
+Start a standalone repository. Follow `packages/plugin-sdk/README.md` to verify and pin the SDK archive in your development dependencies and commit the lockfile. Declare React and the SDK as peers so production uses the host copies. See `9hub-plugins-AnnotateImg` for a working example.
 
-## 5. Security & Domain Isolation
+```ts
+import { definePlugin } from '@9hub/plugin-sdk';
 
-- `iframe` plugins run inside strict `sandbox` attributes and cannot access Hub SQLite or SSH keys.
-- Set `"allowInWorkDomain": false` for personal cloud apps so they auto-hide in `WORK` sessions.
+export default definePlugin({
+  id: 'hello', name: 'Hello', version: '1.0.0', apiVersion: 1,
+  domains: ['PERSONAL'], capabilities: ['storage'],
+  commands: [{
+    id: 'open', title: 'Say hello', slash: '/hello', shortcut: 'Alt+H',
+    run({ host }) {
+      host.openDialog(() => String(host.storage.get('greeting') ?? 'Hello'));
+    },
+  }],
+});
+```
+
+Add image chip buttons with `imageActions`, sidebar tabs with `panels`, or lazy preferences with `settings: () => import('./Settings')`. Export a default React component receiving `{ host }`. Keep large editors behind dynamic imports.
+
+After review, maintainers register the package in `apps/web/src/plugins/registry.ts` and reserve its ID in the hub's `BUILTIN_PLUGIN_IDS`. For a local package the registry change looks like this.
+
+```ts
+import hello from './builtin/hello';
+export const BUILTINS: readonly PluginManifest[] = [annotateimg, hello];
+```
+
+For an AnnotateImg release, maintainers review the exact upstream diff, dependencies and permissions, then pin the reviewed source and notices to a full commit with version and hashes. The approved snapshot ships as **Built in** through **Settings → Updates**. Users need no upstream credentials or separate plugin updater.
+
+## Host API and security
+
+Framework code runs with the app's privileges. The host rejects undeclared calls to catch mistakes. Code review protects the app because a permission prompt cannot isolate JavaScript running inside it. Runtime additions are limited to sandboxed URLs.
+
+| Capability | Access |
+| --- | --- |
+| `agents:send` | `agents()` and `sendToAgent()` for the current session |
+| `attachments` | `uploadAttachment()` and `deleteAttachment()` |
+| `skills:read` | `skills()` for enabled skills allowed in this domain |
+| `storage` | `storage.get()` and `storage.set()` for preferences |
+| `panels:alert` | Frame messages to flag or clear that tab |
+
+Framework plugins also receive `session()`, `theme`, `notify()`, `openDialog()` and `closeDialog()`. A host belongs to its opening session and domain. Switching sessions prevents sends through the old host. Blocked agents must receive your answer first. Sending a skill requires both agent and skill capabilities.
+
+Keep preferences small. Browser storage uses `niu:plugin:<id>:<domain>:` to separate plugins and domains. Keep images out of preferences.
+
+## Test a plugin
+
+Use the SDK testing entry point in your isolated harness. Run the example command and check the rendered greeting.
+
+```ts
+import { createFakeHost } from '@9hub/plugin-sdk/testing';
+import hello from './src';
+
+const host = createFakeHost({
+  pluginId: hello.id, domain: 'PERSONAL',
+  capabilities: hello.capabilities, enforceCapabilities: true,
+});
+hello.commands[0].run({ host });
+if (host.dialog?.() !== 'Hello') throw new Error('Unexpected greeting');
+```
+
+Try blocked agents, failed sends and a session switch with synthetic data. In the example repo run `npm ci`, `npm run dev`, then `npm run typecheck`, `npm test` and `npm run build`. Repeat the checks in 9hub against the host SDK before shipping.
+
+In the app, check shortcuts and slash commands, tab alerts and clearing, disabling, and switching into WORK. Verify that a conflicting shortcut or unsupported API version leaves the plugin listed with a reason and no active contributions.

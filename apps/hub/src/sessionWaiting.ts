@@ -5,11 +5,16 @@ interface TurnBlock {
 }
 
 interface Agent {
+  error_acked_at?: string | null;
   herdr_id: string;
   role?: string;
   status?: string;
   hc_state?: string;
   name?: string;
+}
+
+export function isUnackedError(agent: Pick<Agent, 'status' | 'error_acked_at'>): boolean {
+  return agent.status === 'error' && !agent.error_acked_at;
 }
 
 export function latestLeadRun<T extends TurnBlock>(blocks: readonly T[]): T | undefined {
@@ -28,7 +33,28 @@ export function waitingFor(agents: readonly Agent[], run?: TurnBlock, leadId?: s
   return names.join(', ') || run?.pendingTasks?.join(', ') || undefined;
 }
 
-export type SessionAttention = Record<string, { waiting?: string; error?: boolean; blocked?: boolean }>;
+/**
+ * The recorded status no longer matches what the terminal reports. idle and done are the same resting
+ * state, and a CLI that reports no status at all is tracked by its screen instead.
+ */
+export function statusDrifted(recorded: string, live: string, reported: boolean): boolean {
+  const rest = (s: string) => (s === 'done' ? 'idle' : s);
+  return reported && rest(recorded) !== rest(live);
+}
+
+/** A worker card's status. Its "done" event is lost when the hub restarts or the socket drops, so the worker decides. */
+export function workerRunStatus(
+  run: { status?: string; startedAt?: number },
+  worker: { status?: string } | undefined,
+  now = Date.now()
+): string | undefined {
+  if (run.status !== 'running' || worker?.status === 'working' || worker?.status === 'blocked') return run.status;
+  // A worker that was just spawned may not be listed, or may still be idle.
+  if (now - (run.startedAt ?? 0) < 15_000) return run.status;
+  return worker?.status === 'error' ? 'error' : 'done';
+}
+
+export type SessionAttention = Record<string, { waiting?: string; error?: boolean; blocked?: boolean; working?: boolean }>;
 
 // A complete replacement snapshot, independent of the browser's selected session or transcript cache.
 export function sessionAttention(
@@ -46,11 +72,15 @@ export function sessionAttention(
   for (const [sid, group] of sessions) {
     const lead = group.find(a => a.role === 'orchestrator') ?? group.find(a => !a.parent_agent_id);
     if (!lead) continue;
-    if (group.some(a => a.status === 'error')) result[sid] = { error: true };
+    if (group.some(isUnackedError)) result[sid] = { error: true };
     else if (group.some(a => a.status === 'blocked')) result[sid] = { blocked: true };
-    else if (lead.status !== 'working') {
+    else {
+      // A lead blocked on `hc wait` still reports "working"; the session is waiting regardless.
       const waiting = waitingFor(group, runs.get(`${sid}:${lead.herdr_id}`), lead.herdr_id);
       if (waiting) result[sid] = { waiting };
+      // Turns typed in the terminal or started by a worker's report emit no run:start, so the browser
+      // cannot tell that a session it is not showing is working.
+      else if (lead.status === 'working') result[sid] = { working: true };
     }
   }
   return result;

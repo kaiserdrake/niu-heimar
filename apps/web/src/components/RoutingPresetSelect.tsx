@@ -8,13 +8,16 @@ const FILTER_THRESHOLD = 8;
 
 export interface RoutingPresetSelectProps {
   presets: RoutingPreset[];
+  /** The preset whose tables are shown. */
+  viewId?: string;
+  /** The preset the hub is using for new delegations. */
   activeId?: string;
-  onActivate: (id: string) => void;
+  onView: (id: string) => void;
   t: ThemeTokens;
 }
 
-/** Dropdown showing the active routing preset; choosing another one activates it. */
-export function RoutingPresetSelect({ presets, activeId, onActivate, t }: RoutingPresetSelectProps) {
+/** Dropdown choosing which routing preset is shown. It never changes the active preset. */
+export function RoutingPresetSelect({ presets, viewId, activeId, onView, t }: RoutingPresetSelectProps) {
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState('');
   const [highlight, setHighlight] = useState(0);
@@ -22,7 +25,7 @@ export function RoutingPresetSelect({ presets, activeId, onActivate, t }: Routin
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const listId = useId();
 
-  const active = presets.find((p) => p.id === activeId);
+  const viewed = presets.find((p) => p.id === viewId);
   const filterable = presets.length >= FILTER_THRESHOLD;
   const wanted = filter.trim().toLowerCase();
   const shown = wanted ? presets.filter((p) => p.name.toLowerCase().includes(wanted)) : presets;
@@ -44,7 +47,7 @@ export function RoutingPresetSelect({ presets, activeId, onActivate, t }: Routin
 
   const show = () => {
     setFilter('');
-    setHighlight(Math.max(0, presets.findIndex((p) => p.id === activeId)));
+    setHighlight(Math.max(0, presets.findIndex((p) => p.id === viewId)));
     setOpen(true);
   };
   const close = () => {
@@ -53,7 +56,7 @@ export function RoutingPresetSelect({ presets, activeId, onActivate, t }: Routin
   };
   const choose = (id: string) => {
     close();
-    if (id !== activeId) onActivate(id);
+    if (id !== viewId) onView(id);
   };
 
   const onListKeyDown = (e: React.KeyboardEvent) => {
@@ -92,16 +95,16 @@ export function RoutingPresetSelect({ presets, activeId, onActivate, t }: Routin
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
-        aria-label={`Active routing preset: ${active?.name ?? 'none'}`}
-        title={presets.length === 0 ? 'Copy to a new preset to start switching' : active?.name}
+        aria-label={`Viewed routing preset: ${viewed?.name ?? 'none'}`}
+        title={presets.length === 0 ? 'Copy to a new preset to start switching' : 'Choose which preset to view. Use Activate to start using it.'}
         className="min-w-[14rem] max-w-[20rem] px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-2 niu-hover-surface disabled:opacity-45"
         style={{ backgroundColor: t.bgChrome, color: t.textPrimary, border: `1px solid ${t.border}` }}
       >
-        {active && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: t.green }} />}
+        {viewed && viewed.id === activeId && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: t.green }} />}
         <span className="truncate flex-1 text-left">
-          {active?.name ?? (presets.length ? 'Select a preset' : 'No presets yet')}
+          {viewed?.name ?? (presets.length ? 'Select a preset' : 'No presets yet')}
         </span>
-        {active && (
+        {viewed && viewed.id === activeId && (
           <span
             className="px-1.5 rounded text-[9.5px] uppercase tracking-wider"
             style={{ backgroundColor: `${t.green}18`, color: t.green }}
@@ -118,7 +121,7 @@ export function RoutingPresetSelect({ presets, activeId, onActivate, t }: Routin
           style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
         >
           <div className="px-3 pt-2 pb-1 text-[9.5px] uppercase tracking-wider" style={{ color: t.textMuted }}>
-            Switch active preset ({presets.length})
+            View preset ({presets.length})
           </div>
           {filterable && (
             <div className="px-2 pb-1.5">
@@ -155,36 +158,31 @@ export function RoutingPresetSelect({ presets, activeId, onActivate, t }: Routin
           >
             {shown.map((p, i) => {
               const isActive = p.id === activeId;
+              const isViewed = p.id === viewId;
               const highlighted = p.id === current?.id;
               return (
                 <div
                   key={p.id}
                   id={optionId(p.id)}
                   role="option"
-                  aria-selected={isActive}
+                  aria-selected={isViewed}
                   onMouseEnter={() => setHighlight(i)}
                   // Keeps focus on the list or filter box while clicking.
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => choose(p.id)}
                   className="px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-2 cursor-pointer"
                   style={{
-                    backgroundColor: highlighted ? t.bgElevated : isActive ? `${t.green}12` : 'transparent',
+                    backgroundColor: highlighted ? t.bgElevated : isViewed ? `${t.blue}12` : 'transparent',
                     color: t.textPrimary,
                   }}
                 >
-                  <Check className="w-3.5 h-3.5 shrink-0" style={{ color: t.green, opacity: isActive ? 1 : 0 }} />
+                  <Check className="w-3.5 h-3.5 shrink-0" style={{ color: t.blue, opacity: isViewed ? 1 : 0 }} />
                   <span className="truncate flex-1">{p.name}</span>
                   {isActive ? (
                     <span className="text-[9.5px] uppercase tracking-wider" style={{ color: t.green }}>
                       Active
                     </span>
-                  ) : (
-                    highlighted && (
-                      <span className="text-[11px]" style={{ color: t.blue }}>
-                        Activate
-                      </span>
-                    )
-                  )}
+                  ) : null}
                 </div>
               );
             })}

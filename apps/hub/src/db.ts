@@ -21,6 +21,15 @@ export function expandHome(p: string): string {
   return p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p;
 }
 
+export interface UsageBreakdownRow {
+  key: string;
+  label: string;
+  provider: ProviderId;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
 export class HubDatabase {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
@@ -151,6 +160,11 @@ export class HubDatabase {
       UPDATE research_sessions SET provider = 'gemini-neon', model = 'gemini-4-hydrogen-medium'
         WHERE provider = 'gemini';
     `);
+
+    const agentCols = this.db.prepare('PRAGMA table_info(agent_runs)').all();
+    if (!agentCols.some(c => c.name === 'error_acked_at')) {
+      this.db.exec('ALTER TABLE agent_runs ADD COLUMN error_acked_at TEXT');
+    }
 
     const sessionCols = this.db
       .prepare('PRAGMA table_info(sessions)')
@@ -438,6 +452,7 @@ export class HubDatabase {
            role = excluded.role,
            provider = excluded.provider,
            model = excluded.model,
+           error_acked_at = CASE WHEN excluded.status = 'error' THEN agent_runs.error_acked_at END,
            status = excluded.status,
            summary = excluded.summary,
            -- Drives "last activity": re-syncs (e.g. opening a session) must not count. idle/done can
@@ -463,6 +478,13 @@ export class HubDatabase {
     return this.db
       .prepare('SELECT * FROM agent_runs WHERE id = ?')
       .get(input.id) as unknown as AgentRunRecord;
+  }
+
+  setErrorAck(id: string, known: boolean): AgentRunRecord | undefined {
+    return this.db.prepare(`
+      UPDATE agent_runs SET error_acked_at = CASE WHEN ? THEN COALESCE(error_acked_at, datetime('now')) END
+      WHERE id = ? AND status = 'error' RETURNING *
+    `).get(Number(known), id) as unknown as AgentRunRecord | undefined;
   }
 
   addAgentEdge(edge: {
@@ -773,6 +795,9 @@ export class HubDatabase {
       costUsd: number;
     }>;
     recent: UsageEventRecord[];
+    byModel: UsageBreakdownRow[];
+    byRole: UsageBreakdownRow[];
+    bySession: UsageBreakdownRow[];
   } {
     const hasWindow = Number.isFinite(days) && days > 0;
     const whereClause = hasWindow ? `WHERE created_at >= datetime('now', ?)` : '';
@@ -858,7 +883,24 @@ export class HubDatabase {
       `SELECT * FROM usage_events ${whereClause} ORDER BY id DESC LIMIT 25`
     );
 
-    return { totals, byProvider, byDomain, daily, recent };
+    // Highest token use first. Rows without a recorded role/session still count, under a placeholder.
+    const breakdown = (key: string, label: string, limit: number, join = '') =>
+      runAll<UsageBreakdownRow>(
+        `SELECT ${key} AS key, ${label} AS label,
+           MIN(provider) AS provider,
+           COUNT(*) AS requests,
+           COALESCE(SUM(input_tokens), 0) AS inputTokens,
+           COALESCE(SUM(output_tokens), 0) AS outputTokens
+         FROM usage_events ${join} ${whereClause}
+         GROUP BY ${key}
+         ORDER BY (inputTokens + outputTokens) DESC
+         LIMIT ${limit}`
+      );
+    const byModel = breakdown("provider || '/' || model", "model", 12);
+    const byRole = breakdown("COALESCE(NULLIF(role, ''), 'unknown')", "COALESCE(NULLIF(role, ''), 'unknown')", 12);
+    const bySession = breakdown("COALESCE(usage_events.session_id, 'none')", "COALESCE(usage_events.session_id, 'none')", 8);
+
+    return { totals, byProvider, byDomain, daily, recent, byModel, byRole, bySession };
   }
 
   clearUsageEvents(): void {
