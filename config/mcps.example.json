@@ -33,12 +33,11 @@
     {
       "id": "obsidian-vault-mcp",
       "name": "obsidian-vault-mcp",
-      "transport": "stdio",
+      "transport": "http",
       "scope": "workspace",
-      "command": "npx -y @niu/obsidian-vault-mcp --vault ~/WORKSPACE/.vault",
       "workAllowed": true,
       "enabled": true,
-      "description": "Local Obsidian-style Markdown vault, [[wikilinks]], proposals, and backlinks."
+      "description": "Session-scoped Markdown notes and proposals served by the hub."
     },
     {
       "id": "notebooklm-mcp",

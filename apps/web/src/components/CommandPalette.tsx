@@ -110,6 +110,7 @@ export interface CommandPaletteProps {
   mode: PaletteMode;
   onModeChange: (mode: PaletteMode) => void;
   domain: DomainName;
+  sessionId?: string;
   query: string;
   onQueryChange: (query: string) => void;
   /** Already filtered by `query`. */
@@ -124,6 +125,7 @@ export function CommandPalette({
   mode,
   onModeChange,
   domain,
+  sessionId,
   query,
   onQueryChange,
   commands,
@@ -142,6 +144,7 @@ export function CommandPalette({
     return (
       <NoteSearchList
         domain={domain}
+        sessionId={sessionId}
         query={query}
         onQueryChange={onQueryChange}
         onReturnToCommands={() => {

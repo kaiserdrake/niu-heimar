@@ -1,7 +1,9 @@
 import type { DomainName } from '../../types';
 import type { NoteDomain, NoteSummary, NoteTree, TreeNote } from '../../lib/vaultApi';
 
-export type Scope = 'session' | 'project' | 'all';
+import { normalizeView, type NoteScope, type ViewState } from '../../lib/notesView';
+
+export type Scope = NoteScope;
 export type Filter = 'all' | 'proposals' | 'notes' | 'review';
 
 export type Row =
@@ -18,11 +20,26 @@ export function noteFolder(note: NoteSummary): string {
 export const inScope = (n: TreeNote, scope: Scope) =>
   scope === 'all' || (scope === 'session' ? n.inSession : n.inProject);
 
-export const matchesFilter = (n: TreeNote, filter: Filter) =>
-  filter === 'all' ||
-  (filter === 'proposals' && n.isProposal) ||
-  (filter === 'notes' && !n.isProposal) ||
-  (filter === 'review' && n.isProposal && n.status === 'review');
+export const matchesType = (n: TreeNote, type: ViewState['type']) =>
+  type === 'both' || (type === 'proposals' ? n.isProposal : !n.isProposal);
+
+/** An empty selection matches everything; selected statuses OR together. */
+export const matchesStatus = (n: TreeNote, statuses: ViewState['statuses']) =>
+  !statuses.length || (n.isProposal && (statuses as string[]).includes(n.status));
+
+export const matchesFilter = (n: TreeNote, filter: Filter) => {
+  const view = viewFromFilter('all', filter);
+  return matchesType(n, view.type) && matchesStatus(n, view.statuses);
+};
+
+/** Adapter for the legacy strip UI: "Review" is Proposals plus the review status. */
+export function viewFromFilter(scope: Scope, filter: Filter): ViewState {
+  return normalizeView({
+    scope, group: 'folder',
+    type: filter === 'review' ? 'proposals' : filter === 'all' ? 'both' : filter,
+    statuses: filter === 'review' ? ['review'] : [],
+  });
+}
 
 const rank = (name: string) => name === 'Proposals' ? 0 : name === 'Notes' ? 1 : name === 'Unsorted' ? 3 : 2;
 const compare = (a: string, b: string) => rank(a) - rank(b) || a.localeCompare(b);
@@ -43,6 +60,13 @@ class Branch {
 
 export const domains: DomainName[] = ['PERSONAL', 'WORK', 'EXTRAS'];
 
+/**
+ * Domains this view may fetch, search, count or list. WORK sees only WORK;
+ * PERSONAL and EXTRAS see each other (UNASSIGNED notes arrive inside those trees).
+ */
+export const permittedDomains = (active: DomainName): DomainName[] =>
+  active === 'WORK' ? ['WORK'] : [active, ...(['PERSONAL', 'EXTRAS'] as const).filter((d) => d !== active)];
+
 /** Mirrors the hub: unsorted notes also belong to PERSONAL and EXTRAS, never to WORK. */
 export const isLocal = (note: NoteDomain | undefined, active: DomainName) =>
   note === active || (note === 'UNASSIGNED' && active !== 'WORK');
@@ -50,19 +74,34 @@ export const isLocal = (note: NoteDomain | undefined, active: DomainName) =>
 export interface MergedTree extends NoteTree {
   active: DomainName;
   sections: Map<NoteDomain, NoteTree>;
+  /** LiveSync state per permitted domain; `null` when that domain's tree did not load. */
+  sync: Array<{ domain: DomainName; running: boolean | null }>;
 }
 
 export function mergeTrees(active: DomainName, trees: Map<DomainName, NoteTree>): MergedTree {
   const sections = new Map<NoteDomain, NoteTree>();
   const seen = new Set<string>();
-  const merged: MergedTree = { active, sections, folders: trees.get(active)?.folders ?? [], notes: [], archived: [] };
+  const merged: MergedTree = {
+    ...trees.get(active), active, sections, folders: trees.get(active)?.folders ?? [], notes: [], archived: [],
+    deleted: [], pendingDeletes: [], sync: [],
+  };
+  const seenTrash = new Set<string>();
+  const seenPending = new Set<string>();
   for (const domain of new Set([active, ...domains, 'UNASSIGNED'] as const)) {
     const folders = domain === 'UNASSIGNED' ? [] : trees.get(domain)?.folders ?? [];
     sections.set(domain, { folders, notes: [], archived: [] });
   }
-  for (const domain of new Set([active, ...domains])) {
+  for (const domain of permittedDomains(active)) {
     const tree = trees.get(domain);
+    merged.sync.push({ domain, running: tree?.syncRunning ?? null });
     if (!tree) continue;
+    // Trash and paused deletes merge like live notes; each item remembers the domain that listed it.
+    for (const d of tree.deleted ?? []) {
+      if (!seenTrash.has(d.id)) { seenTrash.add(d.id); merged.deleted!.push({ ...d, domain }); }
+    }
+    for (const p of tree.pendingDeletes ?? []) {
+      if (!seenPending.has(p.id)) { seenPending.add(p.id); merged.pendingDeletes!.push({ ...p, sourceDomain: domain }); }
+    }
     for (const kind of ['notes', 'archived'] as const) {
       for (const note of tree[kind]) {
         if (seen.has(note.id)) continue;
@@ -76,20 +115,40 @@ export function mergeTrees(active: DomainName, trees: Map<DomainName, NoteTree>)
   return merged;
 }
 
+export interface BuiltRows {
+  rows: Row[];
+  /** Notes passing every filter, before any archive collapsing. */
+  counts: { live: number; archived: number };
+  /** Conflicted notes that scope/type/status/search currently hide. */
+  hiddenConflicts: number;
+}
+
+const matchesQuery = (n: TreeNote, query: string, hits: Set<string> | undefined) =>
+  !query || n.title.toLowerCase().includes(query) || !!hits?.has(n.id);
+
+/** Flat, newest first; ties break on title then id. */
+export function buildRecentRows(notes: TreeNote[], domain: NoteDomain): Row[] {
+  return [...notes]
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id))
+    .map((note) => ({ type: 'note', key: `${domain}/note:${note.id}`, level: 0, note }));
+}
+
 export function buildRows(
   tree: MergedTree,
-  scope: Scope,
-  filter: Filter,
+  view: ViewState,
   query: string,
   hits: Set<string> | undefined,
   showArchive: boolean,
   openMap: Record<string, boolean>
-): Row[] {
+): BuiltRows {
   const rows: Row[] = [];
-  const narrowed = !!query || filter !== 'all';
+  const { scope } = view;
+  const narrowed = !!query || view.type !== 'both' || view.statuses.length > 0;
   const isOpen = (key: string) => openMap[key] ?? true;
-  const match = (n: TreeNote) => inScope(n, scope) && matchesFilter(n, filter) &&
-    (!query || n.title.toLowerCase().includes(query) || hits?.has(n.id));
+  const match = (n: TreeNote) => inScope(n, scope) && matchesType(n, view.type) &&
+    matchesStatus(n, view.statuses) && matchesQuery(n, query, hits);
+  const counts = { live: tree.notes.filter(match).length, archived: tree.archived.filter(match).length };
+  const hiddenConflicts = [...tree.notes, ...(showArchive ? tree.archived : [])].filter((n) => n.conflict && !match(n)).length;
 
   function append(notes: TreeNote[], archived: boolean, domain: NoteDomain, level: number) {
     const root = new Branch();
@@ -114,25 +173,41 @@ export function buildRows(
   }
 
   const grouped = scope === 'all' && [...tree.sections].some(([domain, section]) =>
-    domain !== tree.active && (section.notes.length || (showArchive && section.archived.length)));
+    domain !== tree.active && section.notes.length);
   for (const [domain, section] of grouped ? tree.sections : [[tree.active, tree] as const]) {
     const notes = section.notes.filter(match);
-    const archived = showArchive ? section.archived.filter(match) : [];
     const level = grouped ? 1 : 0;
     if (grouped) {
-      const count = notes.length + archived.length;
-      if (!count && (narrowed || domain !== tree.active)) continue;
+      if (!notes.length && (narrowed || domain !== tree.active)) continue;
       const open = isOpen(domain);
-      rows.push({ type: 'group', key: domain, label: domain, level: 0, count, open });
+      rows.push({ type: 'group', key: domain, label: domain, level: 0, count: notes.length, open });
       if (!open) continue;
     }
-    append(notes, false, domain, level);
-    if (showArchive && (!grouped || archived.length)) {
-      const key = domain + '/archived';
-      const open = isOpen(key);
-      rows.push({ type: 'group', key, level, label: 'Archived', count: archived.length, open });
-      if (open) append(archived, true, domain, level + 1);
+    if (view.group === 'recent') rows.push(...buildRecentRows(notes, domain));
+    else append(notes, false, domain, level);
+  }
+
+  // One Archived group holds every domain's archive, split by domain when more than one has notes.
+  if (showArchive) {
+    const entries = (scope === 'all' ? [...tree.sections] : [[tree.active, tree] as const])
+      .map(([domain, section]) => ({ domain, notes: section.archived.filter(match) }))
+      .filter((entry) => entry.notes.length);
+    if (entries.length) {
+      const open = openMap.archived ?? !!query; // collapsed by default; a text search opens it
+      rows.push({ type: 'group', key: 'archived', level: 0, label: 'Archived',
+        count: entries.reduce((sum, entry) => sum + entry.notes.length, 0), open });
+      if (open) {
+        for (const { domain, notes } of entries) {
+          if (entries.length > 1) {
+            const key = `archived/${domain}`;
+            const domainOpen = isOpen(key);
+            rows.push({ type: 'group', key, level: 1, label: domain, count: notes.length, open: domainOpen });
+            if (!domainOpen) continue;
+          }
+          append(notes, true, domain, entries.length > 1 ? 2 : 1);
+        }
+      }
     }
   }
-  return rows;
+  return { rows, counts, hiddenConflicts };
 }

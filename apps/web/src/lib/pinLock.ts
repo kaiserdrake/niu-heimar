@@ -99,6 +99,16 @@ export async function refreshAuth(): Promise<void> {
   emit();
 }
 
+/** "Stop and block": the hub kills every agent terminal and refuses new ones until the screen is unlocked. */
+function agentsCall(method: 'GET' | 'POST' | 'DELETE'): Promise<boolean | null> {
+  return fetch('/api/lock/agents-blocked', { method, cache: 'no-store' })
+    .then(async (res) => (res.ok ? Boolean(((await res.json()) as { blocked?: boolean }).blocked) : null))
+    .catch(() => null);
+}
+
+export const readAgentsBlocked = () => agentsCall('GET');
+export const blockAgents = () => agentsCall('POST');
+
 export function lockNow(): void {
   if (locked || computeMode() === 'setup') return;
   locked = true;
@@ -109,6 +119,7 @@ export function lockNow(): void {
 
 /** Call after the hub has accepted the PIN (verify or first-time setup). */
 export function unlock(): void {
+  void agentsCall('DELETE');
   write(K_LAST, String(Date.now()));
   write(K_LOCKED, '0');
   document.cookie = `${AWAKE_COOKIE}=1; path=/; SameSite=Strict`;

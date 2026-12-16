@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import Fastify from 'fastify';
-import { CouchVaultSync } from '../src/couchdb.js';
 import { registerVaultRoutes } from '../src/vault/routes.js';
 import { setup } from './vaultHelpers.js';
 
@@ -13,7 +12,7 @@ function env(t: TestContext) {
   const e = setup();
   const { vault, db } = e;
   const app = Fastify({ bodyLimit: 64 * 1024 * 1024 });
-  registerVaultRoutes(app, { vault, db, couch: new CouchVaultSync(db, vault, { url: '' }), sessionInfo: () => undefined });
+  registerVaultRoutes(app, { vault, db, sessionInfo: () => undefined });
   t.after(async () => {
     await app.close();
     e.cleanup();
@@ -35,14 +34,14 @@ test('asset type and headers follow bytes, not the extension', async (t) => {
     const res = await e.upload(bytes);
     assert.equal(res.statusCode, 200);
     const { file, url, markdown } = res.json();
-    assert.match(file, new RegExp('^[a-f0-9]{16}[.]' + ext + '$'));
-    assert.equal(markdown, `![photo](../Assets/${file})`);
+    assert.equal(file, 'photo.' + ext);
+    assert.equal(markdown, `![[${file}]]`);
     const read = await e.get(url);
     assert.deepEqual(read.rawPayload, bytes);
     assert.equal(read.headers['content-type'], 'image/' + type);
     assert.equal(read.headers['content-security-policy'], 'sandbox');
     assert.equal(read.headers['x-content-type-options'], 'nosniff');
-    assert.equal(read.headers['cache-control'], 'private, max-age=31536000, immutable');
+    assert.equal(read.headers['cache-control'], 'private, no-store');
   }
   for (const text of ['<svg/>', '<html>', 'RIFF1234WAVE']) {
     assert.equal((await e.upload(Buffer.from(text))).statusCode, 415);
@@ -55,15 +54,15 @@ test('dedup, reserved Assets, moves, archive and domain confinement', async (t) 
   assert.throws(() => vault.createFolder('PERSONAL', 'Assets'));
   const { file, url } = (await upload()).json();
   assert.equal((await upload()).json().file, file);
-  assert.deepEqual(fs.readdirSync(path.join(vaultDir, 'PERSONAL/Assets')), [file]);
-  assert.ok(!vault.tree('PERSONAL').folders.includes('Assets'));
+  assert.deepEqual(fs.readdirSync(path.join(vaultDir, 'PERSONAL/Notes/Assets')), [file]);
+  assert.ok(!vault.tree('PERSONAL').folders.includes('Notes/Assets'));
   assert.throws(() => vault.renameFolder('PERSONAL', 'Assets', 'Other'));
   vault.createFolder('PERSONAL', 'Foo');
   assert.throws(() => vault.renameFolder('PERSONAL', 'Foo', 'Assets'));
   assert.throws(() => vault.moveNote(note.id, 'Assets/sub'));
   vault.moveNote(note.id, 'Foo/sub');
   assert.equal((await get(url)).statusCode, 200);
-  assert.equal((await upload()).json().markdown, `![photo](../../Assets/${file})`);
+  assert.equal((await upload()).json().markdown, `![[photo 2.png]]`);
   vault.renameFolder('PERSONAL', 'Foo', 'Bar');
   assert.equal((await get(url)).statusCode, 200);
   assert.equal((await upload(png, 'WORK')).statusCode, 403);
@@ -83,7 +82,7 @@ test('reject traversal, symlinked file and symlinked Assets on read and write', 
   for (const invalid of ['../' + file, '..%2F' + file, file + '.svg', file.toUpperCase(), '1.png']) {
     assert.ok((await get('/api/vault/assets/PERSONAL/' + invalid)).statusCode >= 400);
   }
-  const dir = path.join(vaultDir, 'PERSONAL/Assets');
+  const dir = path.join(vaultDir, 'PERSONAL/Notes/Assets');
   const target = path.join(dir, file);
   const work = path.join(vaultDir, 'WORK/Assets');
   fs.mkdirSync(work, { recursive: true });
@@ -96,4 +95,42 @@ test('reject traversal, symlinked file and symlinked Assets on read and write', 
   assert.equal((await get(url)).statusCode, 403);
   assert.equal((await upload(Buffer.from('GIF87a'))).statusCode, 403);
   assert.deepEqual(fs.readdirSync(work), [file]);
+});
+
+const jpeg = fs.readFileSync(new URL('./fixtures/image.jpg', import.meta.url));
+
+test('phone JPEG file drop at vault root resolves before and after archive, PERSONAL only', async t => {
+  const e = env(t);
+  fs.writeFileSync(path.join(e.vaultDir, 'image.jpg'), jpeg);
+  e.vault.save(e.note.id, e.note.version, '![[image.jpg]]');
+  const url = '/api/vault/assets/PERSONAL/image.jpg';
+  const photo = await e.get(url + '?folder=Notes');
+  assert.equal(photo.headers['content-type'], 'image/jpeg');
+  assert.deepEqual(photo.rawPayload, jpeg);
+  for (const domain of ['WORK', 'EXTRAS']) {
+    assert.equal((await e.get(url.replace('PERSONAL', domain))).statusCode, 404);
+  }
+  e.vault.archive(e.note.id);
+  assert.match(e.vault.detail(e.note.id).markdown, /!\[\[image.jpg\]\]/);
+  assert.deepEqual((await e.get(url + '?folder=Archive%2FNotes')).rawPayload, jpeg);
+  assert.ok(e.has('image.jpg'));
+});
+
+test('named attachments resolve by folder or unique name, never via hidden or foreign folders', async t => {
+  const e = env(t);
+  const url = '/api/vault/assets/PERSONAL/Pasted%20image.JPEG';
+  for (const dir of ['WORK/Notes', 'PERSONAL/.trash', 'PERSONAL/.niu']) {
+    e.put(dir + '/Pasted image.JPEG', 'private');
+  }
+  assert.equal((await e.get(url)).statusCode, 404);
+  e.put('PERSONAL/Other/Pasted image.JPEG', '');
+  fs.writeFileSync(path.join(e.vaultDir, 'PERSONAL/Other/Pasted image.JPEG'), jpeg);
+  assert.deepEqual((await e.get(url)).rawPayload, jpeg);
+  e.put('PERSONAL/Notes/Assets/Pasted image.JPEG', '');
+  fs.writeFileSync(path.join(e.vaultDir, 'PERSONAL/Notes/Assets/Pasted image.JPEG'), jpeg);
+  assert.equal((await e.get(url)).statusCode, 409);
+  assert.deepEqual((await e.get(url + '?folder=Archive%2FNotes')).rawPayload, jpeg);
+  assert.deepEqual((await e.get(url + '?source=Other%2FPasted%20image.JPEG')).rawPayload, jpeg);
+  e.put('PERSONAL/Notes/Assets/photo.heic', 'download');
+  assert.equal((await e.get('/api/vault/assets/PERSONAL/photo.heic')).headers['content-type'], 'application/octet-stream');
 });

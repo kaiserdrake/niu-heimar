@@ -34,7 +34,7 @@ export class HubDatabase {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
 
-  constructor(stateDir?: string) {
+  constructor(stateDir?: string, mode: 'hub' | 'vault' = 'hub') {
     const dir = expandHome(stateDir || process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide');
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.dbPath = path.join(dir, 'hub.db');
@@ -47,6 +47,10 @@ export class HubDatabase {
     }
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
+    if (mode === 'vault') {
+      this.migrateVault();
+      return;
+    }
     this.migrate();
     this.seedDefaults();
   }
@@ -93,22 +97,6 @@ export class HubDatabase {
         edge_type TEXT NOT NULL,
         label TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
-
-      CREATE TABLE IF NOT EXISTS vault_notes (
-        id TEXT PRIMARY KEY,
-        folder TEXT NOT NULL DEFAULT 'Learnings',
-        title TEXT NOT NULL,
-        is_proposal INTEGER NOT NULL DEFAULT 0,
-        domain TEXT NOT NULL DEFAULT 'PERSONAL',
-        project_id TEXT,
-        author TEXT NOT NULL DEFAULT 'kaiserdrake',
-        status TEXT NOT NULL DEFAULT 'evergreen',
-        version INTEGER NOT NULL DEFAULT 1,
-        tags_json TEXT NOT NULL DEFAULT '[]',
-        markdown TEXT NOT NULL DEFAULT '',
-        couch_rev TEXT,
-        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
       CREATE TABLE IF NOT EXISTS skills (
@@ -186,26 +174,111 @@ export class HubDatabase {
       `);
     }
 
+    this.migrateVault();
+
+    const usageCols = this.db
+      .prepare('PRAGMA table_info(usage_events)')
+      .all() as unknown as Array<{ name: string }>;
+    const usageColNames = new Set(usageCols.map((c) => c.name));
+    if (!usageColNames.has('herdr_id')) {
+      this.db.exec('ALTER TABLE usage_events ADD COLUMN herdr_id TEXT;');
+    }
+    if (!usageColNames.has('role')) {
+      this.db.exec('ALTER TABLE usage_events ADD COLUMN role TEXT;');
+    }
+    if (!usageColNames.has('cost_usd')) {
+      this.db.exec('ALTER TABLE usage_events ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0;');
+    }
+    if (!usageColNames.has('duration_ms')) {
+      this.db.exec('ALTER TABLE usage_events ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!usageColNames.has('source')) {
+      this.db.exec("ALTER TABLE usage_events ADD COLUMN source TEXT NOT NULL DEFAULT 'estimated';");
+    }
+  }
+
+  private migrateVault(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS vault_notes (
+        id TEXT PRIMARY KEY,
+        folder TEXT NOT NULL DEFAULT 'Learnings',
+        title TEXT NOT NULL,
+        is_proposal INTEGER NOT NULL DEFAULT 0,
+        domain TEXT NOT NULL DEFAULT 'PERSONAL',
+        project_id TEXT,
+        author TEXT NOT NULL DEFAULT 'kaiserdrake',
+        status TEXT NOT NULL DEFAULT 'evergreen',
+        version INTEGER NOT NULL DEFAULT 1,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        markdown TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
     const vaultCols = this.db
       .prepare('PRAGMA table_info(vault_notes)')
       .all() as unknown as Array<{ name: string }>;
-    if (!vaultCols.some((c) => c.name === 'couch_rev')) {
-      this.db.exec('ALTER TABLE vault_notes ADD COLUMN couch_rev TEXT;');
-    }
     const vaultColNames = new Set(vaultCols.map((c) => c.name));
     for (const [name, type] of [
       ['autosave_stamp', 'TEXT'],
       ['rel_path', 'TEXT'],
       ['disk_sha', 'TEXT'],
-      ['couch_sha', 'TEXT'],
       ['file_status', 'TEXT'],
+      ['aliases_json', 'TEXT'],
+      ['origin_session_id', 'TEXT'],
+      ['header_error', 'TEXT'],
       ['deleted_at', 'TEXT'],
       ['conflict', 'INTEGER NOT NULL DEFAULT 0'],
+      ['conflict_copy', 'INTEGER NOT NULL DEFAULT 0'],
+      ['written_version', 'INTEGER'],
+      ['repair_at', 'INTEGER'],
+      ['status_warning', 'INTEGER'],
+      ['delete_pending', 'INTEGER'],
+      ['returned_path', 'TEXT'],
+      ['returned_sha', 'TEXT'],
+      ['trash_path', 'TEXT'],
     ]) {
       if (!vaultColNames.has(name)) this.db.exec(`ALTER TABLE vault_notes ADD COLUMN ${name} ${type};`);
     }
+    // The CouchDB bridge is retired. Existing databases drop its columns once; fresh ones never get them.
+    for (const name of ['couch_rev', 'couch_sha']) {
+      if (vaultColNames.has(name)) this.db.exec(`ALTER TABLE vault_notes DROP COLUMN ${name};`);
+    }
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS vault_old_paths (
+        note_id TEXT NOT NULL, rel_path TEXT NOT NULL, PRIMARY KEY(note_id, rel_path)
+      );
+      CREATE TRIGGER IF NOT EXISTS vault_track_moves AFTER UPDATE OF rel_path ON vault_notes
+      WHEN OLD.rel_path IS NOT NULL AND OLD.rel_path != NEW.rel_path
+      BEGIN
+        INSERT INTO vault_old_paths VALUES (OLD.id, OLD.rel_path) ON CONFLICT DO NOTHING;
+      END;
+      CREATE TABLE IF NOT EXISTS vault_sync_conflicts (rel_path TEXT PRIMARY KEY, note_id TEXT);
       CREATE INDEX IF NOT EXISTS vault_notes_rel_path ON vault_notes (rel_path);
+      -- Durable records have no cascading foreign keys to the disposable vault_notes index.
+      CREATE TABLE IF NOT EXISTS vault_decisions (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, note_id TEXT NOT NULL, domain TEXT NOT NULL,
+        version INTEGER NOT NULL, body_hash TEXT NOT NULL, title TEXT NOT NULL,
+        decision TEXT NOT NULL, actor TEXT NOT NULL, decided_at TEXT NOT NULL, source TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS vault_decisions_note ON vault_decisions(note_id, seq);
+      CREATE TRIGGER IF NOT EXISTS vault_decisions_update BEFORE UPDATE ON vault_decisions
+        BEGIN SELECT RAISE(ABORT, 'append-only decision log'); END;
+      CREATE TRIGGER IF NOT EXISTS vault_decisions_delete BEFORE DELETE ON vault_decisions
+        BEGIN SELECT RAISE(ABORT, 'append-only decision log'); END;
+
+      -- Retain ownership even if a phone move occurs while the index is absent.
+      CREATE TABLE IF NOT EXISTS vault_identity (
+        note_id TEXT PRIMARY KEY, domain TEXT NOT NULL, rel_path TEXT, is_proposal INTEGER NOT NULL
+      );
+      INSERT OR IGNORE INTO vault_identity SELECT id, domain, rel_path, is_proposal FROM vault_notes;
+      CREATE TRIGGER IF NOT EXISTS vault_identity_insert AFTER INSERT ON vault_notes BEGIN
+        INSERT INTO vault_identity VALUES (NEW.id, NEW.domain, NEW.rel_path, NEW.is_proposal)
+          ON CONFLICT(note_id) DO NOTHING;
+      END;
+      CREATE TRIGGER IF NOT EXISTS vault_identity_move AFTER UPDATE OF domain, rel_path, is_proposal ON vault_notes BEGIN
+        UPDATE vault_identity SET domain=NEW.domain, rel_path=NEW.rel_path, is_proposal=NEW.is_proposal
+          WHERE note_id=NEW.id;
+      END;
       CREATE TABLE IF NOT EXISTS vault_note_revisions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         note_id TEXT NOT NULL,
@@ -231,26 +304,6 @@ export class HubDatabase {
 
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('vault_note_revisions') WHERE name = 'autosave_stamp'").get()) {
       this.db.exec('ALTER TABLE vault_note_revisions ADD COLUMN autosave_stamp TEXT');
-    }
-
-    const usageCols = this.db
-      .prepare('PRAGMA table_info(usage_events)')
-      .all() as unknown as Array<{ name: string }>;
-    const usageColNames = new Set(usageCols.map((c) => c.name));
-    if (!usageColNames.has('herdr_id')) {
-      this.db.exec('ALTER TABLE usage_events ADD COLUMN herdr_id TEXT;');
-    }
-    if (!usageColNames.has('role')) {
-      this.db.exec('ALTER TABLE usage_events ADD COLUMN role TEXT;');
-    }
-    if (!usageColNames.has('cost_usd')) {
-      this.db.exec('ALTER TABLE usage_events ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0;');
-    }
-    if (!usageColNames.has('duration_ms')) {
-      this.db.exec('ALTER TABLE usage_events ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;');
-    }
-    if (!usageColNames.has('source')) {
-      this.db.exec("ALTER TABLE usage_events ADD COLUMN source TEXT NOT NULL DEFAULT 'estimated';");
     }
   }
 
@@ -717,6 +770,55 @@ export class HubDatabase {
   }
 
   // ---- Usage & Billing Telemetry ----
+  listAgentRunsByProvider(provider: ProviderId): AgentRunRecord[] {
+    return this.db
+      .prepare('SELECT * FROM agent_runs WHERE provider = ? ORDER BY created_at')
+      .all(provider) as unknown as AgentRunRecord[];
+  }
+
+  /** Inserts or refreshes usage that is read from a provider's own logs. `key` makes the import repeatable. */
+  upsertLoggedUsage(rows: Array<{
+    key: string;
+    /** The agent run these tokens belong to; its own counters are set to match. */
+    agentId?: string | null;
+    sessionId: string | null;
+    role: string;
+    provider: ProviderId;
+    model: string;
+    domain: DomainName;
+    inputTokens: number;
+    outputTokens: number;
+    durationMs: number;
+    createdAt: string;
+  }>): void {
+    const find = this.db.prepare('SELECT id FROM usage_events WHERE herdr_id = ?');
+    const update = this.db.prepare(
+      'UPDATE usage_events SET session_id = ?, role = ?, model = ?, domain = ?, input_tokens = ?, output_tokens = ?, duration_ms = ?, created_at = ? WHERE id = ?'
+    );
+    const insert = this.db.prepare(
+      `INSERT INTO usage_events (session_id, herdr_id, role, provider, model, domain, input_tokens, output_tokens, cost_usd, duration_ms, source, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'exact', ?)`
+    );
+    const setAgent = this.db.prepare('UPDATE agent_runs SET tokens_in = ?, tokens_out = ? WHERE id = ?');
+    this.db.exec('BEGIN');
+    try {
+      for (const r of rows) {
+        const herdrId = `log:${r.key}`;
+        const existing = find.get(herdrId) as { id: number } | undefined;
+        if (existing) {
+          update.run(r.sessionId, r.role, r.model, r.domain, r.inputTokens, r.outputTokens, r.durationMs, r.createdAt, existing.id);
+        } else {
+          insert.run(r.sessionId, herdrId, r.role, r.provider, r.model, r.domain, r.inputTokens, r.outputTokens, r.durationMs, r.createdAt);
+        }
+        if (r.agentId) setAgent.run(r.inputTokens, r.outputTokens, r.agentId);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   recordUsageEvent(input: {
     sessionId?: string | null;
     herdrId?: string | null;

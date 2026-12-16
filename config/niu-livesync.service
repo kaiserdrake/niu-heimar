@@ -1,0 +1,14 @@
+[Unit]
+Description=Niu combined vault LiveSync
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/WORKSPACE/PERSONAL/niu-heimar
+ExecStart=/usr/bin/env node scripts/livesync.mjs
+KillMode=mixed
+Restart=always
+RestartSec=15
+UMask=0077
+
+[Install]
+WantedBy=default.target

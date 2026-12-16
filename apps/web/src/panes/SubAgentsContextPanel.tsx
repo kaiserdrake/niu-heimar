@@ -449,6 +449,7 @@ export function SubAgentsContextPanel({
       {mode === 'notes' ? (
         <NotesTree
           data={noteTree}
+          surface="sidebar"
           domain={domain}
           sessionId={sessionId}
           projectId={projectId}

@@ -1,3 +1,4 @@
+import { attachmentRef } from '../../lib/noteImages';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import React, { createContext, useContext, useMemo, useState } from 'react';
 import { Check, Copy, Terminal } from 'lucide-react';
@@ -314,14 +315,14 @@ function renderPlainWithSyntax(text: string, t: ThemePalette, keyPrefix: string)
 
 interface ImageOptions {
   thumbnail?: boolean;
-  resolveImage?: (src: string) => string | null;
+  resolveImage?: (src: string, wiki?: boolean) => string | null;
   allowExternalImages?: boolean;
 }
 
 export const ImageContext = createContext<ImageOptions>({});
 const loadedImages = new Set<string>();
 
-function MarkdownImage({ alt, src, block }: { alt: string; src: string; block: boolean }) {
+function MarkdownImage({ alt, src, block, wiki }: { wiki?: boolean; alt: string; src: string; block: boolean }) {
   const { resolveImage, allowExternalImages, thumbnail } = useContext(ImageContext);
   const [loaded, setLoaded] = useState(() => loadedImages.has(src));
   const [failed, setFailed] = useState(false);
@@ -348,7 +349,7 @@ function MarkdownImage({ alt, src, block }: { alt: string; src: string; block: b
     }
     url = src;
   } else {
-    url = resolveImage?.(src) ?? null;
+    url = resolveImage?.(src, wiki) ?? null;
   }
   if (!url || /^data:/i.test(url)) return broken;
   return (
@@ -363,6 +364,19 @@ function MarkdownImage({ alt, src, block }: { alt: string; src: string; block: b
   );
 }
 
+function WikiAttachment({ target, label, token, embed, block }: {
+  target: string; label: string; token: string; embed: boolean; block: boolean;
+}) {
+  const { resolveImage, thumbnail } = useContext(ImageContext);
+  if (!resolveImage || thumbnail) return <>{token}</>;
+  const url = resolveImage(target, true);
+  if (!url) return <span title="Attachment unavailable">{label}</span>;
+  if (embed && /\.(png|jpe?g|gif|webp)$/i.test(target)) {
+    return <MarkdownImage src={target} alt={label} block={block} wiki />;
+  }
+  return <a className="underline" href={url} download>{label}</a>;
+}
+
 function renderInlineMarkdown(
   text: string,
   t: ThemePalette,
@@ -371,7 +385,7 @@ function renderInlineMarkdown(
 ): React.ReactNode[] {
   // Underscore emphasis needs non-word characters around it so snake_case identifiers stay intact.
   const pattern =
-    /(`[^`\n]+`)|(\*\*[^*\n]+\*\*|(?<!\w)__[^_\n]+__(?!\w))|(\*(?!\s)[^*\n]+?(?<!\s)\*|(?<!\w)_[^_\n]+_(?!\w))|(!\[[^\]\n]*\]\([^)\n]*\))|(\[[^\]\n]+\]\([^)\s]+\))|(\[\[[^[\]\n]+\]\])/g;
+    /(`[^`\n]+`)|(\*\*[^*\n]+\*\*|(?<!\w)__[^_\n]+__(?!\w))|(\*(?!\s)[^*\n]+?(?<!\s)\*|(?<!\w)_[^_\n]+_(?!\w))|(!\[[^\]\n]*\]\([^)\n]*\))|(\[[^\]\n]+\]\([^)\s]+\))|(!?\[\[[^[\]\n]+\]\])/g;
   const nodes: React.ReactNode[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
@@ -440,10 +454,16 @@ function renderInlineMarkdown(
         nodes.push(label);
       }
     } else if (m[6]) {
-      if (wl) {
-        const [ref, alias] = token.slice(2, -2).split('|');
-        const target = ref.split('#')[0].trim();
-        nodes.push(target ? renderWikilink(target, (alias || ref).trim(), t, wl, key) : token);
+      const embed = token.startsWith('!');
+      const [ref, alias] = token.slice(embed ? 3 : 2, -2).split('|');
+      const target = ref.split('#')[0].trim();
+      const label = (alias || ref).trim();
+      if (attachmentRef.test(target)) {
+        const end = text.indexOf('\n', m.index);
+        const block = text.slice(text.lastIndexOf('\n', m.index - 1) + 1, end < 0 ? undefined : end).trim() === token;
+        nodes.push(<WikiAttachment key={key + token} {...{ target, label, token, embed, block }} />);
+      } else if (wl) {
+        nodes.push(target ? renderWikilink(target, label, t, wl, key) : token);
       } else {
         nodes.push(...renderPlainWithSyntax(token, t, `${key}-w`));
       }

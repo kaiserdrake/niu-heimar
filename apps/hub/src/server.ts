@@ -1,3 +1,5 @@
+import { registerSessionMcps } from './vault/mcp.js';
+import { isMcpAllowedInDomain } from './guard.js';
 import { registerPluginRoutes } from './pluginRoutes.js';
 import { latestLeadRun, sessionAttention, statusDrifted } from './sessionWaiting.js';
 import { missingWorktreeError } from './sessionWorktree.js';
@@ -18,9 +20,9 @@ import { registerFileRoutes } from './fileRoutes.js';
 import { registerWorktreeRoutes } from './worktreeRoutes.js';
 import { registerVcsRoutes } from './vcsRoutes.js';
 import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
+import { readCodexRuns } from './codexUsage.js';
 import { INTERNAL_PROMPT_MARKER, readClaudePermissionMode, readRichAgentTranscript } from './transcriptTailer.js';
 import { TranscriptResolver } from './transcriptResolver.js';
-import { CouchVaultSync } from './couchdb.js';
 import { notifyApproval, notifyFeedback, type ApprovalDeps } from './vault/approval.js';
 import { buildVaultBrief } from './vault/brief.js';
 import { forwardVaultEvents, registerVaultRoutes } from './vault/routes.js';
@@ -570,12 +572,7 @@ function vaultSessionInfo(sessionId: string): SessionInfo | undefined {
 }
 
 const vault = new VaultService(db, { sessionInfo: vaultSessionInfo });
-const couchVault = new CouchVaultSync(db, vault);
 forwardVaultEvents(vault, emitEvent);
-vault.subscribe((e) => {
-  if (e.type === 'deleted') void couchVault.removeNote(e.id);
-  else if (e.type === 'updated' && e.source !== 'couch' && e.source !== 'link') void couchVault.pushNote(e.note.id);
-});
 
 function sessionVaultDirs(sessionId: string): string[] {
   const info = vaultSessionInfo(sessionId);
@@ -983,6 +980,30 @@ await app.register(cors, {
 await app.register(websocket);
 registerAuthRoutes(app);
 
+// "Stop and block" from the lock screen: every agent terminal is killed and none can start until unlock.
+let agentsBlocked = false;
+
+async function stopAllAgents(): Promise<string[]> {
+  const active = db.listSessions().filter((s) => s.status !== 'archived');
+  await Promise.allSettled(active.map((s) => cleanupSessionProcesses(s.id)));
+  app.log.info({ sessions: active.length }, 'Agents stopped and blocked from the lock screen');
+  emitEvent('lock:agents-blocked', { blocked: true, sessions: active.map((s) => s.id) });
+  return active.map((s) => s.id);
+}
+
+app.get('/api/lock/agents-blocked', async () => ({ blocked: agentsBlocked }));
+
+app.post('/api/lock/agents-blocked', async () => {
+  agentsBlocked = true;
+  return { blocked: true, stopped: await stopAllAgents() };
+});
+
+app.delete('/api/lock/agents-blocked', async () => {
+  if (agentsBlocked) emitEvent('lock:agents-blocked', { blocked: false, sessions: [] });
+  agentsBlocked = false;
+  return { blocked: false };
+});
+
 app.get('/api/notifications', async () => ({ quietHours: discord.quietHours }));
 app.post('/api/notifications/test', async () => discord.test());
 
@@ -1025,7 +1046,6 @@ app.get('/api/health', async () => ({
   host: HUB_HOST,
   port: HUB_PORT,
   worktreeByDefault,
-  couchVault: couchVault.getStatus(),
 }));
 app.get('/api/workspaces', async () => {
   const ws = resolveWorkspaces();
@@ -1603,10 +1623,57 @@ function filterLimitsByEnabledProviders<T extends { provider: string }>(limits: 
   return limits.filter((snap) => enabled.has(snap.provider));
 }
 
+let codexUsageSyncedAt = 0;
+/** Codex agents run in their own terminals, so their tokens come from Codex's logs. */
+function syncCodexUsage(days: number): void {
+  const now = Date.now();
+  if (now - codexUsageSyncedAt < 15_000) return;
+  codexUsageSyncedAt = now;
+  try {
+    const projects = [...projectsById.values()].sort((a, b) => b.path.length - a.path.length);
+    const sessions = db.listSessions();
+    const agents = db.listAgentRunsByProvider('codex');
+    const under = (cwd: string, base: string | null | undefined) => !!base && (cwd === base || cwd.startsWith(base + '/'));
+    const sql = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+    const rows = readCodexRuns(days > 0 ? now - (days + 1) * 86_400_000 : 0).map((run) => {
+      const project = projects.find((p) => under(run.cwd, p.path));
+      // The agent spawned for this run: the nearest Codex agent created shortly before the log starts.
+      const agent = agents
+        .filter((a) => {
+          const lag = run.startedAt - Date.parse(a.created_at.replace(' ', 'T') + 'Z');
+          return lag >= -5_000 && lag <= 180_000;
+        })
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+      const session = agent
+        ? sessions.find((s) => s.id === agent.session_id)
+        : sessions.find((s) => under(run.cwd, s.worktree_path) && (!project || s.project_id === project.id));
+      return {
+        key: `codex:${run.id}`,
+        agentId: agent?.id ?? null,
+        sessionId: session?.id ?? null,
+        // A Codex Lead lives for the whole session, so it is found by the session, not by when it started.
+        role: agent?.role ?? (session && agents.some((a) => a.session_id === session.id && a.role === 'orchestrator')
+          ? 'orchestrator' : 'unattributed'),
+        provider: 'codex' as ProviderId,
+        model: run.model,
+        domain: ((session && projectsById.get(session.project_id)?.domain) ?? project?.domain ?? 'EXTRAS') as DomainName,
+        inputTokens: run.inputTokens,
+        outputTokens: run.outputTokens,
+        durationMs: Math.max(0, run.endedAt - run.startedAt),
+        createdAt: sql(run.endedAt),
+      };
+    });
+    if (rows.length) db.upsertLoggedUsage(rows);
+  } catch (err) {
+    app.log.warn({ err }, 'Could not import Codex usage');
+  }
+}
+
 app.get<{ Querystring: { days?: string; refresh?: string } }>('/api/usage', async (req) => {
   const rawDays = req.query?.days;
   const days = rawDays === 'all' ? 0 : Math.max(1, Math.min(365, Number(rawDays) || 30));
   const forceRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+  syncCodexUsage(days);
   const [report, rawLimits] = await Promise.all([
     Promise.resolve(db.getUsageReport(days)),
     usageLimits.getLimits(forceRefresh),
@@ -1651,10 +1718,13 @@ app.get<{ Querystring: { days?: string; refresh?: string } }>('/api/usage', asyn
     daily: report.daily,
     recent: report.recent,
     byModel: report.byModel,
-    byRole: report.byRole,
+    byRole: report.byRole.map(row => ({
+      ...row,
+      label: row.key === 'orchestrator' ? 'lead-agent' : row.key === 'unattributed' ? 'Unattributed' : row.label,
+    })),
     bySession: report.bySession.map(row => ({
       ...row,
-      label: row.key === 'none' ? 'No session' : db.getSession(row.key)?.title || row.key,
+      label: row.key === 'none' ? 'Unattributed' : db.getSession(row.key)?.title || row.key,
     })),
   };
 });
@@ -1671,11 +1741,12 @@ app.post('/api/usage/reset', async () => {
 });
 app.put<{ Body: RoutingConfigFile }>('/api/routing', async (req) => ({ routing: router.updateConfig(req.body) }));
 
-app.get('/api/mcps', async () => ({ servers: mcpServers }));
+const scopedMcps = registerSessionMcps(app, vault, vaultSessionInfo, () => mcpServers,
+  `http://${HUB_HOST === '0.0.0.0' ? '127.0.0.1' : HUB_HOST}:${HUB_PORT}`);
 app.post<{ Body: McpServerConfig }>('/api/mcps', async (req) => {
   mcpServers = [...mcpServers, req.body];
   fs.writeFileSync(path.join(ROOT_DIR, 'config/mcps.json'), JSON.stringify({ servers: mcpServers }, null, 2));
-  return { servers: mcpServers };
+  return { servers: scopedMcps() };
 });
 
 app.patch<{ Params: { id: string }; Body: { enabled?: boolean; workAllowed?: boolean } }>(
@@ -1690,7 +1761,7 @@ app.patch<{ Params: { id: string }; Body: { enabled?: boolean; workAllowed?: boo
     };
     mcpServers = mcpServers.map((m, i) => (i === idx ? updated : m));
     fs.writeFileSync(path.join(ROOT_DIR, 'config/mcps.json'), JSON.stringify({ servers: mcpServers }, null, 2));
-    return { servers: mcpServers };
+    return { servers: scopedMcps() };
   }
 );
 
@@ -1773,6 +1844,16 @@ const NEEDS_SESSION_FOLDER = new Set(
   ].map((route) => `/api/sessions/:id/${route}`)
 );
 // Checked before the route runs, so a lead is not stopped for a replacement that cannot start.
+const AGENT_ACTIONS = new Set([
+  ...NEEDS_SESSION_FOLDER,
+  '/api/sessions/:id/agents/:herdrId/prompt',
+  '/api/sessions/:id/agents/:herdrId/keys',
+]);
+app.addHook('preHandler', async (req, reply) => {
+  if (agentsBlocked && AGENT_ACTIONS.has(req.routeOptions.url ?? '')) {
+    return reply.code(423).send({ error: 'Agents are blocked while the screen is locked. Unlock to resume.' });
+  }
+});
 app.addHook('preHandler', async (req, reply) => {
   if (!NEEDS_SESSION_FOLDER.has(req.routeOptions.url ?? '')) return;
   const sess = db.getSession((req.params as { id: string }).id);
@@ -1792,6 +1873,7 @@ app.patch<{ Params: { id: string }; Body: { archived?: boolean } }>(
     }
     const updated = db.updateSessionStatus(sess.id, archived ? 'archived' : 'active');
     if (!updated) return reply.code(404).send({ error: 'Session not found' });
+    if (archived) vault.archiveSessionProposals(sess.id);
     emitEvent('session:updated', updated);
     return { session: updated };
   }
@@ -1836,6 +1918,11 @@ app.delete<{
     attachments.deleteSessionAttachments(sess.id);
   } catch (err) {
     app.log.warn({ err, sessionId: sess.id }, 'Could not clean up session attachments');
+  }
+  try {
+    vault.deleteSessionProposals(sess.id);
+  } catch (err) {
+    app.log.warn({ err, sessionId: sess.id }, 'Could not delete session proposals');
   }
   db.deleteSession(sess.id);
   emitEvent('session:deleted', { id: sess.id });
@@ -2209,6 +2296,24 @@ function watchSpawnedSubagentForStream(params: {
             tail = compactImages(cleaned, project && saveImage(sessionId, project.domain));
           } catch {
             // ignore
+          }
+          // Codex tokens come exactly from its own logs; the others are estimated from the task and the final output.
+          if (workerProvider !== 'codex' && existingNode) {
+            const workerSession = db.getSession(sessionId);
+            const workerProject = workerSession && projectsById.get(workerSession.project_id);
+            db.recordUsageEvent({
+              sessionId,
+              herdrId: workerHerdrId,
+              role: existingNode.role,
+              provider: workerProvider,
+              model: workerModel,
+              domain: workerProject?.domain ?? 'PERSONAL',
+              inputTokens: estimateTokens(task),
+              outputTokens: estimateTokens(tail),
+              costUsd: 0,
+              durationMs: Date.now() - startedAt,
+              source: 'estimated',
+            });
           }
           emitEvent('hc:message', {
             sessionId,
@@ -2749,7 +2854,7 @@ app.post<{
 
           const estIn = estimateTokens(promptText);
           const estOut = estimateTokens(extracted || finalOutput);
-          db.recordUsageEvent({
+          if (resolvedProvider !== 'codex') db.recordUsageEvent({
             sessionId: sess.id,
             herdrId: targetHerdrId,
             role: agent?.role || 'orchestrator',
@@ -2811,7 +2916,7 @@ app.post<{
 
     const estIn = estimateTokens(promptText);
     const estOut = estimateTokens(res.output);
-    db.recordUsageEvent({
+    if (resolvedProvider !== 'codex') db.recordUsageEvent({
       sessionId: sess.id,
       herdrId: req.params.herdrId,
       role: agent?.role || 'orchestrator',
@@ -3312,7 +3417,6 @@ const approvalDeps = (_note: { id: string }): ApprovalDeps => ({
 registerVaultRoutes(app, {
   db,
   vault,
-  couch: couchVault,
   sessionInfo: vaultSessionInfo,
   onApproved: (note) => notifyApproval(note, approvalDeps(note)),
   onFeedback: (note, verdict, feedback) => notifyFeedback(note, verdict, feedback, approvalDeps(note)),
@@ -3328,7 +3432,7 @@ app.post<{
   const workSelected = req.body.domains.includes('WORK');
   const blockedMcps = req.body.requiredMcps.filter((id) => {
     const m = mcpServers.find((x) => x.id === id);
-    return m && !m.workAllowed;
+    return m ? !isMcpAllowedInDomain(m, 'WORK') : ['github', 'notebooklm-mcp'].includes(id);
   });
   const checks = [
     { label: 'Valid trigger slug', ok: validSlug },
@@ -3536,7 +3640,6 @@ app.addHook('onClose', async () => {
   stopHcEvents();
   clearInterval(transcriptLinkTimer);
   vault.stop();
-  couchVault.stop();
 });
 
 await app.listen({ host: HUB_HOST, port: HUB_PORT });
@@ -3554,5 +3657,4 @@ try {
 } catch (err) {
   app.log.error(`vault init failed: ${(err as Error).message}`);
 }
-couchVault.start();
 console.log(`==> niu-heimar Hub (herdr-core) listening on http://${HUB_HOST}:${HUB_PORT}`);

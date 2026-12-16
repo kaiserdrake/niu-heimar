@@ -1,0 +1,5 @@
+{
+  "vault": "~/WORKSPACE/.vault",
+  "data": "~/.config/niu-livesync/data",
+  "hubPort": 8766
+}

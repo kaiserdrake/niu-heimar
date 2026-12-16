@@ -62,7 +62,7 @@ export function checkCommandGuard(command: string, project: ProjectConfig, prote
       return { allowed: false, reason: rule.reason };
     }
   }
-  if (project.domain === 'WORK' && /\bgh\s+(pr|issue|gist|repo|release)\b/.test(command)) {
+  if (project.domain === 'WORK' && /(?:^|[\s/;&|()])gh(?:$|[\s;&|()])/.test(command)) {
     return { allowed: false, reason: 'WORK domain uses corporate GitLab (`glab`); `gh` CLI is blocked.' };
   }
   for (const raw of protectedGlobs) {
@@ -76,6 +76,6 @@ export function checkCommandGuard(command: string, project: ProjectConfig, prote
 
 export function isMcpAllowedInDomain(mcp: McpServerConfig, domain: string): boolean {
   if (!mcp.enabled) return false;
-  if (domain === 'WORK' && !mcp.workAllowed) return false;
+  if (domain === 'WORK' && (!mcp.workAllowed || [mcp.id, mcp.name].some(name => ['github', 'notebooklm-mcp'].includes(name)))) return false;
   return true;
 }

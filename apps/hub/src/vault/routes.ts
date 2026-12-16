@@ -1,6 +1,5 @@
-import { assetMarkdown, decodeImage, imageType, readAsset, writeAsset } from './assets.js';
+import { decodeImage, imageType, readAttachment, uploadAttachment } from './assets.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { CouchVaultSync } from '../couchdb.js';
 import type { HubDatabase } from '../db.js';
 import type { DomainName, ProposalStatus } from '../types.js';
 import { isArchivedPath, isDomain, VaultPathError } from '../vaultfs.js';
@@ -34,7 +33,6 @@ export function registerVaultRoutes(
   deps: {
     db: HubDatabase;
     vault: VaultService;
-    couch: CouchVaultSync;
     sessionInfo: (id: string) => SessionInfo | undefined;
     /** Called after a proposal becomes approved; returns what to tell the user. */
     onApproved?: (note: NoteDetail) => Promise<string>;
@@ -42,7 +40,7 @@ export function registerVaultRoutes(
     onFeedback?: (note: NoteDetail, verdict: 'rejected' | 'changes_requested', feedback: string) => Promise<string>;
   }
 ): void {
-  const { db, vault, couch } = deps;
+  const { db, vault } = deps;
 
   const run = <T>(reply: FastifyReply, task: () => T) => {
     try {
@@ -70,15 +68,49 @@ export function registerVaultRoutes(
     return value;
   };
 
+  // The dashboard has an unscoped view. A session request is always restricted
+  // by its stored project, including legacy endpoints and id-only mutations.
+  app.addHook('preHandler', async (req, reply) => {
+    if (!req.routeOptions.url?.startsWith('/api/vault/')) return;
+    const query = req.query as Record<string, unknown>;
+    const body = req.body as Record<string, unknown> | undefined;
+    const params = req.params as Record<string, string>;
+    const sid = query.sessionId ?? body?.sessionId;
+    if (sid === undefined) return;
+    const session = typeof sid === 'string' && deps.sessionInfo(sid);
+    if (!session || (body?.sessionId !== undefined && body.sessionId !== sid))
+      return reply.code(404).send({ error: 'Session not found' });
+    if ([query.domain, body?.domain, params.domain].some(d => d !== undefined && d !== session.domain))
+      return reply.code(session.domain === 'WORK' ? 403 : 400).send({ error: 'Session domain mismatch' });
+    const id = params.id ?? (typeof body?.id === 'string' ? body.id : undefined);
+    const note = id && db.getVaultNote(id);
+    // WORK sessions get an explicit 403 for cross-domain reads; other denials stay 404.
+    if (note && !domainsCompatible(note.domain, session.domain) && session.domain === 'WORK' && req.method === 'GET')
+      return reply.code(403).send({ error: 'Note belongs to another domain' });
+    if ((note && !domainsCompatible(note.domain, session.domain)) ||
+        req.routeOptions.url === '/api/vault/rescan')
+      return reply.code(404).send({ error: 'Not found' });
+  });
+
   /** Listings leave archived notes out; the tree returns them as their own group. */
   const activeNotes = () => db.listVaultNotes().filter((n) => !isArchivedPath(n.rel_path));
 
-  app.get('/api/vault/notes', async () => ({ notes: activeNotes(), sync: couch.getStatus() }));
-  app.get('/api/vault/sync', async () => ({ status: couch.getStatus() }));
-  app.post('/api/vault/sync', async () => {
-    const result = await couch.syncAll();
-    return { ...result, status: couch.getStatus(), notes: activeNotes() };
+  app.get<{ Querystring: { domain?: string; sessionId?: string } }>('/api/vault/notes', async ({ query }) => {
+    const domain = query.sessionId ? deps.sessionInfo(query.sessionId)?.domain : query.domain;
+    return { notes: activeNotes().filter(n => domain === undefined || n.domain === domain) };
   });
+  app.post<{ Body: { domain: DomainName; running: boolean; conflicts: string[]; resolved?: string[] } }>(
+    '/api/vault/livesync', async ({ body }, reply) =>
+      run(reply, () => vault.reportLiveSync(domainOf(body?.domain), body.running, body.conflicts, body.resolved))
+  );
+  app.post<{ Body: { domain: DomainName; ids: string[] } }>(
+    '/api/vault/confirm-deletes', async ({ body }, reply) =>
+      run(reply, () => vault.confirmDeletes(domainOf(body?.domain), body.ids))
+  );
+  app.post<{ Params: { id: string }; Body: { domain: DomainName } }>(
+    '/api/vault/notes/:id/dismiss-return', async ({ params, body }, reply) =>
+      run(reply, () => vault.dismissReturn(params.id, domainOf(body?.domain)))
+  );
 
   app.get<{ Querystring: { domain?: string; sessionId?: string } }>('/api/vault/tree', async (req, reply) =>
     run(reply, () => vault.tree(domainOf(req.query.domain), req.query.sessionId))
@@ -94,18 +126,18 @@ export function registerVaultRoutes(
       }
       if (note.archived) throw new VaultError(409, 'Restore the note before uploading');
       const name = str(body?.name, 'name');
-      const file = writeAsset(vault.store, domain, decodeImage(body?.dataBase64));
-      void couch.pushAsset(domain, file);
-      return { file, url: `/api/vault/assets/${domain}/${file}`, markdown: assetMarkdown(note.relPath, file, name) };
+      const file = uploadAttachment(vault.store, domain, note.relPath, name, decodeImage(body?.dataBase64));
+      return { file, url: `/api/vault/assets/${domain}/${encodeURIComponent(file)}`, markdown: `![[${file}]]` };
     })
   );
-  app.get<{ Params: { domain: string; file: string } }>('/api/vault/assets/:domain/:file', async ({ params }, reply) =>
+  app.get<{ Params: { domain: string; file: string }; Querystring: { folder?: string; source?: string } }>('/api/vault/assets/:domain/:file', async ({ params, query }, reply) =>
     run(reply, () => {
-      const bytes = readAsset(vault.store, domainOf(params.domain), params.file);
+      const bytes = readAttachment(vault.store, domainOf(params.domain), params.file,
+        typeof query.folder === 'string' ? query.folder : '', typeof query.source === 'string' ? query.source : '');
       return reply.type(imageType(params.file))
         .header('X-Content-Type-Options', 'nosniff')
         .header('Content-Security-Policy', 'sandbox')
-        .header('Cache-Control', 'private, max-age=31536000, immutable')
+        .header('Cache-Control', 'private, no-store')
         .send(bytes);
     })
   );
@@ -181,20 +213,42 @@ export function registerVaultRoutes(
       })
   );
 
-  app.patch<{ Params: { id: string }; Body: { status?: ProposalStatus; baseVersion?: number; baseHash?: string; feedback?: unknown } | undefined }>(
+  app.patch<{ Params: { id: string }; Body: { status?: ProposalStatus; baseVersion?: number; baseHash?: string } | undefined }>(
     '/api/vault/notes/:id/status',
+    async ({ params, body }, reply) => run(reply, () => {
+      if (vault.detail(params.id).isProposal) throw new VaultError(400, 'Use POST /decision with baseVersion for proposals');
+      return { note: vault.setStatus(params.id, body?.status as ProposalStatus, body?.baseVersion, body?.baseHash) };
+    })
+  );
+
+  app.post<{ Params: { id: string }; Body: {
+    sessionId?: unknown; decision?: unknown; baseVersion?: number; baseHash?: string; status?: ProposalStatus; feedback?: unknown;
+  } | undefined }>(
+    '/api/vault/notes/:id/decision',
     async (req, reply) => {
       let approved: NoteDetail | undefined;
       let verdict: { note: NoteDetail; status: 'rejected' | 'changes_requested' } | undefined;
       const result = await run(reply, () => {
         const current = vault.detail(req.params.id);
-        const approving = req.body?.status === 'approved' && current.isProposal && current.status !== 'approved';
+        const { sessionId, decision, baseVersion, baseHash } = req.body ?? {};
+        if (!Number.isSafeInteger(baseVersion)) throw new VaultError(400, 'Invalid baseVersion');
+        // Chat decisions come from the lead and must not message the lead back.
+        if (decision !== undefined || sessionId !== undefined) {
+          if (decision !== 'approved' && decision !== 'rejected') throw new VaultError(400, 'decision must be approved or rejected');
+          const session = deps.sessionInfo?.(str(sessionId, 'sessionId'));
+          if (!session) throw new VaultError(404, 'Session not found');
+          if (!domainsCompatible(current.domain, session.domain)) throw new VaultError(404, 'Note not found');
+          if (!current.isProposal) throw new VaultError(409, 'Not a proposal');
+          return { note: vault.setStatus(req.params.id, decision, baseVersion, baseHash) };
+        }
+        if (!current.isProposal) throw new VaultError(409, 'Not a proposal');
+        const approving = req.body?.status === 'approved' && current.status !== 'approved';
         // The list a client is looking at may predate its session being archived.
         if (approving && !current.hasSession) throw new VaultError(409, 'No active session to approve for');
-        const note = vault.setStatus(req.params.id, req.body?.status as ProposalStatus, req.body?.baseVersion, req.body?.baseHash);
+        const note = vault.setStatus(req.params.id, req.body?.status as ProposalStatus, baseVersion, baseHash);
         if (approving) approved = note;
         const status = req.body?.status;
-        if ((status === 'rejected' || status === 'changes_requested') && current.isProposal && current.status !== status) {
+        if ((status === 'rejected' || status === 'changes_requested') && current.status !== status) {
           verdict = { note, status };
         }
         return { note };
@@ -212,29 +266,12 @@ export function registerVaultRoutes(
     }
   );
 
-  // A decision the user gave in chat, recorded by the session's lead. It does not message the lead back.
-  app.post<{ Params: { id: string }; Body: { sessionId?: unknown; decision?: unknown; baseVersion?: unknown } | undefined }>(
-    '/api/vault/notes/:id/decision',
-    async (req, reply) => run(reply, () => {
-      const { sessionId, decision, baseVersion } = req.body ?? {};
-      if (decision !== 'approved' && decision !== 'rejected') throw new VaultError(400, 'decision must be approved or rejected');
-      // Required, so an approval cannot land on a version the user never saw.
-      if (typeof baseVersion !== 'number' || !Number.isInteger(baseVersion)) throw new VaultError(400, 'Invalid baseVersion');
-      const session = deps.sessionInfo?.(str(sessionId, 'sessionId'));
-      if (!session) throw new VaultError(404, 'Session not found');
-      const current = vault.detail(req.params.id);
-      if (!domainsCompatible(current.domain, session.domain)) throw new VaultError(404, 'Note not found');
-      if (!current.isProposal) throw new VaultError(409, 'Not a proposal');
-      return { note: vault.setStatus(req.params.id, decision, baseVersion) };
-    })
-  );
-
   app.delete<{ Params: { id: string }; Body: { domain?: unknown; baseVersion?: number; baseHash?: string } }>(
     '/api/vault/notes/:id',
     async ({ params, body }, reply) => run(reply, () => {
       const { domain, baseVersion, baseHash } = body ?? {};
       if (typeof baseVersion !== 'number' || !Number.isInteger(baseVersion)) throw new VaultError(400, 'Invalid baseVersion');
-      return vault.deleteRejected(params.id, domainOf(domain), baseVersion, baseHash);
+      return vault.deleteNote(params.id, domainOf(domain), baseVersion, baseHash);
     })
   );
 
@@ -243,13 +280,24 @@ export function registerVaultRoutes(
     async (req, reply) => run(reply, () => ({ note: vault.archive(req.params.id, req.body?.baseVersion) }))
   );
 
-  app.post<{ Params: { id: string }; Body: { sessionId?: unknown } | undefined }>(
+  app.get<{ Params: { id: string }; Querystring: { domain?: string } }>(
+    '/api/vault/notes/:id/restore-preview',
+    async (req, reply) => run(reply, () => vault.restorePreview(req.params.id, domainOf(req.query.domain)))
+  );
+
+  app.post<{ Params: { id: string }; Body: { sessionId?: unknown; domain?: unknown } | undefined }>(
     '/api/vault/notes/:id/restore',
     async (req, reply) =>
       run(reply, () => {
         const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
-        return { note: vault.restore(req.params.id, sessionId) };
+        const domain = req.body?.domain === undefined ? undefined : domainOf(req.body.domain);
+        return { note: vault.restore(req.params.id, sessionId, domain) };
       })
+  );
+
+  app.post<{ Params: { id: string }; Body: { domain?: unknown } | undefined }>(
+    '/api/vault/notes/:id/purge',
+    async (req, reply) => run(reply, () => vault.purge(req.params.id, domainOf(req.body?.domain)))
   );
 
   app.get<{ Params: { id: string } }>('/api/vault/notes/:id/revisions', async (req, reply) =>

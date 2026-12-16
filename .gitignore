@@ -13,6 +13,7 @@ config/routing.json
 config/mcps.json
 config/plugins.json
 config/providers.json
+config/livesync.json
 .DS_Store
 ~/
 apps/hub/~/

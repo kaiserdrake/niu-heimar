@@ -45,7 +45,10 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
     run: (ctx: SpaceContext) => Promise<object>,
     status = 200
   ) {
-    const sess = deps.getSession(req.params.id);
+    // `project:<id>` browses a workspace's own folder when no session is selected.
+    const sess = req.params.id.startsWith('project:')
+      ? ({ id: req.params.id, project_id: req.params.id.slice(8), status: 'active' } as SessionRecord)
+      : deps.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
     const project = deps.getProject(sess.project_id);
     if (!project) return reply.code(404).send({ error: 'Project not found' });

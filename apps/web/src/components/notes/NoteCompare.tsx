@@ -243,7 +243,7 @@ function lastReadVersion(noteId: string): number | undefined {
 }
 
 /** Side-by-side compare of two saved revisions of a note. */
-export function NoteCompare({ noteId, t, onClose }: { noteId: string; t: ThemeTokens; onClose: () => void }) {
+export function NoteCompare({ noteId, sessionId, t, onClose }: { noteId: string; sessionId?: string; t: ThemeTokens; onClose: () => void }) {
   const [revisions, setRevisions] = useState<NoteRevisionMeta[] | null>(null);
   const [title, setTitle] = useState('');
   const [archived, setArchived] = useState(false);
@@ -255,7 +255,7 @@ export function NoteCompare({ noteId, t, onClose }: { noteId: string; t: ThemeTo
 
   const load = useCallback(async () => {
     try {
-      const [list, note] = await Promise.all([fetchRevisions(noteId), fetchNote(noteId)]);
+      const [list, note] = await Promise.all([fetchRevisions(noteId, sessionId), fetchNote(noteId, sessionId)]);
       setRevisions(list);
       setTexts({});
       setTitle(note.title);
@@ -264,7 +264,7 @@ export function NoteCompare({ noteId, t, onClose }: { noteId: string; t: ThemeTo
     } catch (err) {
       setError(errorMessage(err));
     }
-  }, [noteId]);
+  }, [noteId, sessionId]);
 
   useEffect(() => {
     setRevisions(null);
@@ -286,7 +286,7 @@ export function NoteCompare({ noteId, t, onClose }: { noteId: string; t: ThemeTo
     let active = true;
     for (const version of [left, right]) {
       if (version === undefined || texts[version] !== undefined) continue;
-      fetchRevision(noteId, version).then(
+      fetchRevision(noteId, version, sessionId).then(
         (r) => active && setTexts((all) => ({ ...all, [version]: r.markdown })),
         (err: unknown) => active && setError(errorMessage(err))
       );
@@ -294,7 +294,7 @@ export function NoteCompare({ noteId, t, onClose }: { noteId: string; t: ThemeTo
     return () => {
       active = false;
     };
-  }, [noteId, left, right, texts]);
+  }, [noteId, left, right, texts, sessionId]);
 
   const closeButton = (
     <button type="button" className="p-1 rounded niu-hover-surface" onClick={onClose} aria-label="Close compare" title="Close compare">

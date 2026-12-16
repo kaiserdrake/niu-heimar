@@ -11,13 +11,12 @@ export const SESSIONS: Record<string, SessionInfo> = {
 };
 
 /** A throwaway vault + state dir. Nothing here touches the real ones. */
-export function setup(options: { files?: Record<string, string>; init?: boolean } = {}) {
+export function setup(options: { files?: Record<string, string>; init?: boolean; settleMs?: number; quietMs?: number; realTime?: boolean } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'niu-vault-'));
   const vaultDir = path.join(tmp, 'vault');
   const stateDir = path.join(tmp, 'state');
   process.env.NIU_VAULT_DIR = vaultDir;
   process.env.NIU_STATE_DIR = stateDir;
-  delete process.env.COUCHDB_URL;
   fs.mkdirSync(vaultDir, { recursive: true });
   const clock = { now: Date.parse('2026-12-14T00:00:00Z') };
   const events: VaultEvent[] = [];
@@ -31,7 +30,10 @@ export function setup(options: { files?: Record<string, string>; init?: boolean 
   const vault = new VaultService(db, {
     vaultDir,
     sessionInfo: (id) => SESSIONS[id],
-    now: () => clock.now,
+    // Most fixtures exercise the state after both windows have elapsed.
+    settleMs: options.settleMs ?? 0,
+    quietMs: options.quietMs ?? 0,
+    now: options.realTime ? Date.now : () => clock.now,
     log: (m) => logs.push(m),
   });
   vault.subscribe((e) => events.push(e));
