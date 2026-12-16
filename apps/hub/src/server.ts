@@ -1,5 +1,7 @@
+import { settleTypedAnswer } from './answerSettle.js';
 import { registerSessionMcps } from './vault/mcp.js';
 import { isMcpAllowedInDomain } from './guard.js';
+import { parseBlockedTerminalPrompt } from './promptParse.js';
 import { registerPluginRoutes } from './pluginRoutes.js';
 import { latestLeadRun, sessionAttention, statusDrifted } from './sessionWaiting.js';
 import { missingWorktreeError } from './sessionWorktree.js';
@@ -9,7 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
-import { createDiscord, nearQuota, quotaDetail } from './discord.js';
+import { createDiscord, nearQuota } from './discord.js';
 import dotenv from 'dotenv';
 import Fastify from 'fastify';
 import type { WebSocket } from 'ws';
@@ -192,103 +194,6 @@ function cleanTerminalTail(raw: string, maxLines = 22): string {
     .filter((l) => l.trim().length > 0 && !/^[─━═╭╰│\s]+$/.test(l))
     .slice(-maxLines)
     .join('\n');
-}
-
-interface ParsedPromptOption {
-  id: string;
-  keyHint: string;
-  label: string;
-  keys: string[];
-  kind: 'approve' | 'deny' | 'neutral';
-}
-
-function classifyOptionKind(label: string): 'approve' | 'deny' | 'neutral' {
-  const lower = label.toLowerCase();
-  if (/^(no\b|deny|reject|cancel|decline|abort|skip|esc\b)/.test(lower) || /\b(deny|decline|cancel|reject)\b/.test(lower)) {
-    return 'deny';
-  }
-  if (/^(yes\b|allow|approve|accept|confirm|continue|ok\b|run\b)/.test(lower) || /\b(allow|approve)\b/.test(lower)) {
-    return 'approve';
-  }
-  return 'neutral';
-}
-
-/** Codex prints each choice's own shortcut, as in "Yes, proceed (y)"; other menus take the number. */
-function menuKey(label: string, digit: string): string {
-  const shortcut = /\((y|a|p|d|n|esc)\)\s*$/i.exec(label)?.[1].toLowerCase();
-  return shortcut === 'esc' ? 'Escape' : (shortcut ?? digit);
-}
-
-function parseBlockedTerminalPrompt(
-  rawText: string,
-  statusSummary: string
-): { title: string; preview: string; options: ParsedPromptOption[] } {
-  const lines = rawText
-    .replace(/\r/g, '\n')
-    .split('\n')
-    .map((l) => l.trimEnd())
-    .filter((l) => l.trim().length > 0 && !/^[─━═╭╰╯╮┌┐└┘│\s]+$/.test(l));
-
-  const tailLines = lines.slice(-30);
-  const options: ParsedPromptOption[] = [];
-  const optionLineIndices = new Set<number>();
-
-  // Detect numbered menu options used by Claude Code & agy (e.g. "❯ 1. Yes", "  2. Allow always", "[1] ...")
-  const numRe = /^\s*(?:[❯>›●•*]\s*)?(?:\[?([1-9])\]?[\.\)\]]\s+)(.+?)\s*$/;
-  tailLines.forEach((line, idx) => {
-    const m = numRe.exec(line);
-    if (!m) return;
-    const digit = m[1];
-    const label = m[2].replace(/\s{2,}/g, ' ').trim();
-    if (!label || label.length > 140) return;
-    // Avoid duplicates if wrapped output repeats earlier menus — keep the latest menu at the bottom
-    if (digit === '1' && options.length > 0) {
-      options.length = 0;
-      optionLineIndices.clear();
-    }
-    if (!options.some((o) => o.keyHint === digit)) {
-      optionLineIndices.add(idx);
-      options.push({
-        id: `opt-${digit}`,
-        keyHint: digit,
-        label,
-        keys: [menuKey(label, digit)],
-        kind: classifyOptionKind(label),
-      });
-    }
-  });
-
-  // Fallback for [y/N] / (y/n) or generic approval prompts
-  if (options.length === 0) {
-    const joined = tailLines.slice(-8).join('\n');
-    if (/\[y\/n\]|\(y\/n\)|\[Y\/n\]|\[y\/N\]/i.test(joined)) {
-      options.push(
-        { id: 'opt-yes', keyHint: 'y', label: 'Yes', keys: ['y', 'Enter'], kind: 'approve' },
-        { id: 'opt-no', keyHint: 'n', label: 'No', keys: ['n', 'Enter'], kind: 'deny' }
-      );
-    } else {
-      options.push(
-        { id: 'opt-approve', keyHint: '↵', label: 'Approve / Continue', keys: ['Enter'], kind: 'approve' },
-        { id: 'opt-deny', keyHint: 'Esc', label: 'Deny / Cancel', keys: ['Escape'], kind: 'deny' }
-      );
-    }
-  }
-
-  const contextLines = tailLines
-    .filter((_, idx) => !optionLineIndices.has(idx))
-    .filter((l) => !/^\s*(?:Esc to cancel|↑↓ to navigate|Enter to confirm|Use arrow keys)/i.test(l))
-    .slice(-8);
-
-  const title =
-    statusSummary ||
-    contextLines.find((l) => /\?$|approve|allow|confirm|select|choose|permission/i.test(l))?.trim() ||
-    'Action required';
-
-  return {
-    title: title.slice(0, 160),
-    preview: contextLines.join('\n').slice(0, 1200),
-    options,
-  };
 }
 
 const activeBlockedPrompts = new Map<string, string>();
@@ -924,11 +829,6 @@ async function ensureSessionLeadTerminal(sessionId: string): Promise<string | nu
 
 const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSessions().length > 0, OLLAMA_API_KEY);
 
-usageLimits.onRefresh = snapshots => {
-  for (const snap of filterLimitsByEnabledProviders(snapshots)) {
-    if (nearQuota(snap)) discord.limit(snap.provider, false, quotaDetail(snap));
-  }
-};
 usageLimits.startBackgroundPolling();
 
 if (db.listSessions().length === 0) {
@@ -3031,6 +2931,67 @@ app.post<{
       });
     }
     return result;
+  }
+);
+
+app.post<{
+  Params: { id: string; herdrId: string };
+  Body: { keys?: string[]; text?: string; optionLabel?: string; optionKind?: 'approve' | 'deny' | 'neutral' };
+}>(
+  '/api/sessions/:id/agents/:herdrId/answer',
+  async (req, reply) => {
+    const sess = db.getSession(req.params.id);
+    if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const { herdrId } = req.params;
+    // Only terminals recorded for this session may be typed into.
+    if (!db.listSessionAgents(sess.id).nodes.some((n) => n.herdr_id === herdrId)) {
+      return reply.code(404).send({ error: 'Agent not found' });
+    }
+    const keys = Array.isArray(req.body?.keys) ? req.body.keys : [];
+    const text = typeof req.body?.text === 'string' ? req.body.text.replace(/[\r\n]+/g, ' ').trim() : '';
+    if (keys.length === 0) return reply.code(400).send({ error: 'keys array is required' });
+    if (!text || text.length > 4000) return reply.code(400).send({ error: 'text is required (max 4000 chars)' });
+    const before = await herdr.readTerminalText(herdrId, 40);
+    const pressed = await herdr.sendKeys(herdrId, keys);
+    if (!pressed.ok) return reply.code(400).send({ error: pressed.output });
+    const deadline = Date.now() + 2000;
+    let changed = false;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      if ((await herdr.readTerminalText(herdrId, 40)) !== before) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) {
+      return reply.code(409).send({ error: 'Open the PTY to type your answer', code: 'input_not_open' });
+    }
+    const sent = await herdr.sendLiteralText(herdrId, text);
+    if (!sent.ok) return reply.code(400).send({ error: sent.output });
+    const settled = await settleTypedAnswer(
+      {
+        getStatus: async () => {
+          const t = await herdr.getTerminal(herdrId);
+          return t ? mapHcTerminalStatus(t) : null;
+        },
+        readText: () => herdr.readTerminalText(herdrId, 12),
+        pressEnter: () => herdr.sendKeys(herdrId, ['Enter']),
+        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+        now: () => Date.now(),
+      },
+      text
+    );
+    // Push the status change to SSE clients right away instead of waiting for the poll loop.
+    const freshTerm = await herdr.getTerminal(herdrId);
+    if (freshTerm) await syncHcTerminalToSession(freshTerm);
+    const bKey = `${req.params.id}:${herdrId}`;
+    const safeLabel = typeof req.body?.optionLabel === 'string' ? req.body.optionLabel.slice(0, 120) : undefined;
+    lastPromptActionByKey.set(bKey, {
+      resolutionKind: classifyServerPromptResolution(safeLabel, req.body?.optionKind),
+      optionLabel: safeLabel,
+      at: Date.now(),
+    });
+    return settled.stillBlocked ? { ...sent, stillBlocked: true } : sent;
   }
 );
 

@@ -831,6 +831,19 @@ export class HerdrCoreBridge {
     }
   }
 
+  /** Pastes text literally (argv, never a key name) and presses Enter; --force because the agent is blocked on its dialog. */
+  async sendLiteralText(address: string, text: string): Promise<{ ok: boolean; output: string }> {
+    try {
+      const { stdout } = await execFileAsync(this.bin, ['send', '--json', '--force', address, '--', text], {
+        timeout: 10_000,
+        env: buildHcEnv(),
+      });
+      return { ok: true, output: stdout.trim() || `Sent text to ${address}` };
+    } catch (err) {
+      return { ok: false, output: (err as Error).message };
+    }
+  }
+
   async interruptTerminal(address: string): Promise<{ ok: boolean; output: string }> {
     try {
       const { stdout } = await execFileAsync(this.bin, ['interrupt', '--json', address], {

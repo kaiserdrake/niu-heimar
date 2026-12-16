@@ -1,5 +1,5 @@
 import type { DomainName } from '../types';
-import { normalizeView, VIEW_STATUSES, type NoteGroup, type NoteScope, type NoteType, type ViewContext, type ViewState, type ViewStatus } from './notesView';
+import { ALL_DOMAINS, defaultDomains, effectiveDomains, normalizeView, sameDomains, selectableDomains, VIEW_STATUSES, type NoteGroup, type NoteScope, type NoteType, type ViewContext, type ViewState, type ViewStatus } from './notesView';
 
 // Pure view-model helpers for the Notes toolbar, popover, chips and empty states.
 
@@ -45,10 +45,42 @@ export function toggleStatus(view: ViewState, status: ViewStatus): ViewState {
   return normalizeView({ ...view, type: 'proposals', statuses: VIEW_STATUSES.filter((s) => statuses.includes(s)) });
 }
 
-/** Clears scope, type and statuses; the layout is a presentation choice and stays. */
-export const showEverything = (view: ViewState): ViewState => ({ scope: 'all', type: 'both', statuses: [], group: view.group });
+/** Clears scope, type and statuses and shows every domain this session may select; the layout stays. */
+export const showEverything = (view: ViewState, active: DomainName = 'PERSONAL'): ViewState =>
+  ({ scope: 'all', type: 'both', statuses: [], group: view.group, domains: selectableDomains(active) });
 
-export const isRestricted = (view: ViewState) => view.scope !== 'all' || view.type !== 'both' || view.statuses.length > 0;
+/** Back to the defaults (scope all, no type or status, the session's default domains); the layout stays. */
+export const resetFilters = (view: ViewState, active: DomainName = 'PERSONAL'): ViewState =>
+  ({ scope: 'all', type: 'both', statuses: [], group: view.group, domains: defaultDomains(active) });
+
+/** `active` also counts a domain selection that differs from the session default. */
+export const isRestricted = (view: ViewState, active?: DomainName) =>
+  view.scope !== 'all' || view.type !== 'both' || view.statuses.length > 0 ||
+  (!!active && !sameDomains(view.domains, defaultDomains(active)));
+
+export interface DomainOption {
+  id: DomainName;
+  selected: boolean;
+  /** Why this domain cannot be chosen here; null when it can. */
+  disabled: string | null;
+}
+
+export const WORK_ISOLATED = 'Not available in WORK sessions';
+
+/** One option per domain; a WORK session may only pick WORK. */
+export function domainOptions(active: DomainName, view: Pick<ViewState, 'domains'>): DomainOption[] {
+  const allowed = selectableDomains(active);
+  const picked = effectiveDomains(view.domains, active);
+  return ALL_DOMAINS.map((id) => ({ id, selected: picked.includes(id), disabled: allowed.includes(id) ? null : WORK_ISOLATED }));
+}
+
+/** Toggles one domain. The last selected domain cannot be turned off, and unavailable ones are ignored. */
+export function toggleDomain(view: ViewState, domain: DomainName, active: DomainName): ViewState {
+  if (!selectableDomains(active).includes(domain)) return view;
+  const picked = effectiveDomains(view.domains, active);
+  const next = picked.includes(domain) ? picked.filter((d) => d !== domain) : [...picked, domain];
+  return next.length ? normalizeView({ ...view, domains: next }, active) : view;
+}
 
 export interface ViewChip {
   id: string;
@@ -57,13 +89,26 @@ export interface ViewChip {
   remove: ViewState;
 }
 
-/** One chip per constraint narrower than "everything"; scope first, then type, then statuses. */
-export function viewChips(view: ViewState): ViewChip[] {
+/**
+ * One chip per constraint narrower than "everything"; scope first, then type, then statuses, then (only
+ * when the selection differs from the session default, and `active` is known) one per selected domain.
+ * Removing the last domain chip returns to the default selection.
+ */
+export function viewChips(view: ViewState, active?: DomainName): ViewChip[] {
   const chips: ViewChip[] = [];
   if (view.scope !== 'all') chips.push({ id: 'scope', label: SCOPE_LABEL[view.scope], remove: { ...view, scope: 'all' } });
   if (view.type !== 'both') chips.push({ id: 'type', label: TYPE_LABEL[view.type], remove: setType(view, 'both') });
   for (const status of view.statuses) {
     chips.push({ id: `status:${status}`, label: STATUS_VIEW_LABEL[status], remove: toggleStatus(view, status) });
+  }
+  if (active && !sameDomains(view.domains, defaultDomains(active))) {
+    for (const domain of view.domains) {
+      const rest = view.domains.filter((d) => d !== domain);
+      chips.push({
+        id: `domain:${domain}`, label: domain,
+        remove: normalizeView({ ...view, domains: rest.length ? rest : defaultDomains(active) }, active),
+      });
+    }
   }
   return chips;
 }
@@ -325,6 +370,8 @@ export function purgeAllBody(items: Array<{ domain: DomainName }>) {
 }
 
 export type PurgeOutcome = 'purged' | 'skipped' | 'forbidden' | 'failed';
+/** A failure may carry the hub's reason so it can be shown. */
+export type PurgeResult = PurgeOutcome | { outcome: 'failed'; error: string };
 
 /**
  * Runs `purge` one note at a time. A refusal (409) skips that note; a 403 stops the run, since every
@@ -332,12 +379,15 @@ export type PurgeOutcome = 'purged' | 'skipped' | 'forbidden' | 'failed';
  */
 export async function purgeAllRun<T>(
   items: T[],
-  purge: (item: T) => Promise<PurgeOutcome>,
+  purge: (item: T) => Promise<PurgeResult>,
   alreadySkipped = 0
-): Promise<{ purged: number; skipped: number; failed: number; stopped: boolean }> {
-  const r = { purged: 0, skipped: alreadySkipped, failed: 0, stopped: false };
+): Promise<{ purged: number; skipped: number; failed: number; stopped: boolean; firstError?: string }> {
+  const r: { purged: number; skipped: number; failed: number; stopped: boolean; firstError?: string } =
+    { purged: 0, skipped: alreadySkipped, failed: 0, stopped: false };
   for (const item of items) {
-    const outcome = await purge(item).catch((): PurgeOutcome => 'failed');
+    const raw = await purge(item).catch((err): PurgeResult => ({ outcome: 'failed', error: err instanceof Error ? err.message : String(err) }));
+    const outcome = typeof raw === 'string' ? raw : raw.outcome;
+    if (typeof raw !== 'string' && !r.firstError) r.firstError = raw.error;
     if (outcome === 'purged') r.purged++;
     else if (outcome === 'skipped') r.skipped++;
     else if (outcome === 'failed') r.failed++;
@@ -346,9 +396,9 @@ export async function purgeAllRun<T>(
   return r;
 }
 
-export function purgeAllSummary(r: { purged: number; skipped: number; failed: number; stopped: boolean }): string {
+export function purgeAllSummary(r: { purged: number; skipped: number; failed: number; stopped: boolean; firstError?: string }): string {
   const parts = [`Purged ${r.purged}`];
   if (r.skipped) parts.push(`skipped ${r.skipped}`);
-  if (r.failed) parts.push(`${r.failed} failed`);
+  if (r.failed) parts.push(`${r.failed} failed${r.firstError ? `: ${r.firstError}` : ''}`);
   return parts.join(', ') + (r.stopped ? '. Stopped: the hub refused access (403).' : '');
 }

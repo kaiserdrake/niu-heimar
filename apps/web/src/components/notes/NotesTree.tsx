@@ -33,11 +33,11 @@ import { getBookmarkedNote, setBookmarkedNote, useBookmarkedNote } from '../../l
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { TerminalContextMenu, type TerminalContextMenuGroup } from '../TerminalContextMenu';
 import { Modal } from '../Modal';
-import { buildRows, isLocal, permittedDomains, mergeTrees, type MergedTree, inScope, noteFolder, type Row } from './noteRows';
-import { effectiveScope, loadView, saveView, type NotesSurface, type ViewState } from '../../lib/notesView';
+import { buildRows, isLocal, mergeTrees, type MergedTree, inScope, noteFolder, type Row } from './noteRows';
+import { effectiveDomains, effectiveScope, loadView, saveView, sameDomains, type NotesSurface, type ViewState } from '../../lib/notesView';
 import {
   collidingTitles, deleteNoteBody, emptyKind, isMenuKey, emptyMessage, isRestricted, loadState, membershipContext, resultAnnouncement,
-  scopeOptions, secondaryText, showEverything, archivedLabel, ARCHIVE_NO_HEARTBEAT,
+  domainOptions, resetFilters, scopeOptions, secondaryText, showEverything, archivedLabel, ARCHIVE_NO_HEARTBEAT,
 } from '../../lib/notesViewModel';
 import { NotesViewMenu } from './NotesViewMenu';
 import { NotesFilterChips } from './NotesFilterChips';
@@ -209,11 +209,49 @@ export interface NoteTreeData {
   failed: DomainName[];
   reload: () => void;
   unseenIds: Set<string>;
+  /** The effective view (a saved scope or domain choice this context cannot honour is substituted). */
+  view: ViewState;
+  changeView: (next: ViewState) => void;
+  /** The selected domains: the only ones fetched, searched, counted and listed. */
+  domains: DomainName[];
 }
 
-/** The note tree across domains, with session flags only in the active domain, refreshed on vault events. */
-export function useNoteTree(domain: DomainName, sessionId?: string): NoteTreeData {
-  const key = `${domain}\n${sessionId || ''}`;
+/**
+ * The saved view for one surface and session domain. A saved scope or domain choice that this context
+ * cannot honour is shown as the best available one; the saved data is kept.
+ */
+export function useNotesView(surface: NotesSurface, domain: DomainName, sessionId?: string) {
+  const ctx = { ...membershipContext(sessionId), domain };
+  const viewId = `${surface}:${domain}`;
+  const [saved, setSaved] = useState(() => ({ id: viewId, view: loadView(surface, domain, ctx) }));
+  let savedView = saved.view;
+  if (saved.id !== viewId) {
+    savedView = loadView(surface, domain, ctx);
+    setSaved({ id: viewId, view: savedView });
+  }
+  const scope = effectiveScope(savedView.scope, ctx);
+  const domains = effectiveDomains(savedView.domains, domain);
+  const view: ViewState = { ...savedView, scope, domains };
+  const changeView = (next: ViewState) => {
+    const keep: ViewState = {
+      ...next,
+      scope: next.scope === scope ? savedView.scope : next.scope,
+      domains: sameDomains(next.domains, domains) ? savedView.domains : next.domains,
+    };
+    setSaved({ id: viewId, view: keep });
+    saveView(surface, domain, keep);
+  };
+  return { view, changeView, domains };
+}
+
+/**
+ * The note tree of the selected domains, with session flags only in the session's own domain, refreshed on
+ * vault events. A domain that is not selected is never requested (a WORK session only ever requests WORK).
+ */
+export function useNoteTree(domain: DomainName, sessionId?: string, surface: NotesSurface = 'sidebar'): NoteTreeData {
+  const { view, changeView, domains } = useNotesView(surface, domain, sessionId);
+  const domainsKey = domains.join();
+  const key = `${domain}\n${sessionId || ''}\n${domainsKey}`;
   const [state, setState] = useState<{ key: string; tree: MergedTree | null; error: string | null; failed: DomainName[] }>({
     key,
     tree: null,
@@ -227,8 +265,7 @@ export function useNoteTree(domain: DomainName, sessionId?: string): NoteTreeDat
   const reload = useCallback(() => {
     if (currentKey.current !== key) return;
     const seq = ++seqRef.current;
-    // A WORK session never requests another domain's tree.
-    const sources = permittedDomains(domain);
+    const sources = domainsKey.split(',') as DomainName[];
     void Promise.allSettled(sources.map((d) => fetchNoteTree(d, d === domain ? sessionId || undefined : undefined)))
       .then((results) => {
         if (seq !== seqRef.current) return;
@@ -242,9 +279,9 @@ export function useNoteTree(domain: DomainName, sessionId?: string): NoteTreeDat
             failed.push(sources[i]);
           }
         });
-        setState({ key, tree: mergeTrees(domain, trees), error: errors.join(', ') || null, failed });
+        setState({ key, tree: mergeTrees(domain, trees, sources), error: errors.join(', ') || null, failed });
       });
-  }, [domain, sessionId, key]);
+  }, [domain, sessionId, key, domainsKey]);
 
   useEffect(() => {
     reload();
@@ -277,7 +314,7 @@ export function useNoteTree(domain: DomainName, sessionId?: string): NoteTreeDat
     [tree, seenState]
   );
 
-  return { tree, error: current ? state.error : null, failed: current ? state.failed : [], reload, unseenIds };
+  return { tree, error: current ? state.error : null, failed: current ? state.failed : [], reload, unseenIds, view, changeView, domains };
 }
 
 // ----------------------------------------------------------------------------
@@ -338,7 +375,7 @@ export function NotesTree({
   notify: (message: string, kind?: ToastItem['kind']) => void;
   t: ThemeTokens;
 }) {
-  const { tree, error, failed, reload, unseenIds } = data;
+  const { tree, error, failed, reload, unseenIds, view, changeView, domains: selected } = data;
   const { ask, dialog: confirmDialog } = useConfirm(t);
   // Trash & sync is closed on every entry, even when a returned file exists; the notice is the only prompt.
   const [trashOpen, setTrashOpen] = useState(false);
@@ -353,22 +390,8 @@ export function NotesTree({
   /** The row a keyboard-opened menu came from: Escape and a chosen action hand focus back to it. */
   const menuOrigin = useRef<HTMLElement | null>(null);
   const [menu, setMenu] = useState<({ x: number; y: number } & ({ note: NoteSummary } | { path: string })) | null>(null);
-  const ctx = membershipContext(sessionId);
-  const viewId = `${surface}:${domain}`;
-  const [saved, setSaved] = useState(() => ({ id: viewId, view: loadView(surface, domain, ctx) }));
-  let savedView = saved.view;
-  if (saved.id !== viewId) {
-    savedView = loadView(surface, domain, ctx);
-    setSaved({ id: viewId, view: savedView });
-  }
-  // A saved scope this context cannot honour is shown as the best available one; the saved choice is kept.
-  const scope = effectiveScope(savedView.scope, ctx);
-  const view: ViewState = { ...savedView, scope };
-  const changeView = (next: ViewState) => {
-    const keep = { ...next, scope: next.scope === scope ? savedView.scope : next.scope };
-    setSaved({ id: viewId, view: keep });
-    saveView(surface, domain, keep);
-  };
+  const { scope } = view;
+  const selectedKey = selected.join();
   const [viewOpen, setViewOpen] = useState(false);
   const viewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -425,12 +448,13 @@ export function NotesTree({
 
   const q = query.trim().toLowerCase();
 
-  const searchKey = JSON.stringify([scope, showArchive, q, retrySearch]);
+  const searchKey = JSON.stringify([scope, selectedKey, showArchive, q, retrySearch]);
   useEffect(() => {
     if (!q || !tree) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      const sources = scope === 'all' ? permittedDomains(domain) : [domain];
+      // Only selected domains are searched; outside scope `all` only the session's own domain matters.
+      const sources = scope === 'all' ? selected : selected.filter((d) => d === domain);
       const failedDomains: DomainName[] = [];
       void Promise.all(sources.map((d) => searchNotes(d, q, showArchive, d === domain ? sessionId || undefined : undefined).catch(() => {
         failedDomains.push(d);
@@ -479,11 +503,11 @@ export function NotesTree({
     project: tree?.notes.filter((n) => inScope(n, 'project')).length ?? 0,
     all: tree?.notes.length ?? 0,
   }), [tree]);
-  const permitted = permittedDomains(domain);
-  const status = loadState(!!tree, failed, permitted);
+  const status = loadState(!!tree, failed, selected);
   const kind = tree && status !== 'error' && !(q && !currentHits) ? emptyKind({ live, total: tree.notes.length, view, query: q }) : null;
   const collisions = useMemo(() => collidingTitles(rows.flatMap((r) => (r.type === 'note' ? [r.note] : []))), [rows]);
-  const multiDomain = new Set(rows.flatMap((r) => (r.type === 'note' ? [r.note.domain] : []))).size > 1;
+  /** More than one domain selected: every row names its domain. */
+  const multiDomain = selected.length > 1;
 
   // Announce the settled result count politely, not on every keystroke.
   useEffect(() => {
@@ -628,7 +652,8 @@ export function NotesTree({
       return;
     }
     void runMutation(async () => {
-      await deleteNoteToTrash(note, readSession(domain, sessionId));
+      // The session id goes only with a WORK note deleted from a WORK session; never from PERSONAL/EXTRAS.
+      await deleteNoteToTrash(note, readSession(note.domain === 'UNASSIGNED' ? domain : note.domain, sessionId, domain));
       if (!hasUnsavedDraft(note.id)) closeNoteWindow(note.id);
       if (getBookmarkedNote(domain) === note.id) setBookmarkedNote(domain, null);
       notify(`Moved ${note.title} to Trash`, 'success');
@@ -800,7 +825,8 @@ export function NotesTree({
         });
       }
     }
-    if (note.domain === domain) {
+    // Delete uses the note's own domain, so a WORK note listed in a PERSONAL session can be deleted too.
+    if (note.domain !== 'UNASSIGNED') {
       const unsaved = hasUnsavedDraft(note.id);
       groups.push({
         id: 'delete',
@@ -817,7 +843,7 @@ export function NotesTree({
   };
 
   const showAll = () => {
-    changeView(showEverything(view));
+    changeView(showEverything(view, domain));
     setQuery('');
     setViewOpen(false);
   };
@@ -863,7 +889,8 @@ export function NotesTree({
               t={t}
               view={view}
               scopes={scopeOptions({ sessionId, projectId }, scopeCounts)}
-              domains={permitted}
+              domainOptions={domainOptions(domain, view)}
+              active={domain}
               narrow={narrow}
               open={viewOpen}
               onOpenChange={setViewOpen}
@@ -1006,7 +1033,7 @@ export function NotesTree({
               {kind === 'filter' && (
                 <>
                   {q && <button type="button" onClick={() => setQuery('')} className="px-2.5 py-1 rounded-lg text-[11px] font-medium" style={{ backgroundColor: t.bgMain, color: t.textSecondary, border: `1px solid ${t.border}` }}>Clear search</button>}
-                  {isRestricted(view) && <button type="button" onClick={showAll} className="px-2.5 py-1 rounded-lg text-[11px] font-medium" style={{ backgroundColor: t.bgMain, color: t.textSecondary, border: `1px solid ${t.border}` }}>Reset filters</button>}
+                  {isRestricted(view, domain) && <button type="button" onClick={() => { changeView(resetFilters(view, domain)); setQuery(''); setViewOpen(false); }} className="px-2.5 py-1 rounded-lg text-[11px] font-medium" style={{ backgroundColor: t.bgMain, color: t.textSecondary, border: `1px solid ${t.border}` }}>Reset filters</button>}
                 </>
               )}
               {kind === 'vault' && (
@@ -1119,9 +1146,11 @@ export function NotesTree({
               </span>
               <span className="truncate flex-1 min-w-0 font-sans text-[12px]" style={{ color: t.textPrimary }}>
                 {n.title}
-                {view.group === 'recent' && (
+                {(view.group === 'recent' || multiDomain) && (
                   <span className="ml-1.5 text-[10px]" style={{ color: t.textMuted }}>
-                    {secondaryText(n, noteFolder(n), collisions.has(n.title.trim().toLowerCase()), multiDomain)}
+                    {view.group === 'recent'
+                      ? secondaryText(n, noteFolder(n), collisions.has(n.title.trim().toLowerCase()), multiDomain)
+                      : secondaryText(n, '', false, true)}
                   </span>
                 )}
               </span>

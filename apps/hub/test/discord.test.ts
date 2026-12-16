@@ -83,24 +83,24 @@ test('quiet queue survives restart, drops resolved agents and sends one summary 
   d.blocked([work, { ...work, id: 'resolved' }]);
   advance(60000);
   d.blocked([work, { ...work, id: 'resolved' }]);
-  d.limit('codex');
-  d.limit('claude');
-  d.health({ status: 'degraded' });
+  d.limit('codex', true);
+  d.limit('claude', true);
+  d.health({ status: 'unhealthy' });
   await d.flush();
   assert.equal(messages.length, 0);
   const result = await d.test();
   assert.deepEqual(Object.values(result), Array(3).fill({ ok: true, status: 204 }));
   assert.equal(messages.splice(0).length, 3);
   const next = restart();
-  next.limit('codex');
+  next.limit('codex', true);
   advance(9 * 3600000);
   next.blocked([work]);
   await next.flush();
   await next.flush();
   assert.equal(messages.length, 3);
   assert.match(messages[0], /need input: 1$/);
-  assert.match(messages[1], /quota: 2$/);
-  assert.match(messages[2], /warnings: 1$/);
+  assert.match(messages[1], /quota errors: 2$/);
+  assert.match(messages[2], /errors: 1$/);
   const again = restart();
   again.blocked([work]);
   advance(60000);
@@ -119,19 +119,21 @@ test('quota and fallback share a provider throttle, health resets after recovery
   const { messages, restart, advance } = setup(t);
   const d = restart();
   d.limit('codex', true);
-  d.limit('codex');
+  d.limit('codex', true);
+  d.limit('claude', true);
   d.limit('claude');
   advance(3600000);
-  d.limit('codex');
-  d.health({ status: 'degraded' });
-  d.health({ status: 'degraded' });
+  d.limit('codex', true);
+  d.health({ status: 'unhealthy' });
+  d.health({ status: 'unhealthy' });
   d.health({ status: 'healthy' });
+  d.health({ status: 'unhealthy' });
   d.health({ status: 'degraded' });
   assert.equal(messages.length, 5);
   assert.match(messages[0], /\*\*codex\*\* hit its quota/);
-  assert.match(messages[1], /\*\*claude\*\* quota near or at limit/);
-  assert.match(messages[2], /\*\*codex\*\* quota near or at limit/);
-  assert.deepEqual(messages.slice(3), ['🩺 **Hub health: degraded**', '🩺 **Hub health: degraded**']);
+  assert.match(messages[1], /\*\*claude\*\* hit its quota/);
+  assert.match(messages[2], /\*\*codex\*\* hit its quota/);
+  assert.deepEqual(messages.slice(3), ['🩺 **Hub health: unhealthy**', '🩺 **Hub health: unhealthy**']);
 });
 
 test('PERSONAL needs-you names project, session, agent and prompt; WORK only with opt-in', t => {
@@ -155,7 +157,7 @@ test('health alert lists failing checks and quota detail shows window and reset'
   d.health({ status: 'unhealthy', checks: [
     { name: 'glab', status: 'warn', detail: 'not signed in' }, { name: 'db', status: 'ok', detail: 'fine' },
     { name: 'hub', status: 'fail', detail: 'unreachable' }] });
-  assert.match(messages[0], /unhealthy\*\*\n🟡 \*\*glab\*\* — `not signed in`\n🔴 \*\*hub\*\* — `unreachable`$/);
+  assert.match(messages[0], /unhealthy\*\*\n🔴 \*\*hub\*\* — `unreachable`$/);
   const detail = quotaDetail({ provider: 'codex', displayName: 'c', available: true, checkedAt: '', limits: [
     { id: 'a', label: '5h', window: '5h', usedPct: 97.2, remainingPct: 3, resetsAt: new Date(1000 + 130 * 60000).toISOString(), severity: 'critical' }] }, 1000);
   assert.equal(detail, '5h 97% used, resets in 2h 10m');

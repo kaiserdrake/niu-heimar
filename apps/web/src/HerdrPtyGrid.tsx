@@ -91,7 +91,8 @@ interface HerdrPtyGridProps {
     herdrId: string,
     keys: string[],
     optionLabel: string,
-    optionKind?: 'approve' | 'deny' | 'neutral'
+    optionKind?: 'approve' | 'deny' | 'neutral',
+    text?: string
   ) => Promise<void>;
   /** Compact status/controls row merged into the bottom of the Main Lead pane. */
   leadFooter?: React.ReactNode;
@@ -193,7 +194,8 @@ interface NiuPaneProps {
     herdrId: string,
     keys: string[],
     optionLabel: string,
-    optionKind?: 'approve' | 'deny' | 'neutral'
+    optionKind?: 'approve' | 'deny' | 'neutral',
+    text?: string
   ) => Promise<void>;
   footerSlot?: React.ReactNode;
   t: ThemeTokens;

@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Loader2, ShieldAlert, Terminal } from 'lucide-react';
 import { getProviderColor, type ThemeTokens } from '../theme';
 import type { ProviderId } from '../types';
+import { normalizeFreeTextAnswer } from '../lib/freeTextAnswer';
 
 export interface StreamPromptOption {
   id: string;
@@ -9,6 +10,8 @@ export interface StreamPromptOption {
   label: string;
   keys: string[];
   kind: 'approve' | 'deny' | 'neutral';
+  /** Option opens a text input in the agent; answered inline from the card. */
+  freeText?: boolean;
 }
 
 export interface ActiveBlockedPrompt {
@@ -22,6 +25,73 @@ export interface ActiveBlockedPrompt {
   options: StreamPromptOption[];
 }
 
+function FreeTextField({
+  option,
+  busy,
+  onSend,
+  onCancel,
+  t,
+}: {
+  option: StreamPromptOption;
+  busy: boolean;
+  onSend: (text: string) => void;
+  onCancel: () => void;
+  t: ThemeTokens;
+}) {
+  const [value, setValue] = useState('');
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => ref.current?.focus(), []);
+  const answer = normalizeFreeTextAnswer(value);
+  const send = () => {
+    if (answer && !busy) onSend(answer);
+  };
+  return (
+    <div className="flex items-center gap-1.5 w-full" role="group" aria-label={`Answer: ${option.label}`}>
+      <input
+        ref={ref}
+        type="text"
+        value={value}
+        disabled={busy}
+        onChange={(e) => setValue(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            send();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            onCancel();
+          }
+        }}
+        placeholder={option.label}
+        aria-label={`Type your answer: ${option.label}`}
+        className="flex-1 min-w-0 px-2.5 py-1 rounded-lg text-[11.5px] outline-none disabled:opacity-50"
+        style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}`, color: t.textPrimary }}
+      />
+      <button
+        type="button"
+        onClick={send}
+        disabled={busy || !answer}
+        aria-label="Send answer"
+        className="px-2.5 py-1 rounded-lg text-[11.5px] font-medium inline-flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50"
+        style={{ backgroundColor: `${t.cyan}1c`, border: `1px solid ${t.cyan}66`, color: t.cyan }}
+      >
+        {busy && <Loader2 className="w-3 h-3 animate-spin shrink-0" />}
+        <span>Send</span>
+      </button>
+      <button
+        type="button"
+        onClick={onCancel}
+        disabled={busy}
+        aria-label="Cancel answer"
+        className="px-2.5 py-1 rounded-lg text-[11.5px] hover:opacity-90 disabled:opacity-50"
+        style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}`, color: t.textSecondary }}
+      >
+        Cancel
+      </button>
+    </div>
+  );
+}
+
 export function StreamPromptCard({
   prompts,
   onSelectOption,
@@ -33,12 +103,15 @@ export function StreamPromptCard({
     herdrId: string,
     keys: string[],
     optionLabel: string,
-    optionKind?: 'approve' | 'deny' | 'neutral'
+    optionKind?: 'approve' | 'deny' | 'neutral',
+    text?: string
   ) => Promise<void>;
   onOpenPty?: (herdrId: string) => void;
   t: ThemeTokens;
 }) {
   const [sendingId, setSendingId] = useState<string | null>(null);
+  /** `${herdrId}:${optionId}` of the free-text option currently expanded. */
+  const [typingKey, setTypingKey] = useState<string | null>(null);
 
   if (prompts.length === 0) return null;
 
@@ -115,6 +188,25 @@ export function StreamPromptCard({
               {/* Clickable options */}
               <div className="flex items-center flex-wrap gap-1.5 pt-0.5">
                 {p.options.map((opt) => {
+                  const optKey = `${p.herdrId}:${opt.id}`;
+                  if (opt.freeText && typingKey === optKey) {
+                    return (
+                      <FreeTextField
+                        key={opt.id}
+                        option={opt}
+                        busy={busy}
+                        t={t}
+                        onCancel={() => setTypingKey(null)}
+                        onSend={(text) => {
+                          setSendingId(p.herdrId);
+                          void onSelectOption(p.herdrId, opt.keys, opt.label, opt.kind, text)
+                            .then(() => setTypingKey(null))
+                            .catch(() => {})
+                            .finally(() => setSendingId((cur) => (cur === p.herdrId ? null : cur)));
+                        }}
+                      />
+                    );
+                  }
                   const accent =
                     opt.kind === 'approve'
                       ? t.green
@@ -126,7 +218,12 @@ export function StreamPromptCard({
                       key={opt.id}
                       type="button"
                       disabled={busy}
+                      aria-label={opt.freeText ? `${opt.label} (type an answer)` : undefined}
                       onClick={() => {
+                        if (opt.freeText) {
+                          setTypingKey(optKey);
+                          return;
+                        }
                         setSendingId(p.herdrId);
                         void onSelectOption(p.herdrId, opt.keys, opt.label, opt.kind).finally(() => {
                           setSendingId((cur) => (cur === p.herdrId ? null : cur));

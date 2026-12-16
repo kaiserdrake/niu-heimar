@@ -12,14 +12,14 @@ const WEBHOOK_CHANNELS = [
   },
   {
     envVar: 'DISCORD_WEBHOOK_LIMITS',
-    title: 'Quota & Rate-Limit Warnings',
-    desc: 'Reports providers at 95% or more of a non-monthly quota, at most once per provider per hour.',
+    title: 'Quota Errors',
+    desc: 'Reports a provider that hit its quota so work was rerouted to a fallback, at most once per provider per hour. Near-limit warnings are not sent.',
     icon: Gauge,
   },
   {
     envVar: 'DISCORD_WEBHOOK_ALERTS',
     title: 'Hub Health Alerts',
-    desc: 'Reports degraded or unhealthy Hub checks. Plugin title alerts stay in the browser.',
+    desc: 'Reports unhealthy Hub status (failed checks only). Warnings and degraded status are not sent. Plugin title alerts stay in the browser.',
     icon: ShieldAlert,
   },
 ];

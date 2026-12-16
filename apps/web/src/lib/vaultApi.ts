@@ -110,11 +110,13 @@ const notePath = (id: string) => `/api/vault/notes/${encodeURIComponent(id)}`;
  * domain (WORK gets 403 for foreign notes), so reads on behalf of a session should always pass it.
  */
 /**
- * The session id to attach to reads. WORK must always send it (the hub then refuses foreign notes);
- * PERSONAL and EXTRAS deliberately browse each other, which the hub's strict session check would 404.
+ * The session id to attach to a request for something in `domain`. Only a WORK session acting on WORK sends
+ * it (the hub then refuses foreign notes). Anything else sends none: PERSONAL and EXTRAS deliberately browse
+ * each other, and a PERSONAL/EXTRAS session viewing WORK would be answered 400 'Session domain mismatch'.
+ * `activeDomain` is the domain of the session the request is made for; it defaults to `domain`.
  */
-export const readSession = (domain: DomainName, sessionId?: string) =>
-  domain === 'WORK' && sessionId ? sessionId : undefined;
+export const readSession = (domain: DomainName, sessionId?: string, activeDomain: DomainName = domain) =>
+  domain === 'WORK' && activeDomain === 'WORK' && sessionId ? sessionId : undefined;
 
 export const noteReadUrl = (id: string, sessionId?: string, suffix = '') =>
   `${notePath(id)}${suffix}${sessionId ? `?${new URLSearchParams({ sessionId })}` : ''}`;
@@ -196,7 +198,9 @@ export const purgeNote = (id: string, domain: DomainName, sessionId?: string) =>
   );
 
 /** Like `purgeNote`, but keeps the HTTP status so a bulk run can tell a refusal (409) from a 403. */
-export async function purgeNoteChecked(id: string, domain: DomainName, sessionId?: string): Promise<'purged' | 'skipped' | 'forbidden' | 'failed'> {
+export async function purgeNoteChecked(
+  id: string, domain: DomainName, sessionId?: string
+): Promise<'purged' | 'skipped' | 'forbidden' | { outcome: 'failed'; error: string }> {
   try {
     const res = await fetch(`${notePath(id)}/purge`, {
       method: 'POST',
@@ -204,9 +208,12 @@ export async function purgeNoteChecked(id: string, domain: DomainName, sessionId
       body: JSON.stringify({ domain, sessionId }),
     });
     if (res.ok) return 'purged';
-    return res.status === 403 ? 'forbidden' : res.status === 409 ? 'skipped' : 'failed';
-  } catch {
-    return 'failed';
+    if (res.status === 403) return 'forbidden';
+    if (res.status === 409) return 'skipped';
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    return { outcome: 'failed', error: body.error || `HTTP ${res.status}` };
+  } catch (err) {
+    return { outcome: 'failed', error: err instanceof Error ? err.message : String(err) };
   }
 }
 

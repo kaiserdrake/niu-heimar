@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { hubFetch } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { BarList, ProviderDonut, type BreakdownRow } from '../components/UsageBreakdown';
+import { BarList, type BreakdownRow } from '../components/UsageBreakdown';
 import {
   readHiddenStatusBarProviders,
   setStatusBarProviderVisible,
@@ -452,43 +452,8 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
         })}
       </div>
 
-      {/* Domain Split + Daily Activity */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div
-          className="rounded-xl p-4 space-y-3"
-          style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
-        >
-          <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: t.textMuted }}>
-            Token Activity by Domain
-          </div>
-          {data && data.byDomain.length > 0 ? (
-            <div className="space-y-2.5">
-              {data.byDomain.map((d) => {
-                const tok = d.inputTokens + d.outputTokens;
-                const pct = summary && summary.totalTokens > 0 ? Math.round((tok / summary.totalTokens) * 100) : 0;
-                const col = d.domain === 'WORK' ? t.yellow : d.domain === 'EXTRAS' ? t.purple : t.cyan;
-                return (
-                  <div key={d.domain} className="space-y-1">
-                    <div className="flex justify-between text-xs font-mono">
-                      <span style={{ color: col }}>{d.domain}</span>
-                      <span style={{ color: t.textSecondary }}>
-                        {fmtTokens(tok)} tok ({d.requests} turns)
-                      </span>
-                    </div>
-                    <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: t.bgMain }}>
-                      <div className="h-full rounded-full" style={{ width: `${pct}%`, backgroundColor: col }} />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="text-xs py-4 text-center" style={{ color: t.textMuted }}>
-              No turns logged in this window yet.
-            </div>
-          )}
-        </div>
-
+      {/* Daily Activity */}
+      <div className="grid grid-cols-1 gap-4">
         <div
           className="rounded-xl p-4 space-y-3"
           style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
@@ -530,10 +495,6 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
       {/* Token breakdowns, highest first */}
       {data && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <ProviderDonut
-            rows={data.byProvider.map((p) => ({ key: p.provider, label: p.provider, requests: p.requests, inputTokens: p.inputTokens, outputTokens: p.outputTokens }))}
-            t={t}
-          />
           <BarList title="Tokens by Agent Type" rows={data.byRole ?? []} color={() => t.purple} t={t} />
           <BarList title="Tokens by Model" rows={data.byModel ?? []} color={(r) => getProviderColor(r.provider ?? '', t)} t={t} />
           <BarList title="Tokens by Session (top 8)" rows={data.bySession ?? []} color={() => t.cyan} t={t} />

@@ -4,7 +4,7 @@ import type { ThemeTokens } from '../theme';
 export interface ToastItem {
   id: string;
   message: string;
-  kind?: 'info' | 'success' | 'error';
+  kind?: 'info' | 'success' | 'warning' | 'error';
 }
 
 export function StatusToast({ message, t }: { message: string; t: ThemeTokens }) {
@@ -42,8 +42,8 @@ export function ToastStack({
     >
       {toasts.map((toast) => {
         const kind = toast.kind || 'info';
-        const accent = kind === 'error' ? t.red : kind === 'success' ? t.green : t.cyan;
-        const Icon = kind === 'error' ? AlertCircle : kind === 'success' ? CheckCircle2 : Info;
+        const accent = kind === 'error' ? t.red : kind === 'success' ? t.green : kind === 'warning' ? t.yellow : t.cyan;
+        const Icon = kind === 'error' || kind === 'warning' ? AlertCircle : kind === 'success' ? CheckCircle2 : Info;
         return (
           <div
             key={toast.id}
