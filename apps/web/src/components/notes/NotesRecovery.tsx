@@ -9,7 +9,7 @@ import type { AskConfirm } from '../../lib/useConfirm';
 import { TerminalContextMenu } from '../TerminalContextMenu';
 
 /**
- * Footer disclosure for deleted files, merged over every domain the session may see. LiveSync state lives
+ * Footer disclosure for deleted files, merged over the selected domains. LiveSync state lives
  * in the status bar (NotesSyncStatus). Closed on every entry (the owner holds
  * `open`), including when a returned file exists; the notice above it is the only prompt.
  */
@@ -17,7 +17,7 @@ export function NotesRecovery({ tree, domain, sessionId, view, open, onToggle, a
   tree: Pick<NoteTree, 'pendingDeletes' | 'deleted'>;
   /** The active domain; each item's own domain is used for its actions. */
   domain: DomainName;
-  /** WORK sends it with every Trash request so the hub's domain guard applies. */
+  /** Sent only for WORK items in a WORK session (the hub's domain guard); never from a PERSONAL/EXTRAS session. */
   sessionId?: string;
   /** The effective view: Trash follows its scope, type and status. Paused deletes ignore it. */
   view: ViewState;
@@ -38,7 +38,7 @@ export function NotesRecovery({ tree, domain, sessionId, view, open, onToggle, a
   const { shown: deleted, hidden } = filterDeleted(tree.deleted ?? [], view, showAll);
   const hiddenCount = hidden.length;
   const narrowed = showAll || hiddenCount > 0;
-  const sidFor = (d: DomainName) => readSession(d, sessionId);
+  const sidFor = (d: DomainName) => readSession(d, sessionId, domain);
   const busy = useRef(false);
   const allDomains = new Set((tree.deleted ?? []).map((n) => n.domain ?? domain));
   const mixed = allDomains.size > 1;

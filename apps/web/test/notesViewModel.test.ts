@@ -3,14 +3,14 @@ import { test } from 'node:test';
 import { defaultView, effectiveScope, type ViewState } from '../src/lib/notesView';
 import {
   collidingTitles, emptyKind, emptyMessage, isAllowedNote, isRestricted, loadState, membershipContext,
-  resultAnnouncement, scopeOptions, secondaryText, setType, showEverything, toggleStatus, viewChips,
+  resultAnnouncement, scopeOptions, secondaryText, setType, showEverything, toggleStatus, viewChips, domainOptions, resetFilters, toggleDomain, WORK_ISOLATED,
 } from '../src/lib/notesViewModel';
 import {
   archivedLabel, confirmDeletesBody, filterDeleted, deleteAgainBody, noticeText, trashLabel, ARCHIVE_NO_HEARTBEAT,
 } from '../src/lib/notesViewModel';
 import { noteReadUrl, readSession } from '../src/lib/vaultApi';
 
-const base: ViewState = { scope: 'all', type: 'both', statuses: [], group: 'folder' };
+const base: ViewState = { scope: 'all', type: 'both', statuses: [], group: 'folder', domains: ['PERSONAL', 'EXTRAS'] };
 
 test('scope options disable unavailable choices with a short reason', () => {
   const counts = { session: 1, project: 2, all: 3 };
@@ -49,7 +49,7 @@ test('type and status transitions keep the invariants', () => {
 
 test('chips list each constraint and removal follows the spec', () => {
   assert.deepEqual(viewChips(base), []);
-  const view: ViewState = { scope: 'project', type: 'proposals', statuses: ['review', 'changes_requested'], group: 'recent' };
+  const view: ViewState = { scope: 'project', type: 'proposals', statuses: ['review', 'changes_requested'], group: 'recent', domains: ['PERSONAL', 'EXTRAS'] };
   const chips = viewChips(view);
   assert.deepEqual(chips.map((c) => c.label), ['This project', 'Proposals', 'Review', 'Changes requested']);
   assert.equal(chips[0].remove.scope, 'all');
@@ -61,11 +61,17 @@ test('chips list each constraint and removal follows the spec', () => {
 });
 
 test('Show everything resets scope, type and statuses together but keeps the layout', () => {
-  const view: ViewState = { scope: 'session', type: 'proposals', statuses: ['approved'], group: 'recent' };
+  const view: ViewState = { scope: 'session', type: 'proposals', statuses: ['approved'], group: 'recent', domains: ['PERSONAL', 'EXTRAS'] };
   assert.equal(isRestricted(view), true);
   const reset = showEverything(view);
-  assert.deepEqual(reset, { scope: 'all', type: 'both', statuses: [], group: 'recent' });
+  assert.deepEqual(reset, { scope: 'all', type: 'both', statuses: [], group: 'recent', domains: ['PERSONAL', 'EXTRAS', 'WORK'] });
   assert.equal(isRestricted(reset), false);
+  // Show everything selects every selectable domain; Reset filters returns to the session default.
+  assert.deepEqual(showEverything(view, 'WORK').domains, ['WORK']);
+  const back = resetFilters(view, 'PERSONAL');
+  assert.deepEqual(back, { scope: 'all', type: 'both', statuses: [], group: 'recent', domains: ['PERSONAL', 'EXTRAS'] });
+  assert.equal(isRestricted(back, 'PERSONAL'), false);
+  assert.equal(isRestricted(reset, 'PERSONAL'), true); // WORK selected differs from the default
 });
 
 test('empty states are distinguished by cause', () => {
@@ -117,6 +123,12 @@ test('only ids in the permitted tree may load as note detail', () => {
 
 test('reads carry the session so the hub enforces WORK, without breaking PERSONAL/EXTRAS browsing', () => {
   assert.equal(readSession('WORK', 's1'), 's1');
+  // The session id is sent only when the ACTIVE session's domain is WORK and the item is WORK.
+  assert.equal(readSession('WORK', 's1', 'WORK'), 's1');
+  assert.equal(readSession('WORK', 's1', 'PERSONAL'), undefined); // WORK item viewed from a PERSONAL session
+  assert.equal(readSession('WORK', 's1', 'EXTRAS'), undefined);
+  assert.equal(readSession('PERSONAL', 's1', 'WORK'), undefined);
+  assert.equal(readSession('WORK', undefined, 'WORK'), undefined);
   assert.equal(readSession('WORK', undefined), undefined);
   assert.equal(readSession('PERSONAL', 's1'), undefined);
   assert.equal(readSession('EXTRAS', 's1'), undefined);
@@ -295,8 +307,13 @@ test('Purge all runs sequentially, skips refusals, stops on a 403 and reports', 
   assert.deepEqual(r, { purged: 2, skipped: 2, failed: 0, stopped: true });
   assert.match(purgeAllSummary(r), /^Purged 2, skipped 2\. Stopped/);
   const ok = await purgeAllRun(['a', 'x'], async (id) => { if (id === 'x') throw new Error('net'); return 'purged'; });
-  assert.equal(purgeAllSummary(ok), 'Purged 1, 1 failed');
+  assert.equal(purgeAllSummary(ok), 'Purged 1, 1 failed: net');
   assert.equal(purgeAllSummary({ purged: 5, skipped: 2, failed: 0, stopped: false }), 'Purged 5, skipped 2');
+  // A refusal reason (e.g. a 400) is kept and shown, first one only.
+  const bad = await purgeAllRun(['a', 'b', 'c'], async (id) => id === 'c' ? 'purged' : { outcome: 'failed', error: `err-${id}` });
+  assert.deepEqual(bad, { purged: 1, skipped: 0, failed: 2, stopped: false, firstError: 'err-a' });
+  assert.equal(purgeAllSummary(bad), 'Purged 1, 2 failed: err-a');
+  assert.equal(purgeAllSummary({ ...bad, purged: 0, failed: 5, firstError: 'Session domain mismatch' }), 'Purged 0, 5 failed: Session domain mismatch');
 });
 
 test('sync status summarizes only the permitted domains', async () => {
@@ -322,7 +339,7 @@ test('WORK sends its session id on delete, purge, restore and restore-preview; o
     const note = { id: 'n', domain: 'WORK', version: 3, textHash: 'h' } as never;
     for (const domain of ['WORK', 'PERSONAL'] as const) {
       seen.length = 0;
-      const sid = api.readSession(domain, 's-1');
+      const sid = api.readSession(domain, 's-1', domain);
       await api.deleteNoteToTrash(note, sid);
       await api.purgeNote('n', domain, sid);
       await api.restoreNote('n', sid, domain);
@@ -334,6 +351,51 @@ test('WORK sends its session id on delete, purge, restore and restore-preview; o
       assert.equal(seen[1].url, '/api/vault/notes/n/purge');
       assert.equal(seen[1].body?.domain, domain);
     }
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test('domain options, toggling and chips', () => {
+  const opts = domainOptions('PERSONAL', base);
+  assert.deepEqual(opts.map((o) => [o.id, o.selected, o.disabled]), [['PERSONAL', true, null], ['EXTRAS', true, null], ['WORK', false, null]]);
+  // A WORK session may only pick WORK; the rest say why.
+  const work = domainOptions('WORK', { domains: ['WORK'] });
+  assert.deepEqual(work.map((o) => [o.id, o.selected, o.disabled]), [['PERSONAL', false, WORK_ISOLATED], ['EXTRAS', false, WORK_ISOLATED], ['WORK', true, null]]);
+  assert.equal(WORK_ISOLATED, 'Not available in WORK sessions');
+  assert.deepEqual(toggleDomain(base, 'PERSONAL', 'WORK'), base);
+  assert.deepEqual(toggleDomain({ ...base, domains: ['WORK'] }, 'PERSONAL', 'WORK').domains, ['WORK']);
+
+  const withWork = toggleDomain(base, 'WORK', 'PERSONAL');
+  assert.deepEqual(withWork.domains, ['PERSONAL', 'EXTRAS', 'WORK']);
+  const onlyWork = toggleDomain(toggleDomain(withWork, 'PERSONAL', 'PERSONAL'), 'EXTRAS', 'PERSONAL');
+  assert.deepEqual(onlyWork.domains, ['WORK']);
+  assert.equal(toggleDomain(onlyWork, 'WORK', 'PERSONAL'), onlyWork); // the last one stays selected
+
+  // The default selection has no chips; any other has one per selected domain, removable.
+  assert.deepEqual(viewChips(base, 'PERSONAL'), []);
+  assert.deepEqual(viewChips(withWork, 'PERSONAL').map((c) => c.id), ['domain:PERSONAL', 'domain:EXTRAS', 'domain:WORK']);
+  assert.deepEqual(viewChips(withWork, 'PERSONAL')[2].remove.domains, ['PERSONAL', 'EXTRAS']);
+  assert.deepEqual(viewChips(onlyWork, 'PERSONAL')[0].remove.domains, ['PERSONAL', 'EXTRAS']);
+  assert.deepEqual(viewChips({ ...base, domains: ['WORK'] }, 'WORK'), []);
+  assert.deepEqual(viewChips(withWork), []); // without a session domain, nothing to compare to
+});
+
+test('purgeNoteChecked reports the hub reason for a 400 and keeps 403/409 distinct', async () => {
+  const api = await import('../src/lib/vaultApi');
+  const real = globalThis.fetch;
+  const reply = (status: number, error?: string) => (async () => new Response(JSON.stringify(error ? { error } : {}), { status })) as typeof fetch;
+  try {
+    globalThis.fetch = reply(400, 'Session domain mismatch');
+    assert.deepEqual(await api.purgeNoteChecked('n', 'WORK', 's'), { outcome: 'failed', error: 'Session domain mismatch' });
+    globalThis.fetch = reply(404);
+    assert.deepEqual(await api.purgeNoteChecked('n', 'WORK'), { outcome: 'failed', error: 'HTTP 404' });
+    globalThis.fetch = reply(403);
+    assert.equal(await api.purgeNoteChecked('n', 'WORK'), 'forbidden');
+    globalThis.fetch = reply(409);
+    assert.equal(await api.purgeNoteChecked('n', 'WORK'), 'skipped');
+    globalThis.fetch = reply(200);
+    assert.equal(await api.purgeNoteChecked('n', 'WORK'), 'purged');
   } finally {
     globalThis.fetch = real;
   }

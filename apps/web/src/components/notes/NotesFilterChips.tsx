@@ -13,11 +13,12 @@ export function NotesFilterChips({ t, view, domain, onChange, triggerRef }: {
   t: ThemeTokens;
   /** The effective view. */
   view: ViewState;
+  /** The session's domain: chips show only when the domain selection differs from its default. */
   domain: DomainName;
   onChange: (next: ViewState) => void;
   triggerRef: React.MutableRefObject<HTMLButtonElement | null>;
 }) {
-  const chips = viewChips(view);
+  const chips = viewChips(view, domain);
   const rowRef = useRef<HTMLDivElement | null>(null);
 
   const remove = (index: number, next: ViewState) => {
@@ -48,7 +49,7 @@ export function NotesFilterChips({ t, view, domain, onChange, triggerRef }: {
           <X className="w-2.5 h-2.5" aria-hidden />
         </button>
       ))}
-      <span className="ml-auto font-mono text-[10px]" style={{ color: t.textSecondary }}>{domain}</span>
+      <span className="ml-auto font-mono text-[10px]" style={{ color: t.textSecondary }}>{view.domains.join(' + ')}</span>
     </div>
   );
 }

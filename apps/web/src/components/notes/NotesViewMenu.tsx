@@ -4,12 +4,13 @@ import type { ThemeTokens } from '../../theme';
 import type { DomainName } from '../../types';
 import { VIEW_STATUSES, type NoteGroup, type NoteScope, type NoteType, type ViewState } from '../../lib/notesView';
 import {
-  domainSummary,
   GROUP_LABEL,
+  toggleDomain,
   setType,
   STATUS_VIEW_LABEL,
   toggleStatus,
   TYPE_LABEL,
+  type DomainOption,
   type ScopeOption,
 } from '../../lib/notesViewModel';
 
@@ -63,13 +64,15 @@ function Group({ t, label, children, note }: { t: ThemeTokens; label: string; ch
  * (the toolbar), so it always spans the panel width, and scrolls on its own when space is tight.
  */
 export function NotesViewMenu({
-  t, view, scopes, domains, narrow, open, onOpenChange, triggerRef, onChange, onShowEverything,
+  t, view, scopes, domainOptions, active, narrow, open, onOpenChange, triggerRef, onChange, onShowEverything,
 }: {
   t: ThemeTokens;
   /** The effective view (a saved scope the context cannot honour is already substituted). */
   view: ViewState;
   scopes: ScopeOption[];
-  domains: DomainName[];
+  domainOptions: DomainOption[];
+  /** The session's domain, which decides what may be selected. */
+  active: DomainName;
   /** Collapse the trigger to a sliders icon. */
   narrow: boolean;
   open: boolean;
@@ -200,6 +203,22 @@ export function NotesViewMenu({
               );
             })}
           </Group>
+          <Group t={t} label="Domain" note="At least one domain stays selected. Unsorted notes come with PERSONAL and EXTRAS.">
+            {domainOptions.map((d) => (
+              <button
+                key={d.id} type="button" aria-pressed={d.selected} disabled={!!d.disabled} title={d.disabled ?? undefined}
+                className={`${PILL} ${d.disabled ? 'opacity-40 cursor-not-allowed' : ''}`} style={pill(t, d.selected)}
+                onClick={() => onChange(toggleDomain(view, d.id, active))}
+              >
+                {d.id}
+              </button>
+            ))}
+          </Group>
+          {domainOptions.filter((d) => d.disabled).length > 0 && (
+            <div className="text-[10.5px] -mt-1.5" style={{ color: t.textSecondary }}>
+              {domainOptions.filter((d) => d.disabled).map((d) => d.id).join(', ')}: {domainOptions.find((d) => d.disabled)!.disabled}.
+            </div>
+          )}
           <Group t={t} label="Layout">
             {(['folder', 'recent'] as NoteGroup[]).map((group) => (
               <RadioPill
@@ -208,7 +227,6 @@ export function NotesViewMenu({
               />
             ))}
           </Group>
-          <div className="text-[10.5px]" style={{ color: t.textSecondary }}>Domain: {domainSummary(domains)}</div>
           <div className="flex items-center justify-between gap-2 pt-1" style={{ borderTop: `1px solid ${t.borderSubtle}` }}>
             <button type="button" onClick={onShowEverything} className="underline text-[11px] pt-1.5" style={{ color: t.textSecondary }}>
               Show everything

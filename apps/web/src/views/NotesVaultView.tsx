@@ -48,7 +48,7 @@ export function NotesVaultView({
   notify: (message: string, kind?: ToastItem['kind']) => void;
   t: ThemeTokens;
 }) {
-  const data = useNoteTree(activeDomain, sessionId);
+  const data = useNoteTree(activeDomain, sessionId, 'full');
   const notes = allTreeNotes(data.tree);
 
   const [view, setView] = useState(() => ({

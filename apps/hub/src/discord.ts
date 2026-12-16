@@ -181,7 +181,7 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
       if ((retry.get(c) ?? 0) > now()) return;
       retry.set(c, now() + 60_000);
       const batch = [...keys];
-      const status = { needs_you: 'agents still need input', limits: 'providers near quota', alerts: 'Hub health warnings' };
+      const status = { needs_you: 'agents still need input', limits: 'provider quota errors', alerts: 'Hub health errors' };
       const result = await send(c, `Quiet hours summary — ${status[c]}: ${batch.length}`);
       if (result.ok) {
         for (const key of batch) keys.delete(key);
@@ -197,19 +197,20 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
     quietHours: window?.label ?? '',
     watchAgents: hooks.has('needs_you'),
     blocked, flush,
+    /** Only an actual quota hit (work rerouted) is an error; "near the limit" is a warning and is not sent. */
     limit(provider: string, fallback = false, detail = '') {
+      if (!fallback) return;
       if (!/^[a-z0-9-]{1,40}$/.test(provider) || now() - (lastLimit.get(provider) ?? -Infinity) < 3600_000) return;
       lastLimit.set(provider, now());
-      notify('limits', provider, fallback
-        ? `⚠️ **${provider}** hit its quota — new work was rerouted to a fallback provider${detail ? `\n${code(detail, 160)}` : ''}`
-        : `⚠️ **${provider}** quota near or at limit${detail ? `\n${code(detail, 200)}` : ''}`);
+      notify('limits', provider,
+        `🔴 **${provider}** hit its quota — new work was rerouted to a fallback provider${detail ? `\n${code(detail, 160)}` : ''}`);
     },
     health(report: Record<string, unknown>) {
       const status = report.status;
-      if (status !== healthStatus && (status === 'degraded' || status === 'unhealthy')) {
+      if (status !== healthStatus && status === 'unhealthy') {
         const checks = Array.isArray(report.checks) ? report.checks as { name?: unknown; status?: unknown; detail?: unknown }[] : [];
-        const bad = checks.filter(c => c.status === 'fail' || c.status === 'warn');
-        const lines = bad.slice(0, 5).map(c => `${c.status === 'fail' ? '🔴' : '🟡'} **${clip(c.name, 60).replace(/[*_`~|>]/g, '')}** — ${code(c.detail, 120)}`);
+        const bad = checks.filter(c => c.status === 'fail');
+        const lines = bad.slice(0, 5).map(c => `🔴 **${clip(c.name, 60).replace(/[*_`~|>]/g, '')}** — ${code(c.detail, 120)}`);
         if (bad.length > 5) lines.push(`…and ${bad.length - 5} more`);
         const reason = typeof report.error === 'string' ? clip(report.error, 200) : '';
         notify('alerts', status, [`🩺 **Hub health: ${status}**`, ...lines, reason && code(reason, 200)].filter(Boolean).join('\n'));

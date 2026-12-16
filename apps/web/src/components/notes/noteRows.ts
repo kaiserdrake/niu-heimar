@@ -1,7 +1,7 @@
 import type { DomainName } from '../../types';
 import type { NoteDomain, NoteSummary, NoteTree, TreeNote } from '../../lib/vaultApi';
 
-import { normalizeView, type NoteScope, type ViewState } from '../../lib/notesView';
+import { defaultDomains, effectiveDomains, normalizeView, type NoteScope, type ViewState } from '../../lib/notesView';
 
 export type Scope = NoteScope;
 export type Filter = 'all' | 'proposals' | 'notes' | 'review';
@@ -38,6 +38,7 @@ export function viewFromFilter(scope: Scope, filter: Filter): ViewState {
     scope, group: 'folder',
     type: filter === 'review' ? 'proposals' : filter === 'all' ? 'both' : filter,
     statuses: filter === 'review' ? ['review'] : [],
+    domains: [], // the adapter only filters by type/status; normalizeView fills in the default selection
   });
 }
 
@@ -60,38 +61,48 @@ class Branch {
 
 export const domains: DomainName[] = ['PERSONAL', 'WORK', 'EXTRAS'];
 
-/**
- * Domains this view may fetch, search, count or list. WORK sees only WORK;
- * PERSONAL and EXTRAS see each other (UNASSIGNED notes arrive inside those trees).
- */
-export const permittedDomains = (active: DomainName): DomainName[] =>
-  active === 'WORK' ? ['WORK'] : [active, ...(['PERSONAL', 'EXTRAS'] as const).filter((d) => d !== active)];
-
 /** Mirrors the hub: unsorted notes also belong to PERSONAL and EXTRAS, never to WORK. */
 export const isLocal = (note: NoteDomain | undefined, active: DomainName) =>
   note === active || (note === 'UNASSIGNED' && active !== 'WORK');
 
 export interface MergedTree extends NoteTree {
+  /** The session's own domain: its tree carries the session flags and it owns the editable folders. */
   active: DomainName;
+  /**
+   * Where unsorted notes and the single-section layout live: the session's domain when it is selected,
+   * otherwise the first selected one.
+   */
+  home: DomainName;
   sections: Map<NoteDomain, NoteTree>;
-  /** LiveSync state per permitted domain; `null` when that domain's tree did not load. */
+  /** LiveSync state per selected domain; `null` when that domain's tree did not load. */
   sync: Array<{ domain: DomainName; running: boolean | null }>;
 }
 
-export function mergeTrees(active: DomainName, trees: Map<DomainName, NoteTree>): MergedTree {
+/**
+ * Merges the trees of the selected domains. `selected` is clamped to what `active` may see, so a WORK
+ * session can never list another domain even if handed one; trees outside the selection are ignored.
+ */
+export function mergeTrees(
+  active: DomainName,
+  trees: Map<DomainName, NoteTree>,
+  selectedInput: DomainName[] = defaultDomains(active)
+): MergedTree {
+  const selected = effectiveDomains(selectedInput, active);
+  const home = selected.includes(active) ? active : selected[0];
+  const order = [home, ...selected.filter((d) => d !== home)];
   const sections = new Map<NoteDomain, NoteTree>();
   const seen = new Set<string>();
   const merged: MergedTree = {
-    ...trees.get(active), active, sections, folders: trees.get(active)?.folders ?? [], notes: [], archived: [],
+    ...trees.get(home), active, home, sections, folders: trees.get(home)?.folders ?? [], notes: [], archived: [],
     deleted: [], pendingDeletes: [], sync: [],
   };
   const seenTrash = new Set<string>();
   const seenPending = new Set<string>();
-  for (const domain of new Set([active, ...domains, 'UNASSIGNED'] as const)) {
+  for (const domain of new Set([home, ...domains.filter((d) => selected.includes(d)), 'UNASSIGNED'] as const)) {
     const folders = domain === 'UNASSIGNED' ? [] : trees.get(domain)?.folders ?? [];
     sections.set(domain, { folders, notes: [], archived: [] });
   }
-  for (const domain of permittedDomains(active)) {
+  for (const domain of order) {
     const tree = trees.get(domain);
     merged.sync.push({ domain, running: tree?.syncRunning ?? null });
     if (!tree) continue;
@@ -108,7 +119,10 @@ export function mergeTrees(active: DomainName, trees: Map<DomainName, NoteTree>)
         seen.add(note.id);
         const row = domain === active ? note : { ...note, inSession: false, inProject: false };
         merged[kind].push(row);
-        sections.get(isLocal(note.domain, active) ? active : note.domain)![kind].push(row);
+        // Unsorted notes arrive with PERSONAL and EXTRAS and belong to the home section (never WORK).
+        const into: NoteDomain = note.domain === 'UNASSIGNED' && home !== 'WORK' ? home : note.domain;
+        if (!sections.has(into)) sections.set(into, { folders: [], notes: [], archived: [] });
+        sections.get(into)![kind].push(row);
       }
     }
   }
@@ -173,12 +187,12 @@ export function buildRows(
   }
 
   const grouped = scope === 'all' && [...tree.sections].some(([domain, section]) =>
-    domain !== tree.active && section.notes.length);
-  for (const [domain, section] of grouped ? tree.sections : [[tree.active, tree] as const]) {
+    domain !== tree.home && section.notes.length);
+  for (const [domain, section] of grouped ? tree.sections : [[tree.home, tree] as const]) {
     const notes = section.notes.filter(match);
     const level = grouped ? 1 : 0;
     if (grouped) {
-      if (!notes.length && (narrowed || domain !== tree.active)) continue;
+      if (!notes.length && (narrowed || domain !== tree.home)) continue;
       const open = isOpen(domain);
       rows.push({ type: 'group', key: domain, label: domain, level: 0, count: notes.length, open });
       if (!open) continue;
@@ -189,7 +203,7 @@ export function buildRows(
 
   // One Archived group holds every domain's archive, split by domain when more than one has notes.
   if (showArchive) {
-    const entries = (scope === 'all' ? [...tree.sections] : [[tree.active, tree] as const])
+    const entries = (scope === 'all' ? [...tree.sections] : [[tree.home, tree] as const])
       .map(([domain, section]) => ({ domain, notes: section.archived.filter(match) }))
       .filter((entry) => entry.notes.length);
     if (entries.length) {

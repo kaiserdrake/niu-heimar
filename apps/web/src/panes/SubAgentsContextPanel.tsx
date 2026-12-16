@@ -126,9 +126,9 @@ export function SubAgentsContextPanel({
   const displayedStatus = useAgentStatus(agents);
   const borderColor = (ag: AgentNode) => getAgentStatusColor(displayedStatus(ag), t);
   const [agentsView, setAgentsView] = useState<'list' | 'graph'>(() =>
-    localStorage.getItem('niu:agentsPanelView') === 'graph' ? 'graph' : 'list'
+    localStorage.getItem('niu:agentsPanelView:v2') === 'list' ? 'list' : 'graph'
   );
-  const noteTree = useNoteTree(domain, sessionId);
+  const noteTree = useNoteTree(domain, sessionId, 'sidebar');
   const [selectedNoteId, setSelectedNoteId] = useState('');
   const [steerMap, setSteerMap] = useState<Record<string, string>>({});
   const [zoom, setZoom] = useState(1);
@@ -209,7 +209,7 @@ export function SubAgentsContextPanel({
 
   useEffect(() => {
     try {
-      localStorage.setItem('niu:agentsPanelView', agentsView);
+      localStorage.setItem('niu:agentsPanelView:v2', agentsView);
     } catch {
       // ignore
     }
@@ -493,19 +493,6 @@ export function SubAgentsContextPanel({
             >
               <button
                 type="button"
-                onClick={() => setAgentsView('list')}
-                aria-pressed={agentsView === 'list'}
-                className="px-2 py-0.5 rounded inline-flex items-center gap-1 transition-colors"
-                style={{
-                  backgroundColor: agentsView === 'list' ? t.bgElevated : 'transparent',
-                  color: agentsView === 'list' ? t.textPrimary : t.textMuted,
-                }}
-              >
-                <List className="w-3 h-3" />
-                <span>List</span>
-              </button>
-              <button
-                type="button"
                 onClick={() => setAgentsView('graph')}
                 aria-pressed={agentsView === 'graph'}
                 className="px-2 py-0.5 rounded inline-flex items-center gap-1 transition-colors"
@@ -516,6 +503,19 @@ export function SubAgentsContextPanel({
               >
                 <GitFork className="w-3 h-3" />
                 <span>Graph</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setAgentsView('list')}
+                aria-pressed={agentsView === 'list'}
+                className="px-2 py-0.5 rounded inline-flex items-center gap-1 transition-colors"
+                style={{
+                  backgroundColor: agentsView === 'list' ? t.bgElevated : 'transparent',
+                  color: agentsView === 'list' ? t.textPrimary : t.textMuted,
+                }}
+              >
+                <List className="w-3 h-3" />
+                <span>List</span>
               </button>
             </div>
             <span className="text-[10px] font-mono" style={{ color: t.textMuted }}>

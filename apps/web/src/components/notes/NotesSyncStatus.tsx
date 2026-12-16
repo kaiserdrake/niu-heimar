@@ -3,8 +3,8 @@ import type { ThemeTokens } from '../../theme';
 import { syncDetail, syncSummary, type SyncEntry } from '../../lib/notesViewModel';
 
 /**
- * Slim status bar pinned under the Notes list: one line, always visible. It covers only the domains the
- * session may see (the tree never fetches the others). Per-domain detail is the tooltip, and a click
+ * Slim status bar pinned under the Notes list: one line, always visible. It covers only the selected
+ * domains (the tree never fetches the others). Per-domain detail is the tooltip, and a click
  * (or Enter/Space) expands it inline so it works without a pointer.
  */
 export function NotesSyncStatus({ entries, t }: { entries: SyncEntry[]; t: ThemeTokens }) {

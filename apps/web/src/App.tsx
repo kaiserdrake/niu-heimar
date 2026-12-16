@@ -2163,13 +2163,15 @@ export default function App() {
     herdrId: string,
     keys: string[],
     optionLabel: string,
-    optionKind?: 'approve' | 'deny' | 'neutral'
+    optionKind?: 'approve' | 'deny' | 'neutral',
+    text?: string
   ) => {
     if (!activeSessionId) return;
     try {
-      await hubFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(herdrId)}/keys`, {
+      const base = `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(herdrId)}`;
+      const res = await hubFetch<{ stillBlocked?: boolean } | undefined>(text === undefined ? `${base}/keys` : `${base}/answer`, {
         method: 'POST',
-        body: JSON.stringify({ keys, optionLabel, optionKind }),
+        body: JSON.stringify(text === undefined ? { keys, optionLabel, optionKind } : { keys, text, optionLabel, optionKind }),
       });
       const resolvedKind = classifyBlockedOptionResolution(optionLabel, optionKind);
       recordBlockedResolution(activeSessionId, herdrId, resolvedKind, optionLabel);
@@ -2180,9 +2182,19 @@ export default function App() {
         delete next[k];
         return next;
       });
-      flashPill(`${herdrId}: ${optionLabel}`);
+      if (text !== undefined && res?.stillBlocked) {
+        notify('Text sent, but the agent still shows its dialog. Open the PTY to check.', 'warning');
+      } else {
+        if (text !== undefined) {
+          // The hub confirmed the agent left blocked; drop the stale marker until the SSE update lands.
+          setAgents((prev) => prev.map((a) => (a.herdr_id === herdrId && a.status === 'blocked' ? { ...a, status: 'working' } : a)));
+        }
+        flashPill(`${herdrId}: ${optionLabel}`);
+      }
     } catch (err: unknown) {
       notifyError(`Send choice to ${herdrId} failed: ${errorMessage(err)}`);
+      // Typed answers keep the card (and the text field) open so the user can retry or open the PTY.
+      if (text !== undefined) throw err;
     }
   };
 
