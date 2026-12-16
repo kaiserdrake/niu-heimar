@@ -1073,7 +1073,7 @@ export function XtermPane({
         },
         {
           id: 'reconnect',
-          label: 'Reconnect PTY',
+          label: 'Reconnect TUI',
           icon: <RefreshCw className="w-3.5 h-3.5" />,
           accentColor: conn === 'exited' || conn === 'reconnecting' ? 'var(--niu-yellow, #e5c07b)' : undefined,
           onSelect: reconnectAction,

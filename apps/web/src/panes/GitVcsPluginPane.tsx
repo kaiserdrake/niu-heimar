@@ -765,13 +765,15 @@ export function GitVcsPluginPane({
         t={t}
       />
 
-      <div className="rounded-xl p-3.5 space-y-1.5" style={{ backgroundColor: t.bgPty, border: `1px solid ${t.borderSubtle}` }}>
-        <div className="text-[10px] uppercase" style={{ color: t.textMuted }}>VCS Output</div>
-        {log.map((l, idx) => (
-          <pre key={idx} className="whitespace-pre-wrap" style={{ color: l.startsWith('$') ? t.green : t.textSecondary }}>
-            {l}
-          </pre>
-        ))}
+      <div className="rounded-xl p-3.5 flex flex-col gap-1.5 max-h-80 min-h-0" style={{ backgroundColor: t.bgPty, border: `1px solid ${t.borderSubtle}` }}>
+        <div className="text-[10px] uppercase shrink-0" style={{ color: t.textMuted }}>VCS Output</div>
+        <div className="min-h-0 overflow-y-auto space-y-1.5">
+          {log.map((l, idx) => (
+            <pre key={idx} className="whitespace-pre-wrap break-words" style={{ color: l.startsWith('$') ? t.green : t.textSecondary }}>
+              {l}
+            </pre>
+          ))}
+        </div>
       </div>
 
       {staging && overview && (

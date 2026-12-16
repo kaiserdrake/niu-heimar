@@ -455,7 +455,7 @@ export function SettingsView({
                         Font
                       </div>
                       <div className="text-[11px]" style={{ color: t.textMuted }}>
-                        Applied across the IDE UI and all agent PTYs
+                        Applied across the IDE UI and all agent TUIs
                       </div>
                     </div>
                     <select

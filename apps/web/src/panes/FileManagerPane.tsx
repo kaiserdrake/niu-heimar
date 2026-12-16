@@ -1,8 +1,12 @@
+import { SidebarSearch, useSidebarToolbar } from '../components/SidebarSearch';
+import { useSessionFilter } from '../lib/sessionFilters';
+import { SidebarViewMenu, RadioPill, FilterGroup } from '../components/SidebarViewMenu';
 import { copyTextToClipboard } from '../lib/clipboard';
 import {
   useCallback,
   useEffect,
   useMemo,
+  useId,
   useRef,
   useState,
   type DragEvent,
@@ -155,7 +159,7 @@ export function FileManagerPane(props: FileManagerPaneProps) {
     return (
       <div
         className="flex-1 p-6 text-center text-xs font-mono"
-        style={{ backgroundColor: props.t.bgMain, color: props.t.textMuted }}
+        style={{ backgroundColor: props.t.bgChrome, color: props.t.textMuted }}
       >
         Select a session to browse its files
       </div>
@@ -186,6 +190,15 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
     resolve: (choice: ConflictChoice | null) => void;
   } | null>(null);
   const [busy, setBusy] = useState('');
+  const [query, setQuery] = useSessionFilter('files:query', sessionId, '');
+  const [view, setView] = useSessionFilter<'all' | 'modified'>('files:view', sessionId, 'all');
+  const [viewOpen, setViewOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const filterName = useId();
+  const { searchRef, toolbarRef, rootRef, narrow } = useSidebarToolbar(setViewOpen, triggerRef);
+  /** Folders opened by the active filter; kept apart from `expanded` so 'Show All' restores it. */
+  const autoOpenRef = useRef<Set<string>>(new Set());
+  const modifiedRequested = useRef(new Set<string>());
 
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
@@ -244,6 +257,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
     void loadStatus();
     void loadDir('');
     expandedRef.current.forEach((path) => void loadDir(path));
+    autoOpenRef.current.forEach((path) => void loadDir(path));
   }, [loadDir, loadStatus]);
 
   useEffect(() => {
@@ -275,6 +289,56 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
   );
 
   const { byPath, folders } = useMemo(() => indexStatus(status?.entries ?? []), [status]);
+
+  const q = query.trim().toLowerCase();
+  const modifiedOnly = view === 'modified';
+
+  /** Folders above any loaded entry whose path matches the search. */
+  const matchAncestors = useMemo(() => {
+    const set = new Set<string>();
+    if (!q) return set;
+    for (const [dir, listing] of Object.entries(dirs)) {
+      for (const e of listing.entries) {
+        const path = join(dir, e.name);
+        if (!path.toLowerCase().includes(q)) continue;
+        for (let up = parentOf(path); up; up = parentOf(up)) set.add(up);
+      }
+    }
+    return set;
+  }, [dirs, q]);
+
+  const autoOpen = useMemo(() => {
+    const set = new Set(matchAncestors);
+    if (modifiedOnly) for (const dir of folders.keys()) set.add(dir);
+    return set;
+  }, [matchAncestors, modifiedOnly, folders]);
+  autoOpenRef.current = autoOpen;
+
+  // Fetch the folders the filter opens, once each.
+  useEffect(() => {
+    if (!modifiedOnly) {
+      modifiedRequested.current.clear();
+      return;
+    }
+    for (const dir of folders.keys()) {
+      if (dirs[dir] || modifiedRequested.current.has(dir)) continue;
+      modifiedRequested.current.add(dir);
+      void loadDir(dir);
+    }
+  }, [modifiedOnly, folders, dirs, loadDir]);
+
+  const isOpen = (row: Row) => row.type === 'dir' && (expanded.has(row.path) || autoOpen.has(row.path));
+
+  const visible = (row: Row) => {
+    if (modifiedOnly && !byPath.has(row.path) && !folders.has(row.path)) {
+      let inUntracked = false;
+      for (let dir = parentOf(row.path); dir && !inUntracked; dir = parentOf(dir)) {
+        inUntracked = byPath.get(dir)?.kind === 'untracked';
+      }
+      if (!inUntracked) return false;
+    }
+    return !q || row.path.toLowerCase().includes(q) || matchAncestors.has(row.path);
+  };
 
   const items = useMemo(() => {
     const out: TreeItem[] = [];
@@ -312,9 +376,10 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
         });
       }
       for (const row of [...rows.values()].sort(compareRows)) {
+        if (!visible(row)) continue;
         out.push({ row });
         if (newFolder?.dir === row.path) out.push({ note: '', key: '__new', depth: depth + 1 });
-        if (row.type === 'dir' && expanded.has(row.path)) {
+        if (isOpen(row)) {
           if (!row.ghost && !dirs[row.path]) {
             out.push({ note: 'Loading…', key: `${row.path}/__loading`, depth: depth + 1, spinner: true });
           } else {
@@ -330,7 +395,8 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
     if (newFolder?.dir === '') out.push({ note: '', key: '__new', depth: 0 });
     walk('', 0, null);
     return out;
-  }, [dirs, expanded, byPath, newFolder?.dir]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dirs, expanded, autoOpen, byPath, folders, q, modifiedOnly, matchAncestors, newFolder?.dir]);
 
   const rows = useMemo(() => items.flatMap((i) => ('row' in i ? [i.row] : [])), [items]);
   const tabPath = rows.some((r) => r.path === focusPath) ? focusPath : rows[0]?.path;
@@ -345,7 +411,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
     setExpanded((prev) => new Set(prev).add(row.path));
     if (!row.ghost) void loadDir(row.path);
   };
-  const toggle = (row: Row) => (expanded.has(row.path) ? collapse(row.path) : expand(row));
+  const toggle = (row: Row) => (isOpen(row) ? collapse(row.path) : expand(row));
 
   const startNewFolder = (dir: string) => {
     if (dir) {
@@ -513,7 +579,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
   const onRowKeyDown = (e: KeyboardEvent, row: Row) => {
     if (e.target !== e.currentTarget) return;
     const index = rows.findIndex((r) => r.path === row.path);
-    const open = row.type === 'dir' && expanded.has(row.path);
+    const open = isOpen(row);
     if (e.key === 'ArrowDown') focusRow(rows[Math.min(rows.length - 1, index + 1)].path);
     else if (e.key === 'ArrowUp') focusRow(rows[Math.max(0, index - 1)].path);
     else if (e.key === 'Home') focusRow(rows[0].path);
@@ -601,7 +667,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
 
   const renderRow = (row: Row) => {
     const isDir = row.type === 'dir';
-    const open = isDir && expanded.has(row.path);
+    const open = isOpen(row);
     const own = byPath.get(row.path);
     const roll = isDir && !open ? folders.get(row.path) : undefined;
     const badge = own ? kindStyle(own.kind, t) : null;
@@ -623,8 +689,8 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
         aria-selected={tabPath === row.path}
         tabIndex={tabPath === row.path ? 0 : -1}
         title={own?.origPath ? `← ${own.origPath}` : undefined}
-        className="niu-file-row niu-hover-surface flex items-center gap-1 pr-1.5 cursor-pointer"
-        style={{ height: 22, paddingLeft: 6 + row.depth * 12 }}
+        className="niu-file-row niu-hover-surface flex items-center gap-1.5 py-1 pr-2 text-[12px] font-sans cursor-pointer"
+        style={{ backgroundColor: focusPath === row.path ? t.bgElevated : undefined, paddingLeft: 6 + row.depth * 12 }}
         onFocus={() => setFocusPath(row.path)}
         onClick={() => {
           if (press.current?.fired) {
@@ -727,8 +793,9 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
 
   return (
     <div
-      className="flex-1 min-h-0 flex flex-col text-[11px] font-mono"
-      style={{ backgroundColor: t.bgMain }}
+      ref={rootRef}
+      className="flex-1 min-h-0 flex flex-col text-xs"
+      style={{ backgroundColor: t.bgChrome }}
     >
       <div
         className="px-2.5 py-1.5 flex items-center gap-1.5 shrink-0"
@@ -756,6 +823,17 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
           <RefreshCw className={`w-3.5 h-3.5 ${loading.size > 0 ? 'animate-spin' : ''}`} />
         </button>
         {moreButton(null, 'Actions for the space root')}
+      </div>
+
+      <div ref={toolbarRef} className="relative p-2 flex items-center gap-1.5 shrink-0" style={{ borderBottom: `1px solid ${t.borderSubtle}` }}>
+        <SidebarSearch t={t} searchRef={searchRef} label="Search files" query={query} setQuery={setQuery}
+          focusFirst={() => rows[0] && focusRow(rows[0].path)} focusCurrent={() => tabPath && focusRow(tabPath)} />
+        <SidebarViewMenu t={t} narrow={narrow} open={viewOpen} onOpenChange={setViewOpen} triggerRef={triggerRef}>
+          <FilterGroup t={t} label="Show">
+            <RadioPill t={t} name={filterName} label="Show All" checked={!modifiedOnly} onChange={() => setView('all')} />
+            <RadioPill t={t} name={filterName} label="Show modified" checked={modifiedOnly} onChange={() => setView('modified')} />
+          </FilterGroup>
+        </SidebarViewMenu>
       </div>
 
       {problem && (
@@ -796,7 +874,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
         )}
         {dirs[''] && items.length === 0 && (
           <div className="px-3 py-2" style={{ color: t.textMuted }}>
-            This folder is empty.
+            {q || modifiedOnly ? 'No matching files.' : 'This folder is empty.'}
           </div>
         )}
       </div>
