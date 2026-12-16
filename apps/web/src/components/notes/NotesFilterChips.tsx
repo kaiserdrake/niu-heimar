@@ -49,7 +49,6 @@ export function NotesFilterChips({ t, view, domain, onChange, triggerRef }: {
           <X className="w-2.5 h-2.5" aria-hidden />
         </button>
       ))}
-      <span className="ml-auto font-mono text-[10px]" style={{ color: t.textSecondary }}>{view.domains.join(' + ')}</span>
     </div>
   );
 }

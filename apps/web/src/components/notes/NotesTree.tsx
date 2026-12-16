@@ -1,7 +1,9 @@
+import { SidebarSearch, useSidebarToolbar } from '../SidebarSearch';
+import { useSessionFilter } from '../../lib/sessionFilters';
 import { noteLink } from '../../lib/noteImages';
 import { revisionKey, canCompare } from '../../lib/noteAutosave';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { AlertTriangle, Bookmark, ChevronDown, ChevronRight, Loader2, MoreHorizontal, Pencil, Plus, Search, X } from 'lucide-react';
+import { AlertTriangle, Bookmark, ChevronDown, ChevronRight, Loader2, MoreHorizontal, Pencil, Plus, X } from 'lucide-react';
 import type { ThemePalette, ThemeTokens } from '../../theme';
 import type { DomainName, ProposalStatus } from '../../types';
 import {
@@ -381,7 +383,7 @@ export function NotesTree({
   const [trashOpen, setTrashOpen] = useState(false);
   const windows = useNoteWindows();
   const bookmarkedId = useBookmarkedNote(domain);
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useSessionFilter(`notes:query:${surface}:${domain}`, sessionId, '');
   const [hits, setHits] = useState<{ tree: MergedTree; key: string; ids: Set<string>; failed: DomainName[] }>();
   // Archived notes are always listed in their own group, collapsed until opened.
   const showArchive = true;
@@ -394,10 +396,7 @@ export function NotesTree({
   const selectedKey = selected.join();
   const [viewOpen, setViewOpen] = useState(false);
   const viewTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const searchRef = useRef<HTMLInputElement | null>(null);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const toolbarRef = useRef<HTMLDivElement | null>(null);
-  const [narrow, setNarrow] = useState(false);
+  const { searchRef, toolbarRef, rootRef, narrow } = useSidebarToolbar(setViewOpen, viewTriggerRef);
   const [retrySearch, setRetrySearch] = useState(0);
   const [announce, setAnnounce] = useState('');
   const [folderEdit, setFolderEdit] = useState<{ parent: string; from?: string; name: string } | null>(null);
@@ -410,36 +409,7 @@ export function NotesTree({
     setMoving(null);
     setViewOpen(false);
     setTrashOpen(false);
-    setQuery('');
   }, [domain, sessionId]);
-
-  // The toolbar collapses the View button to an icon when the panel is narrow.
-  useEffect(() => {
-    const el = toolbarRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(([entry]) => setNarrow(entry.contentRect.width < 300));
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
-  // `/` focuses search and Alt+A opens View, but only while this tree is on screen and no editor owns the key.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.ctrlKey || e.metaKey || !rootRef.current?.getClientRects().length) return;
-      const el = e.target instanceof Element ? e.target : null;
-      if (el?.closest('[data-note-window], .xterm, textarea, [contenteditable="true"]')) return;
-      if (e.altKey && !e.shiftKey && e.code === 'KeyA') {
-        e.preventDefault();
-        setViewOpen(true);
-        viewTriggerRef.current?.focus();
-      } else if (e.key === '/' && !e.altKey && !el?.closest('input, select, [contenteditable]') && !document.querySelector('[aria-modal="true"]')) {
-        e.preventDefault();
-        searchRef.current?.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
 
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const [draft, setDraft] = useState<Omit<NoteDraftRequest, 'seq'> | null>(null);
@@ -852,38 +822,8 @@ export function NotesTree({
     <div ref={rootRef} className="flex-1 min-h-0 flex flex-col overflow-hidden">
       <div className="relative p-2 space-y-1.5 shrink-0" style={{ borderBottom: `1px solid ${t.borderSubtle}` }}>
         <div ref={toolbarRef} className="flex items-center gap-1.5">
-          <div
-            className="flex-1 min-w-0 flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs"
-            style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}` }}
-          >
-            <Search className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />
-            <input
-              ref={searchRef}
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  focusRow(0);
-                } else if (e.key === 'Escape') {
-                  // First Esc clears the query, the second hands focus to the list.
-                  e.preventDefault();
-                  if (query) setQuery('');
-                  else focusRow(Math.max(0, rows.findIndex((r) => r.key === tabKey)));
-                }
-              }}
-              placeholder="Search notes… ( / )"
-              aria-label="Search notes"
-              className="flex-1 min-w-0 bg-transparent outline-none"
-              style={{ color: t.textPrimary }}
-            />
-            {query && (
-              <button type="button" onClick={() => setQuery('')} aria-label="Clear search" style={{ color: t.textMuted }}>
-                <X className="w-3 h-3" />
-              </button>
-            )}
-          </div>
+          <SidebarSearch t={t} searchRef={searchRef} label="Search notes" query={query} setQuery={setQuery}
+            focusFirst={() => focusRow(0)} focusCurrent={() => focusRow(Math.max(0, rows.findIndex((r) => r.key === tabKey)))} />
           <div data-notes-view className="contents">
             <NotesViewMenu
               t={t}

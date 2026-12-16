@@ -2313,9 +2313,9 @@ export function NiuTranscriptStream({
                         onClick={() => onJumpToAgent(b.workerHerdrId!)}
                         className="px-1.5 py-0.5 rounded font-mono text-[length:calc(var(--niu-font-size)*0.9)] hover:opacity-85"
                         style={{ backgroundColor: t.bgMain, color: t.cyan, border: `1px solid ${t.borderSubtle}` }}
-                        title={`Open ${b.workerHerdrId} in PTY View 1`}
+                        title={`Open ${b.workerHerdrId} in TUI View 1`}
                       >
-                        PTY ↗
+                        TUI ↗
                       </button>
                     )}
                   </div>

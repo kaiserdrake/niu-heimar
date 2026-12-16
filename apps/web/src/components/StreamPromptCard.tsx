@@ -158,10 +158,10 @@ export function StreamPromptCard({
                   onClick={() => onOpenPty(p.herdrId)}
                   className="px-1.5 py-0.5 rounded text-[10px] font-mono inline-flex items-center gap-1 shrink-0 hover:opacity-85"
                   style={{ backgroundColor: t.bgMain, color: t.textSecondary, border: `1px solid ${t.borderSubtle}` }}
-                  title="Open live PTY"
+                  title="Open live TUI"
                 >
                   <Terminal className="w-2.5 h-2.5" />
-                  <span>PTY ↗</span>
+                  <span>TUI ↗</span>
                 </button>
               )}
             </div>

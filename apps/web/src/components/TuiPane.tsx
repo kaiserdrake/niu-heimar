@@ -286,7 +286,7 @@ export function TuiPane({
               }}
               className="p-1 rounded-md niu-hover-surface transition-colors"
               style={{ color: t.red }}
-              title={`Kill agent process ${agent.herdr_id} (terminates PTY)`}
+              title={`Kill agent process ${agent.herdr_id} (terminates TUI)`}
               aria-label={`Kill ${agent.herdr_id}`}
             >
               <Trash2 className="w-3 h-3" />
