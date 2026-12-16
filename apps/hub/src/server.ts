@@ -29,6 +29,11 @@ import { notifyApproval, notifyFeedback, type ApprovalDeps } from './vault/appro
 import { buildVaultBrief } from './vault/brief.js';
 import { forwardVaultEvents, registerVaultRoutes } from './vault/routes.js';
 import { VaultService, type SessionInfo } from './vault/service.js';
+import { WikiJobs } from './vault/wikiJobs.js';
+import { runWikiCurator } from './vault/wikiCurator.js';
+import { copyWikiSession, wikiWorkerEvidence } from './vault/wikiSessionContext.js';
+import type { WikiSessionEvent } from './vault/wikiPage.js';
+import { wikiNoteEvidence, type SessionCapture } from './vault/wikiSnapshot.js';
 import { TranscriptLinker, type LinkableSession } from './vault/transcriptLinks.js';
 import { HubDatabase, expandHome } from './db.js';
 import { getMergeRequestStatus, submitMergeRequest } from './mergeRequest.js';
@@ -36,6 +41,8 @@ import { DependencyManager } from './deps.js';
 import { selfUpdateStatus } from './selfUpdate.js';
 import {
   HerdrCoreBridge,
+  interactiveAgentCwd,
+  buildHcEnv,
   sessionSendTarget,
   withPickedSkill,
   extractPtyTurnOutput,
@@ -46,7 +53,7 @@ import {
   isAutoModeArgv,
 } from './herdr.js';
 import { ProviderRegistry, type RegisterProviderInput } from './providers.js';
-import { AgentRouter } from './routing.js';
+import { AgentRouter, WIKI_CURATOR_ROLE } from './routing.js';
 import { TerminalManager } from './terminal.js';
 import type {
   AgentRunRecord,
@@ -60,6 +67,7 @@ import type {
   ProviderId,
   RouteTarget,
   RoutingConfigFile,
+  SessionRecord,
   TaskComplexity,
   WorkspaceConfigFile,
 } from './types.js';
@@ -163,6 +171,10 @@ function resolveWorkspaces(): WorkspaceConfigFile {
 resolveWorkspaces();
 
 const db = new HubDatabase();
+// Legacy records had only a project id. Pin their current configured domain once, so moving a
+// project later cannot carry its existing sessions' terminal or note context into its new wiki.
+const pinLegacySessionDomain = db.db.prepare('UPDATE sessions SET project_domain = ? WHERE project_id = ? AND project_domain IS NULL');
+for (const project of projectsById.values()) pinLegacySessionDomain.run(project.domain, project.id);
 const attachments = new AttachmentStore();
 const traceImages = new TraceImages();
 const imageScope = (id: string, domain: string) => JSON.stringify([domain, id]);
@@ -227,8 +239,7 @@ const transcriptResolver = new TranscriptResolver({
 
 /**
  * One agent's rich transcript, found through its own terminal's process: other sessions' leads and
- * workers may write transcripts into the same folder. Agents of remote projects write theirs on the
- * remote machine, so there is none to read here.
+ * workers may share a folder, including the hub home directory for SSH projects.
  */
 async function readAgentTranscript(
   sess: { id: string; project_id: string } | undefined,
@@ -236,8 +247,8 @@ async function readAgentTranscript(
   herdrId: string
 ): Promise<ReturnType<typeof readRichAgentTranscript>> {
   const project = sess ? projectsById.get(sess.project_id) : undefined;
-  if (!sess || !project || project.type !== 'local') return { filePath: null, mtimeMs: 0, blocks: [] };
-  const found = await transcriptResolver.resolve(herdrId, provider);
+  if (!sess || !project) return { filePath: null, mtimeMs: 0, blocks: [] };
+  const found = await transcriptResolver.resolve(herdrId, provider, { sessionId: sess.id, domain: project.domain });
   return readRichAgentTranscript(provider, found?.file ?? null, 24, saveImage(sess.id, project.domain));
 }
 
@@ -471,12 +482,12 @@ function emitEvent(event: string, payload: unknown): void {
 function vaultSessionInfo(sessionId: string): SessionInfo | undefined {
   const sess = db.getSession(sessionId);
   const project = sess ? projectsById.get(sess.project_id) : undefined;
-  return sess && project
+  return sess && project && (!sess.project_domain || sess.project_domain === project.domain)
     ? { id: sess.id, domain: project.domain, projectId: project.id, archived: sess.status === 'archived' }
     : undefined;
 }
 
-const vault = new VaultService(db, { sessionInfo: vaultSessionInfo });
+const vault = new VaultService(db, { sessionInfo: vaultSessionInfo, project: id => projectsById.get(id) });
 forwardVaultEvents(vault, emitEvent);
 
 function sessionVaultDirs(sessionId: string): string[] {
@@ -504,18 +515,18 @@ async function scanTranscriptsForNotes(): Promise<void> {
     const sessions: LinkableSession[] = [];
     for (const sess of db.listSessions()) {
       const project = projectsById.get(sess.project_id);
-      if (!project || project.type !== 'local' || sess.status !== 'active') continue;
+      if (!project || sess.status !== 'active') continue;
       // The session's terminals: hc's session label, plus the agents the hub recorded for it.
       const addresses = new Set(db.listSessionAgents(sess.id).nodes.map((n) => n.herdr_id).filter(Boolean));
       for (const t of (await herdr.listTerminalsByLabel({ session: sess.id })) ?? []) addresses.add(t.address);
       const transcripts: string[] = [];
       for (const address of addresses) {
-        const found = await transcriptResolver.resolve(address);
+        const found = await transcriptResolver.resolve(address, undefined, { sessionId: sess.id, domain: project.domain });
         if (found) transcripts.push(found.file);
       }
       sessions.push({
         id: sess.id,
-        cwd: path.resolve(expandHome(sess.worktree_path || project.path)),
+        cwd: path.resolve(interactiveAgentCwd(sess.worktree_path || project.path)),
         startedAt: sessionStartMs(sess),
         transcripts,
       });
@@ -838,6 +849,7 @@ if (db.listSessions().length === 0) {
       id: 'sess-default',
       title: `Session · ${firstProj.name}`,
       projectId: firstProj.id,
+      projectDomain: firstProj.domain,
       worktreeEnabled: worktreeByDefault,
       worktreeBranch: worktreeByDefault ? `wt/sess-default-${firstProj.name}` : 'main',
       worktreePath: firstProj.path,
@@ -882,6 +894,88 @@ registerAuthRoutes(app);
 
 // "Stop and block" from the lock screen: every agent terminal is killed and none can start until unlock.
 let agentsBlocked = false;
+const wikiJobs = new WikiJobs(db, vault, {
+  project: id => projectsById.get(id),
+  blocked: () => agentsBlocked,
+  route: complexity => router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity }),
+  async run(target, prompt, domain, signal) {
+    const started = Date.now();
+    const output = await runWikiCurator(target, `${INTERNAL_PROMPT_MARKER}\n${prompt}`, signal, buildHcEnv().PATH ?? '');
+    try {
+      db.recordUsageEvent({
+        role: WIKI_CURATOR_ROLE, provider: target.provider, model: target.model, domain,
+        inputTokens: estimateTokens(prompt), outputTokens: estimateTokens(output),
+        costUsd: 0, durationMs: Date.now() - started,
+      });
+    } catch {
+      app.log.warn('Could not record curator usage');
+    }
+    return output;
+  },
+  changed: () => emitEvent('vault:wiki-jobs', {}),
+  log: message => app.log.warn(message),
+});
+
+const wikiSessionSources = { db, herdr, workspace, transcriptResolver, cleanTerminal: stripAnsiForHandoff };
+
+async function stageSessionWiki(session: SessionRecord, event: WikiSessionEvent): Promise<void> {
+  const project = projectsById.get(session.project_id);
+  if (!project || (session.project_domain && session.project_domain !== project.domain)) {
+    wikiJobs.stageSession(session, event);
+    return;
+  }
+  if (!session.project_domain) {
+    pinLegacySessionDomain.run(project.domain, project.id);
+    session.project_domain = project.domain;
+  }
+  let capture: SessionCapture;
+  try {
+    capture = await copyWikiSession(wikiSessionSources, session, project, event);
+  } catch (err) {
+    if (event.action === 'delete') throw err;
+    capture = {
+      failed: true,
+      snapshot: { domain: project.domain, projectId: project.id, event, evidence: [],
+        partial: ['Session context could not be read'] },
+    };
+  }
+  wikiJobs.stageSession(session, event, capture);
+}
+
+async function pastWikiSessions(domain: DomainName, projectId: string, copiedSessions: ReadonlySet<string>) {
+  const project = projectsById.get(projectId);
+  if (!project || project.domain !== domain) return { evidence: [], partial: [] };
+  const sessions = db.listSessions().filter(session => session.status === 'archived' &&
+    session.project_id === projectId && session.project_domain === domain && !copiedSessions.has(session.id));
+  // Keep the manual trigger bounded on first fill. Older records can still contribute their project notes.
+  const selected = sessions.slice(0, 4).reverse();
+  const copies = await Promise.all(selected.map(session => copyWikiSession(wikiSessionSources, session, project, {
+    action: 'archive', sessionId: session.id, title: session.title, capturedAt: new Date().toISOString(),
+  })));
+  const indexed = sessions.slice(4).reverse().flatMap(session => [
+    ...wikiWorkerEvidence(db.listSessionAgents(session.id, { includeParked: true }).nodes),
+    ...wikiNoteEvidence(db, { domain, projectId, sessionId: session.id }),
+  ].map(item => ({ ...item, source: `${session.title} · ${item.source}` })));
+  return {
+    evidence: [...indexed, ...copies.flatMap(({ snapshot }) => snapshot.evidence.map(item => ({
+      ...item, source: `${snapshot.event.title} · ${item.source}`,
+    })))],
+    partial: [
+      ...copies.flatMap(({ snapshot }) => snapshot.partial),
+      ...(sessions.length > selected.length ? ['Older sessions were filled from indexed notes and worker summaries'] : []),
+    ],
+  };
+}
+
+const sessionTransitions = new Map<string, Promise<unknown>>();
+function withSessionTransition<T>(id: string, transition: () => Promise<T>): Promise<T> {
+  // Keep concurrent archive, restore and delete requests from copying or cleaning up the same session.
+  const task = (sessionTransitions.get(id) ?? Promise.resolve()).catch(() => {}).then(transition);
+  sessionTransitions.set(id, task);
+  return task.finally(() => {
+    if (sessionTransitions.get(id) === task) sessionTransitions.delete(id);
+  });
+}
 
 async function stopAllAgents(): Promise<string[]> {
   const active = db.listSessions().filter((s) => s.status !== 'archived');
@@ -895,12 +989,16 @@ app.get('/api/lock/agents-blocked', async () => ({ blocked: agentsBlocked }));
 
 app.post('/api/lock/agents-blocked', async () => {
   agentsBlocked = true;
+  wikiJobs.pause();
+  emitEvent('vault:wiki-jobs', {});
   return { blocked: true, stopped: await stopAllAgents() };
 });
 
 app.delete('/api/lock/agents-blocked', async () => {
   if (agentsBlocked) emitEvent('lock:agents-blocked', { blocked: false, sessions: [] });
   agentsBlocked = false;
+  emitEvent('vault:wiki-jobs', {});
+  void wikiJobs.poll();
   return { blocked: false };
 });
 
@@ -1702,6 +1800,7 @@ app.post<{
     title: req.body.title || `Session · ${project.name}`,
     description,
     projectId: project.id,
+    projectDomain: project.domain,
     worktreeEnabled,
     worktreeBranch: branch,
     worktreePath: wtPath,
@@ -1764,19 +1863,40 @@ app.addHook('preHandler', async (req, reply) => {
 
 app.patch<{ Params: { id: string }; Body: { archived?: boolean } }>(
   '/api/sessions/:id/archive',
-  async (req, reply) => {
+  async (req, reply) => withSessionTransition(req.params.id, async () => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
     const archived = Boolean(req.body?.archived);
-    if (archived) {
+    if (archived === (sess.status === 'archived')) return { session: sess };
+    const event = archived ? wikiJobs.sessionEvent(sess, 'archive') : undefined;
+    if (event) {
+      // The terminal text and transcript ownership must be copied while the processes still exist.
+      try {
+        await stageSessionWiki(sess, event);
+      } catch {
+        app.log.warn({ sessionId: sess.id }, 'Could not record the archive wiki copy');
+        const project = projectsById.get(sess.project_id);
+        try {
+          wikiJobs.stageSession(sess, event, project ? {
+            failed: true,
+            snapshot: { domain: project.domain, projectId: project.id, event, evidence: [],
+              partial: ['The session copy could not be saved'] },
+          } : undefined);
+        } catch {
+          app.log.warn({ sessionId: sess.id }, 'Could not queue a partial wiki copy');
+        }
+      }
       await cleanupSessionProcesses(sess.id);
     }
-    const updated = db.updateSessionStatus(sess.id, archived ? 'archived' : 'active');
+    const updated = db.updateSessionStatus(sess.id, archived ? 'archived' : 'active', event?.capturedAt);
     if (!updated) return reply.code(404).send({ error: 'Session not found' });
-    if (archived) vault.archiveSessionProposals(sess.id);
+    if (event) {
+      vault.archiveSessionProposals(sess.id);
+      wikiJobs.publishSession(event);
+    }
     emitEvent('session:updated', updated);
     return { session: updated };
-  }
+  })
 );
 
 app.patch<{ Params: { id: string }; Body: { description?: string } }>(
@@ -1794,11 +1914,21 @@ app.patch<{ Params: { id: string }; Body: { description?: string } }>(
 
 app.delete<{
   Params: { id: string };
-  Querystring: { removeWorktree?: string };
-  Body?: { removeWorktree?: boolean };
-}>('/api/sessions/:id', async (req, reply) => {
+  Querystring: { removeWorktree?: string; skipWikiSummary?: string };
+  Body?: { removeWorktree?: boolean; skipWikiSummary?: boolean };
+}>('/api/sessions/:id', async (req, reply) => withSessionTransition(req.params.id, async () => {
   const sess = db.getSession(req.params.id);
   if (!sess) return reply.code(404).send({ error: 'Session not found' });
+  const skipSummary = req.body?.skipWikiSummary === true || req.query.skipWikiSummary === 'true';
+  const event = skipSummary ? undefined : wikiJobs.sessionEvent(sess, 'delete');
+  if (event) {
+    try {
+      await stageSessionWiki(sess, event);
+    } catch {
+      return reply.code(409).send({ code: 'WIKI_SNAPSHOT_FAILED',
+        error: 'The session summary could not be copied. Retry or choose Delete without a wiki summary.' });
+    }
+  }
   await cleanupSessionProcesses(sess.id);
 
   const removeWorktree =
@@ -1807,7 +1937,9 @@ app.delete<{
   let worktreeError: string | undefined;
   if (removeWorktree && sess.worktree_enabled && sess.worktree_path) {
     const project = projectsById.get(sess.project_id);
-    if (project) {
+    if (project && sess.project_domain && project.domain !== sess.project_domain) {
+      worktreeError = 'The project domain changed since this worktree was created';
+    } else if (project) {
       const res = await workspace.removeWorktree(project, sess.worktree_path, sess.worktree_branch);
       worktreeRemoved = res.ok;
       if (!res.ok) worktreeError = res.error;
@@ -1825,9 +1957,11 @@ app.delete<{
     app.log.warn({ err, sessionId: sess.id }, 'Could not delete session proposals');
   }
   db.deleteSession(sess.id);
+  if (event) wikiJobs.publishSession(event);
+  wikiJobs.discardInterruptedCopies(sess.id);
   emitEvent('session:deleted', { id: sess.id });
   return { ok: true, id: sess.id, worktreeRemoved, worktreeError };
-});
+}));
 
 app.get('/api/hc/terminals', async () => ({
   terminals: await herdr.listTerminals(true),
@@ -1913,6 +2047,9 @@ app.post<{
     permissionMode?: PermissionMode;
   };
 }>('/api/sessions/:id/spawn', async (req, reply) => {
+  if (router.isHubOnlyRole(req.body?.role) || router.isHubOnlyRole(req.body?.taskType)) {
+    return reply.code(403).send({ error: 'This role is reserved for the hub' });
+  }
   const sess = db.getSession(req.params.id);
   if (!sess) return reply.code(404).send({ error: 'Session not found' });
   const project = projectsById.get(sess.project_id)!;
@@ -1928,6 +2065,9 @@ app.post<{
     exhaustedProviders,
   });
 
+  if (router.isHubOnlyRole(resolved.normalizedRole)) {
+    return reply.code(403).send({ error: 'This role is reserved for the hub' });
+  }
   const lead = getSessionLead(sess.id);
   const parentHerdrId =
     req.body.fromHerdrId || lead?.herdr_id || (await ensureSessionLeadTerminal(sess.id)) || undefined;
@@ -3363,6 +3503,7 @@ app.post<{ Params: { id: string }; Body: { title?: string; body?: string } }>(
 
 const approvalDeps = (_note: { id: string }): ApprovalDeps => ({
       vaultDir: vault.store.getVaultDir(),
+      proposalEditPath: id => vault.proposalEditPath(id),
       sessions: (noteId) =>
         vault.activeSessions(noteId).map((id) => ({ id, title: db.getSession(id)?.title || id })),
       lead: async (sessionId) => {
@@ -3379,6 +3520,7 @@ registerVaultRoutes(app, {
   db,
   vault,
   sessionInfo: vaultSessionInfo,
+  wiki: { jobs: wikiJobs, past: pastWikiSessions },
   onApproved: (note) => notifyApproval(note, approvalDeps(note)),
   onFeedback: (note, verdict, feedback) => notifyFeedback(note, verdict, feedback, approvalDeps(note)),
 });
@@ -3600,6 +3742,7 @@ app.addHook('onClose', async () => {
   usageLimits.stopBackgroundPolling();
   stopHcEvents();
   clearInterval(transcriptLinkTimer);
+  await wikiJobs.stop();
   vault.stop();
 });
 
@@ -3609,6 +3752,7 @@ await app.listen({ host: HUB_HOST, port: HUB_PORT });
 try {
   vault.init();
   vault.start();
+  wikiJobs.start();
   transcriptLinkTimer = setInterval(() => {
     scanTranscriptsForNotes().catch((err: unknown) => {
       app.log.warn(`vault transcript scan: ${(err as Error).message}`);

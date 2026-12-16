@@ -4,10 +4,10 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import Fastify from 'fastify';
 import { forwardVaultEvents, registerVaultRoutes } from '../src/vault/routes.js';
-import { SESSIONS, doc, setup } from './vaultHelpers.js';
+import { PROJECTS, SESSIONS, doc, setup } from './vaultHelpers.js';
 
 async function env(t: TestContext, extra: Partial<Parameters<typeof registerVaultRoutes>[1]> = {}) {
-  const e = setup();
+  const e = setup({ project: id => PROJECTS[id] });
   const app = Fastify({ routerOptions: { maxParamLength: 1024 } });
   const sent: Array<{ event: string; payload: Record<string, unknown> }> = [];
   forwardVaultEvents(e.vault, (event, payload) => sent.push({ event, payload: payload as Record<string, unknown> }));
@@ -91,8 +91,11 @@ test('create, read, save, stale save, status, revisions', async (t) => {
   const note = created.body.note;
   assert.deepEqual(
     [note.id, note.relPath, note.status, note.version, note.projectId, note.sessionIds],
-    ['pin-lock', 'PERSONAL/Proposals/pin-lock.md', 'review', 1, 'p1', ['s1']]
+    ['pin-lock', 'PERSONAL/Wiki/Projects/Project One/proposals/pin-lock.md', 'review', 1, 'p1', ['s1']]
   );
+  const old = await e.call('GET', one('PERSONAL/Proposals/pin-lock.md'));
+  assert.equal(old.body.note.id, note.id);
+  assert.equal((await e.call('GET', one('PERSONAL/Proposals/pin-lock.md') + '?sessionId=w1')).status, 403);
 
   const saved = await e.call('PUT', one(note.id), { baseVersion: 1, markdown: '# PIN lock!\n\nmore' });
   assert.equal(saved.body.note.version, 2);
@@ -302,7 +305,7 @@ test('folder lifecycle includes empty directories and broadcasts reloads', async
 test('move and recursive rename keep proposal identity through watcher replay', async (t) => {
   const e = await env(t);
   const domain = 'PERSONAL';
-  e.put('PERSONAL/Proposals/a.md', doc({ id: 'a', session_id: 's1', folder: 'Proposals', custom: 'keep' }, 'body'));
+  e.put('PERSONAL/Proposals/a.md', doc({ id: 'a', folder: 'Proposals', custom: 'keep' }, 'body'));
   e.vault.reconcile();
   const before = e.vault.detail('a');
   const history = e.vault.revisions('a');
@@ -326,6 +329,86 @@ test('move and recursive rename keep proposal identity through watcher replay', 
   assert.equal((await e.call('PATCH', move, { folder })).status, 409);
 });
 
+test('moves a top-level folder and its nested notes into and out of Wiki within one domain', async (t) => {
+  const e = await env(t);
+  const domain = 'PERSONAL';
+  const original = 'PERSONAL/Learnings/Docker/index.md';
+  e.put(original, doc({ id: 'docker', project_id: 'p1', custom: 'keep' }, 'Docker notes'));
+  e.put('PERSONAL/Learnings/Niu/runbook.md', doc({ id: 'niu' }, 'Niu notes'));
+  e.put('WORK/Learnings/Docker/index.md', doc({ id: 'work-docker' }, 'Work notes'));
+  e.vault.reconcile();
+  const before = e.vault.detail('docker');
+  const history = e.vault.revisions('docker');
+  const rename = (from: string, to: string) => e.call('PATCH', '/folders', { domain, from, to });
+  assert.deepEqual((await rename('Learnings', 'Wiki/Learnings')).body, { folder: 'Wiki/Learnings' });
+  const moved = 'PERSONAL/Wiki/Learnings/Docker/index.md';
+  assert.equal(e.has(original), false);
+  assert.equal(e.has('PERSONAL/Wiki/Learnings/Niu/runbook.md'), true);
+  assert.equal(e.has('WORK/Learnings/Docker/index.md'), true);
+  assert.equal(e.vault.tree('WORK').folders.includes('Wiki/Learnings'), false);
+  assert.equal(e.vault.tree('PERSONAL').folders.includes('Wiki/Learnings/Niu'), true);
+  assert.match(e.read(moved), /custom: "keep"/);
+  assert.deepEqual(e.vault.detail('docker'), { ...before, relPath: moved, folder: 'Wiki/Learnings/Docker' });
+  assert.deepEqual(e.vault.revisions('docker'), history);
+  assert.deepEqual(e.vault.wikiPages(PROJECTS.p1), []);
+  assert.deepEqual(e.vault.migrateProjectProposals(), { moved: 0 });
+
+  const move = (folder: string, dest = domain) => e.call('PATCH', '/notes/docker/move', { folder, domain: dest });
+  assert.equal((await move('Wiki/Learnings/Niu', 'WORK')).status, 403);
+  for (const folder of ['Wiki', 'Wiki/Projects', 'Wiki/Projects/Another']) {
+    assert.equal((await move(folder)).status, 403);
+  }
+  assert.equal((await move('Notes')).status, 200);
+  assert.equal((await move('Wiki/Learnings/Niu')).body.relPath, 'PERSONAL/Wiki/Learnings/Niu/index.md');
+  assert.equal((await rename('Wiki/Learnings', 'Wiki/Study')).status, 200);
+  assert.equal((await rename('Wiki/Study', 'Study')).status, 200);
+  assert.equal(e.vault.detail('docker').relPath, 'PERSONAL/Study/Niu/index.md');
+});
+
+test('creates and deletes Wiki user folders and reserves Projects under Wiki', async (t) => {
+  const e = await env(t);
+  const domain = 'PERSONAL';
+  const create = (folder: string) => e.call('POST', '/folders', { domain, folder });
+  const rename = (from: string, to: string) => e.call('PATCH', '/folders', { domain, from, to });
+  const remove = (folder: string) => e.call('DELETE', '/folders', { domain, folder });
+  const reserved = await create('Wiki/projects');
+  assert.equal(reserved.status, 403);
+  assert.match(reserved.body.error, /Projects is reserved under Wiki/);
+  assert.equal((await create('Wiki/Projects/New')).status, 403);
+  assert.equal((await create('Wiki')).status, 403);
+  assert.deepEqual((await create('Wiki/References/Projects')).body, { folder: 'Wiki/References/Projects' });
+  assert.match((await rename('Wiki/References', 'Wiki/Projects')).body.error, /Projects is reserved under Wiki/);
+  assert.equal((await rename('Wiki/References', 'Wiki')).status, 403);
+  assert.equal((await remove('Wiki/References')).status, 409);
+  assert.equal((await remove('Wiki/References/Projects')).status, 200);
+  assert.equal((await remove('Wiki/References')).status, 200);
+});
+
+test('session API writes normal notes in Wiki user folders and refuses managed pages and filed proposals', async (t) => {
+  const e = await env(t);
+  const { domain } = PROJECTS.p1;
+  const sessionId = 's1';
+  const wiki = e.vault.saveWiki(PROJECTS.p1, null, '# Project');
+  const proposal = e.vault.create({ title: 'Plan', folder: 'Proposals', domain, sessionId, isProposal: true });
+  const save = (id: string, baseVersion: number) =>
+    e.call('PUT', `${one(id)}?sessionId=${sessionId}`, { markdown: 'Updated', baseVersion });
+
+  for (const folder of ['Wiki', 'Wiki/Projects', 'Wiki/Projects/Project One']) {
+    assert.equal((await e.call('POST', '/notes', { title: 'Denied', domain, sessionId, folder })).status, 403);
+  }
+  assert.equal((await save(wiki.id, wiki.version)).status, 403);
+  assert.equal((await save(proposal.id, proposal.version)).status, 403);
+  assert.equal((await e.call('PATCH', `${one(proposal.id)}/move`, { domain, folder: 'Wiki/References' })).status, 403);
+  assert.equal((await e.call('PUT', one(wiki.id), { markdown: '# Project\n\nManual note', baseVersion: wiki.version })).status, 200);
+
+  const created = await e.call('POST', '/notes', { title: 'Reference', domain, sessionId, folder: 'Wiki/References' });
+  assert.equal(created.status, 200);
+  const reference = created.body.note;
+  assert.equal(reference.relPath, 'PERSONAL/Wiki/References/reference.md');
+  assert.equal(reference.isProposal, false);
+  assert.equal((await save(reference.id, reference.version)).body.note.markdown, 'Updated');
+});
+
 test('folder protections, symlinks and unassigned isolation', async (t) => {
   const e = await env(t);
   const domain = 'PERSONAL';
@@ -333,7 +416,7 @@ test('folder protections, symlinks and unassigned isolation', async (t) => {
   for (const folder of ['../x', 'a/.hidden', '/abs', 'a//b', 'Archive/sub', 'bad:name', 'link/test']) {
     assert.ok([400, 403].includes((await e.call('POST', '/folders', { domain, folder })).status));
   }
-  for (const folder of ['Notes', 'Proposals', 'Archive', 'Unsorted']) {
+  for (const folder of ['Notes', 'Proposals', 'Archive', 'Unsorted', 'Wiki', 'Wiki/Projects', 'Wiki/Projects/Project']) {
     assert.equal((await e.call('DELETE', '/folders', { domain, folder })).status, 403);
     assert.equal((await e.call('PATCH', '/folders', { domain, from: folder, to: 'Other' })).status, 403);
   }

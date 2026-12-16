@@ -63,6 +63,7 @@ export class HubDatabase {
         description TEXT NOT NULL DEFAULT '',
         description_locked INTEGER NOT NULL DEFAULT 0,
         project_id TEXT NOT NULL,
+        project_domain TEXT,
         worktree_enabled INTEGER NOT NULL DEFAULT 1,
         worktree_branch TEXT,
         worktree_path TEXT,
@@ -173,6 +174,9 @@ export class HubDatabase {
         COMMIT;
       `);
     }
+    if (!sessionColNames.has('project_domain')) {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN project_domain TEXT');
+    }
 
     this.migrateVault();
 
@@ -258,13 +262,34 @@ export class HubDatabase {
       CREATE TABLE IF NOT EXISTS vault_decisions (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, note_id TEXT NOT NULL, domain TEXT NOT NULL,
         version INTEGER NOT NULL, body_hash TEXT NOT NULL, title TEXT NOT NULL,
-        decision TEXT NOT NULL, actor TEXT NOT NULL, decided_at TEXT NOT NULL, source TEXT NOT NULL
+        decision TEXT NOT NULL, actor TEXT NOT NULL, decided_at TEXT NOT NULL, source TEXT NOT NULL, project_id TEXT
       );
       CREATE INDEX IF NOT EXISTS vault_decisions_note ON vault_decisions(note_id, seq);
+      CREATE INDEX IF NOT EXISTS vault_decisions_approval ON vault_decisions(seq) WHERE decision = 'approved';
       CREATE TRIGGER IF NOT EXISTS vault_decisions_update BEFORE UPDATE ON vault_decisions
         BEGIN SELECT RAISE(ABORT, 'append-only decision log'); END;
       CREATE TRIGGER IF NOT EXISTS vault_decisions_delete BEFORE DELETE ON vault_decisions
         BEGIN SELECT RAISE(ABORT, 'append-only decision log'); END;
+
+      CREATE TABLE IF NOT EXISTS wiki_decision_cursor (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1), seq INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS wiki_jobs (
+        event_key TEXT PRIMARY KEY, decision_seq INTEGER NOT NULL,
+        project_id TEXT, domain TEXT NOT NULL, state TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, available_at INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT, finished_at INTEGER, snapshot_name TEXT, partial INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS wiki_jobs_project_order ON wiki_jobs(domain, project_id, decision_seq);
+      CREATE TABLE IF NOT EXISTS wiki_session_copies (
+        event_key TEXT PRIMARY KEY REFERENCES wiki_jobs(event_key) ON DELETE CASCADE,
+        session_id TEXT NOT NULL, captured_at TEXT NOT NULL, action TEXT NOT NULL,
+        next_state TEXT NOT NULL, fingerprint TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS wiki_copies_session ON wiki_session_copies(session_id);
+      CREATE TABLE IF NOT EXISTS wiki_replaced_pages (
+        note_id TEXT PRIMARY KEY
+      );
 
       -- Retain ownership even if a phone move occurs while the index is absent.
       CREATE TABLE IF NOT EXISTS vault_identity (
@@ -301,6 +326,12 @@ export class HubDatabase {
         PRIMARY KEY (note_id, session_id)
       );
     `);
+    if (!this.db.prepare('PRAGMA table_info(vault_decisions)').all().some(col => col.name === 'project_id')) {
+      this.db.exec('ALTER TABLE vault_decisions ADD COLUMN project_id TEXT');
+    }
+    if (!this.db.prepare('PRAGMA table_info(wiki_jobs)').all().some(col => col.name === 'partial')) {
+      this.db.exec('ALTER TABLE wiki_jobs ADD COLUMN partial INTEGER NOT NULL DEFAULT 0');
+    }
 
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('vault_note_revisions') WHERE name = 'autosave_stamp'").get()) {
       this.db.exec('ALTER TABLE vault_note_revisions ADD COLUMN autosave_stamp TEXT');
@@ -426,6 +457,7 @@ export class HubDatabase {
     title: string;
     description?: string;
     projectId: string;
+    projectDomain?: DomainName;
     worktreeEnabled: boolean;
     worktreeBranch: string | null;
     worktreePath: string | null;
@@ -434,8 +466,8 @@ export class HubDatabase {
     const locked = desc.length > 0 ? 1 : 0;
     this.db
       .prepare(
-        `INSERT INTO sessions (id, title, description, description_locked, project_id, worktree_enabled, worktree_branch, worktree_path)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO sessions (id, title, description, description_locked, project_id, project_domain, worktree_enabled, worktree_branch, worktree_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.id,
@@ -443,6 +475,7 @@ export class HubDatabase {
         desc,
         locked,
         input.projectId,
+        input.projectDomain ?? null,
         input.worktreeEnabled ? 1 : 0,
         input.worktreeBranch,
         input.worktreePath
@@ -450,12 +483,12 @@ export class HubDatabase {
     return this.getSession(input.id)!;
   }
 
-  updateSessionStatus(id: string, status: 'active' | 'archived'): SessionRecord | undefined {
+  updateSessionStatus(id: string, status: 'active' | 'archived', archivedAt?: string): SessionRecord | undefined {
     this.db
       .prepare(`UPDATE sessions SET status = ?, updated_at = datetime('now'),
-        archived_at = CASE WHEN ? = 'archived' THEN COALESCE(archived_at, datetime('now')) END
+        archived_at = CASE WHEN ? = 'archived' THEN COALESCE(archived_at, ?, datetime('now')) END
         WHERE id = ?`)
-      .run(status, status, id);
+      .run(status, status, archivedAt ?? null, id);
     return this.getSession(id);
   }
 

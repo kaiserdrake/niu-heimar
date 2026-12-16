@@ -58,3 +58,12 @@ test('feedback is not typed into a blocked lead and is capped', async () => {
   assert.equal(cleanFeedback('y'.repeat(5000)).length, 2000);
   assert.equal(cleanFeedback(42), '');
 });
+
+test('feedback points the planner to the original intake path for edits', async () => {
+  const sent: string[][] = [];
+  const d = { ...deps({ a: { address: 't1', blocked: false } }, sent), proposalEditPath: () => 'PERSONAL/Proposals/p.md' };
+  const filed = { ...note, folder: 'Wiki/Projects/Project/proposals', relPath: 'PERSONAL/Wiki/Projects/Project/proposals/p.md' };
+  await notifyFeedback(filed, 'changes_requested', 'Split the work', d);
+  assert.match(sent[0][1], /File: \/vault\/PERSONAL\/Wiki\/Projects\/Project\/proposals\/p\.md/);
+  assert.match(sent[0][1], /Revise at \/vault\/PERSONAL\/Proposals\/p\.md with the same note id, p/);
+});

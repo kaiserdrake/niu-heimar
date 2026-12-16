@@ -385,7 +385,7 @@ function renderInlineMarkdown(
 ): React.ReactNode[] {
   // Underscore emphasis needs non-word characters around it so snake_case identifiers stay intact.
   const pattern =
-    /(`[^`\n]+`)|(\*\*[^*\n]+\*\*|(?<!\w)__[^_\n]+__(?!\w))|(\*(?!\s)[^*\n]+?(?<!\s)\*|(?<!\w)_[^_\n]+_(?!\w))|(!\[[^\]\n]*\]\([^)\n]*\))|(\[[^\]\n]+\]\([^)\s]+\))|(!?\[\[[^[\]\n]+\]\])/g;
+    /(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)|(\*\*[^*\n]+\*\*|(?<!\w)__[^_\n]+__(?!\w))|(\*(?!\s)[^*\n]+?(?<!\s)\*|(?<!\w)_[^_\n]+_(?!\w))|(!\[[^\]\n]*\]\([^)\n]*\))|(\[[^\]\n]+\]\([^)\s]+\))|(!?\[\[[^[\]\n]+\]\])/g;
   const nodes: React.ReactNode[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
@@ -397,7 +397,7 @@ function renderInlineMarkdown(
     const token = m[0];
     const key = `${keyPrefix}-${i++}`;
     if (m[1]) {
-      const inner = token.slice(1, -1);
+      const inner = token.slice(m[1].length, -m[1].length);
       const isVal = /^(true|false|null|undefined|\d+(?:\.\d+)?(?:px|%|ms|s|kB|MB)?)$/.test(inner.trim());
       const isPath = /^(~\/|\.\.?\/|\/[\w.-]+\/|[\w.-]+\/[\w./-]+|[\w-]+\.(?:tsx?|jsx?|css|html|json|md|sh|rs|py|go))$/.test(inner.trim());
       nodes.push(
@@ -446,7 +446,7 @@ function renderInlineMarkdown(
             {label}
           </a>
         );
-      } else if (wl && !/^[a-z][a-z0-9+.-]*:/i.test(href) && /\.md(#.*)?$/i.test(href)) {
+      } else if (wl && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href) && /\.md(#.*)?$/i.test(href)) {
         // Relative vault link.
         const target = href.replace(/#.*$/, '').replace(/^(\.\.?\/)+/, '').replace(/\.md$/i, '');
         nodes.push(renderWikilink(safeDecode(target), label, t, wl, key));
@@ -455,7 +455,7 @@ function renderInlineMarkdown(
       }
     } else if (m[6]) {
       const embed = token.startsWith('!');
-      const [ref, alias] = token.slice(embed ? 3 : 2, -2).split('|');
+      const [ref, alias] = token.slice(embed ? 3 : 2, -2).split(/\\?\|/);
       const target = ref.split('#')[0].trim();
       const label = (alias || ref).trim();
       if (attachmentRef.test(target)) {

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { Loader2, RefreshCw } from 'lucide-react';
 import { hubFetch } from '../api';
 import { ProviderIcon } from '../HerdrChat';
 import type { ThemeTokens } from '../theme';
@@ -36,6 +36,13 @@ interface CompactUsagePill {
   altColor?: boolean;
   barPct: number;
   severity: 'normal' | 'warning' | 'critical';
+}
+
+export interface BackgroundActivity {
+  id: string;
+  label: string;
+  active: boolean;
+  detail?: string;
 }
 
 const STORAGE_KEY = 'niu:usageLimitsBar';
@@ -187,6 +194,7 @@ export function UsageLimitBar({
   onOpenUsage,
   leftSlot,
   rightSlot,
+  backgroundActivities = [],
   disabledProviders = [],
   t,
 }: {
@@ -195,6 +203,7 @@ export function UsageLimitBar({
   onOpenUsage: () => void;
   leftSlot?: React.ReactNode;
   rightSlot?: React.ReactNode;
+  backgroundActivities?: readonly BackgroundActivity[];
   t: ThemeTokens;
 }) {
   const [snapshots, setSnapshots] = useState<QuotaSnapshot[]>(readCached);
@@ -248,13 +257,14 @@ export function UsageLimitBar({
 
   const hiddenSet = new Set([...hiddenProviders, ...disabledProviders]);
   const pills = toCompactPills(snapshots.filter((s) => !hiddenSet.has(s.provider)));
+  const activeActivities = backgroundActivities.filter((activity) => activity.active);
 
   return (
     <div
-      className="h-8 px-3 flex items-center justify-between gap-3 shrink-0 select-none overflow-x-auto text-[11px] font-mono"
+      className="h-8 px-3 flex items-center gap-3 shrink-0 select-none overflow-x-auto text-[11px] font-mono"
       style={{ backgroundColor: t.bgChrome, borderTop: `1px solid ${t.border}` }}
     >
-      <div className="flex items-center gap-4 min-w-0">
+      <div className="flex shrink-0 items-center gap-4">
         {leftSlot}
         {pills.map((pill) => {
           const barColor =
@@ -324,7 +334,26 @@ export function UsageLimitBar({
         </button>
       </div>
 
-      {rightSlot && <div className="flex items-center gap-1.5 shrink-0">{rightSlot}</div>}
+      <span role="status" aria-live="polite" className="sr-only">
+        {activeActivities.map(({ detail, label }) => detail || label).join('. ')}
+      </span>
+      {(activeActivities.length > 0 || rightSlot) && (
+        <div className="ml-auto flex min-w-0 items-center gap-3">
+          {activeActivities.length > 0 && (
+            <div className="flex min-w-0 items-center gap-3 overflow-hidden">
+              {activeActivities.map(({ id, label, detail }) => (
+                <span key={id} data-tooltip={detail || label} aria-hidden="true"
+                  className="flex min-w-0 items-center gap-1.5"
+                  style={{ color: t.textSecondary }}>
+                  <Loader2 className="h-3 w-3 shrink-0 motion-safe:animate-spin" style={{ color: t.cyan }} />
+                  <span className="truncate">{label}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          {rightSlot && <div className="flex shrink-0 items-center gap-1.5">{rightSlot}</div>}
+        </div>
+      )}
     </div>
   );
 }

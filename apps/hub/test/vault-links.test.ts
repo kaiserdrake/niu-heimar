@@ -6,10 +6,10 @@ import { test, type TestContext } from 'node:test';
 import { HubDatabase } from '../src/db.js';
 import { buildVaultBrief } from '../src/vault/brief.js';
 import { TranscriptLinker } from '../src/vault/transcriptLinks.js';
-import { doc, setup } from './vaultHelpers.js';
+import { PROJECTS, doc, setup } from './vaultHelpers.js';
 
 function env(t: TestContext) {
-  const e = setup();
+  const e = setup({ project: id => PROJECTS[id] });
   t.after(e.cleanup);
   return e;
 }
@@ -41,6 +41,7 @@ test('the brief points at the domain folder', () => {
   assert.doesNotMatch(brief, /PERSONAL|title, folder/);
   assert.match(brief, /aliases including the title/);
   assert.match(brief, /Only the user approves/);
+  assert.match(brief, /hub files project proposals.*note id/);
 });
 
 test('a transcript Write into the vault links the session, subagents included', (t) => {
@@ -62,6 +63,8 @@ test('a transcript Write into the vault links the session, subagents included', 
   linker.scan(sessions);
   assert.deepEqual(e.vault.sessionIds('PERSONAL/Proposals/agent'), ['s1']);
   assert.equal(e.vault.detail('PERSONAL/Proposals/agent').projectId, 'p1');
+  assert.equal(e.vault.noteAtPath('PERSONAL/Proposals/agent.md')?.id, 'PERSONAL/Proposals/agent');
+  assert.equal(e.vault.detail('PERSONAL/Proposals/agent').relPath, 'PERSONAL/Wiki/Projects/Project One/proposals/agent.md');
 
   // Only appended bytes are read; reads and writes outside the vault are ignored.
   e.put('PERSONAL/Notes/seen.md', 'x');

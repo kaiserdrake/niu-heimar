@@ -49,9 +49,9 @@ import { XtermPane } from './XtermPane';
 import { MachineProjectsModal } from './components/MachineProjectsModal';
 import { McpAddForm } from './components/McpAddForm';
 import { HcPillOverlay, type HcFlightEvent } from './components/HcPillOverlay';
-import { UsageLimitBar } from './components/UsageLimitBar';
+import { UsageLimitBar, type BackgroundActivity } from './components/UsageLimitBar';
 import type { ActiveBlockedPrompt } from './components/StreamPromptCard';
-import { errorMessage, hubFetch } from './api';
+import { errorMessage, hubFetch, HubHttpError } from './api';
 import { useHubEvents } from './hooks/useHubEvents';
 import { formatRelativeShort } from './lib/format';
 import { formatCompactTokens, getLeadProviderPreset, getModelContextWindow, resolveLeadTargets } from './lib/providers';
@@ -87,7 +87,8 @@ import { NoteWindowLayer } from './components/notes/NoteWindowLayer';
 import { openNoteEditor, publishNoteEvent, requestMinimizeVisibleNotes, useNoteWindows } from './lib/noteWindows';
 import { doubleEscapeDetector } from './lib/doubleEscape';
 import { getBookmarkedNote } from './lib/noteBookmark';
-import { fetchNote, readSession } from './lib/vaultApi';
+import { fetchNote, publishWikiJobsChanged, queueWikiUpdate, readSession } from './lib/vaultApi';
+import { useWikiJobs, useWikiUpdateActive, WikiJobsContext } from './lib/useWikiJobs';
 import type { NotesTarget } from './views/NotesVaultView';
 import { AdeSuggestionPill } from './components/AdeSuggestionPill';
 import {
@@ -170,6 +171,10 @@ function mergeRichLeadTranscript(
 // ============================================================================
 // Main Application (Wired to Live Hub Backend)
 // ============================================================================
+
+const WIKI_UPDATE_COMMAND = '/wiki-update';
+const TOAST_DURATION_MS = 3500;
+const NOTES_TOAST_DURATION_MS = 3000;
 
 const VALID_NAV_IDS: ReadonlySet<NavId> = new Set([
   'workspace',
@@ -304,6 +309,8 @@ export default function App() {
   }, [paneGaps]);
 
   const [activeNav, setActiveNav] = useState<NavId>(initialRoute.activeNav);
+  const activeNavRef = useRef(activeNav);
+  activeNavRef.current = activeNav;
   const [activeView, setActiveView] = useState<ViewId>(initialRoute.activeView);
   const [quakeOpen, setQuakeOpen] = useState<boolean>(initialRoute.initialQuakeOpen);
   const [quakeFocusSeq, setQuakeFocusSeq] = useState(0);
@@ -548,7 +555,11 @@ export default function App() {
   const [chatDiffLoading, setChatDiffLoading] = useState(false);
   const [alert, setTitleAlert] = useState<{ panel: string; title: string; session: string } | null>(null);
   const [ptyFocusRequest, setPtyFocusRequest] = useState<{ herdrId: string; seq: number } | null>(null);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [toasts, setToasts] = useState<(ToastItem & { inNotes: boolean; expiresAt?: number })[]>([]);
+  const visibleToasts = useMemo(
+    () => toasts.filter((toast) => toast.inNotes === (activeNav === 'notes')),
+    [toasts, activeNav],
+  );
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteMode, setPaletteMode] = useState<PaletteMode>('commands');
@@ -578,6 +589,8 @@ export default function App() {
   const [sessionActionBusyId, setSessionActionBusyId] = useState<string | null>(null);
   const [deleteSessionTarget, setDeleteSessionTarget] = useState<SessionRecord | null>(null);
   const [deleteRemoveWorktree, setDeleteRemoveWorktree] = useState(false);
+  const [deleteSkipSummary, setDeleteSkipSummary] = useState(false);
+  const [deleteSummaryError, setDeleteSummaryError] = useState('');
   const [deleteBusy, setDeleteBusy] = useState(false);
 
   const [healthReport, setHealthReport] = useState<HealthcheckReport | null>(null);
@@ -636,15 +649,27 @@ export default function App() {
 
   const toastSeqRef = useRef(0);
   const dismissToast = (id: string) => setToasts((prev) => prev.filter((x) => x.id !== id));
-  /**
-   * Show a toast. info/success auto-dismiss after a few seconds; errors stay until dismissed so they
-   * can't be missed. At most 5 are kept on screen.
-   */
-  const notify = (message: string, kind: ToastItem['kind'] = 'info') => {
+  const notify = (message: string, kind: ToastItem['kind'] = 'info', action?: ToastItem['action']) => {
     const id = `toast-${++toastSeqRef.current}`;
-    setToasts((prev) => [...prev.filter((x) => x.message !== message), { id, message, kind }].slice(-5));
-    if (kind !== 'error') window.setTimeout(() => dismissToast(id), 3500);
+    const inNotes = activeNavRef.current === 'notes';
+    const duration = inNotes ? NOTES_TOAST_DURATION_MS : TOAST_DURATION_MS;
+    const expiresAt = kind === 'error' ? undefined : performance.now() + duration;
+    const toast = { id, message, kind, inNotes, expiresAt, action };
+    setToasts((prev) => {
+      if (inNotes) return [...prev, toast];
+      const globalToasts = prev.filter((entry) => !entry.inNotes && entry.message !== message);
+      return [...prev.filter((entry) => entry.inNotes), ...[...globalToasts, toast].slice(-5)];
+    });
   };
+  useEffect(() => {
+    const nextExpiry = toasts.reduce((next, toast) => Math.min(next, toast.expiresAt ?? Infinity), Infinity);
+    if (nextExpiry === Infinity) return;
+    const timer = window.setTimeout(() => {
+      const now = performance.now();
+      setToasts((prev) => prev.filter(({ expiresAt }) => expiresAt === undefined || expiresAt > now));
+    }, Math.ceil(nextExpiry - performance.now()));
+    return () => window.clearTimeout(timer);
+  }, [toasts]);
   const flashPill = (msg: string) => notify(msg);
   const notifyError = (msg: string) => notify(msg, 'error');
 
@@ -843,7 +868,11 @@ export default function App() {
     if (!note?.isProposal || noteWindowsRef.current.some((w) => w.id === id)) return;
     // Stay inside the domain on screen (WORK and PERSONAL never mix).
     if (note.domain !== 'UNASSIGNED' && note.domain !== activeDomainRef.current) return;
-    setProposalToast({ id, title: note.title });
+    if (activeNavRef.current === 'notes') {
+      notify(`New proposal: ${note.title}`, 'info', { label: 'Open', run: () => openNotesView({ noteId: id }) });
+    } else {
+      setProposalToast({ id, title: note.title });
+    }
   };
 
   const loadSkills = async () => {
@@ -1308,6 +1337,8 @@ export default function App() {
         if (sid && sid === activeSessionIdRef.current && agentHerdrId && label) {
           triggerHcFlight(direction, agentHerdrId, label, direction === 'to-agent' ? 80 : 0);
         }
+      } else if (event === 'vault:wiki-jobs') {
+        publishWikiJobsChanged();
       } else if (event === 'vault:folders') {
         publishNoteEvent({ type: 'resync' });
       } else if (event === 'vault:updated' || event === 'vault:deleted') {
@@ -1413,6 +1444,7 @@ export default function App() {
       setActiveRunsByKey({});
       setFilesDirtySeq((n) => n + 1);
       publishNoteEvent({ type: 'resync' });
+      publishWikiJobsChanged();
       scheduleVaultReload();
       void hubFetch<{ sessions: SessionRecord[] }>('/api/sessions')
         .then((r) => setSessions(r.sessions))
@@ -1497,7 +1529,8 @@ export default function App() {
     }
     return items;
   }, [agents, blockedAgentsByKey, transcriptsByKey]);
-  const activeSession = sessions.find((s) => s.id === activeSessionId) || activeSessions[0] || sessions[0];
+  const selectedSession = sessions.find((s) => s.id === activeSessionId);
+  const activeSession = selectedSession || activeSessions[0] || sessions[0];
   // Going back to the main window (ADE, Chat, Diff…) returns to the active session's workspace.
   useEffect(() => { setWorkspaceProjectId(''); }, [activeNav, activeView]);
   const workspaceProject = workspaceProjectId ? projects.find((p) => p.id === workspaceProjectId) : undefined;
@@ -1506,6 +1539,18 @@ export default function App() {
   const panelSessionId = workspaceProject ? `project:${workspaceProject.id}` : activeSessionId;
   const activeDomain = activeProject?.domain || 'PERSONAL';
   activeDomainRef.current = activeDomain;
+  const sessionProject = projects.find((p) => p.id === selectedSession?.project_id);
+  const activityProject = sessionProject?.domain === activeDomain ? sessionProject : undefined;
+  const sessionWikiJobs = useWikiJobs(activeDomain, activityProject?.id, selectedSession?.id);
+  const wikiUpdateActive = useWikiUpdateActive(sessionWikiJobs.jobs);
+  const backgroundActivities: BackgroundActivity[] = [
+    {
+      id: 'wiki-update',
+      label: 'Wiki updating',
+      active: wikiUpdateActive,
+      detail: activityProject ? `Wiki updating for ${activityProject.name}` : undefined,
+    },
+  ];
   const currentAgent = agents.find((a) => a.herdr_id === activeHerdrId) || agents[0];
   const leadAgent = agents.find(isLeadNode) || agents[0];
   const transcriptKey = `${activeSessionId}:${currentAgent?.herdr_id || 't1'}`;
@@ -1918,6 +1963,8 @@ export default function App() {
 
   const openDeleteSessionModal = (sess: SessionRecord) => {
     setDeleteRemoveWorktree(false);
+    setDeleteSkipSummary(false);
+    setDeleteSummaryError('');
     setDeleteSessionTarget(sess);
   };
 
@@ -1925,12 +1972,13 @@ export default function App() {
     if (!deleteSessionTarget || deleteBusy) return;
     const target = deleteSessionTarget;
     setDeleteBusy(true);
+    setDeleteSummaryError('');
     try {
       const res = await hubFetch<{ ok: boolean; id: string; worktreeRemoved?: boolean; worktreeError?: string }>(
         `/api/sessions/${encodeURIComponent(target.id)}`,
         {
           method: 'DELETE',
-          body: JSON.stringify({ removeWorktree: deleteRemoveWorktree }),
+          body: JSON.stringify({ removeWorktree: deleteRemoveWorktree, skipWikiSummary: deleteSkipSummary }),
         }
       );
       const remaining = sessions.filter((x) => x.id !== target.id);
@@ -1970,7 +2018,8 @@ export default function App() {
         flashPill(`Deleted "${target.title}"`);
       }
     } catch (err) {
-      notifyError(`Delete session failed: ${errorMessage(err)}`);
+      if (err instanceof HubHttpError && err.code === 'WIKI_SNAPSHOT_FAILED') setDeleteSummaryError(err.message);
+      else notifyError(`Delete session failed: ${errorMessage(err)}`);
     } finally {
       setDeleteBusy(false);
     }
@@ -2310,6 +2359,21 @@ export default function App() {
     }
   };
 
+  const runWikiUpdate = async () => {
+    const session = sessions.find((entry) => entry.id === activeSessionId);
+    const project = projects.find((entry) => entry.id === session?.project_id);
+    if (!session || !project) {
+      notifyError('Wiki update requires an active session with a project');
+      return;
+    }
+    try {
+      await queueWikiUpdate(project.domain, project.id, session.id);
+      notify('Wiki update queued', 'success');
+    } catch (err) {
+      notifyError(`Wiki update failed: ${errorMessage(err)}`);
+    }
+  };
+
   const handleSteerAgent = async (
     herdrId: string,
     message: string,
@@ -2317,6 +2381,10 @@ export default function App() {
     attached: ChatAttachment[] = [],
     pluginInput?: { skillSlug?: string }
   ): Promise<boolean> => {
+    if (!pluginInput && !isRetryApproval && message.trim().toLowerCase() === WIKI_UPDATE_COMMAND) {
+      void runWikiUpdate();
+      return true;
+    }
     if (!activeSessionId) return false;
     const allowPermissions = isRetryApproval || autoApprove;
     const key = `${activeSessionId}:${herdrId}`;
@@ -2708,6 +2776,7 @@ export default function App() {
   };
 
   const allPaletteCommands: PaletteCommand[] = [
+    { id: 'wiki-update', label: WIKI_UPDATE_COMMAND, desc: 'Queue a wiki update for this session’s project', run: runWikiUpdate },
     {
       id: 'v-ade',
       label: '/view ade',
@@ -2822,6 +2891,7 @@ export default function App() {
 
   return (
     <PluginProvider runtime={runtime}>
+    <WikiJobsContext.Provider value={sessionWikiJobs}>
     <div
       className="h-full w-full overflow-hidden flex flex-col text-sm relative"
       style={{ backgroundColor: t.bgMain, color: t.textPrimary }}
@@ -3122,6 +3192,15 @@ export default function App() {
           onTargetHandled={() => setNotesTarget(null)}
           onInsertReference={insertIntoPrompt}
           notify={notify}
+          sidebarToasts={
+            <ToastStack
+              toasts={visibleToasts}
+              onDismiss={dismissToast}
+              positionClassName="absolute bottom-4 right-4"
+              animate
+              t={t}
+            />
+          }
           t={t}
         />
       )}
@@ -4134,7 +4213,7 @@ export default function App() {
             )}
             </Suspense>
             <ToastStack
-              toasts={toasts}
+              toasts={visibleToasts}
               onDismiss={dismissToast}
               positionClassName={
                 activeView === 'chat'
@@ -4259,8 +4338,8 @@ export default function App() {
         onComplete={(id) => setHcFlights((prev) => prev.filter((f) => f.id !== id))}
         t={t}
       />
-      {activeNav !== 'workspace' && (
-        <ToastStack toasts={toasts} onDismiss={dismissToast} t={t} />
+      {activeNav !== 'workspace' && activeNav !== 'notes' && (
+        <ToastStack toasts={visibleToasts} onDismiss={dismissToast} t={t} />
       )}
 
       {paletteOpen && (
@@ -4458,6 +4537,13 @@ export default function App() {
                 Permanently delete <strong style={{ color: t.textPrimary }}>{deleteSessionTarget.title}</strong>? Any
                 running agent terminals and shell PTYs for this session will be stopped.
               </p>
+              <p style={{ color: t.textSecondary }}>Any new activity will be summarized in the project wiki.</p>
+              {deleteSummaryError && <p role="alert" style={{ color: t.red }}>{deleteSummaryError}</p>}
+              <label className="flex items-center gap-2" style={{ color: t.textPrimary }}>
+                <input type="checkbox" checked={deleteSkipSummary} disabled={deleteBusy}
+                  onChange={(e) => setDeleteSkipSummary(e.target.checked)} />
+                Delete without a wiki summary
+              </label>
               {Boolean(
                 deleteSessionTarget.worktree_enabled &&
                   deleteSessionTarget.worktree_path &&
@@ -4617,6 +4703,7 @@ export default function App() {
       <ModernTooltip />
       </div>
       <UsageLimitBar
+        backgroundActivities={backgroundActivities}
         disabledProviders={providers.filter((p) => !p.enabled).map((p) => p.id)}
         onOpenUsage={() => {
           setSettingsOpen(false);
@@ -4727,6 +4814,7 @@ export default function App() {
         t={t}
       />
     </div>
+    </WikiJobsContext.Provider>
     </PluginProvider>
   );
 }

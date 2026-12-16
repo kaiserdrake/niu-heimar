@@ -6,10 +6,10 @@ import { test, type TestContext } from 'node:test';
 import Fastify from 'fastify';
 import { forwardVaultEvents, registerVaultRoutes } from '../src/vault/routes.js';
 import { VaultService } from '../src/vault/service.js';
-import { SESSIONS, doc, setup } from './vaultHelpers.js';
+import { PROJECTS, SESSIONS, doc, setup } from './vaultHelpers.js';
 
 async function env(t: TestContext, files?: Record<string, string>) {
-  const e = setup({ files });
+  const e = setup({ files, project: id => PROJECTS[id] });
   const app = Fastify({ routerOptions: { maxParamLength: 1024 } });
   const sent: Array<{ event: string; payload: Record<string, unknown> }> = [];
   forwardVaultEvents(e.vault, (event, payload) => sent.push({ event, payload: payload as Record<string, unknown> }));
@@ -39,7 +39,9 @@ test('archive and restore keep id, status, version, history, links and the file'
   const id = e.propose('Plan', { sessionId: 's1' }).id;
   e.vault.save(id, 1, '# Plan\n\nfinal');
   e.vault.setStatus(id, 'approved', 2);
-  const file = e.read('PERSONAL/Proposals/plan.md');
+  const folder = 'Wiki/Projects/Project One/proposals';
+  const active = `PERSONAL/${folder}/plan.md`;
+  const file = e.read(active);
   const history = e.vault.revisions(id);
 
   const archived = await e.call('POST', `${one(id)}/archive`, { baseVersion: 2 });
@@ -47,12 +49,12 @@ test('archive and restore keep id, status, version, history, links and the file'
   const a = archived.body.note;
   assert.deepEqual(
     [a.id, a.relPath, a.folder, a.status, a.version, a.isProposal, a.archived, a.sessionIds],
-    [id, 'PERSONAL/Archive/Proposals/plan.md', 'Proposals', 'approved', 2, true, true, ['s1']]
+    [id, `PERSONAL/Archive/${folder}/plan.md`, folder, 'approved', 2, true, true, ['s1']]
   );
-  assert.ok(!e.has('PERSONAL/Proposals/plan.md'));
+  assert.ok(!e.has(active));
   assert.equal(e.read(a.relPath), file);
   e.vault.reconcile();
-  e.vault.ingestChanged(['PERSONAL/Proposals/plan.md', a.relPath]);
+  e.vault.ingestChanged([active, a.relPath]);
   assert.equal(e.vault.detail(id).status, 'approved');
   assert.equal(e.rows().length, 1);
   assert.ok(!e.sent.some((s) => s.event === 'vault:deleted'));
@@ -61,7 +63,7 @@ test('archive and restore keep id, status, version, history, links and the file'
   const r = restored.body.note;
   assert.deepEqual(
     [r.relPath, r.status, r.version, r.archived, r.sessionIds],
-    ['PERSONAL/Proposals/plan.md', 'approved', 2, false, ['s1']]
+    [active, 'approved', 2, false, ['s1']]
   );
   assert.equal(e.read(r.relPath), file);
   assert.deepEqual(e.vault.revisions(id), history);

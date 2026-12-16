@@ -1,11 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { BookOpen } from 'lucide-react';
 import type { ThemeTokens } from '../theme';
 import type { DomainName } from '../types';
 import type { ToastItem } from '../components/Toast';
 import { NoteCompare } from '../components/notes/NoteCompare';
+import { NoteGraph } from '../components/notes/NoteGraph';
 import { NoteReader } from '../components/notes/NoteReader';
-import { readSession } from '../lib/vaultApi';
+import { resolveNoteGraph } from '../lib/noteGraph';
+import { useGraphSettings } from '../lib/noteGraphSettings';
+import { useGraphEntries } from '../lib/useGraphEntries';
+import { useWikiJobs, useWikiUpdateActive, WikiJobsContext } from '../lib/useWikiJobs';
+import { errorMessage } from '../api';
+import { queueWikiUpdate, readSession } from '../lib/vaultApi';
+import { WikiJobsNotice } from '../components/notes/WikiJobsNotice';
 import { isAllowedNote } from '../lib/notesViewModel';
 import { allTreeNotes, NotesTree, useNoteTree, type NoteDraftRequest } from '../components/notes/NotesTree';
 
@@ -37,6 +44,7 @@ export function NotesVaultView({
   onTargetHandled,
   onInsertReference,
   notify,
+  sidebarToasts,
   t,
 }: {
   activeDomain: DomainName;
@@ -46,10 +54,21 @@ export function NotesVaultView({
   onTargetHandled: () => void;
   onInsertReference: (text: string) => void;
   notify: (message: string, kind?: ToastItem['kind']) => void;
+  sidebarToasts?: ReactNode;
   t: ThemeTokens;
 }) {
   const data = useNoteTree(activeDomain, sessionId, 'full');
   const notes = allTreeNotes(data.tree);
+  const [mode, setMode] = useState<'Note' | 'Graph'>('Note');
+  const [localOpen, setLocalOpen] = useState(false);
+  const [wikiQueueRequests, setWikiQueueRequests] = useState(() => new Set<string>());
+  const [depth, setDepth] = useState(1);
+  const [graphSettings, changeGraphSettings] = useGraphSettings(activeDomain);
+  const wikiJobs = useWikiJobs(activeDomain, projectId, sessionId);
+  const wikiProjectKey = JSON.stringify([activeDomain, projectId]);
+  const wikiQueueBusy = wikiQueueRequests.has(wikiProjectKey);
+  const wikiUpdateActive = useWikiUpdateActive(wikiJobs.jobs);
+  const wikiBusy = wikiQueueBusy || wikiUpdateActive;
 
   const [view, setView] = useState(() => ({
     domain: activeDomain,
@@ -72,13 +91,23 @@ export function NotesVaultView({
   // asks for a foreign note (the hub still enforces this for WORK through the session on each read).
   // Once a note has been allowed in this domain it stays mounted, so a note that is deleted or moved
   // away while open still shows the reader's own deleted state rather than vanishing.
-  const okRef = useRef({ domain: activeDomain, ids: new Set<string>() });
-  if (okRef.current.domain !== activeDomain) okRef.current = { domain: activeDomain, ids: new Set() };
+  const contextKey = JSON.stringify([activeDomain, sessionId]);
+  const okRef = useRef({ key: contextKey, ids: new Set<string>() });
+  if (okRef.current.key !== contextKey) okRef.current = { key: contextKey, ids: new Set() };
   if (data.tree && isAllowedNote(selectedId, data.tree.notes, data.tree.archived)) okRef.current.ids.add(selectedId);
   const allowed = okRef.current.ids.has(selectedId);
   const readSid = readSession(activeDomain, sessionId);
+  const graphKey = JSON.stringify([contextKey, data.domains]);
+  const reading = mode === 'Note' && Boolean(selectedId && allowed && !compare);
+  const graphResult = useGraphEntries(mode === 'Graph' || reading, activeDomain, sessionId, data.domains.join(','));
+  const resolvedGraph = useMemo(() => data.tree
+    ? resolveNoteGraph(data.tree, graphResult?.entries ?? new Map(), data.domains)
+    : undefined, [data.tree, graphResult, graphKey]);
+  const selectedLinks = resolvedGraph?.get(selectedId);
+  const linksStatus = selectedLinks?.entry ? 'ready' : graphResult ? 'unavailable' : 'loading';
 
-  const navigate = (id: string, withCompare = false, lineTarget?: { line: number; seq: number }) =>
+  const navigate = (id: string, withCompare = false, lineTarget?: { line: number; seq: number }) => {
+    setMode('Note');
     setView((v) => ({
       ...v,
       id,
@@ -86,12 +115,15 @@ export function NotesVaultView({
       highlightLine: lineTarget,
       history: v.id && v.id !== id ? [...v.history.slice(-30), v.id] : v.history,
     }));
-  const back = () =>
+  };
+  const back = () => {
+    setMode('Note');
     setView((v) =>
       v.history.length
         ? { ...v, id: v.history[v.history.length - 1], history: v.history.slice(0, -1), compare: false, highlightLine: undefined }
         : v
     );
+  };
 
   useEffect(() => {
     if (view.domain === activeDomain && selectedId) localStorage.setItem(lastKey(activeDomain), selectedId);
@@ -149,43 +181,128 @@ export function NotesVaultView({
     window.addEventListener('pointercancel', stop);
   };
 
-  return (
+  const pane = (
     <div className="flex-1 flex min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
       <div
-        className="flex-1 flex flex-col min-w-0 overflow-hidden"
+        className="relative flex-1 flex flex-col min-w-0 overflow-hidden"
         onDragStartCapture={(e) => {
           const section = data.tree?.sections.get(activeDomain);
           if (!section || ![...section.notes, ...section.archived].some(n => n.id === selectedId)) e.preventDefault();
         }}
       >
-        {!selectedId || !allowed ? (
-          <div className="flex-1 flex flex-col items-center justify-center gap-3 font-mono text-xs" style={{ color: t.textMuted }}>
-            <BookOpen className="w-6 h-6" />
-            <div>{!data.tree && selectedId ? 'Loading…' : data.tree && notes.length === 0 ? 'No notes yet' : 'Pick a note from the tree'}</div>
-          </div>
-        ) : compare ? (
-          <NoteCompare
-            key={selectedId}
-            noteId={selectedId}
-            sessionId={readSid}
-            t={t}
-            onClose={() => setView((v) => ({ ...v, compare: false }))}
-          />
-        ) : (
-          <NoteReader
-            noteId={selectedId}
-            domain={activeDomain}
-            sessionId={sessionId}
-            notes={[...notes, ...(data.tree?.archived ?? [])]}
-            highlightLine={highlightLine}
-            onNavigate={(id) => navigate(id)}
-            onBack={history.length ? back : undefined}
-            onCompare={() => setView((v) => ({ ...v, compare: true }))}
-            onCreateNote={(title) => requestDraft(title, false)}
-            onMissing={() => localStorage.removeItem(lastKey(activeDomain))}
-            notify={notify}
-            t={t}
-          />
+        <div className="relative z-30 flex shrink-0 items-center gap-1 border-b px-2 py-1 text-xs"
+          role="group" aria-label="Notes main pane" style={{ backgroundColor: t.bgMain, borderColor: t.border }}>
+          {(['Note', 'Graph'] as const).map(label => (
+            <button key={label} type="button" aria-pressed={mode === label} onClick={() => setMode(label)}
+              className="rounded px-2 py-0.5"
+              style={{ color: mode === label ? t.textPrimary : t.textMuted, backgroundColor: mode === label ? t.bgElevated : undefined }}>
+              {label}
+            </button>
+          ))}
+          {projectId && (
+            <button type="button" disabled={wikiBusy} aria-label="Update wiki" title="Update wiki"
+              className="ml-auto rounded p-1 niu-hover-surface disabled:opacity-50"
+              style={{ color: t.textSecondary }}
+              onClick={async () => {
+                setWikiQueueRequests(pending => new Set(pending).add(wikiProjectKey));
+                try {
+                  await queueWikiUpdate(activeDomain, projectId, sessionId);
+                  notify('Wiki update queued', 'success');
+                  await wikiJobs.refresh();
+                } catch (err) {
+                  notify(errorMessage(err), 'error');
+                } finally {
+                  setWikiQueueRequests(pending => {
+                    const next = new Set(pending);
+                    next.delete(wikiProjectKey);
+                    return next;
+                  });
+                }
+              }}>
+              <BookOpen aria-hidden="true" className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {reading && (
+            <button type="button" aria-pressed={localOpen} onClick={() => setLocalOpen(open => !open)}
+              className="rounded px-2 py-0.5"
+              style={{ color: localOpen ? t.textPrimary : t.textMuted, backgroundColor: localOpen ? t.bgElevated : undefined }}>
+              Local graph
+            </button>
+          )}
+        </div>
+        <NoteGraph
+          key={graphKey}
+          active={mode === 'Graph'}
+          domain={activeDomain}
+          data={data}
+          result={graphResult}
+          resolved={resolvedGraph}
+          settings={graphSettings}
+          onSettings={changeGraphSettings}
+          selectedId={selectedId}
+          onNavigate={navigate}
+          onCreateNote={(title) => requestDraft(title, false)}
+          t={t}
+        />
+        <div className={mode === 'Note' ? 'flex flex-1 flex-col min-h-0 overflow-hidden' : 'hidden'}>
+          {!selectedId || !allowed ? (
+            <div className="flex-1 flex flex-col items-center justify-center gap-3 font-mono text-xs" style={{ color: t.textMuted }}>
+              <BookOpen className="w-6 h-6" />
+              <div>{!data.tree && selectedId ? 'Loading…' : data.tree && notes.length === 0 ? 'No notes yet' : 'Pick a note from the tree'}</div>
+            </div>
+          ) : compare ? (
+            <NoteCompare
+              key={selectedId}
+              noteId={selectedId}
+              sessionId={readSid}
+              t={t}
+              onClose={() => setView((v) => ({ ...v, compare: false }))}
+            />
+          ) : (
+            <NoteReader
+              key={contextKey}
+              noteId={selectedId}
+              domain={activeDomain}
+              sessionId={sessionId}
+              notes={[...notes, ...(data.tree?.archived ?? [])]}
+              graphLinks={selectedLinks}
+              linksStatus={linksStatus}
+              renderLocalGraph={reading && localOpen ? openNote => (
+                <section aria-label="Local graph" className="flex h-[280px] max-h-[48%] shrink-0 flex-col border-t"
+                  style={{ borderColor: t.border }}>
+                  <NoteGraph
+                    key={JSON.stringify([graphKey, selectedId])}
+                    active
+                    openNote={openNote}
+                    domain={activeDomain}
+                    data={data}
+                    result={graphResult}
+                    resolved={resolvedGraph}
+                    settings={graphSettings}
+                    onSettings={changeGraphSettings}
+                    selectedId={selectedId}
+                    depth={depth}
+                    onDepth={setDepth}
+                    onNavigate={navigate}
+                    onCreateNote={(title) => requestDraft(title, false)}
+                    t={t}
+                  />
+                </section>
+              ) : undefined}
+              highlightLine={highlightLine}
+              onNavigate={(id) => navigate(id)}
+              onBack={history.length ? back : undefined}
+              onCompare={() => setView((v) => ({ ...v, compare: true }))}
+              onCreateNote={(title) => requestDraft(title, false)}
+              onMissing={() => localStorage.removeItem(lastKey(activeDomain))}
+              notify={notify}
+              t={t}
+            />
+          )}
+        </div>
+        {projectId && (
+          <WikiJobsNotice key={JSON.stringify([activeDomain, projectId, sessionId])}
+            domain={activeDomain} projectId={projectId} sessionId={sessionId} stacked t={t} />
         )}
       </div>
 
@@ -206,7 +323,7 @@ export function NotesVaultView({
         className="w-1 shrink-0 cursor-col-resize touch-none"
         style={{ backgroundColor: t.border }}
       />
-      <aside className="shrink-0 flex flex-col min-h-0 overflow-hidden" style={{ width, backgroundColor: t.bgChrome }}>
+      <aside className="relative shrink-0 flex flex-col min-h-0 overflow-hidden" style={{ width, backgroundColor: t.bgChrome }}>
         <NotesTree
           data={data}
           surface="full"
@@ -223,7 +340,9 @@ export function NotesVaultView({
           notify={notify}
           t={t}
         />
+        {sidebarToasts}
       </aside>
     </div>
   );
+  return <WikiJobsContext.Provider value={wikiJobs}>{pane}</WikiJobsContext.Provider>;
 }

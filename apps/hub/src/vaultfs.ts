@@ -207,7 +207,7 @@ export class VaultFileStore {
   }
 
   /** A fresh private directory reserves the entire destination before rename. */
-  public trash(rel: string): string {
+  public trash(rel: string, expectedSha?: string): string {
     const source = this.resolve(rel);
     const [domain, ...parts] = rel.split('/');
     if (!isDomain(domain) || !parts.length) throw new VaultPathError('Expected a domain note');
@@ -221,6 +221,10 @@ export class VaultFileStore {
     const batch = fs.mkdtempSync(path.join(root, 'deleted-'));
     const target = path.join(batch, ...parts);
     fs.mkdirSync(path.dirname(target), { recursive: true });
+    if (expectedSha !== undefined && this.read(rel)?.sha !== expectedSha) {
+      fs.rmSync(batch, { recursive: true });
+      throw new VaultPathError('Note changed on disk');
+    }
     fs.renameSync(source, target);
     return this.relFromAbsolute(target)!;
   }
@@ -302,6 +306,22 @@ export class VaultFileStore {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /** Atomically renames a settled note in the same vault filesystem. */
+  public renameNote(from: string, to: string, expectedSha: string): boolean {
+    const source = this.resolve(from);
+    const target = this.resolve(to);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    if (this.read(from)?.sha !== expectedSha ||
+        fs.lstatSync(target, { throwIfNoEntry: false })) return false;
+    try {
+      fs.renameSync(source, target);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw err;
     }
   }
 

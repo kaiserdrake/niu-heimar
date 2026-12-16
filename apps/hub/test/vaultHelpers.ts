@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { HubDatabase } from '../src/db.js';
-import { VaultService, type SessionInfo, type VaultEvent } from '../src/vault/service.js';
+import { VaultService, type SessionInfo, type VaultEvent, type VaultServiceOptions, type WikiProject } from '../src/vault/service.js';
 
 export const SESSIONS: Record<string, SessionInfo> = {
   s1: { id: 's1', domain: 'PERSONAL', projectId: 'p1' },
@@ -10,8 +10,17 @@ export const SESSIONS: Record<string, SessionInfo> = {
   w1: { id: 'w1', domain: 'WORK', projectId: 'pw' },
 };
 
+export const PROJECTS: Record<string, WikiProject> = {
+  p1: { id: 'p1', domain: 'PERSONAL', name: 'Project One', machineId: 'midgard' },
+  p2: { id: 'p2', domain: 'PERSONAL', name: 'Project Two', machineId: 'midgard' },
+  pw: { id: 'pw', domain: 'WORK', name: 'Work Project', machineId: 'midgard' },
+};
+
 /** A throwaway vault + state dir. Nothing here touches the real ones. */
-export function setup(options: { files?: Record<string, string>; init?: boolean; settleMs?: number; quietMs?: number; realTime?: boolean } = {}) {
+export function setup(options: {
+  files?: Record<string, string>; init?: boolean; settleMs?: number; quietMs?: number; realTime?: boolean;
+  project?: VaultServiceOptions['project'];
+} = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'niu-vault-'));
   const vaultDir = path.join(tmp, 'vault');
   const stateDir = path.join(tmp, 'state');
@@ -29,6 +38,7 @@ export function setup(options: { files?: Record<string, string>; init?: boolean;
   const db = new HubDatabase(stateDir);
   const vault = new VaultService(db, {
     vaultDir,
+    project: options.project,
     sessionInfo: (id) => SESSIONS[id],
     // Most fixtures exercise the state after both windows have elapsed.
     settleMs: options.settleMs ?? 0,

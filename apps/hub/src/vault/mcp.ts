@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { isMcpAllowedInDomain } from '../guard.js';
 import type { McpServerConfig } from '../types.js';
 import { isDomain } from '../vaultfs.js';
-import type { SessionInfo, VaultService } from './service.js';
+import { WIKI_WRITE_PROTECTED, type SessionInfo, type VaultService } from './service.js';
 
 const string = { type: 'string' };
 const tool = (name: string, properties: Record<string, object>, required = Object.keys(properties)) =>
@@ -27,11 +27,12 @@ function call(vault: VaultService, session: SessionInfo, name: string, args: Rec
     return value;
   };
   if (name === 'create_note') {
+    const folder = args.folder === undefined ? '' : text('folder');
     const row = vault.create({ domain, sessionId: session.id, title: text('title'), markdown: text('markdown'),
-      isProposal: args.isProposal === true, folder: args.folder === undefined ? '' : text('folder') });
+      isProposal: args.isProposal === true, folder });
     return vault.detail(row.id);
   }
-  // Never expose unsorted notes, raw paths supplied by a tool, or a pending phone move.
+  // Resolve former paths through the index and keep the session's active-note scope.
   const notes = vault.tree(domain).notes.filter(n => n.domain === domain);
   if (name === 'list_notes') return notes;
   if (name === 'search_notes') {
@@ -39,11 +40,12 @@ function call(vault: VaultService, session: SessionInfo, name: string, args: Rec
     return notes.filter(n => ids.has(n.id));
   }
   const id = text('id');
-  const note = notes.find(n => n.id === id);
+  const oldId = (vault.noteAtPath(id) ?? vault.noteAtPath(`${domain}/${id}`))?.id;
+  const note = notes.find(n => n.id === id) ?? notes.find(n => n.id === oldId);
   if (!note) throw Error();
-  if (name === 'read_note') return vault.detail(id);
+  if (name === 'read_note') return vault.detail(note.id);
   if (name !== 'save_note' || typeof args.baseVersion !== 'number' || !vault.store.exists(note.relPath)) throw Error();
-  return vault.save(id, args.baseVersion, text('markdown'), { baseHash: text('baseHash') });
+  return vault.save(note.id, args.baseVersion, text('markdown'), { baseHash: text('baseHash'), agent: true });
 }
 
 interface Request {
@@ -94,8 +96,10 @@ export function registerSessionMcps(app: FastifyInstance, vault: VaultService,
     try {
       const value = call(vault, session, body.params.name, body.params.arguments ?? {});
       return { ...rpc, result: { content: [{ type: 'text', text: JSON.stringify(value) }] } };
-    } catch {
-      return { ...rpc, result: { isError: true, content: [{ type: 'text', text: 'Invalid request, unavailable note or stale edit' }] } };
+    } catch (err) {
+      const text = err instanceof Error && err.message === WIKI_WRITE_PROTECTED
+        ? err.message : 'Invalid request, unavailable note or stale edit';
+      return { ...rpc, result: { isError: true, content: [{ type: 'text', text }] } };
     }
   });
   return scoped;

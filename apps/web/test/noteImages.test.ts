@@ -47,7 +47,7 @@ test('phone photo embed renders in the viewer and other attachments remain links
 
 test('editor preview and reader use the file stem and display title, retaining alias lookup', async () => {
   const { noteLink, resolveWikilink } = await import('../src/lib/noteImages');
-  const note = { id: 'old-id', title: 'My trip', aliases: ['Vacation'], relPath: 'PERSONAL/Notes/trip.md' };
+  const note = { id: 'old-id', author: 'user', title: 'My trip', aliases: ['Vacation'], relPath: 'PERSONAL/Notes/trip.md' };
   const text = noteLink(note);
   assert.equal(text, '[[trip|My trip]]');
   const html = renderToStaticMarkup(createElement(Markdown, {
@@ -57,4 +57,12 @@ test('editor preview and reader use the file stem and display title, retaining a
   for (const target of ['trip', 'Vacation', 'My trip', 'old-id']) {
     assert.equal(resolveWikilink(target, [note as import('../src/lib/vaultApi').NoteSummary]), note);
   }
+});
+
+test('copies a disambiguated wiki ID when multiple notes share the index file name', async () => {
+  const { noteLink } = await import('../src/lib/noteImages');
+  const note = { id: 'wiki-app/WORK-2', author: 'wiki-curator', title: 'App',
+    relPath: 'WORK/Wiki/Projects/App/index.md' };
+  assert.equal(noteLink(note), '[[wiki-app/WORK-2|App]]');
+  assert.equal(noteLink({ ...note, relPath: 'WORK/Notes/App.md' }), '[[wiki-app/WORK-2|App]]');
 });

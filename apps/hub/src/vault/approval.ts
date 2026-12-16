@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { NoteDetail } from './service.js';
+import { isProjectProposalFolder } from './wikiLayout.js';
 
 /** Tells the session waiting on a proposal that the user approved it. */
 
@@ -10,6 +11,7 @@ export interface ApprovalDeps {
   lead: (sessionId: string) => Promise<{ address: string; blocked: boolean } | null>;
   send: (address: string, message: string) => Promise<boolean>;
   vaultDir: string;
+  proposalEditPath?: (noteId: string) => string | undefined;
 }
 
 export function approvalMessage(note: NoteDetail, file: string): string {
@@ -29,14 +31,17 @@ export function cleanFeedback(text: unknown): string {
   return typeof text === 'string' ? text.replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, ' ').trim().slice(0, FEEDBACK_MAX) : '';
 }
 
-export function feedbackMessage(note: NoteDetail, file: string, verdict: Verdict, feedback: string): string {
+export function feedbackMessage(note: NoteDetail, file: string, verdict: Verdict, feedback: string, editPath?: string): string {
   const title = note.title.replace(/[\p{Cc}\s]+/gu, ' ').trim().slice(0, 120);
   const what = verdict === 'rejected'
     ? `rejected the proposal "${title}" (v${note.version}). Do not implement it`
     : `requested changes to the proposal "${title}" (v${note.version})`;
+  const revision = editPath ? `Revise at ${editPath} with the same note id, ${note.id}.`
+    : isProjectProposalFolder(note.folder ?? '') ? `Revise proposal ${note.id} with the vault save tool.`
+      : 'Revise the same file.';
   const next = verdict === 'rejected'
     ? 'If a replacement is wanted, pass this reason to the planner worker that wrote it (hc send, or delegate a new planner).'
-    : 'Pass this feedback to the planner worker that wrote the proposal (hc send, or delegate a new planner) so it revises the same file and bumps the version. Do not implement until the user approves the new version.';
+    : `Pass this feedback to the planner worker that wrote the proposal (hc send, or delegate a new planner). ${revision} Do not implement until the user approves the new version.`;
   return `[niu] The user ${what}. File: ${file}. ` +
     (feedback ? `User feedback: ${feedback} ` : 'No details were given. ') + next;
 }
@@ -67,6 +72,8 @@ export async function notifyApproval(note: NoteDetail, deps: ApprovalDeps): Prom
 }
 
 export function notifyFeedback(note: NoteDetail, verdict: Verdict, feedback: string, deps: ApprovalDeps): Promise<string> {
+  const editPath = deps.proposalEditPath?.(note.id);
+  const safePath = editPath && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(editPath) ? path.join(deps.vaultDir, editPath) : undefined;
   return reachLead(note, deps, verdict === 'rejected' ? 'Rejected' : 'Changes requested',
-    file => feedbackMessage(note, file, verdict, feedback));
+    file => feedbackMessage(note, file, verdict, feedback, safePath));
 }

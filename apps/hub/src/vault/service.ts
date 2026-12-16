@@ -25,8 +25,38 @@ import {
 } from '../vaultfs.js';
 import { aliasesOf, tagsOf, buildNote, normalizeBody, parseNote, patchFields, patchLocation, type ParsedNote } from './frontmatter.js';
 import { markMigrated, migrateVaultLayout, needsMigration } from './migrate.js';
+import { extractNoteLinks } from './noteLinks.js';
 import { FileSettle } from './settle.js';
 import { VaultWatcher } from './watcher.js';
+import { WIKI_CURATOR_ROLE } from '../routing.js';
+import { refreshWikiProposals, wikiSections, type WikiPageLink } from './wikiPage.js';
+import { WIKI_FOLDER, isProjectProposalFolder, isProposalFolder, isProtectedWikiFolder, isWikiFolder, wikiAdrNumber, wikiIdentity, wikiPageGeneration, wikiPageId,
+  isWikiSpec, validWikiSpecPath, wikiMigrationMove, wikiPaths, wikiProjectFolder, type WikiPath } from './wikiLayout.js';
+
+export type WikiProject = { id: string; domain: DomainName; name: string; machineId: string };
+
+function wikiFileId(note: Pick<VaultNoteRecord, 'id' | 'author' | 'domain' | 'project_id' | 'is_proposal'>): string {
+  if (!note.is_proposal && note.author === WIKI_CURATOR_ROLE && note.project_id && note.id === `${wikiPageId(note.project_id)}/${note.domain}`) {
+    return wikiPageId(note.project_id);
+  }
+  return note.id;
+}
+
+function wikiManaged(note: Pick<VaultNoteRecord, 'author' | 'folder' | 'is_proposal'>): boolean {
+  return !note.is_proposal && !isProjectProposalFolder(note.folder) &&
+    (note.author === WIKI_CURATOR_ROLE || isProtectedWikiFolder(note.folder));
+}
+
+export const WIKI_WRITE_PROTECTED = 'Wiki pages are managed by the hub';
+
+function assertAgentWritable(note: VaultNoteRecord): void {
+  if (isProtectedWikiFolder(note.folder) || (!note.is_proposal && note.author === WIKI_CURATOR_ROLE)) {
+    throw new VaultError(403, WIKI_WRITE_PROTECTED);
+  }
+}
+
+export const WIKI_EDIT_GRACE = 120_000;
+
 
 /** 'couch' only labels revisions recorded by the retired CouchDB bridge. */
 export type RevisionSource = 'autosave' | 'disk' | 'ui' | 'couch' | 'migration' | 'status';
@@ -172,17 +202,21 @@ export interface VaultServiceOptions {
   settleMs?: number;
   quietMs?: number;
   sessionInfo?: (sessionId: string) => SessionInfo | undefined;
+  project?: (projectId: string) => WikiProject | undefined;
   now?: () => number;
   log?: (message: string) => void;
 }
 
 export class VaultService {
   public readonly store: VaultFileStore;
+  private readonly graphLinks = new Map<string, { fingerprint: string; links: string[] }>();
   private readonly listeners = new Set<(e: VaultEvent) => void>();
   private readonly now: () => number;
   private readonly log: (message: string) => void;
   private readonly settle: FileSettle;
   private readonly heartbeat = new Map<DomainName, number>();
+  private readonly proposalIndexes = new Map<string, WikiProject>();
+  private readonly proposalEditConflicts = new Map<string, { id: string; sha: string }>();
   private bootContext?: IngestContext;
   private missingSince: number | null = null;
   private watcher: VaultWatcher | null = null;
@@ -204,6 +238,12 @@ export class VaultService {
   }
 
   private emit(event: VaultEvent): void {
+    if (event.type === 'deleted') this.graphLinks.delete(event.id);
+    const note = event.type === 'updated' ? event.note : event.type === 'deleted' ? this.row(event.id) : undefined;
+    if (note?.is_proposal && note.project_id) {
+      const project = this.options.project?.(note.project_id);
+      if (project?.domain === note.domain) this.proposalIndexes.set(project.id, project);
+    }
     for (const listener of this.listeners) listener(event);
   }
 
@@ -269,6 +309,7 @@ export class VaultService {
         if (this.cancelStaleRepair(rel_path)) continue;
         this.guard(() => void this.ingest(rel_path));
       }
+      if (!this.bootContext) this.refreshProposalIndexes();
     });
     every(RECONCILE_MS, () => {
       this.watcher?.sync();
@@ -304,6 +345,34 @@ export class VaultService {
       .get(rel) as unknown as VaultNoteRecord | undefined;
   }
 
+  private oldProposalPaths(id: string, domain: NoteDomain): string[] {
+    const paths = (this.db.db.prepare('SELECT rel_path FROM vault_old_paths WHERE note_id = ? ORDER BY rowid')
+      .all(id) as Array<{ rel_path: string }>).map(row => row.rel_path)
+      .filter(rel => domainOfPath(rel) === domain && !isProjectProposalFolder(folderOfPath(rel)));
+    return [...new Set(paths.flatMap(rel => isArchivedPath(rel) ? [rel, restoredPath(rel)] : [rel]))];
+  }
+
+  public proposalEditPath(id: string): string | undefined {
+    const note = this.row(id);
+    if (!note?.is_proposal || !isProjectProposalFolder(note.folder)) return;
+    return this.oldProposalPaths(id, note.domain)
+      .find(rel => /^Proposals(?:\/|$)/i.test(folderOfPath(rel)) && !isArchivedPath(rel) &&
+        !this.rowByPath(rel) && !this.store.exists(rel));
+  }
+
+  /** A current occupant takes precedence over a former path. */
+  public noteAtPath(rel: string): VaultNoteRecord | undefined {
+    const current = this.rowByPath(rel);
+    if (current && !current.deleted_at) return current;
+    const domain = domainOfPath(rel);
+    if (!isDomain(domain) || !rel.toLowerCase().endsWith('.md')) return;
+    const matches = this.db.db.prepare(`SELECT DISTINCT n.* FROM vault_old_paths p JOIN vault_notes n ON n.id = p.note_id
+      WHERE p.rel_path IN (?, ?) AND n.domain = ? AND n.deleted_at IS NULL AND n.is_proposal = 1`)
+      .all(rel, isArchivedPath(rel) ? rel : archivedPath(rel), domain) as unknown as VaultNoteRecord[];
+    const filed = matches.filter(note => isProjectProposalFolder(note.folder));
+    if (filed.length === 1) return filed[0];
+  }
+
   public sessionIds(noteId: string): string[] {
     return (
       this.db.db
@@ -335,7 +404,8 @@ export class VaultService {
   public link(noteId: string, sessionId: string, kind: LinkKind): boolean {
     const note = this.row(noteId);
     const session = this.options.sessionInfo?.(sessionId);
-    if (!note || !session || !domainsCompatible(note.domain, session.domain)) return false;
+    if (!note || (!note.is_proposal && note.author === WIKI_CURATOR_ROLE) ||
+        !session || !domainsCompatible(note.domain, session.domain)) return false;
     const added = this.db.db
       .prepare(
         'INSERT OR IGNORE INTO vault_note_links (note_id, session_id, kind, created_at) VALUES (?, ?, ?, ?)'
@@ -343,6 +413,10 @@ export class VaultService {
       .run(noteId, sessionId, kind, new Date(this.now()).toISOString());
     if (!note.project_id && session.projectId) {
       this.db.db.prepare('UPDATE vault_notes SET project_id = ? WHERE id = ?').run(session.projectId, noteId);
+      if (note.is_proposal && note.rel_path && note.disk_sha) {
+        this.db.db.prepare('UPDATE vault_notes SET repair_at = COALESCE(repair_at, ?) WHERE id = ?')
+          .run(this.now() + (this.options.quietMs ?? 60_000), noteId);
+      }
     }
     return Number(added.changes) > 0;
   }
@@ -470,26 +544,29 @@ export class VaultService {
   /** Everything for 30 days, then one per day, at most 200. Approved proposals keep all. */
   public prune(): void {
     const notes = this.db.db
-      .prepare("SELECT id FROM vault_notes WHERE NOT (is_proposal = 1 AND status = 'approved')")
-      .all() as unknown as Array<{ id: string }>;
+      .prepare("SELECT id, author, is_proposal FROM vault_notes WHERE NOT (is_proposal = 1 AND status = 'approved')")
+      .all() as unknown as Array<{ id: string; author: string; is_proposal: number }>;
     const select = this.db.db.prepare(
-      'SELECT id, version, autosave_stamp, created_at FROM vault_note_revisions WHERE note_id = ? ORDER BY id DESC'
+      'SELECT id, version, autosave_stamp, created_at, author FROM vault_note_revisions WHERE note_id = ? ORDER BY id DESC'
     );
     const remove = this.db.db.prepare('DELETE FROM vault_note_revisions WHERE id = ?');
     const cutoff = this.now() - KEEP_ALL_MS;
-    for (const { id } of notes) {
+    for (const { id, author, is_proposal } of notes) {
+      const revisions = select.all(id) as unknown as Array<{
+        id: number; version: number; autosave_stamp: string | null; created_at: string; author: string;
+      }>;
+      const latestCurated = !is_proposal && author === WIKI_CURATOR_ROLE
+        ? revisions.find(rev => rev.author === WIKI_CURATOR_ROLE)?.id : undefined;
       const days = new Set<string>();
       const bases = new Set<number>();
       let kept = 0;
-      for (const rev of select.all(id) as unknown as Array<{
-        id: number; version: number; autosave_stamp: string | null; created_at: string;
-      }>) {
+      for (const rev of revisions) {
         const old = Date.parse(rev.created_at) < cutoff;
         const day = rev.created_at.slice(0, 10);
         // Keep the integer counterpart of a retained daily snapshot for compare/restore.
         const base = !rev.autosave_stamp && bases.delete(rev.version);
         const reserve = rev.autosave_stamp && !bases.has(rev.version) ? 1 : 0;
-        if (!base && (kept + bases.size + reserve >= MAX_REVISIONS || (old && days.has(day)))) {
+        if (!base && rev.id !== latestCurated && (kept + bases.size + reserve >= MAX_REVISIONS || (old && days.has(day)))) {
           remove.run(rev.id);
           continue;
         }
@@ -520,9 +597,15 @@ export class VaultService {
     if (!truncated) this.observeFolders(dirs);
     for (const rel of files) this.guard(() => void this.ingest(rel, this.bootContext ?? context));
     for (const rel of this.settle.pending) if (!this.store.exists(rel)) this.settle.forget(rel);
+    for (const [rel, conflict] of this.proposalEditConflicts) {
+      if (this.store.exists(rel)) continue;
+      this.proposalEditConflicts.delete(rel);
+      this.emitUpdated(conflict.id, 'disk');
+    }
     if (this.bootContext && !this.settle.pending.size && !truncated) {
       this.bootContext = undefined;
       this.materialize();
+      this.migrateProjectProposals();
     }
     if (truncated) {
       this.log('vault: walk incomplete (limit or unreadable folder); deletions skipped');
@@ -605,8 +688,9 @@ export class VaultService {
     for (const rel of resolved) this.db.db.prepare('DELETE FROM vault_sync_conflicts WHERE rel_path = ?').run(rel);
     for (const rel of conflicts) {
       const note = this.rowByPath(rel);
-      this.db.db.prepare('INSERT OR IGNORE INTO vault_sync_conflicts VALUES (?, ?)').run(rel, note?.id ?? null);
-      if (note && note.domain === domain) {
+      this.db.db.prepare('INSERT OR IGNORE INTO vault_sync_conflicts VALUES (?, ?)')
+        .run(rel, (note ?? this.noteAtPath(rel))?.id ?? null);
+      if (note && note.domain === domain && !this.wikiReplaced(note)) {
         this.db.db.prepare(`UPDATE vault_notes SET delete_pending = NULL, deleted_at = NULL,
           returned_path = NULL, returned_sha = NULL WHERE id = ?`).run(note.id);
         this.emitUpdated(note.id, 'disk');
@@ -682,9 +766,9 @@ export class VaultService {
 
   private recordDecision(note: VaultNoteRecord, actor: string, source: RevisionSource) {
     this.db.db.prepare(`INSERT INTO vault_decisions
-      (note_id, domain, version, body_hash, title, decision, actor, decided_at, source)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(note.id, note.domain, note.version, sha256(note.markdown),
-      note.title, note.status, actor, new Date(this.now()).toISOString(), source);
+      (note_id, domain, version, body_hash, title, decision, actor, decided_at, source, project_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(note.id, note.domain, note.version, sha256(note.markdown),
+      note.title, note.status, actor, new Date(this.now()).toISOString(), source, note.project_id);
   }
 
   private replayDecision(id: string, domain: NoteDomain, body: string, title: string): ProposalStatus {
@@ -735,7 +819,28 @@ export class VaultService {
     const known = this.rowByPath(rel);
     const parsed = parseNote(file.raw);
     const domain = domainOfPath(rel);
-    const metaId = text(parsed.meta.id);
+    let metaId = text(parsed.meta.id);
+    const redirectConflict = this.proposalEditConflicts.get(rel);
+    if (!parsed.error && redirectConflict && redirectConflict.id !== metaId) {
+      this.proposalEditConflicts.delete(rel);
+      this.emitUpdated(redirectConflict.id, 'disk');
+    }
+    const headerProjectId = text(parsed.meta.project_id);
+    const declaredDomain = parsed.meta.domain;
+    const folder = folderOfPath(rel);
+    const proposalHeader = typeof parsed.meta.is_proposal === 'boolean' ? parsed.meta.is_proposal : isProposalFolder(folder);
+    const wikiHeader = !proposalHeader && !isProjectProposalFolder(folder) && parsed.meta.author === WIKI_CURATOR_ROLE;
+    // Vault IDs are global in SQLite. A project page copied from a different domain
+    // carries the same logical ID on disk, with a domain-qualified key when necessary.
+    if (wikiHeader && headerProjectId && isDomain(declaredDomain)) {
+      const identity = wikiIdentity(metaId, headerProjectId, declaredDomain);
+      if (identity && !identity.scoped) {
+        const scoped = wikiPageId(headerProjectId, identity.page, declaredDomain);
+        const ownership = this.db.db.prepare('SELECT domain FROM vault_identity WHERE note_id = ?');
+        const original = ownership.get(metaId);
+        if (ownership.get(scoped) || (original && original.domain !== declaredDomain)) metaId = scoped;
+      }
+    }
     const identity = metaId ? this.db.db.prepare(
       'SELECT domain, rel_path, is_proposal FROM vault_identity WHERE note_id=?'
     ).get(metaId) as { domain: NoteDomain; rel_path: string | null; is_proposal: number } | undefined : undefined;
@@ -774,14 +879,19 @@ export class VaultService {
     }
     const namedCopy = /\.(?:sync-)?conflict-[^/]*\.md$/i.test(rel);
     const unchanged = known && !known.deleted_at && !known.header_error && known.disk_sha === file.sha;
+    const finish = (note: VaultNoteRecord, announce = true) => {
+      const result = !context.boot && !context.rebuilding ? this.fileProjectProposal(note) : note;
+      if (announce && result.rel_path !== note.rel_path) this.emitUpdated(note.id, 'migration');
+      return result;
+    };
     if (unchanged && known.repair_at != null && newlySettled && !context.boot) {
       this.db.db.prepare('UPDATE vault_notes SET repair_at = ? WHERE id = ?')
         .run(this.now() + (this.options.quietMs ?? 60_000), known.id);
-      return this.row(known.id);
+      return finish(this.row(known.id)!);
     }
     const repairing = unchanged && known.repair_at != null && known.repair_at <= this.now();
     if (unchanged && known.aliases_json && !repairing &&
-        (known.conflict_copy || !namedCopy)) return known;
+        (known.conflict_copy || !namedCopy)) return finish(this.row(known.id)!);
 
     if (parsed.error && known) {
       if (known.header_error === parsed.error) return undefined;
@@ -797,12 +907,49 @@ export class VaultService {
       const aliases = aliasesOf(meta.aliases, known.title);
       this.db.db.prepare('UPDATE vault_notes SET aliases_json = ?, origin_session_id = ? WHERE id = ?')
         .run(JSON.stringify(aliases), text(meta.session_id) || null, known.id);
-      return this.row(known.id);
+      return finish(this.row(known.id)!);
     }
 
-    // A different note now sits where one was deleted: its own id decides, not the path.
-    const replaced = Boolean(known?.deleted_at && metaId && metaId !== known.id);
-    const prior = (replaced ? undefined : known) ?? (namedCopy ? undefined : this.findMoved(metaId, file.sha, domain));
+    // A replacement can reuse a fixed wiki path, including after a restart before SQLite committed.
+    const incomingWiki = !parsed.error && wikiHeader &&
+      headerProjectId && declaredDomain === domain && wikiIdentity(metaId, headerProjectId, domain);
+    const oldWiki = known && !known.is_proposal && known.author === WIKI_CURATOR_ROLE && known.project_id === headerProjectId &&
+      wikiIdentity(known.id, headerProjectId, domain);
+    if (incomingWiki && incomingWiki.page === 'index' && !known && !context.rebuilding) {
+      const migration = wikiMigrationMove(body);
+      const indexed = this.row(metaId);
+      if (migration && indexed?.rel_path === migration.from && indexed.domain === domain &&
+          domainOfPath(migration.from) === domain && rel === `${domain}/${migration.folder}/index.md` &&
+          this.store.read(migration.from)?.sha === file.sha) {
+        // A crash between linking the destination and unlinking the source left the same index twice.
+        return undefined;
+      }
+    }
+    if (incomingWiki && oldWiki && incomingWiki.page === oldWiki.page && incomingWiki.generation < oldWiki.generation) {
+      const older = this.row(metaId);
+      if (older?.deleted_at) this.db.db.prepare('UPDATE vault_notes SET returned_path = ?, returned_sha = ? WHERE id = ?')
+        .run(rel, file.sha, older.id);
+      return undefined;
+    }
+    const replaced = Boolean(known && metaId && metaId !== known.id && (known.deleted_at ||
+      (incomingWiki && oldWiki && incomingWiki.page === oldWiki.page && incomingWiki.generation > oldWiki.generation)));
+    const filed = !context.rebuilding && !context.restoring && (!known || replaced) && !namedCopy &&
+      metaId && !isProjectProposalFolder(folder) ? this.row(metaId) : undefined;
+    if (filed?.is_proposal && filed.domain === domain && isProjectProposalFolder(filed.folder) &&
+        this.oldProposalPaths(filed.id, domain).includes(rel)) {
+      return this.redirectProposalEdit(filed, rel, file.sha, parsed, context.sessionId);
+    }
+    const indexed = !known && !namedCopy && !context.rebuilding && metaId && isProjectProposalFolder(folder)
+      ? this.row(metaId) : undefined;
+    // A sync peer can deliver the destination before deleting the source. When both
+    // copies are byte-identical, record the rename and let the intake redirect retire the source.
+    const syncedFiling = indexed?.is_proposal && !indexed.deleted_at && indexed.domain === domain &&
+      indexed.project_id === headerProjectId && this.options.project?.(headerProjectId)?.domain === domain &&
+      indexed.disk_sha === file.sha && indexed.rel_path &&
+      !isProjectProposalFolder(indexed.folder) && isArchivedPath(indexed.rel_path) === isArchivedPath(rel) &&
+      !this.protected(indexed) && this.store.read(indexed.rel_path)?.sha === file.sha ? indexed : undefined;
+    const prior = (replaced ? undefined : known) ?? syncedFiling ??
+      (namedCopy ? undefined : this.findMoved(metaId, file.sha, domain));
     if (prior?.deleted_at && !context.restoring) {
       if (prior.returned_sha !== file.sha || prior.returned_path !== rel) {
         this.db.db.prepare('UPDATE vault_notes SET returned_path = ?, returned_sha = ? WHERE id = ?')
@@ -825,13 +972,16 @@ export class VaultService {
     }
     const conflictCopy = Boolean(namedCopy || prior?.conflict_copy || oldPath);
     const stem = rel.split('/').pop()!.slice(0, -3);
-    const folder = folderOfPath(rel);
     const archived = isArchivedPath(rel);
     const restored = Boolean(prior && !archived && isArchivedPath(prior.rel_path));
     const isProposal = conflictCopy ? false : prior ? Boolean(prior.is_proposal)
-      : identity ? Boolean(identity.is_proposal) : typeof meta.is_proposal === 'boolean' ? meta.is_proposal : folder.split('/')[0] === 'Proposals';
+      : identity ? Boolean(identity.is_proposal) : proposalHeader;
     const title = text(meta.title).replace(/\s*\n\s*/g, ' ') || /^#\s+(.+)$/m.exec(body)?.[1].trim() || stem;
     const aliases = aliasesOf(meta.aliases, title);
+    if (incomingWiki) {
+      const logical = wikiPageId(headerProjectId, incomingWiki.page);
+      if (metaId !== logical && !aliases.includes(logical)) aliases.push(logical);
+    }
     const aliasesJson = JSON.stringify(aliases);
     const tags = Object.hasOwn(meta, 'tags') ? tagsOf(meta.tags) : isProposal ? ['proposal'] : ['note'];
     const declared = validStatus(meta.status);
@@ -871,13 +1021,14 @@ export class VaultService {
       : iso(text(meta.updated_at) || undefined, file.mtimeMs);
     const author = prior?.author ?? (text(meta.author) || 'agent');
     const id = prior?.id ?? this.unusedId(metaId, rel);
+    const writer = context.sessionId ? this.options.sessionInfo?.(context.sessionId) : undefined;
     // Before the origin column existed, only the session links were recorded.
     const sessionId = prior
       ? prior.origin_session_id ?? (prior.aliases_json == null ? this.sessionIds(id)[0] : null) ?? null
-      : text(meta.session_id) || null;
+      : text(meta.session_id) || (isProposal && writer?.domain === domain ? writer.id : null);
     const session = sessionId ? this.options.sessionInfo?.(sessionId) : undefined;
-    const projectId = prior ? prior.project_id : text(meta.project_id) ||
-      (session && domainsCompatible(domain, session.domain) ? session.projectId : null) || null;
+    const projectId = prior?.project_id || ((!prior || isProposal) && (headerProjectId ||
+      (session && domainsCompatible(domain, session.domain) ? session.projectId : null))) || null;
     let sha = file.sha;
     let fileStatus = declared;
     const stale = prior && !repairing && Number.isSafeInteger(meta.version) &&
@@ -888,7 +1039,7 @@ export class VaultService {
       (declared !== prior.status || meta.is_proposal !== true));
     if (!parsed.error && !context.rebuilding) {
       let patched = patchFields(file.raw, {
-        id, aliases, is_proposal: isProposal, domain: domain === 'UNASSIGNED' ? undefined : domain,
+        id: wikiFileId({ id, domain, project_id: projectId, author, is_proposal: Number(isProposal) }), aliases, is_proposal: isProposal, domain: domain === 'UNASSIGNED' ? undefined : domain,
         folder: undefined, project_id: projectId ?? undefined, session_id: sessionId ?? undefined,
         ...(text(meta.title).includes('\n') ? { title } : {}),
         author, status, version, autosave_stamp: undefined, tags, updated_at: updatedAt,
@@ -904,7 +1055,7 @@ export class VaultService {
       // Writing that back races a remote delete, so wait for a substantive save.
       const metaOnly = patched !== file.raw && !urgent && !bodyChanged && source === 'disk' && !!prior &&
         patchFields(file.raw, {
-          id, aliases, is_proposal: isProposal, domain: domain === 'UNASSIGNED' ? undefined : domain,
+          id: wikiFileId({ id, domain, project_id: projectId, author, is_proposal: Number(isProposal) }), aliases, is_proposal: isProposal, domain: domain === 'UNASSIGNED' ? undefined : domain,
           folder: undefined, project_id: projectId ?? undefined, session_id: sessionId ?? undefined,
           ...(text(meta.title).includes('\n') ? { title } : {}),
           author, status, autosave_stamp: undefined, tags,
@@ -931,6 +1082,15 @@ export class VaultService {
     }
 
     if (context.rebuilding && declared !== status) repairAt = this.now() + (this.options.quietMs ?? 60_000);
+    // Reconcile a replacement written before its SQLite transaction completed, or synced in from another device.
+    const siblings = !prior && !conflictCopy && incomingWiki && isDomain(domain)
+      ? this.wikiPages({ id: headerProjectId, domain })
+      : [];
+    const generationOf = (note: VaultNoteRecord) => incomingWiki
+      ? wikiPageGeneration(note.id, headerProjectId, domain, incomingWiki.page) : 0;
+    const replaces = incomingWiki ? siblings.filter(note => !note.replaced &&
+      generationOf(note) > 0 && generationOf(note) < incomingWiki.generation) : [];
+    const arrivedAfterReplacement = incomingWiki && siblings.some(note => generationOf(note) > incomingWiki.generation);
     let revisionSource = source as RevisionSource;
     const persist = () => {
       if (!context.rebuilding && this.reported(rel)) this.db.db.prepare(
@@ -972,20 +1132,93 @@ export class VaultService {
         returned_sha: null,
     });
 
+    if (arrivedAfterReplacement) {
+      this.retireWikiPages([this.row(id)!], updatedAt);
+      return;
+    }
+    this.retireWikiPages(replaces, updatedAt);
     if (context.rebuilding) return;
     if (prior?.is_proposal && status !== prior.status) this.recordDecision(this.row(id)!, 'hub', source);
     revisionSource = adopting || source === 'migration' ? 'migration' : contentChanged || !prior ? source : 'status';
-    if (changed || adopting) this.addRevision(this.row(id)!, revisionSource, author, context.sessionId);
+    if (changed || adopting) {
+      // A file inherits its note author, but only an actual curator save supplies a merge baseline.
+      const revisionAuthor = !isProposal && author === WIKI_CURATOR_ROLE ? 'disk' : author;
+      this.addRevision(this.row(id)!, revisionSource, revisionAuthor, context.sessionId);
+    }
     };
     if (context.rebuilding) {
       persist();
       return this.row(id);
     }
     this.atomically(persist);
+    if (arrivedAfterReplacement) {
+      this.changedDomain(domain);
+      return undefined;
+    }
+    for (const page of replaces) {
+      if (!page.deleted_at) this.emit({ type: 'deleted', id: page.id });
+    }
     const linked = (!prior || adopting) && this.linkFromFrontmatter(id, meta);
+    const note = finish(this.row(id)!, false);
     if (warning || stale || prior?.status_warning || changed || moved || adopting || linked ||
-        prior?.aliases_json !== aliasesJson || prior?.header_error) this.emitUpdated(id, revisionSource, restored);
-    return this.row(id);
+        prior?.aliases_json !== aliasesJson || prior?.header_error || note.rel_path !== rel) {
+      this.emitUpdated(id, revisionSource, restored);
+    }
+    return note;
+  }
+
+  private redirectProposalEdit(note: VaultNoteRecord, rel: string, sha: string, edit: ParsedNote,
+    sessionId?: string): VaultNoteRecord | undefined {
+    const target = note.rel_path!;
+    if (edit.error || this.reported(rel) || this.protected(note)) return undefined;
+    if (note.deleted_at || note.delete_pending || !this.store.exists(target)) {
+      // A replay at the intake path cannot undo a delete at the canonical path.
+      if (note.returned_path !== rel || note.returned_sha !== sha) {
+        this.db.db.prepare('UPDATE vault_notes SET returned_path = ?, returned_sha = ? WHERE id = ?')
+          .run(rel, sha, note.id);
+        this.changedDomain(note.domain);
+      }
+      return undefined;
+    }
+    const current = this.ingest(target);
+    const file = this.store.read(target);
+    if (!current || current.id !== note.id || current.header_error || this.protected(current) ||
+        !file || file.sha !== current.disk_sha || this.store.read(rel)?.sha !== sha) return undefined;
+    const previous = parseNote(file.raw);
+    if (previous.error) return undefined;
+    const { meta, body } = edit;
+    const title = text(meta.title).replace(/\s*\n\s*/g, ' ') || current.title;
+    const tags = Object.hasOwn(meta, 'tags') ? JSON.stringify(tagsOf(meta.tags)) : current.tags_json;
+    const aliases = Object.hasOwn(meta, 'aliases') ? JSON.stringify(aliasesOf(meta.aliases, title)) : current.aliases_json;
+    const hubFields = new Set(['id', 'folder', 'domain', 'project_id', 'session_id', 'author', 'status', 'version',
+      'autosave_stamp', 'updated_at', 'is_proposal', 'title', 'tags', 'aliases']);
+    const custom = Object.fromEntries(Object.entries(meta).filter(([key]) => !hubFields.has(key)));
+    const header = parseNote(patchFields(file.raw, { ...custom, title, tags: JSON.parse(tags),
+      aliases: parseTags(aliases ?? '[]') }, previous));
+    const changed = body !== current.markdown || header.header !== previous.header;
+    const historical = changed && this.db.db.prepare('SELECT 1 FROM vault_note_revisions WHERE note_id = ? AND sha = ?')
+      .get(current.id, sha);
+    if (changed && !historical) {
+      const version = Number.isSafeInteger(meta.version) ? Number(meta.version) : 1;
+      if (version < current.version || current.autosave_stamp) {
+        if (this.proposalEditConflicts.get(rel)?.sha !== sha) {
+          this.proposalEditConflicts.set(rel, { id: current.id, sha });
+          this.emitUpdated(current.id, 'disk');
+        }
+        return undefined;
+      }
+      this.commit({
+        ...current, title, markdown: body, tags_json: tags, aliases_json: aliases,
+        status: revisedStatus(current, body !== current.markdown, title), version: current.version + 1,
+        autosave_stamp: null, updated_at: new Date(Math.max(this.now(), Date.parse(current.updated_at) + 1)).toISOString(),
+      }, 'disk', current.author === WIKI_CURATOR_ROLE ? 'disk' : current.author, [], { previous: header, sessionId });
+    }
+    if (!this.reported(rel) && this.store.read(rel)?.sha === sha) {
+      this.store.trash(rel, sha);
+      this.settle.forget(rel);
+      if (this.proposalEditConflicts.delete(rel)) this.emitUpdated(current.id, 'disk');
+    }
+    return this.row(current.id);
   }
 
   /** The hub cannot index this text, so an approval of the old text must not stand. */
@@ -1085,7 +1318,7 @@ export class VaultService {
     const keepTitle = !previous || previous.entries.has('title');
     return buildNote(
       [
-        ['id', note.id],
+        ['id', wikiFileId(note)],
         ['title', keepTitle ? note.title : undefined],
         ['aliases', aliasesOf(parseTags(note.aliases_json ?? '[]'), note.title)],
         ['folder', undefined],
@@ -1106,12 +1339,15 @@ export class VaultService {
   }
 
   /** Writes `next` over the note's file and records it. Throws a conflict if the file moved on. */
-  private commit(next: VaultNoteRecord, source: RevisionSource, author: string): VaultNoteRecord {
+  private commit(next: VaultNoteRecord, source: RevisionSource, author: string, replaces: VaultNoteRecord[] = [],
+    options?: { aliases?: string[]; rawBody?: string; previous?: ParsedNote; sessionId?: string }): VaultNoteRecord {
+    if (next.deleted_at) this.assertWikiRestorable(next);
     if (this.detached()) throw new VaultError(503, 'The vault folder is not available');
     let rel = next.rel_path!;
     const holder = this.rowByPath(rel);
     // A deleted note is recreated beside, never over, the note that has since taken its path.
-    if (holder && holder.id !== next.id && !holder.deleted_at) {
+    if (holder && holder.id !== next.id && !holder.deleted_at && !replaces.some(page => page.id === holder.id)) {
+      if (author === WIKI_CURATOR_ROLE) throw new VaultError(409, 'Wiki path is occupied');
       rel = this.freeSibling(rel);
       next = { ...next, rel_path: rel };
     }
@@ -1120,19 +1356,43 @@ export class VaultService {
       throw new VaultError(413, 'The file on disk is over the 1 MiB limit; shrink it outside the hub');
     }
     // The file may have changed after current() checked the client's base.
-    if (source === 'autosave' && !file) throw new VaultError(404, 'Note not found');
+    if ((source === 'autosave' || source === 'disk') && !file) throw new VaultError(404, 'Note not found');
+    if (author === WIKI_CURATOR_ROLE && Boolean(next.disk_sha) !== Boolean(file)) {
+      throw new VaultError(409, 'Wiki path changed on disk');
+    }
     if (next.deleted_at && next.returned_path) throw new VaultError(409, 'Choose whether to restore the returned file');
     if (file && next.deleted_at) throw new VaultError(409, 'A file has returned at this path');
     if (file && next.disk_sha && file.sha !== next.disk_sha && !next.deleted_at) {
       this.ingest(rel);
       throw new VaultConflictError(this.detail(next.id));
     }
-    const previous = file ? parseNote(file.raw) : undefined;
+    const previous = options?.previous ?? (file ? parseNote(file.raw) : undefined);
     if (next.origin_session_id === undefined) next = { ...next, origin_session_id: this.row(next.id)?.origin_session_id ?? null };
     if (previous?.error) throw new VaultError(409, previous.error);
     const aliases = aliasesOf(previous?.meta.aliases ?? parseTags(next.aliases_json ?? '[]'), next.title);
+    if (!next.is_proposal && next.author === WIKI_CURATOR_ROLE && next.project_id) {
+      const identity = wikiIdentity(next.id, next.project_id, next.domain);
+      const logicalId = wikiPageId(next.project_id, identity?.page);
+      if (logicalId !== next.id && !aliases.includes(logicalId)) aliases.push(logicalId);
+    }
+    if (author === WIKI_CURATOR_ROLE) {
+      const oldTitle = this.row(next.id)?.title;
+      if (oldTitle && !aliases.includes(oldTitle)) aliases.push(oldTitle);
+      for (const alias of options?.aliases ?? []) if (!aliases.includes(alias)) aliases.push(alias);
+    }
     next = { ...next, aliases_json: JSON.stringify(aliases), header_error: null };
-    const content = this.compose(next, previous);
+    let content = this.compose(next, previous);
+    if (options?.rawBody !== undefined) {
+      const composed = parseNote(content);
+      content = content.slice(0, content.length - composed.tail.length) + composed.newline + options.rawBody;
+    } else if (author === WIKI_CURATOR_ROLE && previous) {
+      const manual = (body: string) => wikiSections(body).find(part => part.heading === 'Manual notes')?.body;
+      const originalManual = manual(previous.tail);
+      const composedManual = manual(parseNote(content).tail);
+      if (originalManual !== undefined && composedManual !== undefined && originalManual !== composedManual) {
+        content = content.slice(0, content.length - composedManual.length) + originalManual;
+      }
+    }
     if (Buffer.byteLength(content) > MAX_NOTE_BYTES) throw new VaultError(413, TOO_LARGE);
     if (!this.store.write(rel, content, file?.sha ?? null)) {
       this.ingest(rel);
@@ -1145,9 +1405,13 @@ export class VaultService {
         this.recordDecision(next, source === 'status' ? author : 'hub', source);
       this.upsert({ ...next, written_version: next.version, repair_at: null, delete_pending: null,
         returned_path: null, returned_sha: null, status_warning: null, disk_sha: sha256(content), file_status: next.status, deleted_at: null });
-      this.addRevision(this.row(next.id)!, source, author);
+      this.addRevision(this.row(next.id)!, source, author, options?.sessionId);
+      this.retireWikiPages(replaces, next.updated_at);
     });
-    const note = this.row(next.id)!;
+    for (const previousPage of replaces) {
+      if (!previousPage.deleted_at) this.emit({ type: 'deleted', id: previousPage.id });
+    }
+    const note = this.fileProjectProposal(this.row(next.id)!);
     this.emitUpdated(note.id, source);
     return this.row(note.id)!;
   }
@@ -1161,10 +1425,12 @@ export class VaultService {
   }
 
   private summary(note: VaultNoteRecord): NoteSummary {
+    const oldPaths = note.is_proposal && isProjectProposalFolder(note.folder) ? this.oldProposalPaths(note.id, note.domain) : [];
     return {
       id: note.id,
       relPath: note.rel_path ?? '',
-      aliases: aliasesOf(parseTags(note.aliases_json ?? '[]'), note.title),
+      aliases: aliasesOf([...parseTags(note.aliases_json ?? '[]'),
+        ...oldPaths.flatMap(rel => [rel.slice(0, -3), rel.slice(note.domain.length + 1, -3)])], note.title),
       ...(note.header_error ? { headerError: note.header_error } : {}),
       folder: note.folder,
       title: note.title,
@@ -1177,7 +1443,7 @@ export class VaultService {
       textHash: sha256(note.markdown),
       author: note.author,
       updatedAt: iso(note.updated_at, this.now()),
-      conflict: this.protected(note),
+      conflict: this.protected(note) || oldPaths.some(rel => this.proposalEditConflicts.get(rel)?.id === note.id),
       syncRunning: this.running(note.domain),
       ...(note.status_warning ? { statusWarning: true } : {}),
       archived: isArchivedPath(note.rel_path),
@@ -1197,6 +1463,20 @@ export class VaultService {
 
   private visible(domain: DomainName): VaultNoteRecord[] {
     return this.db.listVaultNotes().filter((n) => domainsCompatible(n.domain, domain));
+  }
+
+  public graph(domain: DomainName) {
+    return {
+      notes: this.visible(domain).map((note) => {
+        const fingerprint = note.disk_sha ?? sha256(note.markdown);
+        let cached = this.graphLinks.get(note.id);
+        if (cached?.fingerprint !== fingerprint) {
+          cached = { fingerprint, links: extractNoteLinks(note.markdown) };
+          this.graphLinks.set(note.id, cached);
+        }
+        return { id: note.id, version: note.version, tags: parseTags(note.tags_json), links: cached.links };
+      }),
+    };
   }
 
   public tree(domain: DomainName, sessionId?: string) {
@@ -1351,27 +1631,34 @@ export class VaultService {
     markdown?: string;
     status?: ProposalStatus;
     tags?: string[];
+    fileName?: string;
+    author?: typeof WIKI_CURATOR_ROLE;
+    wikiReplaces?: VaultNoteRecord[];
+    wikiPath?: string;
   }): VaultNoteRecord {
     const title = input.title.trim().replace(/\s*\n\s*/g, ' ');
     if (!title) throw new VaultError(400, 'title is required');
     if (!isDomain(input.domain)) throw new VaultError(400, 'Unknown domain');
     const folder = input.folder || (input.isProposal ? 'Proposals' : 'Notes');
     this.folderPath(input.domain, folder);
+    if (isProtectedWikiFolder(folder) && input.author !== WIKI_CURATOR_ROLE) throw new VaultError(403, WIKI_WRITE_PROTECTED);
     const session = input.sessionId ? this.options.sessionInfo?.(input.sessionId) : undefined;
     if (session && session.domain !== input.domain) {
       throw new VaultError(400, 'The session belongs to another domain');
     }
     const slug =
-      input.id ||
+      input.fileName || input.id ||
       title
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-+|-+$/g, '')
         .slice(0, 80) ||
       'note';
-    const rel = this.unusedPath(input.domain, folder, slug);
+    const rel = input.wikiPath ?? this.unusedPath(input.domain, folder, slug);
     const stem = rel.split('/').pop()!.slice(0, -3);
-    const id = this.unusedId(stem, rel);
+    const id = input.fileName && input.id ? input.id : this.unusedId(stem, rel);
+    if (!ID_RE.test(id) || this.row(id)) throw new VaultError(409, 'Note ID is unavailable');
+    const author = input.author ?? UI_AUTHOR;
     const draft: VaultNoteRecord = {
       id,
       folder,
@@ -1380,11 +1667,18 @@ export class VaultService {
       domain: input.domain,
       project_id: input.projectId || session?.projectId || null,
       origin_session_id: input.sessionId || null,
-      author: UI_AUTHOR,
+      author,
       status: input.isProposal ? 'review' : input.status ?? 'evergreen',
       version: 1,
       autosave_stamp: null,
       tags_json: JSON.stringify(input.tags ? tagsOf(input.tags) : [input.isProposal ? 'proposal' : 'note']),
+      ...(input.wikiReplaces?.length ? {
+        aliases_json: JSON.stringify(aliasesOf(input.wikiReplaces.flatMap(note => [
+          note.id, ...parseTags(note.aliases_json ?? '[]'), note.title,
+          ...(note.rel_path ? [note.rel_path.slice(0, -3), note.rel_path.slice(note.domain.length + 1, -3),
+            path.posix.basename(note.rel_path, '.md')] : []),
+        ]), title)),
+      } : {}),
       markdown: normalizeBody(input.markdown ?? `# ${title}\n`),
       updated_at: new Date(this.now()).toISOString(),
       rel_path: rel,
@@ -1393,9 +1687,305 @@ export class VaultService {
       deleted_at: null,
       conflict: 0,
     };
-    const note = this.commit(draft, 'ui', UI_AUTHOR);
+    const note = this.commit(draft, 'ui', author, input.wikiReplaces);
     if (input.sessionId && this.link(note.id, input.sessionId, 'created')) this.emitUpdated(note.id, 'link');
     return this.row(note.id)!;
+  }
+
+  public wikiAvailable(): boolean {
+    const root = this.store.getVaultDir();
+    try {
+      fs.accessSync(root, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+      return fs.statSync(root).isDirectory() && !this.detached();
+    } catch {
+      return false;
+    }
+  }
+
+  public wikiLinkTargets(domain: DomainName, projectId: string, linked: ReadonlySet<string>): Array<{ id: string; title: string }> {
+    return (this.db.db.prepare(`SELECT id, title, rel_path, project_id FROM vault_notes
+      WHERE domain = ? AND deleted_at IS NULL AND delete_pending IS NULL ORDER BY (project_id = ?) DESC, id`)
+      .all(domain, projectId) as Array<{ id: string; title: string; rel_path: string | null; project_id: string | null }>)
+      .filter(note => (note.project_id === projectId || linked.has(note.id)) &&
+        note.rel_path && domainOfPath(note.rel_path) === domain)
+      .map(({ id, title }) => ({ id, title }));
+  }
+
+  public wikiPages(project: Pick<WikiProject, 'id' | 'domain'>): Array<VaultNoteRecord & { replaced: number }> {
+    const rows = this.db.db.prepare(`SELECT n.*, r.note_id IS NOT NULL AS replaced FROM vault_notes n
+      LEFT JOIN wiki_replaced_pages r ON r.note_id = n.id
+      WHERE n.domain = ? AND n.project_id = ? AND n.author = ? AND n.is_proposal = 0`)
+      .all(project.domain, project.id, WIKI_CURATOR_ROLE) as unknown as Array<VaultNoteRecord & { replaced: number }>;
+    return rows.filter(note => !isProjectProposalFolder(note.folder) && wikiIdentity(note.id, project.id, project.domain));
+  }
+
+  private retireWikiPages(pages: VaultNoteRecord[], updatedAt: string): void {
+    for (const page of pages) {
+      const file = page.rel_path && domainOfPath(page.rel_path) === page.domain && this.store.read(page.rel_path);
+      const returned = file && parseNote(file.raw).meta.id === wikiFileId(page) ? file : null;
+      this.db.db.prepare('INSERT OR IGNORE INTO wiki_replaced_pages VALUES (?)').run(page.id);
+      this.db.db.prepare(`UPDATE vault_notes SET deleted_at = COALESCE(deleted_at, ?),
+        delete_pending = NULL, repair_at = NULL, returned_path = COALESCE(?, returned_path),
+        returned_sha = COALESCE(?, returned_sha) WHERE id = ?`)
+        .run(updatedAt, returned ? page.rel_path : null, returned ? returned.sha : null, page.id);
+    }
+  }
+
+  private wikiReplaced(note: VaultNoteRecord): boolean {
+    return !note.is_proposal && note.author === WIKI_CURATOR_ROLE &&
+      Boolean(this.db.db.prepare('SELECT 1 FROM wiki_replaced_pages WHERE note_id = ?').get(note.id));
+  }
+
+  private assertWikiRestorable(note: VaultNoteRecord): void {
+    if (note.is_proposal || isProjectProposalFolder(note.folder)) return;
+    const identity = note.project_id && wikiIdentity(note.id, note.project_id, note.domain);
+    const newer = identity && note.project_id && isDomain(note.domain) &&
+      this.wikiPages({ id: note.project_id, domain: note.domain }).some(page =>
+        wikiPageGeneration(page.id, note.project_id!, note.domain, identity.page) > identity.generation);
+    if (this.wikiReplaced(note) || newer) {
+      throw new VaultError(409, 'This project wiki was replaced. Restoring this copy would duplicate the wiki page.');
+    }
+  }
+
+  public wikiBase(project: WikiProject, page: WikiPath = 'index'): {
+    note: NoteDetail | null; previous: string; lastEditAt: number; previousVersion?: number;
+  } {
+    if (!this.wikiAvailable()) throw new VaultError(503, 'Vault unavailable');
+    const find = () => this.wikiPages(project).find(note => !note.deleted_at && !note.replaced &&
+      wikiPageGeneration(note.id, project.id, project.domain, page));
+    let indexed = find();
+    if (indexed?.rel_path && !this.store.exists(indexed.rel_path)) {
+      this.reconcile();
+      indexed = find();
+    }
+    const fresh = { note: null, previous: '', lastEditAt: 0 };
+    if (!indexed) return fresh;
+    if (indexed.rel_path && domainOfPath(indexed.rel_path) !== project.domain) {
+      throw new VaultError(409, 'Wiki page path does not match the project domain');
+    }
+    const current = this.current(indexed.id);
+    if (current.deleted_at) return fresh;
+    if (this.protected(current)) throw new VaultError(409, 'Wiki page needs attention');
+    if (!current.rel_path || !this.store.exists(current.rel_path)) return fresh;
+    const file = this.store.read(current.rel_path);
+    if (current.domain !== project.domain || domainOfPath(current.rel_path) !== project.domain ||
+        current.header_error || !file || file.sha !== current.disk_sha) {
+      throw new VaultError(409, 'Wiki page is changing or needs attention');
+    }
+    const revision = this.db.db.prepare(
+      'SELECT markdown, sha, version FROM vault_note_revisions WHERE note_id = ? AND author = ? ORDER BY id DESC LIMIT 1'
+    ).get(current.id, WIKI_CURATOR_ROLE) as { markdown: string; sha: string | null; version: number } | undefined;
+    const lastEditAt = revision?.sha === file.sha ? 0 : Math.max(file.mtimeMs, Date.parse(current.updated_at) || 0);
+    return { note: this.detail(current.id), previous: revision?.markdown ?? '', lastEditAt, previousVersion: revision?.version };
+  }
+
+  public wikiFolder(project: WikiProject, legacyPath?: string): string {
+    const root = `${project.domain}/${WIKI_FOLDER}`;
+    const pages = this.wikiPages(project);
+    const index = pages.find(note => !note.deleted_at && !note.replaced &&
+      wikiIdentity(note.id, project.id, project.domain)?.page === 'index');
+    const indexFolder = index?.rel_path && wikiProjectFolder(index.rel_path, project.domain);
+    if (indexFolder) return `${WIKI_FOLDER}/${indexFolder}`;
+    for (const note of pages) {
+      const paths = [...(this.db.db.prepare('SELECT rel_path FROM vault_old_paths WHERE note_id = ?')
+        .all(note.id) as Array<{ rel_path: string }>).map(row => row.rel_path), note.rel_path];
+      for (const rel of paths) {
+        const dir = rel && wikiProjectFolder(rel, project.domain);
+        if (dir) return `${WIKI_FOLDER}/${dir}`;
+      }
+    }
+    legacyPath ??= index?.rel_path ?? undefined;
+    const oldName = legacyPath && legacyPath.slice(0, legacyPath.lastIndexOf('/')) === root
+      ? path.posix.basename(legacyPath, '.md') : project.name;
+    const preferred = safeSegment(oldName, 'project').replace(/[- .]+$/, '');
+    const withMachine = `${preferred.slice(0, 65)}-${safeSegment(project.machineId, 'machine').slice(0, 30)}`;
+    const dir = this.folderPath(project.domain, WIKI_FOLDER);
+    const used = new Set(fs.existsSync(dir) ? fs.readdirSync(dir).map(name => name.toLowerCase()) : []);
+    // Flat files belonging to other projects still reserve their eventual folder name.
+    const reserved = new Set<string>();
+    for (const note of this.db.db.prepare(`SELECT rel_path FROM vault_notes WHERE domain = ? AND author = ? AND is_proposal = 0 AND project_id != ?
+      UNION SELECT p.rel_path FROM vault_old_paths p JOIN vault_notes n ON n.id = p.note_id
+        WHERE n.domain = ? AND n.author = ? AND n.is_proposal = 0 AND n.project_id != ?
+      UNION SELECT rel_path FROM vault_notes WHERE domain = ? AND is_proposal = 1 AND project_id != ?`)
+      .all(project.domain, WIKI_CURATOR_ROLE, project.id, project.domain, WIKI_CURATOR_ROLE, project.id,
+        project.domain, project.id) as Array<{ rel_path: string | null }>) {
+      if (!note.rel_path) continue;
+      if (isProjectProposalFolder(folderOfPath(note.rel_path))) {
+        if (domainOfPath(note.rel_path) === project.domain) reserved.add(folderOfPath(note.rel_path).split('/')[2].toLowerCase());
+        continue;
+      }
+      const segment = wikiProjectFolder(note.rel_path, project.domain);
+      if (segment) reserved.add(segment.toLowerCase());
+      else if (path.posix.dirname(note.rel_path) === root) reserved.add(path.posix.basename(note.rel_path, '.md').toLowerCase());
+    }
+    // Proposals can arrive before the first wiki page. Keep their allocated folder,
+    // including when the only proposal is archived or in Trash.
+    for (const { rel_path } of this.db.db.prepare(`SELECT rel_path FROM vault_notes
+      WHERE domain = ? AND project_id = ? AND is_proposal = 1 AND rel_path IS NOT NULL ORDER BY rowid`)
+      .all(project.domain, project.id) as Array<{ rel_path: string }>) {
+      if (domainOfPath(rel_path) !== project.domain || !isProjectProposalFolder(folderOfPath(rel_path))) continue;
+      const folder = path.posix.dirname(folderOfPath(rel_path));
+      if (!reserved.has(path.posix.basename(folder).toLowerCase())) return folder;
+    }
+    for (const candidate of [preferred, withMachine]) {
+      if (!used.has(candidate.toLowerCase()) || reserved.has(candidate.toLowerCase())) continue;
+      const folder = `${WIKI_FOLDER}/${candidate}`;
+      const manual = this.wikiManualSpecs(project.domain, folder);
+      if (manual.length && manual.every(note => !note.project_id || note.project_id === project.id)) return folder;
+    }
+    for (const name of reserved) used.add(name);
+    let name = preferred;
+    if (used.has(name.toLowerCase())) name = withMachine;
+    for (let n = 2; used.has(name.toLowerCase()); n++) name = `${withMachine}-${n}`;
+    return `${WIKI_FOLDER}/${name}`;
+  }
+
+  private wikiManualSpecs(domain: DomainName, folder: string) {
+    const prefix = `${domain}/${folder}/specs/`;
+    const notes = this.db.db.prepare(`SELECT id, title, markdown, rel_path, aliases_json, project_id FROM vault_notes
+      WHERE domain = ? AND deleted_at IS NULL AND delete_pending IS NULL AND is_proposal = 0 AND author != ?
+      AND substr(rel_path, 1, length(?)) = ?`).all(domain, WIKI_CURATOR_ROLE, prefix, prefix) as
+      Array<Pick<VaultNoteRecord, 'id' | 'title' | 'markdown' | 'aliases_json' | 'project_id'> & { rel_path: string }>;
+    return notes.flatMap(note => {
+      const name = note.rel_path.slice(prefix.length);
+      if (!/^[^/]+\.md$/i.test(name) || !this.store.exists(note.rel_path)) return [];
+      return [{ ...note, page: `specs/${name.slice(0, -3)}` as const }];
+    });
+  }
+
+  public wikiPageLinks(project: WikiProject, folder: string): WikiPageLink[] {
+    const links: WikiPageLink[] = [];
+    for (const note of this.wikiPages(project)) {
+      if (note.deleted_at || note.replaced || !note.rel_path || domainOfPath(note.rel_path) !== project.domain ||
+          !this.store.exists(note.rel_path)) continue;
+      const page = wikiIdentity(note.id, project.id, project.domain)!.page;
+      links.push({ id: note.id, page, title: note.title, markdown: note.markdown,
+        ...(isWikiSpec(page) ? { aliases: parseTags(note.aliases_json ?? '[]') } : {}) });
+    }
+    for (const note of this.wikiManualSpecs(project.domain, folder)) {
+      links.push({ id: note.id, title: note.title, markdown: note.markdown,
+        page: note.page, aliases: parseTags(note.aliases_json ?? '[]'), readOnly: true });
+    }
+    return links;
+  }
+
+  public wikiProposalLinks(project: WikiProject, folder: string): Array<Pick<WikiPageLink, 'id' | 'title'>> {
+    const rows = this.db.db.prepare(`SELECT id, title, rel_path FROM vault_notes WHERE domain = ?
+      AND project_id = ? AND folder = ? AND is_proposal = 1 AND deleted_at IS NULL AND delete_pending IS NULL
+      ORDER BY title COLLATE NOCASE, id`).all(project.domain, project.id, folder + '/proposals') as
+      Array<{ id: string; title: string; rel_path: string | null }>;
+    return rows.filter(row => row.rel_path?.startsWith(`${project.domain}/${folder}/proposals/`) &&
+      this.store.exists(row.rel_path)).map(({ id, title }) => ({ id, title }));
+  }
+
+  private refreshProposalIndexes(): void {
+    for (const [id, project] of this.proposalIndexes) {
+      try {
+        const base = this.wikiBase(project).note;
+        if (base && wikiProjectFolder(base.relPath, project.domain) && !base.archived &&
+            !wikiSections(base.markdown).some(part => ['History', 'Current state'].includes(part.heading))) {
+          const body = this.store.read(base.relPath);
+          if (!body) continue;
+          const previous = parseNote(body.raw);
+          const raw = previous.tail.replace(/^\r?\n/, '');
+          const updated = refreshWikiProposals(raw, this.wikiProposalLinks(project, this.wikiFolder(project)));
+          if (normalizeBody(updated) !== base.markdown) {
+            this.saveWiki(project, base, updated, { title: base.title, rawBody: updated, hubOnly: true });
+          }
+        }
+        this.proposalIndexes.delete(id);
+      } catch (err) {
+        if (err instanceof VaultError && (err.statusCode === 409 || err.statusCode === 503)) continue;
+        this.proposalIndexes.delete(id);
+        this.log(`vault: updating the proposal list for ${project.id}: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  public nextWikiAdr(project: WikiProject): number {
+    const ids = this.db.db.prepare('SELECT note_id FROM vault_identity WHERE domain = ? AND is_proposal = 0 AND substr(note_id, 1, length(?)) = ?')
+      .all(project.domain, wikiPageId(project.id) + '/', wikiPageId(project.id) + '/');
+    return ids.reduce((next, row) => Math.max(next,
+      wikiAdrNumber(wikiIdentity(String(row.note_id), project.id, project.domain)?.page ?? '') + 1), 1);
+  }
+
+  public assertWikiBase(project: WikiProject, base: NoteDetail | null, page: WikiPath = 'index', hubOnly = false): void {
+    const next = this.wikiBase(project, page);
+    if (next.note?.id !== base?.id || next.note?.version !== base?.version ||
+        next.note?.textHash !== base?.textHash ||
+        (!hubOnly && next.lastEditAt > 0 && this.now() < next.lastEditAt + WIKI_EDIT_GRACE)) {
+      throw new VaultError(409, 'Wiki page changed while the curator was running');
+    }
+  }
+
+  public saveWiki(project: WikiProject, base: NoteDetail | null, markdown: string, options: {
+    page?: WikiPath; folder?: string; title?: string; aliases?: string[]; rawBody?: string; hubOnly?: boolean;
+  } = {}): NoteDetail {
+    const page = options.page ?? 'index';
+    if (!base && isWikiSpec(page) && !validWikiSpecPath(page)) throw new VaultError(400, 'Invalid wiki spec slug');
+    this.assertWikiBase(project, base, page, options.hubOnly);
+    const { dir, file, tag } = wikiPaths(page);
+    const projectTitle = project.name.trim().replace(/\s*\n\s*/g, ' ');
+    const title = options.title ?? (page === 'index' ? projectTitle : `${projectTitle} ${file}`);
+    if (!base) {
+      const logicalId = wikiPageId(project.id, page);
+      const scopedId = wikiPageId(project.id, page, project.domain);
+      const older = this.wikiPages(project).filter(note => wikiPageGeneration(note.id, project.id, project.domain, page));
+      const rootOwner = this.row(wikiPageId(project.id))?.domain;
+      const domainScoped = rootOwner !== undefined && rootOwner !== project.domain;
+      let id = domainScoped || this.row(logicalId) ? scopedId : logicalId;
+      if (older.length || this.row(id)) {
+        let generation = older.reduce((max, note) =>
+          Math.max(max, wikiPageGeneration(note.id, project.id, project.domain, page) + 1), 2);
+        id = wikiPageId(project.id, page, `${project.domain}-${generation}`);
+        while (this.row(id)) id = wikiPageId(project.id, page, `${project.domain}-${++generation}`);
+      }
+      const folder = (options.folder ?? this.wikiFolder(project)) + dir;
+      const rel = `${project.domain}/${folder}/${file}.md`;
+      const holder = this.rowByPath(rel);
+      this.rejectCaseCollision(rel);
+      if (this.reported(rel) || this.occupied(rel, id) && !(
+        holder && older.some(note => note.id === holder.id) && !this.store.exists(rel))) {
+        throw new VaultError(409, 'Wiki path is occupied or needs attention');
+      }
+      if (older.some(note => !note.deleted_at && note.rel_path && this.store.exists(note.rel_path))) {
+        throw new VaultError(409, 'Wiki page returned while the curator was running');
+      }
+      return this.detail(this.create({ id, domain: project.domain, projectId: project.id, folder,
+        title, fileName: file, markdown, isProposal: false, tags: ['wiki', tag], author: WIKI_CURATOR_ROLE,
+        wikiReplaces: older, wikiPath: rel }).id);
+    }
+    const note = this.row(base.id)!;
+    const body = normalizeBody(markdown);
+    if (body === note.markdown && title === note.title && !options.aliases?.length && options.rawBody === undefined) return base;
+    return this.detail(this.commit({ ...note, title, markdown: body, version: note.version + 1, autosave_stamp: null,
+      updated_at: new Date(Math.max(this.now(), Date.parse(note.updated_at) + 1)).toISOString() },
+      'ui', WIKI_CURATOR_ROLE, [], options).id);
+  }
+
+  public finishWikiMove(project: WikiProject, base: NoteDetail, folder: string): void {
+    const current = this.wikiBase(project).note;
+    if (!current || current.id !== base.id || current.version !== base.version || current.textHash !== base.textHash) {
+      throw new VaultError(409, 'Wiki page changed during migration');
+    }
+    const note = this.row(base.id)!;
+    const rel = note.rel_path!;
+    const target = `${project.domain}/${folder}/index.md`;
+    if (rel === target) return;
+    this.folderPath(project.domain, folder);
+    const copy = this.store.read(target);
+    if (this.reported(target) || this.store.read(rel)?.sha !== note.disk_sha ||
+        (copy && (copy.sha !== note.disk_sha || this.rowByPath(target))) ||
+        (!copy && this.occupied(target, note.id))) {
+      throw new VaultError(409, 'Wiki migration target is occupied or needs attention');
+    }
+    if (copy) fs.unlinkSync(this.store.resolve(rel));
+    else if (!this.store.move(rel, target)) throw new VaultError(409, 'Wiki migration target already exists');
+    this.settle.accept(target);
+    this.db.db.prepare('UPDATE vault_notes SET rel_path = ?, folder = ? WHERE id = ?').run(target, folder, note.id);
+    this.watcher?.sync();
+    this.emitUpdated(note.id, 'migration');
+    this.foldersChanged(project.domain);
   }
 
   /** Picks up a disk change the watcher has not delivered yet. */
@@ -1405,6 +1995,14 @@ export class VaultService {
     if (note.rel_path && this.store.exists(note.rel_path)) {
       this.ingest(note.rel_path);
       if (this.settle.pending.has(note.rel_path)) throw new VaultError(409, 'File is still changing');
+    }
+    if (!note.deleted_at && note.is_proposal && isProjectProposalFolder(note.folder)) {
+      for (const rel of this.oldProposalPaths(note.id, note.domain)) {
+        const file = this.store.read(rel);
+        if (!file || parseNote(file.raw).meta.id !== note.id) continue;
+        this.ingest(rel);
+        if (this.store.exists(rel)) throw new VaultError(409, 'Proposal edit at the former path needs attention');
+      }
     }
     return this.row(id)!;
   }
@@ -1422,11 +2020,12 @@ export class VaultService {
     id: string,
     baseVersion: number,
     markdown: string,
-    { autosave, baseText, baseHash }: {
-      autosave?: boolean; baseText?: string; baseHash?: string;
+    { autosave, baseText, baseHash, agent }: {
+      autosave?: boolean; baseText?: string; baseHash?: string; agent?: boolean;
     } = {}
   ): NoteDetail {
     const note = this.current(id);
+    if (agent) assertAgentWritable(note);
     if (!note.rel_path) throw new VaultError(404, 'Note not found');
     if (isArchivedPath(note.rel_path)) throw new VaultError(409, ARCHIVED);
     if (autosave && (note.deleted_at || !this.store.exists(note.rel_path))) throw new VaultError(404, 'Note not found');
@@ -1510,12 +2109,20 @@ export class VaultService {
   }
 
   private mutableFolder(domain: DomainName, folder: string): string {
-    if (['Proposals', 'Notes', ARCHIVE_FOLDER, 'Assets', 'Unsorted'].includes(folder)) {
+    if (isProtectedWikiFolder(folder) || ['Proposals', 'Notes', ARCHIVE_FOLDER, 'Assets', 'Unsorted'].includes(folder)) {
       throw new VaultError(403, 'Protected folder');
     }
     const dir = this.folderPath(domain, folder);
     if (!fs.existsSync(dir)) throw new VaultError(404, 'Folder not found');
     return dir;
+  }
+
+  private userFolderTarget(domain: DomainName, folder: string): string {
+    if (folder.toLowerCase() === WIKI_FOLDER.toLowerCase()) {
+      throw new VaultError(403, 'Projects is reserved under Wiki');
+    }
+    if (isProtectedWikiFolder(folder)) throw new VaultError(403, 'Protected folder');
+    return this.folderPath(domain, folder);
   }
 
   private readonly folderSnapshots = new Map<DomainName, string>();
@@ -1546,7 +2153,7 @@ export class VaultService {
   }
 
   public createFolder(domain: DomainName, folder: string) {
-    const dir = this.folderPath(domain, folder);
+    const dir = this.userFolderTarget(domain, folder);
     if (!fs.mkdirSync(dir, { recursive: true })) throw new VaultError(409, 'Folder already exists');
     this.foldersChanged(domain);
     return { folder };
@@ -1562,7 +2169,7 @@ export class VaultService {
 
   public renameFolder(domain: DomainName, from: string, to: string) {
     this.mutableFolder(domain, from);
-    const target = this.folderPath(domain, to);
+    const target = this.userFolderTarget(domain, to);
     if (to.startsWith(from + '/')) throw new VaultError(400, 'Cannot move a folder inside itself');
     if (fs.existsSync(target)) throw new VaultError(409, 'Folder already exists');
     const destination = domain + '/' + to + '/';
@@ -1577,6 +2184,7 @@ export class VaultService {
     const changes = files.map((rel) => {
       const note = this.ingest(rel);
       if (!note) throw new VaultError(409, 'Cannot read note');
+      if (wikiManaged(note) || isProtectedWikiFolder(note.folder)) throw new VaultError(403, 'Wiki pages cannot be moved');
       return { note, rel, target: domain + '/' + to + rel.slice(prefix.length) };
     });
     this.folderPath(domain, to);
@@ -1600,6 +2208,9 @@ export class VaultService {
 
   public moveNote(id: string, folder: string, domain?: DomainName, baseVersion?: number): NoteDetail {
     const note = this.movable(id, undefined, true);
+    if (wikiManaged(note) || isProtectedWikiFolder(note.folder) || isProtectedWikiFolder(folder)) {
+      throw new VaultError(403, 'Wiki pages cannot be moved');
+    }
     if (baseVersion !== undefined && note.version !== baseVersion) {
       throw new VaultError(409, 'This note changed since you opened it.');
     }
@@ -1643,7 +2254,7 @@ export class VaultService {
           const file = this.store.read(rel);
           if (!file || file.sha !== note.disk_sha) throw new VaultError(409, 'Note changed on disk');
           const folder = folderOfPath(target);
-          const raw = patchLocation(file.raw, note.id, domain, Boolean(note.is_proposal));
+          const raw = patchLocation(file.raw, wikiFileId(note), domain, Boolean(note.is_proposal));
           const sha = sha256(raw);
           if (Buffer.byteLength(raw) > MAX_NOTE_BYTES) throw new VaultError(409, TOO_LARGE);
           if (!this.store.write(rel, raw, file.sha)) throw new VaultError(409, 'Note changed on disk');
@@ -1677,6 +2288,49 @@ export class VaultService {
 
   // ---- archive ----
 
+  private proposalDestination(note: VaultNoteRecord, rel: string): string {
+    const project = note.is_proposal && note.project_id ? this.options.project?.(note.project_id) : undefined;
+    if (!project || project.domain !== note.domain || domainOfPath(rel) !== project.domain) return rel;
+    const target = `${project.domain}/${this.wikiFolder(project)}/proposals/${path.posix.basename(rel)}`;
+    return isArchivedPath(rel) ? archivedPath(target) : target;
+  }
+
+  private fileProjectProposal(note: VaultNoteRecord): VaultNoteRecord {
+    const { rel_path: rel, disk_sha: sha } = note;
+    if (!note.is_proposal || !rel || !sha || note.deleted_at || note.delete_pending || note.header_error ||
+        this.protected(note)) return note;
+    let filed = note;
+    this.guard(() => {
+      const desired = this.proposalDestination(note, rel);
+      if (desired === rel || this.reported(desired)) return;
+      let target = desired;
+      for (let n = 1; this.occupied(target, note.id) || this.reported(target); n++) target = numberedPath(desired, n);
+      if (!this.settle.ready(rel) || !this.store.renameNote(rel, target, sha)) return;
+      this.settle.forget(rel);
+      this.settle.accept(target);
+      this.db.db.prepare('UPDATE vault_notes SET rel_path = ?, folder = ? WHERE id = ?')
+        .run(target, folderOfPath(target), note.id);
+      filed = this.row(note.id)!;
+      this.watcher?.sync();
+      this.changedDomain(note.domain);
+    });
+    return filed;
+  }
+
+  /** Safe to rerun after the initial index has settled, including after an interrupted migration. */
+  public migrateProjectProposals(): { moved: number } {
+    if (this.bootContext || this.detached()) return { moved: 0 };
+    const rows = this.db.db.prepare(`SELECT * FROM vault_notes WHERE deleted_at IS NULL
+      AND is_proposal = 1 AND project_id IS NOT NULL AND rel_path IS NOT NULL`).all() as unknown as VaultNoteRecord[];
+    let moved = 0;
+    for (const row of rows) {
+      if (this.fileProjectProposal(row).rel_path === row.rel_path) continue;
+      this.emitUpdated(row.id, 'migration');
+      moved++;
+    }
+    return { moved };
+  }
+
   /** The note as it is on disk now, ready to be moved. */
   private movable(id: string, baseVersion?: number, allowUnassigned = false): VaultNoteRecord & { rel_path: string } {
     if (this.detached()) throw new VaultError(503, 'The vault folder is not available');
@@ -1691,10 +2345,11 @@ export class VaultService {
 
   /** Only the path changes: id, version, status, history and links all stay. */
   private relocate(note: VaultNoteRecord & { rel_path: string }, target: string): void {
+    if (wikiManaged(note)) throw new VaultError(403, 'Wiki pages cannot be moved');
     const rel = this.freeSibling(target);
     if (!this.store.move(note.rel_path, rel)) throw new VaultError(409, `${rel} already exists`);
     this.settle.accept(rel);
-    this.db.db.prepare('UPDATE vault_notes SET rel_path = ? WHERE id = ?').run(rel, note.id);
+    this.db.db.prepare('UPDATE vault_notes SET rel_path = ?, folder = ? WHERE id = ?').run(rel, folderOfPath(rel), note.id);
     this.watcher?.sync();
   }
 
@@ -1746,7 +2401,12 @@ export class VaultService {
       run('DELETE FROM vault_note_links WHERE note_id = ?');
       run('DELETE FROM vault_old_paths WHERE note_id = ?');
       run('DELETE FROM vault_sync_conflicts WHERE note_id = ?');
-      run('DELETE FROM vault_identity WHERE note_id = ?');
+      run('DELETE FROM wiki_replaced_pages WHERE note_id = ?');
+      const page = n.project_id && wikiIdentity(n.id, n.project_id, n.domain);
+      // An ADR number remains reserved after permanent deletion.
+      if (n.is_proposal || n.author !== WIKI_CURATOR_ROLE || !page || !wikiAdrNumber(page.page)) {
+        run('DELETE FROM vault_identity WHERE note_id = ?');
+      }
       run('DELETE FROM vault_notes WHERE id = ?');
     });
     for (const rel of assets) this.store.removeAttachment(rel);
@@ -1766,7 +2426,7 @@ export class VaultService {
       const removed = Boolean(recorded && this.store.removeTrashed(recorded));
       const owned = n.rel_path
         ? this.store.trashCopies(n.rel_path).filter((rel) => rel !== recorded &&
-            parseNote(this.store.readTrashed(rel) ?? '').meta.id === n.id)
+            parseNote(this.store.readTrashed(rel) ?? '').meta.id === wikiFileId(n))
         : [];
       if (owned.length === 1 && !recorded) return this.store.removeTrashed(owned[0]) ? 'removed' : 'left';
       if (owned.length) return 'left';
@@ -1818,13 +2478,15 @@ export class VaultService {
 
   /** Proposals this session created, whatever their status: they go with the session. */
   private ownedProposals(sessionId: string): Array<VaultNoteRecord & { rel_path: string }> {
+    const domain = this.options.sessionInfo?.(sessionId)?.domain;
     const ids = this.db.db
       .prepare("SELECT note_id FROM vault_note_links WHERE session_id = ? AND kind = 'created'")
       .all(sessionId) as unknown as Array<{ note_id: string }>;
     const owned: Array<VaultNoteRecord & { rel_path: string }> = [];
     for (const { note_id } of ids) {
       const note = this.row(note_id);
-      if (note && !note.deleted_at && note.is_proposal && note.rel_path && note.domain !== 'UNASSIGNED' && this.store.exists(note.rel_path)) {
+      if (note && !note.deleted_at && note.is_proposal && note.rel_path && note.domain !== 'UNASSIGNED' &&
+          (!domain || note.domain === domain) && this.store.exists(note.rel_path)) {
         owned.push(note as VaultNoteRecord & { rel_path: string });
       }
     }
@@ -1893,9 +2555,12 @@ export class VaultService {
    */
   public restoreTarget(deleted: VaultNoteRecord): { relPath: string; original: string; renamed: boolean } {
     const original = (deleted.returned_path ?? deleted.rel_path) as string;
-    if (deleted.returned_path) return { relPath: original, original, renamed: false };
-    let relPath = original;
-    for (let n = 1; this.occupied(relPath, deleted.id); n++) relPath = numberedPath(original, n);
+    const desired = this.proposalDestination(deleted, deleted.rel_path ?? original);
+    if (deleted.returned_path && (desired === original || !isProjectProposalFolder(folderOfPath(desired)))) {
+      return { relPath: original, original, renamed: false };
+    }
+    let relPath = desired;
+    for (let n = 1; this.occupied(relPath, deleted.id); n++) relPath = numberedPath(desired, n);
     return { relPath, original, renamed: relPath !== original };
   }
 
@@ -1904,6 +2569,7 @@ export class VaultService {
     const n = this.row(id);
     if (!n?.deleted_at || !n.rel_path) throw new VaultError(404, 'Deleted note not found');
     if (n.domain !== domain) throw new VaultError(403, 'Note belongs to another domain');
+    this.assertWikiRestorable(n);
     return { id, domain, ...this.restoreTarget(n) };
   }
 
@@ -1912,13 +2578,25 @@ export class VaultService {
     const deleted = this.row(id);
     if (domain && deleted && deleted.domain !== domain) throw new VaultError(403, 'Note belongs to another domain');
     if (deleted?.deleted_at && deleted.rel_path) {
+      this.assertWikiRestorable(deleted);
+      const rel = this.restoreTarget(deleted).relPath;
       if (deleted.returned_path) {
-        if (!this.settle.ready(deleted.returned_path) || this.store.read(deleted.returned_path)?.sha !== deleted.returned_sha ||
-            this.ingest(deleted.returned_path, { restoring: true })?.id !== id)
-          throw new VaultError(409, 'Returned file changed');
+        const returned = deleted.returned_path;
+        const file = this.store.read(returned);
+        if (!this.settle.ready(returned) || !file || file.sha !== deleted.returned_sha ||
+            this.reported(returned) || this.reported(rel)) throw new VaultError(409, 'Returned file changed');
+        if (returned !== rel) {
+          if (text(parseNote(file.raw).meta.id) !== id || !this.store.renameNote(returned, rel, file.sha))
+            throw new VaultError(409, 'Returned file changed');
+          this.settle.forget(returned);
+          this.settle.accept(rel);
+        }
+        if (this.ingest(rel, { restoring: true })?.id !== id) throw new VaultError(409, 'Returned file changed');
       } else {
-        const rel = this.restoreTarget(deleted).relPath;
-        this.commit({ ...deleted, rel_path: rel, disk_sha: null }, 'status', UI_AUTHOR);
+        const raw = deleted.is_proposal && deleted.trash_path && this.store.readTrashed(deleted.trash_path);
+        const previous = raw && sha256(raw) === deleted.disk_sha ? parseNote(raw) : undefined;
+        this.commit({ ...deleted, rel_path: rel, folder: folderOfPath(rel), disk_sha: null },
+          'status', UI_AUTHOR, [], { previous });
       }
       // The note is live again: its trash copy would only be a stale duplicate.
       this.dropTrashCopies(deleted);
@@ -1931,6 +2609,7 @@ export class VaultService {
     if (sessionId && !this.sessionIds(id).some((known) => this.options.sessionInfo?.(known))) {
       this.link(id, sessionId, 'referenced');
     }
+    this.fileProjectProposal(this.row(id)!);
     this.emitUpdated(id, 'status', true);
     return this.detail(id);
   }
@@ -1948,21 +2627,29 @@ export class VaultService {
     markdown: string;
     baseText?: string;
     baseHash?: string;
-  }): VaultNoteRecord {
+  }, sessionDomain?: DomainName): VaultNoteRecord {
     const id = input.id.replace(/[^a-zA-Z0-9_-]/g, '-');
     // Legacy saves cannot approve.
     if (input.status === 'approved') input = { ...input, status: undefined };
     const existing = this.row(id);
     if (!existing) {
       return this.create({
-        ...input,
         id,
-        folder: safeSegment(input.folder || 'Notes', 'Notes'),
-        domain: input.domain || 'PERSONAL',
+        title: input.title,
+        markdown: input.markdown,
+        folder: input.folder && isWikiFolder(input.folder) ? input.folder : safeSegment(input.folder || 'Notes', 'Notes'),
+        domain: sessionDomain ?? input.domain ?? 'PERSONAL',
         isProposal: Boolean(input.isProposal),
+        projectId: input.projectId,
+        status: input.status,
+        tags: input.tags,
       });
     }
     const note = this.current(id);
+    if (sessionDomain) {
+      if (!domainsCompatible(note.domain, sessionDomain)) throw new VaultError(404, 'Note not found');
+      assertAgentWritable(note);
+    }
     if (!note.rel_path) throw new VaultError(404, 'Note not found');
     if (isArchivedPath(note.rel_path)) throw new VaultError(409, ARCHIVED);
     this.checkBase(note, input.baseHash, input.baseText);
@@ -1973,6 +2660,7 @@ export class VaultService {
         ...note,
         title,
         markdown: body,
+        project_id: note.project_id ?? (note.is_proposal ? text(input.projectId) || null : null),
         status: note.is_proposal ? revisedStatus(note, body !== note.markdown, title)
           : validStatus(input.status) ?? note.status,
         tags_json: input.tags ? JSON.stringify(tagsOf(input.tags)) : note.tags_json,
@@ -1991,11 +2679,13 @@ export class VaultService {
   public recordAgentWrite(abs: string, sessionId: string, tool: 'write' | 'edit'): boolean {
     const rel = this.store.relFromAbsolute(abs);
     if (!rel) return false;
-    const existed = Boolean(this.rowByPath(rel));
-    const note = this.ingest(rel, { sessionId });
+    const existed = Boolean(this.noteAtPath(rel));
+    const note = this.store.exists(rel) ? this.ingest(rel, { sessionId }) : this.noteAtPath(rel);
     if (!note) return false;
     const kind: LinkKind = tool === 'write' && (!existed || note.version === 1) ? 'created' : 'edited';
-    if (this.link(note.id, sessionId, kind)) this.emitUpdated(note.id, 'link');
+    const added = this.link(note.id, sessionId, kind);
+    const filed = this.fileProjectProposal(this.row(note.id)!);
+    if (added || filed.rel_path !== note.rel_path) this.emitUpdated(note.id, 'link');
     return true;
   }
 }

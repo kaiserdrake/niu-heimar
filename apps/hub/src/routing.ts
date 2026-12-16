@@ -70,6 +70,33 @@ function renamePlannerRoute(roles: Record<string, RoleRoutingRule>): Record<stri
   );
 }
 
+export const WIKI_CURATOR_ROLE = 'wiki-curator';
+
+const wikiCurator: RoleRoutingRule = {
+  label: 'Project Wiki Curator',
+  description: 'Summarize approved decisions and completed work for project wiki pages',
+  hubOnly: true,
+  default: { provider: 'claude', model: 'sonnet' },
+  fallback: { provider: 'gemini-neon', model: 'claude-sonnet-5-5-high' },
+  byComplexity: {
+    low: { provider: 'claude', model: 'sonnet' },
+    medium: { provider: 'claude', model: 'sonnet' },
+    high: { provider: 'claude', model: 'opus' },
+  },
+};
+
+function migrateRoles(config: RoutingConfigFile): RoutingConfigFile {
+  for (const table of [config, ...(config.presets ?? [])]) {
+    table.roles = renamePlannerRoute(table.roles);
+    table.roles[WIKI_CURATOR_ROLE] = {
+      ...structuredClone(wikiCurator),
+      ...table.roles[WIKI_CURATOR_ROLE],
+      hubOnly: true,
+    };
+  }
+  return config;
+}
+
 export class AgentRouter {
   private config: RoutingConfigFile;
   private readonly primaryPath: string;
@@ -85,8 +112,7 @@ export class AgentRouter {
       const retiredModel = /^(default|auto|gemini-2\.)/.test(value.model || 'default');
       return { ...value, provider: 'gemini-neon', model: retiredModel ? 'gemini-4-hydrogen-medium' : value.model };
     }) as RoutingConfigFile;
-    this.config.roles = renamePlannerRoute(this.config.roles);
-    for (const preset of this.config.presets ?? []) preset.roles = renamePlannerRoute(preset.roles);
+    migrateRoles(this.config);
   }
 
   getConfig(): RoutingConfigFile {
@@ -94,10 +120,16 @@ export class AgentRouter {
   }
 
   updateConfig(next: RoutingConfigFile): RoutingConfigFile {
+    next = migrateRoles(structuredClone(next));
     fs.mkdirSync(path.dirname(this.primaryPath), { recursive: true });
     fs.writeFileSync(this.primaryPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-    this.config = structuredClone(next);
+    this.config = next;
     return this.getConfig();
+  }
+
+  isHubOnlyRole(role?: string): boolean {
+    const key = normalizeRole(role);
+    return this.config.roles[key]?.hubOnly === true || this.config.taskRoutes?.[key]?.hubOnly === true;
   }
 
   private classifyTask(task?: string): { key: string; rule: RoleRoutingRule } | null {
@@ -105,6 +137,7 @@ export class AgentRouter {
     if (!text || !this.config.taskRoutes) return null;
     let best: { key: string; rule: RoleRoutingRule; score: number } | null = null;
     for (const [key, rule] of Object.entries(this.config.taskRoutes)) {
+      if (this.isHubOnlyRole(key)) continue;
       const kws = rule.keywords || [];
       let score = 0;
       for (const kw of kws) {
@@ -212,7 +245,7 @@ export class AgentRouter {
     }
 
     // 1. Explicit granular task route match
-    if (normalizedRole && normalizedRole !== 'auto' && this.config.taskRoutes?.[normalizedRole]) {
+    if (normalizedRole && normalizedRole !== 'auto' && normalizedRole !== WIKI_CURATOR_ROLE && this.config.taskRoutes?.[normalizedRole]) {
       const rule = this.config.taskRoutes[normalizedRole];
       const { target } = this.pickTargetForComplexity(rule, params.complexity);
       return this.applyQuotaFallback(
@@ -290,8 +323,8 @@ export class AgentRouter {
       }
       return `- \`${k}\` (${r.label}): Primary \`${r.default.provider}/${r.default.model}\`${r.fallback ? ` | Fallback \`${r.fallback.provider}/${r.fallback.model}\`` : ''}`;
     };
-    const workflowLines = Object.entries(this.config.roles).map(formatRule);
-    const taskLines = Object.entries(this.config.taskRoutes || {}).map(formatRule);
+    const workflowLines = Object.entries(this.config.roles).filter(([key]) => !this.isHubOnlyRole(key)).map(formatRule);
+    const taskLines = Object.entries(this.config.taskRoutes || {}).filter(([key]) => !this.isHubOnlyRole(key)).map(formatRule);
     return [
       `# niu-heimar Agent Routing & Delegation Policy (Session ${sessionId})`,
       '',

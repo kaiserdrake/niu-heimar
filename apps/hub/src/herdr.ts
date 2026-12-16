@@ -677,6 +677,12 @@ function describeToolCall(
   };
 }
 
+/** Agent CLIs run on the hub even when the checkout is on an SSH host. */
+export function interactiveAgentCwd(requested: string): string {
+  const resolved = expandHome(requested);
+  return fs.existsSync(resolved) ? resolved : os.homedir();
+}
+
 export class HerdrCoreBridge {
   private readonly bin: string;
 
@@ -735,11 +741,11 @@ export class HerdrCoreBridge {
   }
 
   /** Terminals (finished ones included) carrying all of these labels. Null when hc failed. */
-  async listTerminalsByLabel(labels: Record<string, string>): Promise<HcTerminalInfo[] | null> {
+  async listTerminalsByLabel(labels: Record<string, string>, timeout = 5_000): Promise<HcTerminalInfo[] | null> {
     try {
       const args = ['ls', '--all', '--json'];
       for (const [k, v] of Object.entries(labels)) args.push('--label', `${k}=${v}`);
-      const { stdout } = await execFileAsync(this.bin, args, { timeout: 5_000, env: buildHcEnv() });
+      const { stdout } = await execFileAsync(this.bin, args, { timeout, env: buildHcEnv() });
       const parsed = JSON.parse(stdout) as { terminals?: HcTerminalInfo[] };
       return Array.isArray(parsed.terminals) ? parsed.terminals : null;
     } catch {
@@ -747,13 +753,15 @@ export class HerdrCoreBridge {
     }
   }
 
-  async getTerminal(address: string): Promise<HcTerminalInfo | null> {
+  async getTerminal(address: string, options?: { timeout: number; inspectPrompt: boolean }): Promise<HcTerminalInfo | null> {
     try {
       const { stdout } = await execFileAsync(this.bin, ['get', address, '--json'], {
-        timeout: 5_000,
+        timeout: options?.timeout ?? 5_000,
         env: buildHcEnv(),
       });
-      const [term] = await this.markCodexPrompts([JSON.parse(stdout) as HcTerminalInfo], true);
+      const parsed = JSON.parse(stdout) as HcTerminalInfo;
+      if (options?.inspectPrompt === false) return parsed;
+      const [term] = await this.markCodexPrompts([parsed], true);
       return term;
     } catch {
       return null;
@@ -870,8 +878,7 @@ export class HerdrCoreBridge {
     /** Folders outside cwd that a sandboxed agent may write to. */
     addDirs?: string[];
   }): Promise<{ herdrId: string; simulated: boolean; output: string; terminal?: HcTerminalInfo | null }> {
-    const resolvedCwd = expandHome(params.cwd);
-    const cwd = fs.existsSync(resolvedCwd) ? resolvedCwd : os.homedir();
+    const cwd = interactiveAgentCwd(params.cwd);
     const fullTask = params.task?.trim()
       ? params.parentHerdrId
         ? `${params.task.trim()}\n\nWhen finished, report back with: ${this.bin} send ${params.parentHerdrId} "<summary>"`
@@ -1049,15 +1056,16 @@ export class HerdrCoreBridge {
     }
   }
 
-  async readTerminalText(address: string, lines = 160): Promise<string> {
+  async readTerminalText(address: string, lines = 160, timeout = 8_000, strict = false): Promise<string> {
     try {
       const { stdout } = await execFileAsync(this.bin, ['read', '--lines', String(lines), address], {
-        timeout: 8_000,
+        timeout,
         maxBuffer: 4 * 1024 * 1024,
         env: buildHcEnv(),
       });
       return stdout;
-    } catch {
+    } catch (err) {
+      if (strict) throw err;
       return '';
     }
   }

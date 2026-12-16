@@ -1,6 +1,6 @@
 import { SidebarSearch, useSidebarToolbar } from '../SidebarSearch';
 import { useSessionFilter } from '../../lib/sessionFilters';
-import { noteLink } from '../../lib/noteImages';
+import { isProjectProposalPath, isProtectedWikiFolder, isWikiNote, isWikiRoot, noteLink } from '../../lib/noteImages';
 import { revisionKey, canCompare } from '../../lib/noteAutosave';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AlertTriangle, Bookmark, ChevronDown, ChevronRight, Loader2, MoreHorizontal, Pencil, Plus, X } from 'lucide-react';
@@ -38,7 +38,7 @@ import { Modal } from '../Modal';
 import { buildRows, isLocal, mergeTrees, type MergedTree, inScope, noteFolder, type Row } from './noteRows';
 import { effectiveDomains, effectiveScope, loadView, saveView, sameDomains, type NotesSurface, type ViewState } from '../../lib/notesView';
 import {
-  collidingTitles, deleteNoteBody, emptyKind, isMenuKey, emptyMessage, isRestricted, loadState, membershipContext, resultAnnouncement,
+  deleteNoteBody, emptyKind, isMenuKey, emptyMessage, isRestricted, loadState, membershipContext, resultAnnouncement,
   domainOptions, resetFilters, scopeOptions, secondaryText, showEverything, archivedLabel, ARCHIVE_NO_HEARTBEAT,
 } from '../../lib/notesViewModel';
 import { NotesViewMenu } from './NotesViewMenu';
@@ -62,7 +62,7 @@ const STATUS_LABEL: Record<ProposalStatus, string> = {
   evergreen: 'EVERGREEN',
 };
 
-export function NoteStatusChip({ status, t }: { status: ProposalStatus; t: ThemePalette }) {
+export function noteStatusStyle(status: ProposalStatus, t: ThemePalette) {
   const color = {
     draft: t.cyan,
     review: t.yellow,
@@ -71,7 +71,11 @@ export function NoteStatusChip({ status, t }: { status: ProposalStatus; t: Theme
     rejected: t.red,
     evergreen: t.purple,
   }[status];
-  const outline = status === 'changes_requested';
+  return { color, outline: status === 'changes_requested' };
+}
+
+export function NoteStatusChip({ status, t }: { status: ProposalStatus; t: ThemePalette }) {
+  const { color, outline } = noteStatusStyle(status, t);
   return (
     <span
       className="text-[9px] font-mono px-1 rounded shrink-0"
@@ -331,7 +335,7 @@ export interface NoteDraftRequest {
   seq: number;
 }
 
-const protectedFolder = (path: string) => ['Proposals', 'Notes', 'Archive', 'Unsorted'].includes(path);
+const protectedFolder = (path: string) => isProtectedWikiFolder(path) || ['Proposals', 'Notes', 'Archive', 'Unsorted'].includes(path);
 
 const OPEN_KEY = 'niu:notes:treeOpen';
 
@@ -400,7 +404,7 @@ export function NotesTree({
   const [retrySearch, setRetrySearch] = useState(0);
   const [announce, setAnnounce] = useState('');
   const [folderEdit, setFolderEdit] = useState<{ parent: string; from?: string; name: string } | null>(null);
-  const [moving, setMoving] = useState<NoteSummary | null>(null);
+  const [moving, setMoving] = useState<NoteSummary | string | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     setMenu(null);
@@ -475,9 +479,6 @@ export function NotesTree({
   }), [tree]);
   const status = loadState(!!tree, failed, selected);
   const kind = tree && status !== 'error' && !(q && !currentHits) ? emptyKind({ live, total: tree.notes.length, view, query: q }) : null;
-  const collisions = useMemo(() => collidingTitles(rows.flatMap((r) => (r.type === 'note' ? [r.note] : []))), [rows]);
-  /** More than one domain selected: every row names its domain. */
-  const multiDomain = selected.length > 1;
 
   // Announce the settled result count politely, not on every keystroke.
   useEffect(() => {
@@ -665,10 +666,11 @@ export function NotesTree({
     return [{
       id: 'folder',
       items: [
-        { id: 'note', label: 'New note here', onSelect: () => startDraft(false, path) },
-        { id: 'proposal', label: 'New proposal here', onSelect: () => startDraft(true, path) },
-        { id: 'subfolder', label: 'New subfolder', onSelect: () => setFolderEdit({ parent: path, name: '' }) },
+        { id: 'note', label: 'New note here', disabled: isProtectedWikiFolder(path), onSelect: () => startDraft(false, path) },
+        { id: 'proposal', label: 'New proposal here', disabled: isProtectedWikiFolder(path), onSelect: () => startDraft(true, path) },
+        { id: 'subfolder', label: 'New subfolder', disabled: isProtectedWikiFolder(path) && !isWikiRoot(path), onSelect: () => setFolderEdit({ parent: path, name: '' }) },
         { id: 'rename', label: 'Rename', shortcut: 'F2', disabled: locked, onSelect: () => beginRename(path) },
+        { id: 'move', label: 'Move to folder...', disabled: locked, onSelect: () => setMoving(path) },
         {
           id: 'delete', label: 'Delete empty folder', disabled: locked || populated, accentColor: t.red,
           onSelect: () => void runMutation(async () => { await deleteFolder(domain, path); }),
@@ -746,13 +748,14 @@ export function NotesTree({
           {
             id: 'move',
             label: 'Move to folder...',
-            disabled: !local || note.archived,
+            disabled: !local || note.archived || isWikiNote(note) || isProjectProposalPath(note.relPath) ||
+              isProtectedWikiFolder(noteFolder(note)),
             onSelect: () => setMoving(note),
           },
           {
             id: 'new',
             label: 'New note in folder',
-            disabled: !local || !noteFolder(note),
+            disabled: !local || !noteFolder(note) || isProtectedWikiFolder(noteFolder(note)),
             onSelect: () => startDraft(note.isProposal, noteFolder(note)),
           },
         ],
@@ -817,6 +820,30 @@ export function NotesTree({
     setQuery('');
     setViewOpen(false);
   };
+
+  const movingFolder = typeof moving === 'string' ? moving : null;
+  const movingNote = typeof moving === 'string' ? null : moving;
+  const currentFolder = movingFolder === null
+    ? movingNote && noteFolder(movingNote)
+    : movingFolder.split('/').slice(0, -1).join('/');
+  const domainFolders = tree?.sections.get(domain)?.folders ?? [];
+  const moveTargets = movingFolder === null
+    ? domainFolders.filter(folder => !isProtectedWikiFolder(folder))
+    : ['', ...(!domainFolders.some(isWikiRoot) ? ['Wiki'] : []), ...domainFolders].filter(folder =>
+      (!isProtectedWikiFolder(folder) || isWikiRoot(folder)) &&
+      folder !== movingFolder && !folder.startsWith(movingFolder + '/'));
+
+  const moveToFolder = (folder: string) => void runMutation(async () => {
+    if (movingFolder !== null) {
+      const name = movingFolder.split('/').pop()!;
+      await renameFolder(domain, movingFolder, folder ? `${folder}/${name}` : name);
+    } else if (movingNote) {
+      await moveNote(movingNote, folder, domain);
+    }
+    if (folder) setOpen(`${domain}/folder/${folder}`, true);
+    setMoving(null);
+    notify(`Moved ${movingFolder ?? movingNote?.title} to ${folder || 'the vault root'}`, 'success');
+  });
 
   return (
     <div ref={rootRef} className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -1086,11 +1113,9 @@ export function NotesTree({
               </span>
               <span className="truncate flex-1 min-w-0 font-sans text-[12px]" style={{ color: t.textPrimary }}>
                 {n.title}
-                {(view.group === 'recent' || multiDomain) && (
+                {view.group === 'recent' && noteFolder(n) && (
                   <span className="ml-1.5 text-[10px]" style={{ color: t.textMuted }}>
-                    {view.group === 'recent'
-                      ? secondaryText(n, noteFolder(n), collisions.has(n.title.trim().toLowerCase()), multiDomain)
-                      : secondaryText(n, '', false, true)}
+                    {secondaryText(n, noteFolder(n), false, false)}
                   </span>
                 )}
               </span>
@@ -1146,35 +1171,31 @@ export function NotesTree({
       {tree && <NotesSyncStatus entries={tree.sync} t={t} />}
       {confirmDialog}
 
-      {moving && isLocal(moving.domain, domain) && (
+      {moving && (typeof moving === 'string' || isLocal(moving.domain, domain)) && (
         <Modal ariaLabel="Move to folder" onClose={() => setMoving(null)}>
           <div
             className="w-80 max-w-full rounded-lg shadow-xl p-3 text-xs"
             style={{ color: t.textPrimary, backgroundColor: t.bgElevated, border: `1px solid ${t.border}` }}
           >
             <div className="flex items-center justify-between gap-2 mb-2">
-              <h3 className="truncate font-medium">Move “{moving.title}” to folder</h3>
+              <h3 className="truncate font-medium">Move “{movingFolder ?? movingNote?.title}” to folder</h3>
               <button type="button" aria-label="Cancel" onClick={() => setMoving(null)}>
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="mb-2 break-all" style={{ color: t.textSecondary }}>
-              Current folder: {noteFolder(moving) || '(root)'}
+              Current folder: {currentFolder || '(root)'}
             </div>
             <div className="max-h-[50vh] overflow-y-auto">
-              {tree?.folders.map((folder) => (
+              {moveTargets.map((folder) => (
                 <button
                   type="button"
                   key={folder}
-                  disabled={busy || (moving.domain !== 'UNASSIGNED' && noteFolder(moving) === folder)}
+                  disabled={busy || (movingNote?.domain !== 'UNASSIGNED' && currentFolder === folder)}
                   className="block w-full rounded px-2 py-1.5 text-left break-all niu-hover-surface disabled:opacity-50"
-                  onClick={() => void runMutation(async () => {
-                    await moveNote(moving, folder, domain);
-                    setMoving(null);
-                    notify(`Moved ${moving.title} to ${folder}`, 'success');
-                  })}
+                  onClick={() => moveToFolder(folder)}
                 >
-                  {folder}
+                  {folder || '(root)'}
                 </button>
               ))}
             </div>

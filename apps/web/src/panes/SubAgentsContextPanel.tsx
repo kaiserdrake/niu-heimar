@@ -10,7 +10,7 @@ import {
   ZoomOut,
   LocateFixed,
 } from 'lucide-react';
-import { buildAgentGraph, type AgentBranch } from '../lib/agentGraph';
+import { buildAgentGraph, countFolded, effectiveStatus, type AgentBranch } from '../lib/agentGraph';
 import { hubFetch } from '../api';
 import { isUnackedError } from '../../../hub/src/sessionWaiting';
 import { agentDot } from '../lib/sessionDot';
@@ -33,7 +33,17 @@ const DONE_FADE = 'border-color 2s ease';
 // Module-level so reopening the panel doesn't light up long-finished agents again.
 const doneSeenAt = new Map<string, number>();
 
-function useAgentStatus(agents: AgentNode[]) {
+/** Wall clock that re-renders every minute so agents turn idle without a refresh. */
+function useNow(intervalMs = 60_000) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [intervalMs]);
+  return now;
+}
+
+function useAgentStatus(agents: AgentNode[], now: number) {
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
@@ -56,8 +66,9 @@ function useAgentStatus(agents: AgentNode[]) {
 
   return (ag: AgentNode) => {
     const since = doneSeenAt.get(ag.id);
-    const faded = ag.status === 'done' && since !== undefined && Date.now() - since >= DONE_HIGHLIGHT_MS;
-    return faded ? 'idle' : ag.status;
+    const status = effectiveStatus(ag, now);
+    const faded = status === 'done' && since !== undefined && Date.now() - since >= DONE_HIGHLIGHT_MS;
+    return faded ? 'idle' : status;
   };
 }
 
@@ -123,7 +134,8 @@ export function SubAgentsContextPanel({
   onInsertReference: (text: string) => void;
   t: ThemeTokens;
 }) {
-  const displayedStatus = useAgentStatus(agents);
+  const now = useNow();
+  const displayedStatus = useAgentStatus(agents, now);
   const borderColor = (ag: AgentNode) => getAgentStatusColor(displayedStatus(ag), t);
   const [agentsView, setAgentsView] = useState<'list' | 'graph'>(() =>
     localStorage.getItem('niu:agentsPanelView:v2') === 'list' ? 'list' : 'graph'
@@ -136,10 +148,18 @@ export function SubAgentsContextPanel({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const panDrag = useRef<{ id: number; x: number; y: number; from: { x: number; y: number }; moved: boolean } | null>(null);
   const [panning, setPanning] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  // Finished agents are open by default: these hold the "N finished" groups and finished cards the user collapsed.
+  const [closedGroups, setClosedGroups] = useState<Set<string>>(() => new Set());
+  const [closedFinished, setClosedFinished] = useState<Set<string>>(() => new Set());
+  const toggleIn = (set: Set<string>, id: string) => {
+    const next = new Set(set);
+    if (!next.delete(id)) next.add(id);
+    return next;
+  };
   useEffect(() => {
     setPan({ x: 0, y: 0 });
-    setExpanded(false);
+    setClosedGroups(new Set());
+    setClosedFinished(new Set());
     setAgentMenu(null);
   }, [sessionId]);
   const [agentMenu, setAgentMenu] = useState<{
@@ -232,22 +252,28 @@ export function SubAgentsContextPanel({
     ? plugins.find((p) => `plugin:${p.id}` === mode)
     : undefined;
 
-  const { root, finished } = useMemo(
-    () => agentsView === 'graph' ? buildAgentGraph(agents, edges) : { root: null, finished: 0 },
-    [agentsView, agents, edges]
+  const { root } = useMemo(
+    () => agentsView === 'graph' ? buildAgentGraph(agents, edges, now) : { root: null, finished: 0 },
+    [agentsView, agents, edges, now]
   );
 
   function renderBranch(node: AgentBranch, last = true): React.ReactNode {
-    const { agent: ag, folded: compact } = node;
+    const { agent: ag } = node;
     const lead = node === root;
-    const children = node.children.filter(child => !child.folded || (expanded && !lead));
-    const completed = lead && expanded ? node.children.filter(child => child.folded) : [];
+    const status = displayedStatus(ag);
+    // A finished agent shows its full card unless collapsed; collapsing also hides its own finished children.
+    const compact = node.folded && closedFinished.has(ag.id);
+    const children = node.children.filter(child => !child.folded);
+    const foldedKids = node.children.filter(child => child.folded);
+    const finishedCount = compact ? 0 : foldedKids.reduce((n, c) => n + countFolded(c), 0);
+    const groupOpen = !compact && !closedGroups.has(ag.id);
+    const completed = groupOpen ? foldedKids : [];
     const dot = agentDot(displayedStatus(ag), lead ? leadWaiting : undefined);
     const color = dot.color === 'gray' ? t.textSecondary : t[dot.color];
     const pColor = getProviderColor(ag.provider, t);
-    const returning = ag.status === 'done' || ag.status === 'idle' || ag.status === 'error';
-    const symbol = ag.status === 'error' ? '✕' : ag.status === 'blocked' ? '▲' : ag.status === 'done' || compact ? '✓' : '●';
-    const label = ag.status === 'blocked' ? 'needs input' : ag.status === 'idle' && lead && leadWaiting ? 'waiting' : ag.status;
+    const returning = status === 'done' || status === 'idle' || status === 'error';
+    const symbol = status === 'error' ? '✕' : status === 'blocked' ? '▲' : status === 'done' || node.folded ? '✓' : '●';
+    const label = status === 'blocked' ? 'needs input' : status === 'idle' && lead && leadWaiting ? 'waiting' : status;
     const isWorker = ag.role !== 'orchestrator';
     const inSlot1 = isWorker && resolvedSlotIds[0] === ag.herdr_id;
     const inSlot2 = isWorker && resolvedSlotIds[1] === ag.herdr_id;
@@ -259,7 +285,7 @@ export function SubAgentsContextPanel({
         {!lead && (
           <>
             <span className="absolute top-0 left-2 w-px" style={{ background: t.textMuted, height: last ? (compact ? 20 : 29) : '100%' }} />
-            <span aria-hidden className={`absolute left-2 w-3 flex items-center text-[9px] leading-none ${ag.status === 'working' ? 'motion-safe:animate-pulse' : ''}`}
+            <span aria-hidden className={`absolute left-2 w-3 flex items-center text-[9px] leading-none ${status === 'working' ? 'motion-safe:animate-pulse' : ''}`}
               style={{ top: compact ? 16 : 25, color }}>
               <span className="flex-1 h-px bg-current" />{returning ? '◄' : '►'}
             </span>
@@ -292,6 +318,14 @@ export function SubAgentsContextPanel({
             </span>
             {compact && <span className="truncate text-[10px] font-mono" style={{ color: pColor }}>{ag.model || ag.provider}</span>}
             <div className="ml-auto flex items-center gap-1 shrink-0">
+              {node.folded && (
+                <button type="button" aria-expanded={!compact} title={compact ? 'Expand' : 'Collapse'}
+                  aria-label={compact ? 'Expand finished agent' : 'Collapse finished agent'}
+                  onClick={e => { e.stopPropagation(); setClosedFinished(v => toggleIn(v, ag.id)); }}
+                  className="px-1 text-[10px] leading-none" style={{ color: t.textSecondary }}>
+                  {compact ? '▸' : '▾'}
+                </button>
+              )}
               {(inSlot1 || inSlot2) && (
                 <span
                   className="px-1 py-0.5 rounded text-[9px] font-mono leading-none"
@@ -324,15 +358,15 @@ export function SubAgentsContextPanel({
             </div>
           )}
         </div>
-        {children.map((child, index) => renderBranch(child, index === children.length - 1 && !(lead && finished)))}
-        {lead && finished > 0 && (
+        {children.map((child, index) => renderBranch(child, index === children.length - 1 && finishedCount === 0))}
+        {finishedCount > 0 && (
           <div className="relative pl-5 pt-1.5">
             {completed.length > 0 && <span className="absolute top-0 left-2 h-full w-px" style={{ background: t.textMuted }} />}
             <span className="absolute top-0 left-2 h-5 w-3 border-l border-b" style={{ borderColor: t.textMuted }} />
-            <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
+            <button type="button" aria-expanded={groupOpen} onClick={() => setClosedGroups(v => toggleIn(v, ag.id))}
               className="w-full text-left rounded-lg h-7 px-2 text-xs"
               style={{ backgroundColor: t.bgChrome, color: t.textSecondary, border: `1px solid ${t.border}` }}>
-              {expanded ? '▾' : '▸'} {finished} finished
+              {groupOpen ? '▾' : '▸'} {finishedCount} finished
             </button>
           </div>
         )}
@@ -610,7 +644,7 @@ export function SubAgentsContextPanel({
                           {alert}{ag.status === 'error' && ag.error_acked_at && ' · known'}
                         </strong>
                       )}
-                      {ag.provider}/{ag.model}{!alert && ` · ${ag.status}`}
+                      {ag.provider}/{ag.model}{!alert && ` · ${displayedStatus(ag)}`}
                     </div>
                     {ag.status === 'error' && <div className="mb-1">{errorAction(ag)}</div>}
                     {ag.summary}

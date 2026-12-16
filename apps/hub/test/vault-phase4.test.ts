@@ -10,10 +10,10 @@ import Fastify from 'fastify';
 import { checkCommandGuard } from '../src/guard.js';
 import type { McpServerConfig, ProjectConfig } from '../src/types.js';
 import { registerSessionMcps } from '../src/vault/mcp.js';
-import { doc, setup, SESSIONS } from './vaultHelpers.js';
+import { doc, setup, PROJECTS, SESSIONS } from './vaultHelpers.js';
 
 test('MCP discovery replaces legacy commands and binds every tool to the stored domain', async t => {
-  const e = setup();
+  const e = setup({ project: id => PROJECTS[id] });
   const app = Fastify();
   t.after(async () => { await app.close(); e.cleanup(); });
   const servers = ['github', 'notebooklm-mcp', 'obsidian-vault-mcp'].map(id => ({
@@ -52,6 +52,14 @@ test('MCP discovery replaces legacy commands and binds every tool to the stored 
     assert.equal(created.domain, session.domain);
     const saved = await call('save_note', { id: created.id, baseHash: created.textHash, baseVersion: 1, markdown: 'changed' });
     assert.equal(JSON.parse(saved.content[0].text).markdown, 'changed');
+    if (session.id === 'w1') {
+      const proposal = JSON.parse((await call('create_note', { title: 'Work plan', markdown: 'plan',
+        isProposal: true })).content[0].text);
+      assert.equal(proposal.relPath, 'WORK/Wiki/Projects/Work Project/proposals/work-plan.md');
+      const edited = await call('save_note', { id: 'Proposals/work-plan.md', baseHash: proposal.textHash,
+        baseVersion: 1, markdown: 'updated plan' });
+      assert.equal(JSON.parse(edited.content[0].text).markdown, 'updated plan');
+    }
   }
 });
 

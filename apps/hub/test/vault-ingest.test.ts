@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { parseNote } from '../src/vault/frontmatter.js';
-import { doc, setup } from './vaultHelpers.js';
+import { PROJECTS, doc, setup } from './vaultHelpers.js';
 
 function env(t: TestContext, options?: Parameters<typeof setup>[0]) {
   const e = setup(options);
@@ -22,21 +22,25 @@ async function within(ms: number, check: () => boolean): Promise<boolean> {
 }
 
 test('a written file is listed after settling, also in a new folder and after rename-over', async (t) => {
-  const e = env(t, { realTime: true, settleMs: 2000, quietMs: 60_000 });
+  const e = env(t, { realTime: true, settleMs: 2000, quietMs: 60_000, project: id => PROJECTS[id] });
   e.vault.start();
-  e.put('PERSONAL/Proposals/fresh.md', doc({ id: 'fresh', title: 'Fresh' }, 'one'));
+  const old = 'PERSONAL/Proposals/fresh.md';
+  e.put(old, doc({ id: 'fresh', title: 'Fresh', project_id: 'p1' }, 'one'));
   assert.ok(await within(4500, () => e.vault.tree('PERSONAL').notes.some((n) => n.id === 'fresh')));
   const note = e.vault.detail('fresh');
   assert.deepEqual(
     [note.folder, note.isProposal, note.status, note.domain],
-    ['Proposals', true, 'review', 'PERSONAL']
+    ['Wiki/Projects/Project One/proposals', true, 'review', 'PERSONAL']
   );
+  assert.equal(e.has(old), false);
 
   const tmp = path.join(e.vaultDir, 'PERSONAL/Proposals/.tmp');
   fs.writeFileSync(tmp, doc({ id: 'fresh', title: 'Fresh' }, 'two'));
-  fs.renameSync(tmp, path.join(e.vaultDir, 'PERSONAL/Proposals/fresh.md'));
+  fs.renameSync(tmp, path.join(e.vaultDir, old));
   assert.ok(await within(4500, () => e.vault.detail('fresh').markdown === 'two'));
   assert.equal(e.vault.detail('fresh').version, 2);
+  assert.equal(e.has(old), false);
+  assert.equal(e.rows().filter(row => row.is_proposal).length, 1);
 
   e.put('PERSONAL/New/deeper/n.md', '# Deep');
   assert.ok(await within(4500, () => e.rows().some((n) => n.title === 'Deep')));
