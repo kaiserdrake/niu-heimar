@@ -14,6 +14,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { hubFetch } from '../api';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { BarList, ProviderDonut, type BreakdownRow } from '../components/UsageBreakdown';
 import {
   readHiddenStatusBarProviders,
@@ -181,8 +182,9 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
     return () => window.clearInterval(timer);
   }, [windowDays, loadUsage]);
 
+  const [confirmClear, setConfirmClear] = useState(false);
   const handleResetUsage = async () => {
-    if (!window.confirm('Clear locally logged turn history? Live provider quota limits are unaffected.')) return;
+    setConfirmClear(false);
     try {
       await hubFetch('/api/usage/reset', { method: 'POST', body: JSON.stringify({}) });
       await loadUsage(windowDays, false);
@@ -542,15 +544,31 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
         <div className="flex justify-end">
           <button
             type="button"
-            onClick={() => void handleResetUsage()}
+            onClick={() => setConfirmClear(true)}
             className="text-[11px] inline-flex items-center gap-1 hover:opacity-80"
             style={{ color: t.textMuted }}
             title="Clear local turn history"
           >
             <Trash2 className="w-3 h-3" />
-            Clear log
+            Clear Usage Log
           </button>
         </div>
+      )}
+
+      {confirmClear && (
+        <ConfirmDialog
+          t={t}
+          title="Clear usage log?"
+          onClose={() => setConfirmClear(false)}
+          actions={[
+            { label: 'Cancel', onClick: () => setConfirmClear(false) },
+            { label: 'Clear Usage Log', color: t.red, onClick: () => void handleResetUsage() },
+          ]}
+        >
+          <p style={{ color: t.textSecondary }}>
+            Clear locally logged turn history? Live provider quota limits are unaffected.
+          </p>
+        </ConfirmDialog>
       )}
     </div>
   );

@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import Fastify from 'fastify';
-import { CouchVaultSync } from '../src/couchdb.js';
 import { forwardVaultEvents, registerVaultRoutes } from '../src/vault/routes.js';
 import { VaultService } from '../src/vault/service.js';
 import { SESSIONS, doc, setup } from './vaultHelpers.js';
@@ -17,7 +16,6 @@ async function env(t: TestContext, files?: Record<string, string>) {
   registerVaultRoutes(app, {
     db: e.db,
     vault: e.vault,
-    couch: new CouchVaultSync(e.db, e.vault, { url: '' }),
     sessionInfo: (id) => SESSIONS[id],
   });
   t.after(async () => {
@@ -40,7 +38,7 @@ test('archive and restore keep id, status, version, history, links and the file'
   const e = await env(t);
   const id = e.propose('Plan', { sessionId: 's1' }).id;
   e.vault.save(id, 1, '# Plan\n\nfinal');
-  e.vault.setStatus(id, 'approved');
+  e.vault.setStatus(id, 'approved', 2);
   const file = e.read('PERSONAL/Proposals/plan.md');
   const history = e.vault.revisions(id);
 
@@ -101,7 +99,7 @@ test('refusals: stale version, edits while archived, wrong kind or state, unsort
   e.vault.archive(id);
   assert.equal((await e.call('POST', `${one(id)}/archive`)).status, 409);
   assert.equal((await e.call('PUT', one(id), { baseVersion: 2, markdown: 'no' })).status, 409);
-  assert.equal((await e.call('PATCH', `${one(id)}/status`, { status: 'approved' })).status, 409);
+  assert.equal((await e.call('POST', `${one(id)}/decision`, { status: 'approved', baseVersion: 1 })).status, 409);
   assert.equal((await e.call('POST', '/notes', { id, title: 't', markdown: 'no' })).status, 409);
 
   const note = e.vault.create({ title: 'Plain', folder: '', domain: 'PERSONAL', isProposal: false });
@@ -151,7 +149,7 @@ test('restore links the active session only when no earlier session exists', asy
 test('a manual move on disk counts as archiving and restoring', async (t) => {
   // No is_proposal in the header: the kind comes from the folder.
   const e = await env(t, { 'PERSONAL/Proposals/hand.md': doc({ id: 'hand', status: 'review' }, 'body') });
-  e.vault.setStatus('hand', 'approved');
+  e.vault.setStatus('hand', 'approved', 1);
   const move = (from: string, to: string) => {
     fs.mkdirSync(path.dirname(path.join(e.vaultDir, to)), { recursive: true });
     fs.renameSync(path.join(e.vaultDir, from), path.join(e.vaultDir, to));
@@ -171,64 +169,19 @@ test('archived state survives a restart and a rebuilt index', async (t) => {
   const id = e.propose('Persist').id;
   e.vault.archive(id);
   e.db.db.exec('DELETE FROM vault_notes');
-  const again = new VaultService(e.db, { vaultDir: e.vaultDir, sessionInfo: (s) => SESSIONS[s], log: () => {} });
+  const again = new VaultService(e.db, { settleMs: 0, vaultDir: e.vaultDir, sessionInfo: (s) => SESSIONS[s], log: () => {} });
   again.init();
   const note = again.detail(id);
   assert.deepEqual([note.archived, note.folder, note.isProposal], [true, 'Proposals', true]);
 });
 
-test('CouchDB: moves send nothing new, never delete, and remote edits stay archived', async (t) => {
-  const e = await env(t);
-  const calls: string[] = [];
-  const docs: Record<string, Record<string, unknown>> = {};
-  let rev = 0;
-  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit = {}) => {
-    const method = init.method ?? 'GET';
-    const name = decodeURIComponent(new URL(url).pathname.split('/')[2] ?? '');
-    calls.push(`${method} ${name}`);
-    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-    if (method === 'HEAD') return new Response(null, { status: 200 });
-    if (name === '_all_docs') return json({ rows: Object.values(docs).map((d) => ({ id: d._id, doc: d })) });
-    if (method === 'PUT') {
-      docs[name] = { ...JSON.parse(String(init.body)), _rev: `${++rev}-x` };
-      return json({ rev: docs[name]._rev });
-    }
-    return docs[name] ? json(docs[name]) : json({}, 404);
-  });
-  const couch = new CouchVaultSync(e.db, e.vault, { url: 'http://couch.invalid', intervalMs: 0 });
-  const id = e.propose('Synced').id;
-  const work = e.vault.create({ title: 'Secret', folder: '', domain: 'WORK', isProposal: true }).id;
-  await couch.syncAll();
-  assert.deepEqual(Object.keys(docs), [id]);
-
-  calls.length = 0;
-  e.vault.archive(id);
-  e.vault.archive(work);
-  await couch.pushNote(id);
-  await couch.pushNote(work);
-  await couch.syncAll();
-  e.vault.reconcile();
-  assert.deepEqual(calls.filter((c) => /^(PUT|DELETE)/.test(c)), []);
-  assert.deepEqual(Object.keys(docs), [id]);
-
-  docs[id] = { ...docs[id], _rev: '9-remote', markdown: 'edited elsewhere' };
-  await couch.syncAll();
-  const note = e.vault.detail(id);
-  assert.deepEqual([note.archived, note.markdown], [true, 'edited elsewhere']);
-  e.vault.restore(id);
-  calls.length = 0;
-  await couch.syncAll();
-  assert.deepEqual(calls.filter((c) => /^(PUT|DELETE)/.test(c)), []);
-  assert.equal(e.vault.detail(work).archived, true);
-});
-
-test('delete requires a current rejected proposal in the requested domain, including in archive', async (t) => {
+test('delete requires a current version in the requested domain, including in archive', async (t) => {
   const e = await env(t);
   const note = e.propose('Retired');
   const url = '/notes/' + encodeURIComponent(note.id);
   const remove = (baseVersion?: number, domain = 'PERSONAL') => e.call('DELETE', url, { baseVersion, domain });
   assert.equal((await remove()).status, 400);
-  assert.equal((await remove(note.version)).status, 409);
+  assert.equal((await remove(note.version + 1)).status, 409, 'any note can be deleted, but only at its current version');
   const rejected = e.vault.setStatus(note.id, 'rejected', note.version);
   assert.equal((await remove(note.version + 1)).status, 409);
   assert.equal((await remove(rejected.version, 'WORK')).status, 403);
@@ -243,17 +196,59 @@ test('delete requires a current rejected proposal in the requested domain, inclu
   assert.ok(e.sent.some(x => x.event === 'vault:deleted' && x.payload.id === note.id));
   e.put(archived.relPath, original);
   e.vault.reconcile();
-  const second = await remove(e.vault.detail(note.id).version);
+  assert.equal(e.vault.tree('PERSONAL').deleted[0].cameBack, true);
+  const restored = await e.call('POST', url + '/restore');
+  assert.equal(restored.status, 200);
+  const second = await remove(restored.body.note.version);
   assert.equal(second.status, 200);
   assert.notEqual(second.body.trashPath, result.body.trashPath);
-  assert.equal(e.read(result.body.trashPath), original);
+  assert.equal(e.has(result.body.trashPath), false, 'restore removes the stale trash copy');
   assert.equal(e.read(second.body.trashPath), original);
 });
 
 test('delete refuses a symlinked trash directory', async (t) => {
   const e = await env(t);
-  const note = e.vault.setStatus(e.propose('Keep').id, 'rejected');
+  const note = e.vault.setStatus(e.propose('Keep').id, 'rejected', 1);
   fs.symlinkSync(e.tmp, path.join(e.vaultDir, 'PERSONAL/.trash'));
   assert.throws(() => e.vault.deleteRejected(note.id, 'PERSONAL', note.version), /trash/);
   assert.ok(e.has(note.relPath));
+});
+
+test('old paths after archive remove only unchanged returns and preserve divergent copies', async (t) => {
+  const e = await env(t);
+  const n = e.propose('Offline');
+  const rel = n.rel_path!;
+  const raw = e.read(rel);
+  e.vault.archive(n.id);
+  e.put(rel, raw);
+  e.vault.reconcile();
+  assert.equal(e.has(rel), false);
+  assert.equal(e.rows().length, 1);
+  e.put(rel, raw + 'phone edit');
+  e.vault.reconcile();
+  const copy = e.vault.tree('PERSONAL').notes[0];
+  assert.equal(copy.conflict, true);
+  assert.equal(copy.isProposal, false);
+  assert.match(e.vault.detail(copy.id).markdown, /phone edit/);
+  assert.equal(e.vault.detail(n.id).archived, true);
+});
+
+test('returned deleted text waits for a choice, including when edited on the phone', async (t) => {
+  const e = await env(t);
+  const n = e.propose('Return');
+  const rejected = e.vault.setStatus(n.id, 'rejected', 1);
+  const raw = e.read(rejected.relPath);
+  e.vault.deleteRejected(n.id, 'PERSONAL', 1);
+  e.put(rejected.relPath, raw);
+  e.vault.reconcile();
+  assert.equal(e.rows().length, 0);
+  assert.equal(e.vault.tree('WORK').deleted.length, 0);
+  assert.equal((await e.call('POST', one(n.id) + '/dismiss-return', { domain: 'PERSONAL' })).status, 200);
+  assert.equal(e.has(rejected.relPath), false);
+  e.put(rejected.relPath, raw + 'new');
+  e.vault.reconcile();
+  const restored = e.vault.restore(n.id);
+  assert.match(restored.markdown, /new$/);
+  assert.equal(restored.status, 'rejected');
+  assert.equal(e.vault.revision(n.id, 1).markdown, rejected.markdown);
 });

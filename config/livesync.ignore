@@ -1,0 +1,10 @@
+**/.niu/**
+**/.trash/**
+**/.obsidian/**
+**/.livesync/**
+**/.git/**
+**/.migrated*
+**/*.tmp
+**/*.swp
+**/*~
+**/.DS_Store

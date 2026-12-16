@@ -227,27 +227,26 @@ export interface VaultNoteRecord {
   autosave_stamp: string | null;
   tags_json: string;
   markdown: string;
-  couch_rev: string | null;
   updated_at: string;
   /** Vault-relative path; null only for rows that predate files being canonical. */
   rel_path: string | null;
   disk_sha: string | null;
-  /** `disk_sha` at the last CouchDB push or pull. */
-  couch_sha: string | null;
   /** Status last declared by the file's frontmatter. */
   file_status: string | null;
+  aliases_json?: string | null;
+  origin_session_id?: string | null;
+  header_error?: string | null;
   deleted_at: string | null;
   conflict: number;
-}
-
-export interface CouchVaultSyncStatus {
-  enabled: boolean;
-  url: string | null;
-  db: string;
-  connected: boolean;
-  lastSyncAt: string | null;
-  lastError: string | null;
-  syncedCount: number;
+  conflict_copy?: number;
+  written_version?: number | null;
+  repair_at?: number | null;
+  status_warning?: number | null;
+  delete_pending?: number | null;
+  returned_path?: string | null;
+  returned_sha?: string | null;
+  /** Where the hub moved the file when it soft-deleted the note (vault-relative, under .trash). */
+  trash_path?: string | null;
 }
 
 export interface SkillRecord {

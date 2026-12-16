@@ -1,125 +1,126 @@
-/** Minimal, tolerant YAML-frontmatter handling: enough for flat keys and simple lists. */
+import { isMap, isNode, isScalar, parseDocument } from 'yaml';
+
+interface Entry {
+  start: number;
+  value: number;
+  end: number;
+}
 
 export interface ParsedNote {
   meta: Record<string, unknown>;
-  /** Text after the frontmatter, without leading blank lines or trailing whitespace. */
   body: string;
-  /** Raw header text per key (including continuation lines), in file order. */
-  entries: Array<{ key: string; text: string }>;
+  error?: string;
+  header?: string;
+  entries: Map<string, Entry>;
+  bom: string;
+  newline: string;
+  tail: string;
 }
 
-function unquote(raw: string): string {
-  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
-    try {
-      return String(JSON.parse(raw));
-    } catch {
-      return raw.slice(1, -1);
-    }
-  }
-  if (raw.length >= 2 && raw.startsWith("'") && raw.endsWith("'")) return raw.slice(1, -1);
-  return raw;
-}
-
-function parseValue(raw: string): unknown {
-  const value = raw.trim();
-  if (value === '' || value === 'null' || value === '~') return null;
-  if (value === 'true') return true;
-  if (value === 'false') return false;
-  if (/^-?\d+(\.\d+)?$/.test(value)) return Number(value);
-  if (value.startsWith('[') && value.endsWith(']')) {
-    try {
-      return JSON.parse(value);
-    } catch {
-      return value
-        .slice(1, -1)
-        .split(',')
-        .map((item) => unquote(item.trim()))
-        .filter(Boolean);
-    }
-  }
-  return unquote(value);
-}
-
-const KEY = String.raw`[\p{L}\p{N}_.-]+(?: [\p{L}\p{N}_.-]+){0,2}`;
-const KEY_LINE = new RegExp(`^(${KEY}):(?:\\s+(.*))?$`, 'u');
-
-/**
- * Markdown may open with a `---` rule, so a block only counts as a header when it starts with a
- * `key: value` line and holds nothing but YAML-looking lines.
- */
-function isHeader(lines: string[]): boolean {
-  return KEY_LINE.test(lines[0] ?? '') && lines.every((l) => !l.trim() || /^(\s|-(\s|$)|#)/.test(l) || KEY_LINE.test(l));
-}
-
-/** For text read from disk only: editor and CouchDB bodies are never parsed for a header. */
-export function parseNote(raw: string): ParsedNote {
-  const text = raw.replace(/^﻿/, '').replace(/\r\n/g, '\n');
-  const match = /^---\n([\s\S]*?\n)??---[ \t]*(?:\n|$)/.exec(text);
-  const header = match ? (match[1] ?? '').replace(/\n$/, '').split('\n') : [];
-  if (!match || !isHeader(header)) return { meta: {}, body: normalizeBody(text), entries: [] };
-
-  const meta: Record<string, unknown> = {};
-  const entries: ParsedNote['entries'] = [];
-  for (const line of header) {
-    const kv = KEY_LINE.exec(line);
-    if (kv) {
-      entries.push({ key: kv[1], text: line });
-      meta[kv[1]] = parseValue(kv[2] ?? '');
-      continue;
-    }
-    const last = entries[entries.length - 1];
-    if (!last || !line.trim()) continue;
-    last.text += `\n${line}`;
-    const item = /^\s*-\s+(.*)$/.exec(line);
-    if (item) {
-      const list = Array.isArray(meta[last.key]) ? (meta[last.key] as unknown[]) : [];
-      list.push(unquote(item[1].trim()));
-      meta[last.key] = list;
-    }
-  }
-  return { meta, body: normalizeBody(text.slice(match[0].length)), entries };
-}
-
-/** Line endings and surrounding blank lines only; the text itself is never interpreted. */
 export function normalizeBody(markdown: string): string {
   return markdown.replace(/\r\n/g, '\n').replace(/^\n+/, '').trimEnd();
 }
 
-/**
- * Canonical file content. `fields` are written first in the given order; other keys that were
- * already in the file (session_id, custom keys, …) are kept verbatim.
- */
-export function buildNote(fields: Array<[string, unknown]>, body: string, previous?: ParsedNote): string {
-  const known = new Set(fields.map(([key]) => key));
-  const lines = fields
-    .filter(([, value]) => value !== undefined)
-    .map(([key, value]) => `${key}: ${value === null ? 'null' : JSON.stringify(value)}`);
-  for (const entry of previous?.entries ?? []) {
-    if (!known.has(entry.key)) lines.push(entry.text);
-  }
-  const text = body.replace(/\r\n/g, '\n').trimEnd();
-  return `${['---', ...lines, '---', '', text].join('\n').trimEnd()}\n`;
-}
-
-/** Changes one existing header line and nothing else. Returns the input when the key is absent. */
-export function patchHeaderLine(raw: string, key: string, value: string): string {
-  const end = raw.indexOf('\n---', 3);
-  if (!/^\uFEFF?---/.test(raw) || end === -1) return raw;
-  const header = raw.slice(0, end).replace(new RegExp(`^(${key}:)[^\\r\\n]*`, 'gm'), `$1 ${JSON.stringify(value)}`);
-  return header + raw.slice(end);
-}
-
-/** Keep hand-written fields and body bytes intact, including for headerless notes. */
-export function patchLocation(raw: string, id: string, folder: string, domain: string, proposal: boolean): string {
-  const { meta, entries } = parseNote(raw);
+/** Only disk files have headers. An opening fence reserves the block even if YAML is incomplete. */
+export function parseNote(raw: string): ParsedNote {
+  const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : '';
   const newline = raw.includes('\r\n') ? '\r\n' : '\n';
-  const missing: string[] = [];
-  for (const [key, value] of Object.entries({ id, folder, domain, is_proposal: proposal })) {
-    if (!Object.hasOwn(meta, key)) missing.push(`${key}: ${JSON.stringify(value)}`);
-    else if (typeof value === 'string' && meta[key] !== value) raw = patchHeaderLine(raw, key, value);
+  const text = raw.slice(bom.length);
+  const note: ParsedNote = { meta: {}, entries: new Map(), bom, newline, tail: text, body: normalizeBody(text) };
+  const open = /^---[ \t]*(?:\r?\n|$)/.exec(text);
+  if (!open) return note;
+  const rest = text.slice(open[0].length);
+  const close = /^---[ \t]*(?:\r?\n|$)/m.exec(rest);
+  // A Markdown rule followed by prose or a blank line is not a property block.
+  if (close && (/^\r?\n/.test(rest) && !/^\s*(?:id|title|status|is_proposal|tags|aliases):/m.test(rest.slice(0, close.index))
+      || !rest.slice(0, close.index).includes(':') && /\S/.test(rest.slice(0, close.index)) && !rest.startsWith('#'))) return note;
+  note.tail = close ? rest.slice(close.index + close[0].length) : '';
+  note.body = normalizeBody(note.tail);
+  if (!close) return { ...note, error: 'Unclosed YAML header' };
+  const header = note.header = rest.slice(0, close.index);
+  try {
+    const doc = parseDocument(header, { prettyErrors: false });
+    if (doc.errors.length) throw doc.errors[0];
+    if (!doc.contents) return note;
+    if (!isMap(doc.contents) || doc.contents.flow) throw Error('Expected YAML property lines');
+    const meta = doc.toJS({ maxAliasCount: 0 });
+    for (const { key, value } of doc.contents.items) {
+      if (!isScalar(key) || typeof key.value !== 'string' || !key.range || !isNode(value) || !value.range)
+        throw Error('Expected a text property name and value');
+      const item = meta[key.value];
+      if ((Array.isArray(item) ? item : [item]).some(v => v !== null && typeof v === 'object'))
+        throw Error('Nested YAML properties are unsupported');
+      note.entries.set(key.value, { start: key.range[0], value: value.range[0], end: value.range[1] });
+    }
+    note.meta = meta;
+  } catch (err) {
+    note.error = (err as Error).message;
   }
-  if (!missing.length) return raw;
-  const lines = missing.join(newline) + newline;
-  if (entries.length) return raw.replace(/^(\uFEFF?---\r?\n)/, '$1' + lines);
-  return raw.replace(/^\uFEFF?/, (bom) => bom + '---' + newline + lines + '---' + newline);
+  return note;
+}
+
+export function tagsOf(value: unknown): string[] {
+  const items = Array.isArray(value) ? value : [value];
+  return [...new Set(items.flatMap(v => String(v ?? '').split(/[,\s]+/)).filter(Boolean))];
+}
+
+export function aliasesOf(value: unknown, title: string): string[] {
+  const items = Array.isArray(value) ? value : [value];
+  return [...new Set([...items.map(v => String(v ?? '').trim()).filter(Boolean), title])];
+}
+
+/** Use YAML source offsets so untouched properties keep their spelling, whitespace and comments. */
+function writeHeader(note: ParsedNote, fields: Record<string, unknown>): string {
+  if (note.error) throw Error(note.error);
+  const nl = note.newline;
+  let header = note.header ?? '';
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  for (const [key, value] of Object.entries(fields)) {
+    const entry = note.entries.get(key);
+    if (JSON.stringify(note.meta[key]) === JSON.stringify(value)) continue;
+    const remove = value == null;
+    if (!entry) {
+      if (!remove) header += key + ': ' + JSON.stringify(value) + nl;
+      continue;
+    }
+    const { start, end } = entry;
+    const original = header.slice(entry.value, end);
+    if (remove && !original.includes('\n') && header.startsWith(nl, end)) {
+      edits.push({ start, end: end + nl.length, text: '' });
+      continue;
+    }
+    // Appending the title to a block list can retain each item's own comment.
+    const old = note.meta[key];
+    if (Array.isArray(old) && Array.isArray(value) && original.startsWith('-') &&
+        value.length === old.length + 1 && old.every((v, i) => v === value[i])) {
+      const indent = header.slice(header.lastIndexOf('\n', entry.value - 1) + 1, entry.value);
+      edits.push({ start: end, end, text: indent + '- ' + JSON.stringify(value.at(-1)) + nl });
+      continue;
+    }
+    const comments = original.split(/\r?\n/).flatMap(line => line.match(/(?:^|\s)(#.*)$/)?.[1] ?? []);
+    let replacement = remove ? '' : JSON.stringify(value);
+    if (!remove && header[entry.value - 1] === ':') replacement = ' ' + replacement;
+    if (comments.length && original.includes(nl)) replacement += nl + comments.join(nl);
+    if (!remove && original.startsWith('- ') && header[entry.value - 1] === '\n') replacement = '  ' + replacement;
+    if (original.endsWith('\n')) replacement += nl;
+    edits.push({ start: remove ? start : entry.value, end, text: replacement });
+  }
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    header = header.slice(0, edit.start) + edit.text + header.slice(edit.end);
+  }
+  return note.bom + '---' + nl + header + '---' + nl;
+}
+
+export function buildNote(fields: Array<[string, unknown]>, body: string, previous = parseNote('')): string {
+  const text = normalizeBody(body).replace(/\n/g, previous.newline);
+  return writeHeader(previous, Object.fromEntries(fields)) + (text ? previous.newline + text + previous.newline : '');
+}
+
+export function patchLocation(raw: string, id: string, domain: string, proposal: boolean): string {
+  return patchFields(raw, { id, folder: undefined, domain, is_proposal: proposal });
+}
+
+export function patchFields(raw: string, fields: Record<string, unknown>, note = parseNote(raw)): string {
+  if (note.error) return raw;
+  return writeHeader(note, fields) + note.tail;
 }

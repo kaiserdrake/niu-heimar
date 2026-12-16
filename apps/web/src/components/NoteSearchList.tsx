@@ -6,6 +6,7 @@ import { excludedNote, parseNoteQuery, rankNotes } from '../lib/fuzzy';
 import {
   fetchNote,
   fetchNoteTree,
+  readSession,
   searchNoteLines,
   type NoteDetail,
   type NoteLineHit,
@@ -16,6 +17,8 @@ import { NoteStatusChip } from './notes/NotesTree';
 
 export interface NoteSearchListProps {
   domain: DomainName;
+  /** Active session: WORK reads carry it so the hub refuses foreign notes. */
+  sessionId?: string;
   query: string;
   onQueryChange: (query: string) => void;
   onReturnToCommands: () => void;
@@ -111,6 +114,7 @@ function HighlightedSnippet({
 
 export function NoteSearchList({
   domain,
+  sessionId,
   query,
   onQueryChange,
   onReturnToCommands,
@@ -119,6 +123,7 @@ export function NoteSearchList({
   onClose,
   t,
 }: NoteSearchListProps) {
+  const readSid = readSession(domain, sessionId);
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [loadingTree, setLoadingTree] = useState(true);
   const [lineHits, setLineHits] = useState<NoteLineHit[]>([]);
@@ -132,7 +137,7 @@ export function NoteSearchList({
   useEffect(() => {
     let cancelled = false;
     setLoadingTree(true);
-    fetchNoteTree(domain)
+    fetchNoteTree(domain, readSid)
       .then((tree) => {
         if (!cancelled) setNotes([...tree.notes, ...tree.archived]);
       })
@@ -145,7 +150,7 @@ export function NoteSearchList({
     return () => {
       cancelled = true;
     };
-  }, [domain]);
+  }, [domain, readSid]);
 
   const parsed = useMemo(() => parseNoteQuery(query), [query]);
 
@@ -167,7 +172,7 @@ export function NoteSearchList({
     let cancelled = false;
     setSearchingLines(true);
     const timer = window.setTimeout(() => {
-      searchNoteLines(domain, q, parsed.includeArchived)
+      searchNoteLines(domain, q, parsed.includeArchived, readSid)
         .then((hits) => {
           if (!cancelled) setLineHits(hits);
         })
@@ -240,7 +245,7 @@ export function NoteSearchList({
     }
     let cancelled = false;
     setPreviewLoading(true);
-    fetchNote(activeNoteId)
+    fetchNote(activeNoteId, readSid)
       .then((detail) => {
         previewCacheRef.current.set(activeNoteId, detail);
         if (!cancelled) setPreviewNote(detail);

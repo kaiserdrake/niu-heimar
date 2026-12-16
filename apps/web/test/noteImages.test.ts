@@ -35,3 +35,26 @@ test('data and external images never load automatically, WORK offers only a link
     }
   }
 });
+
+test('phone photo embed renders in the viewer and other attachments remain links', () => {
+  const html = render('![[image.jpg]]');
+  assert.match(html, /<img src="\/api\/vault\/assets\/PERSONAL\/image.jpg" alt="image.jpg"/);
+  assert.match(render('![[Pasted image.JPEG|Trip]]'), /Pasted%20image.JPEG" alt="Trip"/);
+  assert.match(render('![[photo.heic]]'), /href="\/api\/vault\/assets\/PERSONAL\/photo.heic"/);
+  assert.doesNotMatch(render('[[photo.jpg]] ![[photo.heic]] `![[image.jpg]]` ![[WORK/photo.jpg]]'), /<img/);
+  assert.doesNotMatch(render('~~~\n![[image.jpg]]\n~~~'), /<img/);
+});
+
+test('editor preview and reader use the file stem and display title, retaining alias lookup', async () => {
+  const { noteLink, resolveWikilink } = await import('../src/lib/noteImages');
+  const note = { id: 'old-id', title: 'My trip', aliases: ['Vacation'], relPath: 'PERSONAL/Notes/trip.md' };
+  const text = noteLink(note);
+  assert.equal(text, '[[trip|My trip]]');
+  const html = renderToStaticMarkup(createElement(Markdown, {
+    text, onWikilink: () => {}, t: ONE_DARK_PRO_THEMES['one-dark-pro'],
+  }));
+  assert.match(html, /title="Open trip">My trip<\/button>/);
+  for (const target of ['trip', 'Vacation', 'My trip', 'old-id']) {
+    assert.equal(resolveWikilink(target, [note as import('../src/lib/vaultApi').NoteSummary]), note);
+  }
+});

@@ -1,5 +1,5 @@
 import { revisionKey, canCompare } from '../../lib/noteAutosave';
-import { noteImages } from '../../lib/noteImages';
+import { attachmentRef, noteImages, noteStem, resolveWikilink } from '../../lib/noteImages';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Check, ChevronDown, ChevronRight, Loader2, Pencil } from 'lucide-react';
 import type { ThemeTokens } from '../../theme';
@@ -10,6 +10,7 @@ import { resolveReaderDraft } from '../../lib/liveDraft';
 import {
   fetchNote,
   NoteConflictError,
+  readSession,
   searchNotes,
   setNoteStatus,
   type NoteDetail,
@@ -18,6 +19,7 @@ import {
 import { TerminalContextMenu } from '../TerminalContextMenu';
 import type { ToastItem } from '../Toast';
 import { Markdown } from './Markdown';
+import { useConfirm } from '../../lib/useConfirm';
 import { archiveProposal, markNoteSeen, NoteStatusChip, restoreProposal } from './NotesTree';
 import { isLocal } from './noteRows';
 
@@ -26,26 +28,12 @@ const MAX_BACKLINK_CANDIDATES = 30;
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-/** The note a `[[target]]` points at: by id, then title, then file name. */
-export function resolveWikilink(target: string, notes: NoteSummary[]): NoteSummary | undefined {
-  const lower = target.trim().replace(/\.md$/i, '').toLowerCase();
-  if (!lower) return undefined;
-  const bare = (n: NoteSummary) => n.relPath.replace(/\.md$/i, '').toLowerCase();
-  // A link written before the note was archived still names its old path.
-  const paths = (n: NoteSummary) => (n.archived ? [bare(n), bare(n).replace('/archive/', '/')] : [bare(n)]);
-  return (
-    notes.find((n) => n.id.toLowerCase() === lower) ||
-    notes.find((n) => n.title.toLowerCase() === lower) ||
-    notes.find((n) => paths(n).some((path) => path === lower || path.endsWith(`/${lower}`)))
-  );
-}
-
 const linkTargets = (markdown: string) =>
   extractWikilinks(markdown)
     .map((raw) => raw.split('|')[0].split('#')[0].trim())
-    .filter(Boolean);
+    .filter(target => target && !attachmentRef.test(target));
 
-function useBacklinks(note: NoteDetail | null, domain: DomainName | undefined, notes: NoteSummary[]): NoteSummary[] {
+function useBacklinks(note: NoteDetail | null, domain: DomainName | undefined, notes: NoteSummary[], sessionId?: string): NoteSummary[] {
   const [ids, setIds] = useState<string[]>([]);
   const notesRef = useRef(notes);
   notesRef.current = notes;
@@ -57,12 +45,12 @@ function useBacklinks(note: NoteDetail | null, domain: DomainName | undefined, n
     let cancelled = false;
     void (async () => {
       const found = await Promise.all(
-        [note.id, note.title].map((key) => searchNotes(domain, `[[${key}`).catch(() => []))
+        [...new Set([note.id, note.title, noteStem(note), ...(note.aliases ?? [])])].map((key) => searchNotes(domain, `[[${key}`, false, sessionId).catch(() => []))
       );
       const candidates = [...new Set(found.flat())].filter((id) => id !== note.id).slice(0, MAX_BACKLINK_CANDIDATES);
       const confirmed = await Promise.all(
         candidates.map((id) =>
-          fetchNote(id)
+          fetchNote(id, sessionId)
             .then((other) =>
               isLocal(other.domain, domain) && linkTargets(other.markdown).some((x) => resolveWikilink(x, notesRef.current)?.id === note.id) ? id : null
             )
@@ -74,7 +62,7 @@ function useBacklinks(note: NoteDetail | null, domain: DomainName | undefined, n
     return () => {
       cancelled = true;
     };
-  }, [note?.id, note?.title, domain, hasNotes]);
+  }, [note?.id, note?.title, note?.relPath, note?.version, domain, hasNotes, sessionId]);
 
   return ids.map((id) => notes.find((n) => n.id === id)).filter((n): n is NoteSummary => Boolean(n));
 }
@@ -110,6 +98,9 @@ export function NoteReader({
   notify: (message: string, kind?: ToastItem['kind']) => void;
   t: ThemeTokens;
 }) {
+  /** Sent on every read so the hub itself refuses notes outside a WORK session's domain. */
+  const readSid = readSession(activeDomain, sessionId);
+  const { ask, dialog: confirmDialog } = useConfirm(t);
   const [note, setNote] = useState<NoteDetail | null>(null);
   /** A newer body that arrived while reading a proposal; it must be viewed before it can be approved. */
   const [pending, setPending] = useState<NoteDetail | null>(null);
@@ -190,7 +181,7 @@ export function NoteReader({
     setDraftMenuPos(null);
 
     const load = () => {
-      fetchNote(noteId)
+      fetchNote(noteId, readSid)
         .then((next) => {
           if (cancelled) return;
           const cur = noteRef.current;
@@ -222,7 +213,7 @@ export function NoteReader({
       cancelled = true;
       unsubscribe();
     };
-  }, [noteId]);
+  }, [noteId, readSid]);
 
   const current = note?.id === noteId ? note : null;
   const draftState = current ? resolveReaderDraft(current, liveDraft, showSaved) : null;
@@ -252,7 +243,7 @@ export function NoteReader({
   // Links resolve among the note's own section only.
   const linkDomain = local ? activeDomain : domain === 'UNASSIGNED' ? undefined : domain;
   const notes = allNotes.filter((n) => (linkDomain ? isLocal(n.domain, linkDomain) : n.domain === domain));
-  const backlinks = useBacklinks(current, linkDomain, notes);
+  const backlinks = useBacklinks(current, linkDomain, notes, readSid);
   const outgoing = useMemo(() => [...new Set(linkTargets(current?.markdown || ''))], [current?.markdown]);
 
   const follow = (target: string) => {
@@ -299,7 +290,7 @@ export function NoteReader({
   const act = async (status: ProposalStatus, details?: string) => {
     setBusy(true);
     try {
-      const next = await setNoteStatus(current.id, current.version, status, current.textHash, details);
+      const next = await setNoteStatus(current, status, details);
       setVerdict(null);
       setFeedback('');
       noteRef.current = next;
@@ -318,7 +309,7 @@ export function NoteReader({
     setBusy(true);
     const next = archived
       ? await restoreProposal(current, local ? sessionId : undefined, notify)
-      : await archiveProposal(current, notify);
+      : await archiveProposal(current, notify, ask);
     setBusy(false);
     // The reader may have moved on to another note while this was out.
     if (!next || noteRef.current?.id !== next.id) return;
@@ -345,6 +336,7 @@ export function NoteReader({
 
   return (
     <div className="flex-1 flex flex-col min-h-0 min-w-0">
+      {confirmDialog}
       <div className="shrink-0" style={{ backgroundColor: t.bgChrome, borderBottom: `1px solid ${t.border}` }}>
         <div className="px-4 pt-2 flex items-center gap-2 flex-wrap font-mono text-xs">
           {onBack && (
@@ -411,6 +403,7 @@ export function NoteReader({
               ARCHIVED
             </span>
           )}
+          {current.statusWarning && <span role="alert">Status can only be changed in 9hub</span>}
           {current.conflict && (
             <span className="flex items-center gap-1" style={{ color: t.yellow }}>
               <AlertTriangle className="w-3 h-3" /> conflict
@@ -563,7 +556,7 @@ export function NoteReader({
           )}
           {meta}
           <Markdown
-            text={displayMarkdown} {...noteImages(current.domain)}
+            text={displayMarkdown} {...noteImages(current.domain, current.relPath)}
             t={t}
             onWikilink={follow}
             canCreateLink={local}

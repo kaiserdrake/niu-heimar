@@ -1,12 +1,49 @@
-import type { NoteDomain } from './vaultApi';
+import type { NoteDomain, NoteSummary } from './vaultApi';
 
-export function noteImages(domain: NoteDomain) {
+export const attachmentRef = /\.(?:png|jpe?g|gif|webp|heic|heif|pdf|mp4|mov|mp3|m4a|wav)$/i;
+
+export function noteImages(domain: NoteDomain, relPath = '') {
   return {
     allowExternalImages: domain === 'PERSONAL' || domain === 'EXTRAS',
-    resolveImage(src: string) {
-      if (domain === 'UNASSIGNED' || /^(?:[a-z][\w+.-]*:|\/\/)/i.test(src)) return null;
-      const match = /(?:^|\/)Assets\/([a-f0-9]{16}\.(?:png|jpg|gif|webp))$/.exec(src);
-      return match ? `/api/vault/assets/${domain}/${match[1]}` : null;
+    resolveImage(src: string, wiki = false) {
+      if (domain === 'UNASSIGNED' || /^(?:[a-z][\w+.-]*:|\/)|\\/i.test(src)) return null;
+      if (!wiki) {
+        try { src = decodeURIComponent(src); } catch { return null; }
+        if (!/(?:^|\/)Assets\//.test(src)) return null;
+      }
+      const file = src.split('/').pop()!;
+      if (!attachmentRef.test(file) || file.startsWith('.')) return null;
+      const params = new URLSearchParams();
+      if (relPath) params.set('folder', relPath.split('/').slice(1, -1).join('/'));
+      if (wiki && src.includes('/')) {
+        if (src.split('/').some(part => !part || part.startsWith('.'))) return null;
+        if (/^(PERSONAL|WORK|EXTRAS)\//.test(src) && !src.startsWith(domain + '/')) return null;
+        params.set('source', src);
+      }
+      return `/api/vault/assets/${domain}/${encodeURIComponent(file)}` + (params.size ? '?' + params : '');
     },
   };
+}
+
+export function noteStem(note: Pick<NoteSummary, 'relPath'>) {
+  return note.relPath.split('/').pop()!.replace(/\.md$/i, '');
+}
+
+export function noteLink(note: Pick<NoteSummary, 'relPath' | 'title'>) {
+  return `[[${noteStem(note)}|${note.title.replace(/[\[\]|\r\n]/g, ' ')}]]`;
+}
+
+/** The note a `[[target]]` points at: by id, then title, then file name. */
+export function resolveWikilink(target: string, notes: NoteSummary[]): NoteSummary | undefined {
+  const lower = target.trim().replace(/\.md$/i, '').toLowerCase();
+  if (!lower) return undefined;
+  const bare = (n: NoteSummary) => n.relPath.replace(/\.md$/i, '').toLowerCase();
+  // A link written before the note was archived still names its old path.
+  const paths = (n: NoteSummary) => (n.archived ? [bare(n), bare(n).replace('/archive/', '/')] : [bare(n)]);
+  return (
+    notes.find((n) => n.id.toLowerCase() === lower) ||
+    notes.find((n) => n.title.toLowerCase() === lower) ||
+    notes.find((n) => paths(n).some((path) => path === lower || path.endsWith(`/${lower}`))) ||
+    notes.find((n) => n.aliases?.some((alias) => alias.toLowerCase() === lower))
+  );
 }

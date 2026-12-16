@@ -30,8 +30,7 @@ test('frontmatter session_id links within the domain only, and fills project_id'
   assert.deepEqual(tree.notes.filter(n => n.inSession).map(n => n.id).sort(), ["a", "b"]);
   assert.deepEqual(tree.notes.filter(n => n.inProject).map(n => n.id).sort(), ["a", "b", "d"]);
   // Another domain's session never pulls notes into its groups.
-  const work = e.vault.tree('WORK', 's1');
-  assert.deepEqual(work.notes.map(n => [n.id, n.inSession, n.inProject]), [["c", false, false]]);
+  assert.throws(() => e.vault.tree('WORK', 's1'), { statusCode: 403 });
 });
 
 test('the brief points at the domain folder', () => {
@@ -39,7 +38,9 @@ test('the brief points at the domain folder', () => {
   assert.match(brief, /^<niu-vault>\nVault: \/v\/WORK\/ /);
   assert.match(brief, /domain: "WORK", project_id: "pw"/);
   assert.match(brief, /session_id: "w1"/);
-  assert.doesNotMatch(brief, /PERSONAL/);
+  assert.doesNotMatch(brief, /PERSONAL|title, folder/);
+  assert.match(brief, /aliases including the title/);
+  assert.match(brief, /Only the user approves/);
 });
 
 test('a transcript Write into the vault links the session, subagents included', (t) => {

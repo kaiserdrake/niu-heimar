@@ -31,14 +31,16 @@ export function imageName(bytes: Buffer): string {
 }
 
 export function imageType(file: string) {
-  return file.endsWith('.jpg') ? 'image/jpeg' : 'image/' + path.extname(file).slice(1);
+  const ext = path.extname(file).slice(1).toLowerCase();
+  return /^(png|jpe?g|gif|webp)$/.test(ext) ? 'image/' + (ext === 'jpg' ? 'jpeg' : ext) : 'application/octet-stream';
 }
 
-// Check both ancestors before creating anything, including on a Couch pull.
-function directory(store: VaultFileStore, domain: DomainName, create = false) {
+// Check each ancestor before creating anything.
+function directory(store: VaultFileStore, domain: DomainName, create = false, folders: string[] = []) {
   if (!isDomain(domain)) throw new VaultPathError('Invalid asset domain');
   let dir = fs.realpathSync.native(store.getVaultDir());
-  for (const part of [domain, 'Assets']) {
+  for (const part of [domain, ...folders, 'Assets']) {
+    if (!part || part.startsWith('.') || /[\\/]/.test(part)) throw new VaultPathError('Invalid folder');
     dir = path.join(dir, part);
     if (create && !fs.lstatSync(dir, { throwIfNoEntry: false })) fs.mkdirSync(dir);
     if (!fs.lstatSync(dir).isDirectory() || fs.realpathSync.native(dir) !== dir) {
@@ -60,6 +62,12 @@ export function listAssets(store: VaultFileStore, domain: DomainName): string[] 
 export function readAsset(store: VaultFileStore, domain: DomainName, file: string): Buffer {
   if (!assetFile.test(file)) throw new VaultPathError('Invalid asset name');
   const target = path.join(directory(store, domain), file);
+  const bytes = checkedBytes(target);
+  if (imageName(bytes) !== file) throw new VaultPathError('Asset hash mismatch');
+  return bytes;
+}
+
+function checkedBytes(target: string) {
   const stat = fs.lstatSync(target);
   if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit || fs.realpathSync.native(target) !== target) {
     throw new VaultPathError('Unsafe asset file');
@@ -68,9 +76,7 @@ export function readAsset(store: VaultFileStore, domain: DomainName, file: strin
   try {
     const opened = fs.fstatSync(fd);
     if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw new VaultPathError('Asset changed');
-    const bytes = fs.readFileSync(fd);
-    if (imageName(bytes) !== file) throw new VaultPathError('Asset hash mismatch');
-    return bytes;
+    return fs.readFileSync(fd);
   } finally {
     fs.closeSync(fd);
   }
@@ -89,8 +95,79 @@ export function writeAsset(store: VaultFileStore, domain: DomainName, bytes: Buf
   return file;
 }
 
-export function assetMarkdown(relPath: string, file: string, name: string) {
-  const alt = name.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, '').replace(/[\[\]\x00-\x1f|]/g, ' ').trim().slice(0, 150);
-  const prefix = '../'.repeat(relPath.split('/').length - 2);
-  return `![${alt || 'image'}](${prefix}Assets/${file})`;
+// Ordinary phone files are mutable. Keep the legacy content-addressed sync
+// protocol separate from name-based viewer lookups.
+const attachment = /^[^.\/\\\x00-\x1f][^\/\\\x00-\x1f]*\.(?:png|jpe?g|gif|webp|heic|heif|pdf|mp4|mov|mp3|m4a|wav)$/i;
+
+function locations(store: VaultFileStore, domain: DomainName, file?: string) {
+  if (!isDomain(domain) || (file !== undefined && !attachment.test(file))) throw new VaultPathError('Invalid attachment');
+  const root = fs.realpathSync.native(store.getVaultDir());
+  const matches = new Map<string, string[]>();
+  function add(name: string, target: string) {
+    if (file === undefined ? attachment.test(name) : name === file) {
+      const list = matches.get(name) ?? [];
+      list.push(target);
+      matches.set(name, list);
+    }
+  }
+  function scan(dir: string) {
+    if (!fs.lstatSync(dir).isDirectory() || fs.realpathSync.native(dir) !== dir) {
+      throw new VaultPathError('Unsafe attachment folder');
+    }
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      const target = path.join(dir, entry.name);
+      if (entry.isDirectory()) scan(target);
+      else if (entry.name === 'Assets' && entry.isSymbolicLink()) throw new VaultPathError('Unsafe Assets');
+      else add(entry.name, target);
+    }
+  }
+  scan(path.join(root, domain));
+  // The spike's unassigned phone drop belongs only to the personal vault.
+  if (domain === 'PERSONAL') {
+    for (const name of fs.readdirSync(root)) add(name, path.join(root, name));
+  }
+  return matches;
+}
+
+export function readAttachment(store: VaultFileStore, domain: DomainName, file: string, folder = '', source = '') {
+  const matches = locations(store, domain, file).get(file) ?? [];
+  const root = fs.realpathSync.native(store.getVaultDir());
+  const relative = (p: string) => path.relative(root, p).split(path.sep).join('/');
+  const local = folder.replace(/^Archive\//, '');
+  const preferred = [folder, local].flatMap(dir => [dir + '/Assets', dir]).concat('Assets');
+  const explicit = source && matches.filter(p => relative(p) === source || relative(p).endsWith('/' + source));
+  const target = (explicit && explicit.length === 1 && explicit[0]) ||
+    preferred.map(dir => matches.find(p => relative(p) === domain + '/' + dir + '/' + file)).find(Boolean) ||
+    (matches.length === 1 && matches[0]);
+  if (!target) throw new VaultError(matches.length ? 409 : 404, 'Missing or ambiguous attachment');
+  const bytes = checkedBytes(target);
+  if (/\.(png|jpe?g|gif|webp)$/i.test(file)) {
+    if (extension(bytes) !== path.extname(file).slice(1).toLowerCase().replace(/^jpeg$/, 'jpg')) {
+      throw new VaultPathError('Incorrect image type');
+    }
+    if (assetFile.test(file) && imageName(bytes) !== file) throw new VaultPathError('Asset hash mismatch');
+  }
+  return bytes;
+}
+
+export function uploadAttachment(store: VaultFileStore, domain: DomainName, relPath: string, name: string, bytes: Buffer) {
+  if (bytes.length > limit) throw new VaultError(413, 'Image exceeds 5 MB');
+  const ext = extension(bytes);
+  const parts = relPath.split('/').slice(1, -1);
+  const dir = directory(store, domain, true, parts);
+  const base = name.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, '')
+    .replace(/[\[\]#|^:*?"<>\x00-\x1f]/g, ' ').replace(/^\.+/, '').trim().slice(0, 60) || 'image';
+  const stem = /^[a-f0-9]{16}$/i.test(base) ? 'Photo ' + base : base;
+  const taken = locations(store, domain);
+  for (let i = 1; ; i++) {
+    const file = stem + (i === 1 ? '' : ' ' + i) + '.' + ext;
+    const existing = taken.get(file) ?? [];
+    if (existing.length) {
+      if (existing.length === 1 && path.dirname(existing[0]) === dir && checkedBytes(existing[0]).equals(bytes)) return file;
+      continue;
+    }
+    fs.writeFileSync(path.join(dir, file), bytes, { flag: 'wx', mode: 0o600 });
+    return file;
+  }
 }

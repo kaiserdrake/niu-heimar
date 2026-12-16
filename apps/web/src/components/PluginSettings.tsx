@@ -1,10 +1,11 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useMemo, useState } from 'react';
 import type { DomainName } from '@9hub/plugin-sdk';
 import { PluginBoundary } from '../plugins/PluginBoundary';
 import { usePlugins } from '../plugins/PluginProvider';
 import { panelSite } from '../plugins/iframe';
 import type { PluginRow } from '../plugins/types';
 import type { ThemeTokens } from '../theme';
+import { Modal } from './Modal';
 import { toggleDomain, urlPluginForm } from './pluginSettingsModel';
 
 type Theme = { t: ThemeTokens };
@@ -14,14 +15,22 @@ const choices: DomainName[] = [...defaults, 'WORK'];
 function Domains({ t, selected, allowed, change }: Theme & {
   selected: DomainName[]; allowed?: readonly DomainName[]; change(value: DomainName[]): void;
 }) {
-  return <div className="flex flex-wrap items-center gap-2 text-xs">
-    Allowed domains
-    {choices.map(domain => <label key={domain} className="flex items-center gap-1.5 rounded-full border px-2 py-1"
-      style={{ borderColor: selected.includes(domain) ? t.blue : t.border }}>
-      <input type="checkbox" checked={selected.includes(domain)} disabled={allowed && !allowed.includes(domain)}
-        onChange={() => change(toggleDomain(selected, domain))} />
-      {!allowed && domain === 'WORK' ? 'Allow in WORK' : domain}
-    </label>)}
+  return <div className="flex flex-wrap items-center gap-1.5 text-xs">
+    <span style={{ color: t.textMuted }}>Allowed domains</span>
+    {choices.map(domain => {
+      const active = selected.includes(domain);
+      return <button key={domain} type="button" aria-pressed={active}
+        disabled={allowed && !allowed.includes(domain)}
+        onClick={() => change(toggleDomain(selected, domain))}
+        className="px-2.5 py-1 rounded-lg text-xs font-medium transition-colors disabled:opacity-40"
+        style={{
+          backgroundColor: active ? t.blue : t.bgMain,
+          color: active ? '#ffffff' : t.textSecondary,
+          border: `1px solid ${active ? t.blue : t.border}`,
+        }}>
+        {!allowed && domain === 'WORK' ? 'Allow in WORK' : domain}
+      </button>;
+    })}
   </div>;
 }
 
@@ -57,8 +66,12 @@ function PluginEntry({ row, t, run }: Theme & { row: PluginRow; run(action: () =
       <h3 className="font-semibold break-all">{name}</h3>
       <span style={{ color: t.textSecondary }}>{row.version}</span>
       <span className="rounded px-2 py-0.5 text-xs" style={{ background: t.bgElevated }}>{builtin ? 'Built in' : 'Installed'}</span>
-      <label className="ml-auto"><input type="checkbox" checked={enabled}
-        onChange={() => run(() => setEnabled(id, !enabled))} /> Enabled</label>
+      <button type="button" role="switch" aria-checked={enabled} aria-label={`${name} enabled`}
+        onClick={() => run(() => setEnabled(id, !enabled))}
+        className="ml-auto w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center"
+        style={{ backgroundColor: enabled ? t.blue : t.bgElevated, justifyContent: enabled ? 'flex-end' : 'flex-start' }}>
+        <span className="w-4 h-4 rounded-full bg-white shadow-sm block" />
+      </button>
     </div>
     {sourceRevision && <div className="break-all">Source revision <code>{sourceRevision}</code></div>}
     {sites.map((url, i) => <div className="break-all" key={i}>{url}</div>)}
@@ -85,15 +98,13 @@ function PluginEntry({ row, t, run }: Theme & { row: PluginRow; run(action: () =
 
 export function PluginSettings({ t }: Theme) {
   const { rows, add } = usePlugins();
+  const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
-  const [domains, setDomains] = useState(defaults);
   const [storage, setStorage] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const site = panelSite(url.trim(), location.href);
-  const form = useRef<HTMLFormElement>(null);
-  useEffect(() => { form.current?.scrollIntoView({ block: 'nearest' }); }, []);
   const inputStyle = { background: t.bgMain, borderColor: t.border };
 
   async function run(action: () => Promise<void>) {
@@ -105,34 +116,43 @@ export function PluginSettings({ t }: Theme) {
     finally { setBusy(false); }
   }
 
+  const close = () => { setOpen(false); setName(''); setUrl(''); setStorage(false); };
+
   return <fieldset disabled={busy} className="max-w-2xl min-w-0 space-y-4 text-sm" style={{ color: t.textPrimary }}>
-    <form ref={form} className="space-y-3 rounded-xl border p-4" style={{ borderColor: t.border, background: t.bgChrome }}
-      onSubmit={e => {
-        e.preventDefault();
-        void run(async () => {
-          await add(urlPluginForm(name, url, domains, !!site && storage));
-          setName('');
-          setUrl('');
-          setDomains(defaults);
-          setStorage(false);
-        });
-      }}>
-      <div className="flex items-center justify-between flex-wrap gap-2">
-        <h2 className="font-semibold">Add a plugin</h2>
-      </div>
-      <div className="flex flex-wrap gap-2">
-        <input required aria-label="Plugin name" placeholder="Name" className="min-w-0 flex-1 rounded border p-2"
-          style={inputStyle} value={name} onChange={e => setName(e.target.value)} />
-        <input required aria-label="Plugin URL" placeholder="https://board.example.org/" className="min-w-0 flex-auto rounded border p-2"
-          style={inputStyle} value={url} onChange={e => { setUrl(e.target.value); setStorage(false); }} />
-      </div>
-      <Domains t={t} selected={domains} change={setDomains} />
-      {site && <SiteStorage t={t} checked={storage} change={setStorage} />}
-      <button className="rounded-lg px-3 py-1.5 font-semibold disabled:opacity-50" disabled={!domains.length}
-        style={{ background: t.blue, color: t.bgMain }}>+Plugin</button>
-    </form>
-    {error && <p role="alert" className="sticky top-0 p-2" style={{ color: t.red, background: t.bgMain }}>{error}</p>}
-    <h2 className="font-semibold">Plugins ({rows.length})</h2>
+    <div className="flex items-center justify-between gap-2">
+      <h2 className="font-semibold">Plugins ({rows.length})</h2>
+      <button type="button" onClick={() => { setError(''); setOpen(true); }}
+        className="rounded-lg px-3 py-1.5 text-xs font-semibold" style={{ background: t.blue, color: '#ffffff' }}>
+        + New Plugin
+      </button>
+    </div>
+    {error && !open && <p role="alert" className="sticky top-0 p-2" style={{ color: t.red, background: t.bgMain }}>{error}</p>}
     {rows.map(row => <PluginEntry key={row.manifest.id} row={row} t={t} run={run} />)}
+    {open && <Modal onClose={close} ariaLabel="New plugin">
+      <form className="w-full max-w-md rounded-2xl p-4 space-y-3 text-xs font-mono shadow-2xl"
+        style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}` }}
+        onSubmit={e => {
+          e.preventDefault();
+          void run(async () => {
+            await add(urlPluginForm(name, url, defaults, !!site && storage));
+            close();
+          });
+        }}>
+        <div className="text-[13px] font-semibold">New Plugin</div>
+        <input required aria-label="Plugin name" placeholder="Name" className="w-full rounded border p-2"
+          style={inputStyle} value={name} onChange={e => setName(e.target.value)} />
+        <input required aria-label="Plugin source" placeholder="Plugin source, e.g. https://board.example.org/"
+          className="w-full rounded border p-2" style={inputStyle} value={url}
+          onChange={e => { setUrl(e.target.value); setStorage(false); }} />
+        {site && <SiteStorage t={t} checked={storage} change={setStorage} />}
+        {error && <p role="alert" style={{ color: t.red }}>{error}</p>}
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={close} className="px-3 py-1.5 rounded-lg font-semibold"
+            style={{ backgroundColor: t.bgElevated, color: t.textPrimary }}>Cancel</button>
+          <button type="submit" disabled={busy} className="px-3 py-1.5 rounded-lg font-semibold disabled:opacity-50"
+            style={{ backgroundColor: t.blue, color: '#ffffff' }}>Add Plugin</button>
+        </div>
+      </form>
+    </Modal>}
   </fieldset>;
 }

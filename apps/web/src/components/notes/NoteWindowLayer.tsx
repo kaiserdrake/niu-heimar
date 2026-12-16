@@ -7,7 +7,7 @@ import {
 } from '../../lib/noteEditor';
 import type { StoredNoteDraft as Draft } from '../../lib/liveDraft';
 import { revisionKey, autosaveBlocked, sameBody, scheduleAutosave } from '../../lib/noteAutosave';
-import { noteImages } from '../../lib/noteImages';
+import { noteImages, resolveWikilink } from '../../lib/noteImages';
 import {
   useCallback,
   useEffect,
@@ -42,7 +42,7 @@ import {
   toggleTaskList,
   type TextEdit,
 } from '../../lib/editorTransforms';
-import { fetchNote, NoteConflictError, saveNote, uploadImage, type NoteDetail } from '../../lib/vaultApi';
+import { fetchNoteTree, fetchNote, readSession, NoteConflictError, saveNote, uploadImage, type NoteDetail } from '../../lib/vaultApi';
 import type { ThemeTokens } from '../../theme';
 import { Modal } from '../Modal';
 import { EditorToolbar } from './EditorToolbar';
@@ -201,6 +201,8 @@ function applyEditToTextarea(
 
 interface WindowProps {
   activeDomain: DomainName;
+  /** Sent on WORK reads so the hub refuses notes outside the session's domain. */
+  sessionId?: string;
   notifyError: (message: string) => void;
   win: NoteWindowState;
   t: ThemeTokens;
@@ -215,7 +217,7 @@ interface WindowProps {
   onRaise: (id: string) => void;
 }
 
-function NoteWindow({ activeDomain, notifyError, win, t, fontSize, fontFamily, vp, z, cascade, restored: restoredProp, dock, onRaise }: WindowProps) {
+function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fontFamily, vp, z, cascade, restored: restoredProp, dock, onRaise }: WindowProps) {
   const { id } = win;
   const [restored] = useState(restoredProp);
   const [doc, setDocState] = useState<Doc | null>(null);
@@ -261,7 +263,7 @@ function NoteWindow({ activeDomain, notifyError, win, t, fontSize, fontFamily, v
     const draft = readStored<Draft>(draftKey(id));
     let next: Doc;
     try {
-      const note = await fetchNote(id);
+      const note = await fetchNote(id, readSession(activeDomain, sessionId));
       // An earlier load can finish after the editor has already accepted edits or a refresh.
       if (docRef.current) {
         update((d) => applyServer(d, note, sendingRef.current));
@@ -282,17 +284,17 @@ function NoteWindow({ activeDomain, notifyError, win, t, fontSize, fontFamily, v
     }
     docRef.current = next;
     setDocState(next);
-  }, [id, restored, update]);
+  }, [id, restored, update, activeDomain, sessionId]);
 
   const refresh = useCallback(async () => {
     if (!docRef.current) return;
     try {
-      const note = await fetchNote(id);
+      const note = await fetchNote(id, readSession(activeDomain, sessionId));
       update((d) => applyServer(d, note, sendingRef.current));
     } catch (err) {
       if (isNotFound(err)) update((d) => ({ ...d, deleted: true }));
     }
-  }, [id, update]);
+  }, [id, update, activeDomain, sessionId]);
 
   useEffect(() => {
     void load();
@@ -982,7 +984,15 @@ function NoteWindow({ activeDomain, notifyError, win, t, fontSize, fontFamily, v
               />
               {preview && !comparing && (
                 <div className="h-full overflow-auto p-3" style={{ color: t.textPrimary, fontSize }}>
-                  <Markdown {...noteImages(doc.note.domain)} text={doc.text} t={t} />
+                  <Markdown {...noteImages(doc.note.domain, doc.note.relPath)} text={doc.text} t={t}
+                    onWikilink={target => {
+                      const domain = doc.note.domain === 'UNASSIGNED' ? activeDomain : doc.note.domain;
+                      void fetchNoteTree(domain).then(tree => {
+                        const hit = resolveWikilink(target, [...tree.notes, ...tree.archived].filter(n => isLocal(n.domain, domain)));
+                        if (hit) openNoteEditor(hit.id);
+                        else notifyError(`Missing note “${target}”`);
+                      }).catch(() => notifyError('Could not load linked note'));
+                    }} />
                 </div>
               )}
               {comparing && (
@@ -1116,7 +1126,7 @@ function NoteWindow({ activeDomain, notifyError, win, t, fontSize, fontFamily, v
 // ---------------------------------------------------------------------------
 
 /** Floating note editors. Mounted at the App root so they survive view, session and nav switches. */
-export function NoteWindowLayer({ activeDomain, notifyError, t, fontSize, fontFamily }: { activeDomain: DomainName; notifyError: WindowProps['notifyError']; t: ThemeTokens; fontSize: number; fontFamily: string }) {
+export function NoteWindowLayer({ activeDomain, sessionId, notifyError, t, fontSize, fontFamily }: { activeDomain: DomainName; sessionId?: string; notifyError: WindowProps['notifyError']; t: ThemeTokens; fontSize: number; fontFamily: string }) {
   const windows = useNoteWindows();
   const [vp, setVp] = useState<Size>(viewportSize);
   const [stack, setStack] = useState<string[]>([]);
@@ -1201,6 +1211,7 @@ export function NoteWindowLayer({ activeDomain, notifyError, t, fontSize, fontFa
           <NoteWindow
             key={w.id}
             activeDomain={activeDomain}
+            sessionId={sessionId}
             win={w}
             t={t}
             fontSize={fontSize}

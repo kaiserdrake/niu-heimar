@@ -8,6 +8,8 @@ export interface NoteSummary {
   relPath: string;
   folder: string;
   title: string;
+  aliases?: string[];
+  headerError?: string;
   /** An active session is linked, so there is someone to act on an approval. */
   hasSession: boolean;
   textHash?: string;
@@ -19,6 +21,8 @@ export interface NoteSummary {
   author: string;
   updatedAt: string;
   conflict: boolean;
+  syncRunning?: boolean;
+  statusWarning?: boolean;
   archived: boolean;
 }
 
@@ -37,7 +41,28 @@ export interface TreeNote extends NoteSummary {
   inProject: boolean;
 }
 
+/** A tombstone. The scope fields are absent when talking to an older hub, which reads as "unknown". */
+export interface DeletedNote {
+  id: string;
+  title: string;
+  relPath: string;
+  cameBack: boolean;
+  /** Deletion time (ms); absent on an older hub. */
+  deletedAt?: number | null;
+  projectId?: string | null;
+  inSession?: boolean;
+  inProject?: boolean;
+  isProposal?: boolean;
+  status?: string;
+  /** The domain whose tree listed it (set when trees are merged); every action sends this one. */
+  domain?: DomainName;
+}
+
 export interface NoteTree {
+  syncRunning?: boolean;
+  /** `sourceDomain` is set when trees are merged. */
+  pendingDeletes?: Array<NoteSummary & { sourceDomain?: DomainName }>;
+  deleted?: DeletedNote[];
   notes: TreeNote[];
   archived: TreeNote[];
   folders: string[];
@@ -80,6 +105,20 @@ export class NoteConflictError extends Error {
 
 const notePath = (id: string) => `/api/vault/notes/${encodeURIComponent(id)}`;
 
+/**
+ * Read URL for a note. A request carrying `sessionId` is checked by the hub against that session's
+ * domain (WORK gets 403 for foreign notes), so reads on behalf of a session should always pass it.
+ */
+/**
+ * The session id to attach to reads. WORK must always send it (the hub then refuses foreign notes);
+ * PERSONAL and EXTRAS deliberately browse each other, which the hub's strict session check would 404.
+ */
+export const readSession = (domain: DomainName, sessionId?: string) =>
+  domain === 'WORK' && sessionId ? sessionId : undefined;
+
+export const noteReadUrl = (id: string, sessionId?: string, suffix = '') =>
+  `${notePath(id)}${suffix}${sessionId ? `?${new URLSearchParams({ sessionId })}` : ''}`;
+
 async function writeNote(url: string, method: 'POST' | 'PUT' | 'PATCH', body: unknown): Promise<NoteDetail> {
   const res = await fetch(url, {
     method,
@@ -95,9 +134,9 @@ async function writeNote(url: string, method: 'POST' | 'PUT' | 'PATCH', body: un
 export const fetchNoteTree = (domain: DomainName, sessionId?: string) =>
   hubFetch<NoteTree>(`/api/vault/tree?${new URLSearchParams({ domain, ...(sessionId ? { sessionId } : {}) })}`);
 
-export const searchNotes = (domain: DomainName, q: string, archived = false) =>
+export const searchNotes = (domain: DomainName, q: string, archived = false, sessionId?: string) =>
   hubFetch<{ ids: string[] }>(
-    `/api/vault/search?${new URLSearchParams({ domain, q, ...(archived ? { archived: '1' } : {}) })}`
+    `/api/vault/search?${new URLSearchParams({ domain, q, ...(archived ? { archived: '1' } : {}), ...(sessionId ? { sessionId } : {}) })}`
   ).then((r) => r.ids);
 
 export interface NoteLineHit {
@@ -106,12 +145,13 @@ export interface NoteLineHit {
   snippet: string;
 }
 
-export const searchNoteLines = (domain: DomainName, q: string, archived = false) =>
+export const searchNoteLines = (domain: DomainName, q: string, archived = false, sessionId?: string) =>
   hubFetch<{ hits: NoteLineHit[] }>(
-    `/api/vault/search?${new URLSearchParams({ domain, q, mode: 'lines', ...(archived ? { archived: '1' } : {}) })}`
+    `/api/vault/search?${new URLSearchParams({ domain, q, mode: 'lines', ...(archived ? { archived: '1' } : {}), ...(sessionId ? { sessionId } : {}) })}`
   ).then((r) => r.hits);
 
-export const fetchNote = (id: string) => hubFetch<{ note: NoteDetail }>(notePath(id)).then((r) => r.note);
+export const fetchNote = (id: string, sessionId?: string) =>
+  hubFetch<{ note: NoteDetail }>(noteReadUrl(id, sessionId)).then((r) => r.note);
 
 export const createNote = (input: {
   title: string;
@@ -134,27 +174,65 @@ export const saveNote = (
   baseVersion: base.version, baseText: base.markdown, baseHash: base.textHash, markdown, autosave,
 });
 
-export const setNoteStatus = (id: string, baseVersion: number, status: ProposalStatus, baseHash?: string, feedback?: string) =>
-  writeNote(`${notePath(id)}/status`, 'PATCH', { baseVersion, status, baseHash, ...(feedback ? { feedback } : {}) });
+export const setNoteStatus = (note: NoteSummary, status: ProposalStatus, feedback?: string) => {
+  const body = { baseVersion: note.version, status, baseHash: note.textHash, feedback };
+  return note.isProposal
+    ? writeNote(`${notePath(note.id)}/decision`, 'POST', body)
+    : writeNote(`${notePath(note.id)}/status`, 'PATCH', body);
+};
 
-export const deleteRejectedProposal = (note: NoteSummary) =>
+/** Moves any live note to the vault trash (restorable from Trash). */
+/** `sessionId`: pass `readSession(...)`, so a WORK request is checked against its session's domain. */
+export const deleteNoteToTrash = (note: NoteSummary, sessionId?: string) =>
   hubFetch<{ trashPath: string }>(notePath(note.id), {
     method: 'DELETE',
-    body: JSON.stringify({ domain: note.domain, baseVersion: note.version, baseHash: note.textHash }),
+    body: JSON.stringify({ domain: note.domain, baseVersion: note.version, baseHash: note.textHash, sessionId }),
   });
+
+/** Permanently removes a note that is in Trash. The hub refuses live notes and other domains. */
+export const purgeNote = (id: string, domain: DomainName, sessionId?: string) =>
+  hubFetch<{ id: string; assets: string[]; trash: 'removed' | 'none' | 'left' }>(
+    `${notePath(id)}/purge`, { method: 'POST', body: JSON.stringify({ domain, sessionId }) }
+  );
+
+/** Like `purgeNote`, but keeps the HTTP status so a bulk run can tell a refusal (409) from a 403. */
+export async function purgeNoteChecked(id: string, domain: DomainName, sessionId?: string): Promise<'purged' | 'skipped' | 'forbidden' | 'failed'> {
+  try {
+    const res = await fetch(`${notePath(id)}/purge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain, sessionId }),
+    });
+    if (res.ok) return 'purged';
+    return res.status === 403 ? 'forbidden' : res.status === 409 ? 'skipped' : 'failed';
+  } catch {
+    return 'failed';
+  }
+}
+
+export const confirmDeletes = (domain: DomainName, ids: string[]) =>
+  hubFetch('/api/vault/confirm-deletes', { method: 'POST', body: JSON.stringify({ domain, ids }) });
+
+export const dismissReturn = (domain: DomainName, id: string) =>
+  hubFetch(notePath(id) + '/dismiss-return', { method: 'POST', body: JSON.stringify({ domain }) });
 
 export const archiveNote = (id: string, baseVersion: number) =>
   writeNote(`${notePath(id)}/archive`, 'POST', { baseVersion });
 
 /** `sessionId` is linked only when none of the note's earlier sessions still exists. */
-export const restoreNote = (id: string, sessionId?: string) =>
-  writeNote(`${notePath(id)}/restore`, 'POST', { sessionId });
+export const restoreNote = (id: string, sessionId?: string, domain?: DomainName) =>
+  writeNote(`${notePath(id)}/restore`, 'POST', { sessionId, domain });
 
-export const fetchRevisions = (id: string) =>
-  hubFetch<{ revisions: NoteRevisionMeta[] }>(`${notePath(id)}/revisions`).then((r) => r.revisions);
+/** Where `restoreNote` will put a deleted note: the hub applies the same rule, so this is what happens. */
+export interface RestorePreview { id: string; domain: DomainName; relPath: string; original: string; renamed: boolean }
+export const fetchRestorePreview = (id: string, domain: DomainName, sessionId?: string) =>
+  hubFetch<RestorePreview>(`${notePath(id)}/restore-preview?${new URLSearchParams({ domain, ...(sessionId ? { sessionId } : {}) })}`);
 
-export const fetchRevision = (id: string, version: string) =>
-  hubFetch<{ version: number; markdown: string }>(`${notePath(id)}/revisions/${version}`);
+export const fetchRevisions = (id: string, sessionId?: string) =>
+  hubFetch<{ revisions: NoteRevisionMeta[] }>(noteReadUrl(id, sessionId, '/revisions')).then((r) => r.revisions);
+
+export const fetchRevision = (id: string, version: string, sessionId?: string) =>
+  hubFetch<{ version: number; markdown: string }>(noteReadUrl(id, sessionId, `/revisions/${version}`));
 
 export async function uploadImage(note: NoteSummary, file: File) {
   if (file.size > 5 * 1024 * 1024) throw new Error('Image exceeds 5 MB');

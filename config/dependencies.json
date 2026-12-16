@@ -12,9 +12,55 @@
     { "example": "config/routing.example.json", "target": "config/routing.json" },
     { "example": "config/mcps.example.json", "target": "config/mcps.json" },
     { "example": "config/plugins.example.json", "target": "config/plugins.json" },
+    { "example": "config/livesync.example.json", "target": "config/livesync.json", "mode": "600" },
     { "example": "config/providers.example.json", "target": "config/providers.json" }
   ],
   "dependencies": [
+    {
+      "id": "hub-yaml",
+      "name": "Hub YAML parser",
+      "category": "runtime",
+      "required": true,
+      "checkCmd": "node -e \"require('yaml').parseDocument('')\"",
+      "install": {
+        "linux": "npm install --workspace apps/hub",
+        "darwin": "npm install --workspace apps/hub"
+      },
+      "authHint": "Install the hub workspace dependencies from the repository root."
+    },
+    {
+      "id": "docker",
+      "name": "Docker Engine for LiveSync CLI",
+      "category": "runtime",
+      "required": false,
+      "checkCmd": "docker info >/dev/null 2>&1",
+      "install": {
+        "linux": "sudo apt-get update && sudo apt-get install -y docker.io",
+        "darwin": "brew install --cask docker"
+      },
+      "authHint": "Start Docker and verify the current account can run docker info before installing LiveSync CLI."
+    },
+    {
+      "id": "systemd-user",
+      "name": "systemd user manager for Midgard LiveSync",
+      "category": "runtime",
+      "required": false,
+      "checkCmd": "systemctl --user show-environment >/dev/null",
+      "install": { "linux": "sudo apt-get install -y systemd libpam-systemd" },
+      "authHint": "Use a systemd user session on Midgard. See docs/LIVESYNC.md for the user service."
+    },
+    {
+      "id": "livesync-cli",
+      "name": "Self-hosted LiveSync CLI 1.0.56 (Docker)",
+      "category": "runtime",
+      "required": false,
+      "checkCmd": "docker image inspect ghcr.io/vrtmrz/livesync-cli@sha256:74abb9af68e373c7b4683399220a215265f440220437151eb31ca468be22247c >/dev/null 2>&1",
+      "install": {
+        "linux": "docker pull ghcr.io/vrtmrz/livesync-cli@sha256:74abb9af68e373c7b4683399220a215265f440220437151eb31ca468be22247c",
+        "darwin": "docker pull ghcr.io/vrtmrz/livesync-cli@sha256:74abb9af68e373c7b4683399220a215265f440220437151eb31ca468be22247c"
+      },
+      "authHint": "Use the pinned Docker image with separate /data and /vault mounts. Pass --settings /data/settings.json explicitly. Keep CouchDB credentials and the E2EE passphrase in a private file outside git. Enable encryption and path obfuscation before syncing. On the phone open Obsidian → Settings → Files and links → Default location for new attachments. Choose In subfolder under current folder → Assets for a folder beside each note. For a fixed destination choose In the folder specified below → PERSONAL/Notes/Assets only for PERSONAL notes, or choose Same folder as current file. Avoid the vault root."
+    },
     {
       "id": "du",
       "name": "Disk usage (du)",

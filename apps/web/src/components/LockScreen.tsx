@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { ShieldCheck } from 'lucide-react';
 import { PIN_LENGTH, PinPad, applyPinKey } from './PinPad';
 import {
+  blockAgents,
+  readAgentsBlocked,
   pinProblem,
   refreshAuth,
   setLockKeyHandler,
@@ -27,6 +29,23 @@ function lockHost(): HTMLDivElement {
 export function LockScreen() {
   const lock = useLock();
   const blocked = lock.mode !== 'open';
+  const [blockedAgents, setBlockedAgents] = useState(false);
+
+  // The hub owns the block, so a reload or another browser sees the same state.
+  useEffect(() => {
+    if (lock.mode !== 'locked') {
+      setBlockedAgents(false);
+      return;
+    }
+    let live = true;
+    const poll = () => void readAgentsBlocked().then((b) => live && b !== null && setBlockedAgents(b));
+    poll();
+    const id = window.setInterval(poll, 5000);
+    return () => {
+      live = false;
+      window.clearInterval(id);
+    };
+  }, [lock.mode]);
 
   useLayoutEffect(() => {
     if (!blocked) return;
@@ -73,9 +92,63 @@ export function LockScreen() {
       <div className="m-auto flex flex-col items-center gap-4 text-center max-w-xs">
         {lock.mode === 'setup' ? <SetPinForm /> : <UnlockForm lock={lock} />}
       </div>
-      <img src="/icon-96x96.png" alt="Niu-Heimar" className="fixed bottom-4 right-4 w-12 h-12 pointer-events-none" />
+      <StopLogo active={blockedAgents} onBlocked={() => setBlockedAgents(true)} locked={lock.mode === 'locked'} />
     </div>,
     lockHost()
+  );
+}
+
+/**
+ * The logo. Pressing it stops every agent and blocks new ones until the screen is unlocked; the logo is
+ * shown inverted while that block is active.
+ */
+function StopLogo({ active, locked, onBlocked }: { active: boolean; locked: boolean; onBlocked: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const logo = (
+    <img
+      src="/icon-96x96.png"
+      alt=""
+      className="w-12 h-12 transition-[filter] duration-200"
+      style={{ filter: active ? 'invert(1)' : undefined }}
+    />
+  );
+  if (!locked) return <div className="fixed bottom-4 right-4 pointer-events-none">{logo}</div>;
+
+  const label = active ? 'Agents stopped and blocked' : 'Stop and block all agents';
+  return (
+    <div className="group fixed bottom-4 right-4">
+      <button
+        type="button"
+        disabled={busy || active}
+        aria-pressed={active}
+        aria-label={label}
+        onClick={async () => {
+          setBusy(true);
+          const ok = await blockAgents();
+          setBusy(false);
+          if (ok) onBlocked();
+        }}
+        className="block rounded-xl niu-hover-surface disabled:cursor-default"
+      >
+        {logo}
+      </button>
+      <div
+        role="tooltip"
+        className="pointer-events-none absolute bottom-full right-0 mb-2 w-56 rounded-lg px-3 py-2 text-left text-[11px] leading-relaxed shadow-lg opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+        style={{
+          backgroundColor: 'var(--niu-bg-elevated)',
+          color: 'var(--niu-text-primary)',
+          border: '1px solid var(--niu-text-muted)',
+        }}
+      >
+        <div className="font-semibold">{label}</div>
+        <div style={{ color: 'var(--niu-text-muted)' }}>
+          {active
+            ? 'No agent can start or receive input. Unlock to resume.'
+            : 'Kills every running agent and blocks new ones until you unlock.'}
+        </div>
+      </div>
+    </div>
   );
 }
 

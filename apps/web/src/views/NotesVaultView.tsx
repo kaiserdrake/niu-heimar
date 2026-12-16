@@ -5,6 +5,8 @@ import type { DomainName } from '../types';
 import type { ToastItem } from '../components/Toast';
 import { NoteCompare } from '../components/notes/NoteCompare';
 import { NoteReader } from '../components/notes/NoteReader';
+import { readSession } from '../lib/vaultApi';
+import { isAllowedNote } from '../lib/notesViewModel';
 import { allTreeNotes, NotesTree, useNoteTree, type NoteDraftRequest } from '../components/notes/NotesTree';
 
 // ============================================================================
@@ -66,6 +68,15 @@ export function NotesVaultView({
     });
   }
   const { id: selectedId, history, compare, highlightLine } = view;
+  // A stored, routed or linked id is only loaded once it is in the allowed tree, so the reader never
+  // asks for a foreign note (the hub still enforces this for WORK through the session on each read).
+  // Once a note has been allowed in this domain it stays mounted, so a note that is deleted or moved
+  // away while open still shows the reader's own deleted state rather than vanishing.
+  const okRef = useRef({ domain: activeDomain, ids: new Set<string>() });
+  if (okRef.current.domain !== activeDomain) okRef.current = { domain: activeDomain, ids: new Set() };
+  if (data.tree && isAllowedNote(selectedId, data.tree.notes, data.tree.archived)) okRef.current.ids.add(selectedId);
+  const allowed = okRef.current.ids.has(selectedId);
+  const readSid = readSession(activeDomain, sessionId);
 
   const navigate = (id: string, withCompare = false, lineTarget?: { line: number; seq: number }) =>
     setView((v) => ({
@@ -147,15 +158,16 @@ export function NotesVaultView({
           if (!section || ![...section.notes, ...section.archived].some(n => n.id === selectedId)) e.preventDefault();
         }}
       >
-        {!selectedId ? (
+        {!selectedId || !allowed ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-3 font-mono text-xs" style={{ color: t.textMuted }}>
             <BookOpen className="w-6 h-6" />
-            <div>{data.tree && notes.length === 0 ? 'No notes yet' : 'Pick a note from the tree'}</div>
+            <div>{!data.tree && selectedId ? 'Loading…' : data.tree && notes.length === 0 ? 'No notes yet' : 'Pick a note from the tree'}</div>
           </div>
         ) : compare ? (
           <NoteCompare
             key={selectedId}
             noteId={selectedId}
+            sessionId={readSid}
             t={t}
             onClose={() => setView((v) => ({ ...v, compare: false }))}
           />
@@ -197,6 +209,7 @@ export function NotesVaultView({
       <aside className="shrink-0 flex flex-col min-h-0 overflow-hidden" style={{ width, backgroundColor: t.bgChrome }}>
         <NotesTree
           data={data}
+          surface="full"
           domain={activeDomain}
           sessionId={sessionId}
           projectId={projectId}

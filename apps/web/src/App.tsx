@@ -87,7 +87,7 @@ import { NoteWindowLayer } from './components/notes/NoteWindowLayer';
 import { openNoteEditor, publishNoteEvent, requestMinimizeVisibleNotes, useNoteWindows } from './lib/noteWindows';
 import { doubleEscapeDetector } from './lib/doubleEscape';
 import { getBookmarkedNote } from './lib/noteBookmark';
-import { fetchNote } from './lib/vaultApi';
+import { fetchNote, readSession } from './lib/vaultApi';
 import type { NotesTarget } from './views/NotesVaultView';
 import { AdeSuggestionPill } from './components/AdeSuggestionPill';
 import {
@@ -559,6 +559,7 @@ export default function App() {
   const [spawnRole, setSpawnRole] = useState('ui-design');
   const [spawnTask, setSpawnTask] = useState('');
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [workspaceProjectId, setWorkspaceProjectId] = useState('');
   const [spacesCollapsed, setSpacesCollapsed] = useState(() => localStorage.getItem('niu:spacesCollapsed') === '1');
   const [sessionsCollapsed, setSessionsCollapsed] = useState(() => localStorage.getItem('niu:sessionsCollapsed') === '1');
   useEffect(() => {
@@ -758,6 +759,7 @@ export default function App() {
   /** Switch the active session: clear the previous session's agents right away, then load the new ones. */
   const selectSession = (sid: string, opts?: { source: 'user' }) => {
     if (!sid) return;
+    setWorkspaceProjectId('');
     if (sid === activeSessionId && sid === activeSessionIdRef.current && agents.length > 0) {
       return;
     }
@@ -837,7 +839,7 @@ export default function App() {
     known.add(id);
     // Archiving or restoring is not a new proposal.
     if (movedInArchive) return;
-    const note = await fetchNote(id).catch(() => null);
+    const note = await fetchNote(id, readSession(activeDomainRef.current, activeSessionIdRef.current || undefined)).catch(() => null);
     if (!note?.isProposal || noteWindowsRef.current.some((w) => w.id === id)) return;
     // Stay inside the domain on screen (WORK and PERSONAL never mix).
     if (note.domain !== 'UNASSIGNED' && note.domain !== activeDomainRef.current) return;
@@ -1496,7 +1498,12 @@ export default function App() {
     return items;
   }, [agents, blockedAgentsByKey, transcriptsByKey]);
   const activeSession = sessions.find((s) => s.id === activeSessionId) || activeSessions[0] || sessions[0];
-  const activeProject = projects.find((p) => p.id === activeSession?.project_id) || projects[0];
+  // Going back to the main window (ADE, Chat, Diff…) returns to the active session's workspace.
+  useEffect(() => { setWorkspaceProjectId(''); }, [activeNav, activeView]);
+  const workspaceProject = workspaceProjectId ? projects.find((p) => p.id === workspaceProjectId) : undefined;
+  const activeProject = workspaceProject || projects.find((p) => p.id === activeSession?.project_id) || projects[0];
+  // With a workspace selected and no session, the right sidebar browses the workspace itself.
+  const panelSessionId = workspaceProject ? `project:${workspaceProject.id}` : activeSessionId;
   const activeDomain = activeProject?.domain || 'PERSONAL';
   activeDomainRef.current = activeDomain;
   const currentAgent = agents.find((a) => a.herdr_id === activeHerdrId) || agents[0];
@@ -2603,6 +2610,7 @@ export default function App() {
   }, [inDiffView]);
 
   const switchView = async (next: ViewId) => {
+    setWorkspaceProjectId('');
     setActiveNav('workspace');
     setActiveView(next);
     if (next === 'diff' && activeSessionId) {
@@ -3364,7 +3372,8 @@ export default function App() {
                                         if (s) {
                                           selectSession(s.id, { source: 'user' });
                                         } else {
-                                          openNewSessionModal(p.id);
+                                          setWorkspaceProjectId(p.id);
+                                          setRightOpen(true);
                                         }
                                       }}
                                       className="flex-1 min-w-0 px-2 py-1 rounded-md text-left text-[11.5px] truncate flex items-center gap-2 niu-hover-surface transition-colors"
@@ -3705,6 +3714,30 @@ export default function App() {
 
           {/* Center Pane */}
           <main data-app-main className="relative flex-1 flex flex-col min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
+            {workspaceProject && (
+              <div
+                role="status"
+                className="absolute inset-0 z-30 flex items-center justify-center p-6 text-center"
+                style={{ backgroundColor: t.bgMain }}
+              >
+                <div className="max-w-sm space-y-3">
+                  <div className="text-[13px] font-semibold" style={{ color: t.textPrimary }}>
+                    No session yet for {workspaceProject.name}
+                  </div>
+                  <p className="text-xs" style={{ color: t.textMuted }}>
+                    Browse its Files and Notes in the right sidebar, or start a session to work in this workspace.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => openNewSessionModal(workspaceProject.id)}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold"
+                    style={{ backgroundColor: t.blue, color: '#ffffff' }}
+                  >
+                    + New session
+                  </button>
+                </div>
+              </div>
+            )}
             {sessionMenu && (() => {
               const target = sessions.find((x) => x.id === sessionMenu.sessionId);
               if (!target) return null;
@@ -4136,8 +4169,8 @@ export default function App() {
                       setSelectedNodeId(hid);
                     }
                   }}
-                  agents={agents}
-                  edges={edges}
+                  agents={workspaceProject ? [] : agents}
+                  edges={workspaceProject ? [] : edges}
                   selectedNodeId={selectedNodeId}
                   activeHerdrId={currentAgent?.herdr_id || 't1'}
                   onSelectNode={setSelectedNodeId}
@@ -4149,7 +4182,7 @@ export default function App() {
                   onTriggerTitleAlert={(panel, title) => setTitleAlert({ panel, title, session: activeSessionId })}
                   onClearTitleAlert={() => setTitleAlert(null)}
                   onClose={() => setRightOpen(false)}
-                  sessionId={activeSessionId}
+                  sessionId={panelSessionId}
                   notify={notify}
                   filesDirtySeq={filesDirtySeq}
                   mode={panelMode}
@@ -4176,7 +4209,7 @@ export default function App() {
         </div>
       )}
 
-      <NoteWindowLayer activeDomain={activeDomain} notifyError={notifyError} t={t} fontSize={fontSize} fontFamily={activeFontStack} />
+      <NoteWindowLayer activeDomain={activeDomain} sessionId={activeSessionId || undefined} notifyError={notifyError} t={t} fontSize={fontSize} fontFamily={activeFontStack} />
       {proposalToast && (
         <div
           role="status"
@@ -4223,6 +4256,7 @@ export default function App() {
           mode={paletteMode}
           onModeChange={setPaletteMode}
           domain={activeDomain}
+          sessionId={activeSessionId}
           query={paletteQuery}
           onQueryChange={(query) => {
             if (paletteMode === 'commands') {

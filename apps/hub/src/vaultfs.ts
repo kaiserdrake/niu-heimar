@@ -55,6 +55,11 @@ export function restoredPath(rel: string): string {
   return [domain, ...rest].join('/');
 }
 
+/** The restore name for the nth clash: `dir/Name.md` -> `dir/Name (1).md`. The one rule the hub and its preview share. */
+export function numberedPath(rel: string, n: number): string {
+  return `${rel.replace(/\.md$/i, '')} (${n}).md`;
+}
+
 /** An archived note keeps the folder it came from. */
 export function folderOfPath(rel: string): string {
   const parts = (isArchivedPath(rel) ? restoredPath(rel) : rel).split('/').slice(0, -1);
@@ -218,6 +223,86 @@ export class VaultFileStore {
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.renameSync(source, target);
     return this.relFromAbsolute(target)!;
+  }
+
+  /**
+   * Deletes one plain attachment (not a note) under a domain folder: a regular, singly-linked file
+   * with no dot or symlink component. Returns false when there is nothing safe to delete.
+   */
+  public removeAttachment(rel: string): boolean {
+    const parts = rel.split('/');
+    if (!rel || rel.includes('\\') || rel.includes('\0') || parts.some((p) => !p || p.startsWith('.')) || !isDomain(parts[0])) return false;
+    let current = this.vaultDir;
+    try {
+      for (const part of parts) {
+        current = path.join(current, part);
+        if (fs.lstatSync(current).isSymbolicLink()) return false;
+      }
+      const stat = fs.lstatSync(current);
+      if (!stat.isFile() || stat.nlink !== 1) return false;
+      fs.unlinkSync(current);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Absolute path of a regular file inside a `<domain>/.trash/deleted-<batch>` folder, or null when it is not one. */
+  private trashedFile(rel: string): string | null {
+    const parts = rel.split('/');
+    if (parts.length < 4 || !isDomain(parts[0]) || parts[1] !== '.trash' || !parts[2].startsWith('deleted-') ||
+        rel.includes('\\') || rel.includes('\0') || parts.some((p) => !p || p === '.' || p === '..')) return null;
+    let current = this.vaultDir;
+    try {
+      for (const part of parts) {
+        current = path.join(current, part);
+        if (fs.lstatSync(current).isSymbolicLink()) return null;
+      }
+      return fs.lstatSync(current).isFile() ? current : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Files that deleting `rel` may have left under its domain's trash, one per batch folder. */
+  public trashCopies(rel: string): string[] {
+    const [domain, ...rest] = rel.split('/');
+    if (!isDomain(domain) || !rest.length) return [];
+    const root = path.join(this.vaultDir, domain, '.trash');
+    let batches: string[];
+    try {
+      if (!fs.lstatSync(root).isDirectory()) return [];
+      batches = fs.readdirSync(root).filter((name) => name.startsWith('deleted-'));
+    } catch {
+      return [];
+    }
+    return batches.map((b) => [domain, '.trash', b, ...rest].join('/')).filter((r) => this.trashedFile(r));
+  }
+
+  public readTrashed(rel: string): string | null {
+    const abs = this.trashedFile(rel);
+    try {
+      return abs && fs.statSync(abs).size <= MAX_NOTE_BYTES ? fs.readFileSync(abs, 'utf8') : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Deletes one trashed file, then its now-empty folders up to and including the batch directory. */
+  public removeTrashed(rel: string): boolean {
+    const abs = this.trashedFile(rel);
+    if (!abs) return false;
+    try {
+      fs.unlinkSync(abs);
+      const stop = path.join(this.vaultDir, ...rel.split('/').slice(0, 3));
+      for (let dir = path.dirname(abs); dir.startsWith(stop); dir = path.dirname(dir)) {
+        if (fs.readdirSync(dir).length) break;
+        fs.rmdirSync(dir);
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Moves a note file without changing it. Returns false when `to` is already taken. */
