@@ -1,17 +1,16 @@
 import { revisionKey, canCompare } from '../../lib/noteAutosave';
-import { attachmentRef, noteImages, noteStem, resolveWikilink } from '../../lib/noteImages';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { noteImages, resolveWikilink } from '../../lib/noteImages';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Check, ChevronDown, ChevronRight, Loader2, Pencil } from 'lucide-react';
 import type { ThemeTokens } from '../../theme';
 import type { DomainName, ProposalStatus } from '../../types';
-import { extractWikilinks } from '../../lib/format';
+import type { ResolvedNote } from '../../lib/noteGraph';
 import { openNoteEditor, subscribeNoteEvents, useLiveDraft } from '../../lib/noteWindows';
 import { resolveReaderDraft } from '../../lib/liveDraft';
 import {
   fetchNote,
   NoteConflictError,
   readSession,
-  searchNotes,
   setNoteStatus,
   type NoteDetail,
   type NoteSummary,
@@ -23,55 +22,16 @@ import { useConfirm } from '../../lib/useConfirm';
 import { archiveProposal, markNoteSeen, NoteStatusChip, restoreProposal } from './NotesTree';
 import { isLocal } from './noteRows';
 
-/** Cap on candidates fetched to confirm backlinks. */
-const MAX_BACKLINK_CANDIDATES = 30;
-
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
-
-const linkTargets = (markdown: string) =>
-  extractWikilinks(markdown)
-    .map((raw) => raw.split('|')[0].split('#')[0].trim())
-    .filter(target => target && !attachmentRef.test(target));
-
-function useBacklinks(note: NoteDetail | null, domain: DomainName | undefined, notes: NoteSummary[], sessionId?: string): NoteSummary[] {
-  const [ids, setIds] = useState<string[]>([]);
-  const notesRef = useRef(notes);
-  notesRef.current = notes;
-  const hasNotes = notes.length > 0;
-
-  useEffect(() => {
-    setIds([]);
-    if (!note || !domain || !hasNotes) return;
-    let cancelled = false;
-    void (async () => {
-      const found = await Promise.all(
-        [...new Set([note.id, note.title, noteStem(note), ...(note.aliases ?? [])])].map((key) => searchNotes(domain, `[[${key}`, false, sessionId).catch(() => []))
-      );
-      const candidates = [...new Set(found.flat())].filter((id) => id !== note.id).slice(0, MAX_BACKLINK_CANDIDATES);
-      const confirmed = await Promise.all(
-        candidates.map((id) =>
-          fetchNote(id, sessionId)
-            .then((other) =>
-              isLocal(other.domain, domain) && linkTargets(other.markdown).some((x) => resolveWikilink(x, notesRef.current)?.id === note.id) ? id : null
-            )
-            .catch(() => null)
-        )
-      );
-      if (!cancelled) setIds(confirmed.filter((id): id is string => id !== null));
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [note?.id, note?.title, note?.relPath, note?.version, domain, hasNotes, sessionId]);
-
-  return ids.map((id) => notes.find((n) => n.id === id)).filter((n): n is NoteSummary => Boolean(n));
-}
 
 export function NoteReader({
   noteId,
   domain: activeDomain,
   sessionId,
   notes: allNotes,
+  graphLinks,
+  linksStatus,
+  renderLocalGraph,
   highlightLine,
   onNavigate,
   onBack,
@@ -87,6 +47,9 @@ export function NoteReader({
   sessionId?: string;
   /** Every note in the tree, archived ones last, for resolving links. */
   notes: NoteSummary[];
+  graphLinks?: ResolvedNote;
+  linksStatus: 'ready' | 'loading' | 'unavailable';
+  renderLocalGraph?: (note: NoteSummary) => ReactNode;
   /** Optional 1-based line number from content search to scroll to and flash. */
   highlightLine?: { line: number; seq: number };
   onNavigate: (id: string) => void;
@@ -243,8 +206,8 @@ export function NoteReader({
   // Links resolve among the note's own section only.
   const linkDomain = local ? activeDomain : domain === 'UNASSIGNED' ? undefined : domain;
   const notes = allNotes.filter((n) => (linkDomain ? isLocal(n.domain, linkDomain) : n.domain === domain));
-  const backlinks = useBacklinks(current, linkDomain, notes, readSid);
-  const outgoing = useMemo(() => [...new Set(linkTargets(current?.markdown || ''))], [current?.markdown]);
+  const backlinks = graphLinks?.backlinks ?? [];
+  const outgoing = graphLinks?.outgoing ?? [];
 
   const follow = (target: string) => {
     const hit = resolveWikilink(target, notes);
@@ -326,9 +289,10 @@ export function NoteReader({
   };
 
   const button = 'px-2.5 py-1 rounded text-xs flex items-center gap-1 disabled:opacity-40';
+  const isWiki = !current.isProposal && current.projectId && current.domain !== 'UNASSIGNED' && current.author === 'wiki-curator';
   const meta = (
     <div className="font-mono text-[11px]" style={{ color: t.textMuted }}>
-      {current.author} · v{revisionKey(current)} · {new Date(current.updatedAt).toLocaleString()}
+      {current.author} · v{revisionKey(current)} · {isWiki && 'Last updated '}{new Date(current.updatedAt).toLocaleString()}
     </div>
   );
   const displayMarkdown = draftState?.displayMarkdown ?? current.markdown;
@@ -556,7 +520,10 @@ export function NoteReader({
           )}
           {meta}
           <Markdown
-            text={displayMarkdown} {...noteImages(current.domain, current.relPath)}
+            text={isWiki
+              ? displayMarkdown.replace(/ <!-- wiki-event: (?:approval:[A-Za-z0-9_-]+:\d+|(?:archive|delete):[A-Za-z0-9_-]+:[\dT:Z.-]+|update:[\dT:Z.-]+) -->$/gm, '')
+              : displayMarkdown}
+            {...noteImages(current.domain, current.relPath)}
             t={t}
             onWikilink={follow}
             canCreateLink={local}
@@ -577,7 +544,8 @@ export function NoteReader({
           style={{ color: t.textMuted }}
         >
           {linksOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-          Links: {backlinks.length} backlink{backlinks.length === 1 ? '' : 's'} · {outgoing.length} outgoing
+          {linksStatus === 'loading' ? 'Loading links…' : linksStatus === 'unavailable' ? 'Links unavailable' :
+            `Links: ${backlinks.length} backlink${backlinks.length === 1 ? '' : 's'} · ${outgoing.length} outgoing`}
         </button>
         {linksOpen && (
           <div className="px-4 pb-2 max-h-40 overflow-y-auto flex flex-wrap gap-x-3 gap-y-1">
@@ -592,13 +560,12 @@ export function NoteReader({
                 ← {b.title}
               </button>
             ))}
-            {outgoing.map((target) => {
-              const hit = resolveWikilink(target, notes);
+            {outgoing.map(({ target, note: hit }) => {
               return (
                 <button
-                  key={target}
+                  key={hit ? `note:${hit.id}` : `missing:${target}`}
                   type="button"
-                  onClick={() => follow(target)}
+                  onClick={() => hit ? onNavigate(hit.id) : onCreateNote(target)}
                   className="hover:underline"
                   style={{ color: hit ? t.cyan : t.textMuted }}
                   disabled={!hit && !local}
@@ -611,6 +578,8 @@ export function NoteReader({
           </div>
         )}
       </div>
+
+      {!deleted && renderLocalGraph?.(current)}
 
       {draftMenuPos && draftState?.hasDraft && (
         <TerminalContextMenu

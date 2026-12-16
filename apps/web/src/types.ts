@@ -77,6 +77,8 @@ export interface AgentNode {
   tokens_in: number;
   tokens_out: number;
   summary: string;
+  /** Last time the agent entered or left a busy/failed state (hub-set, UTC). */
+  updated_at?: string;
 }
 
 export interface AgentEdge {

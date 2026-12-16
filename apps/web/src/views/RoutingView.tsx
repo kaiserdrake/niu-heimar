@@ -232,8 +232,15 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
     });
   };
 
-  const workflowEntries = Object.entries(routing.roles || {});
-  const taskEntries = Object.entries(routing.taskRoutes || {});
+  // The hub-only wiki curator is stored under roles but is presented with the granular task routes.
+  const isTaskLike = (key: string, rule: RoleRoutingRule) =>
+    key === 'wiki-curator' || (rule as { hubOnly?: boolean }).hubOnly === true;
+  const workflowEntries = Object.entries(routing.roles || {}).filter(([k, r]) => !isTaskLike(k, r));
+  const movedRoleEntries = Object.entries(routing.roles || {}).filter(([k, r]) => isTaskLike(k, r));
+  const taskEntries = [
+    ...Object.entries(routing.taskRoutes || {}).filter(([k]) => !movedRoleEntries.some(([m]) => m === k)),
+    ...movedRoleEntries,
+  ];
   const visibleEntries = activeSection === 'workflow' ? workflowEntries : taskEntries;
 
   return (
@@ -467,7 +474,7 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
               </thead>
               <tbody>
                 {visibleEntries.map(([key, rule]) => {
-                  const onUpdate = activeSection === 'workflow' ? updateWorkflowRule : updateTaskRule;
+                  const onUpdate = routing.roles?.[key] === rule ? updateWorkflowRule : updateTaskRule;
                   const fallback = rule.fallback || {
                     provider: 'gemini-neon' as ProviderId,
                     model: 'gemini-4-neon-medium',

@@ -1,5 +1,5 @@
 /**
- * Fallback for agents that ignore the brief: watches the transcripts of local sessions for writes
+ * Fallback for agents that ignore the brief: watches the host transcripts of active sessions for writes
  * into the vault and links the note to the session. Only new transcript bytes are read.
  */
 import fs from 'node:fs';
@@ -10,7 +10,7 @@ import type { VaultService } from './service.js';
 
 export interface LinkableSession {
   id: string;
-  /** Working directory of the session's agents (local projects only). */
+  /** Host cwd for the brief-based fallback scan, including the home fallback for SSH projects. */
   cwd: string;
   startedAt: number;
   /**

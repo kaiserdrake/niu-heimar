@@ -29,8 +29,23 @@ export function noteStem(note: Pick<NoteSummary, 'relPath'>) {
   return note.relPath.split('/').pop()!.replace(/\.md$/i, '');
 }
 
-export function noteLink(note: Pick<NoteSummary, 'relPath' | 'title'>) {
-  return `[[${noteStem(note)}|${note.title.replace(/[\[\]|\r\n]/g, ' ')}]]`;
+export const isWikiRoot = (folder: string) => /^wiki$/i.test(folder);
+export const isProtectedWikiFolder = (folder: string) => /^wiki(?:\/projects(?:\/|$)|$)/i.test(folder);
+
+export const isProjectProposalPath = (relPath: string) =>
+  /^(?:PERSONAL|WORK|EXTRAS)\/(?:Archive\/)?Wiki\/Projects\/[^/]+\/proposals\//i.test(relPath);
+
+type NoteLocation = Pick<NoteSummary, 'author' | 'relPath'> & Partial<Pick<NoteSummary, 'isProposal'>>;
+
+export function isWikiNote(note: NoteLocation): boolean {
+  const folder = /^(?:PERSONAL|WORK|EXTRAS)\/(?:Archive\/)?(.+)\/[^/]+$/.exec(note.relPath)?.[1];
+  return !note.isProposal && !isProjectProposalPath(note.relPath) &&
+    (note.author === 'wiki-curator' || (folder !== undefined && isProtectedWikiFolder(folder)));
+}
+
+export function noteLink(note: NoteLocation & Pick<NoteSummary, 'id' | 'title'>) {
+  const target = note.isProposal || isProjectProposalPath(note.relPath) || isWikiNote(note) ? note.id : noteStem(note);
+  return `[[${target}|${note.title.replace(/[\[\]|\r\n]/g, ' ')}]]`;
 }
 
 /** The note a `[[target]]` points at: by id, then title, then file name. */

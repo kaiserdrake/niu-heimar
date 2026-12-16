@@ -20,6 +20,7 @@ export interface RoutingPreset {
 }
 
 export interface RoleRoutingRule {
+  hubOnly?: boolean;
   label: string;
   description: string;
   default: RouteTarget;
@@ -170,6 +171,7 @@ export interface SessionRecord {
   title: string;
   description: string;
   description_locked?: number;
+  project_domain?: DomainName | null;
   lead_provider?: ProviderId | null;
   lead_model?: string | null;
   project_id: string;

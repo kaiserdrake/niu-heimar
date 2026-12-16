@@ -16,6 +16,18 @@
     "autoDeleteDays": 7
   },
   "roles": {
+    "wiki-curator": {
+      "label": "Project Wiki Curator",
+      "description": "Summarize approved decisions and completed work for project wiki pages",
+      "hubOnly": true,
+      "default": { "provider": "claude", "model": "sonnet" },
+      "fallback": { "provider": "gemini-neon", "model": "claude-sonnet-5-5-high" },
+      "byComplexity": {
+        "low": { "provider": "claude", "model": "sonnet" },
+        "medium": { "provider": "claude", "model": "sonnet" },
+        "high": { "provider": "claude", "model": "opus" }
+      }
+    },
     "planner": {
       "label": "Development Planner",
       "description": "Spec breakdown and architecture planning",

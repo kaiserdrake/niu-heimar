@@ -6,6 +6,7 @@ import { isArchivedPath, isDomain, VaultPathError } from '../vaultfs.js';
 import { cleanFeedback } from './approval.js';
 import { buildVaultBrief } from './brief.js';
 import { domainsCompatible, VaultConflictError, VaultError, type SessionInfo, type VaultService, type NoteDetail } from './service.js';
+import type { WikiJobs } from './wikiJobs.js';
 
 /** Forward vault changes without broadcasting note bodies. */
 export function forwardVaultEvents(vault: VaultService, emit: (event: string, payload: unknown) => void): void {
@@ -34,6 +35,10 @@ export function registerVaultRoutes(
     db: HubDatabase;
     vault: VaultService;
     sessionInfo: (id: string) => SessionInfo | undefined;
+    wiki?: {
+      jobs: WikiJobs;
+      past: Parameters<WikiJobs['queueProject']>[2];
+    };
     /** Called after a proposal becomes approved; returns what to tell the user. */
     onApproved?: (note: NoteDetail) => Promise<string>;
     /** Called when the user rejects or asks for changes, with their typed details (may be empty). */
@@ -83,7 +88,7 @@ export function registerVaultRoutes(
     if ([query.domain, body?.domain, params.domain].some(d => d !== undefined && d !== session.domain))
       return reply.code(session.domain === 'WORK' ? 403 : 400).send({ error: 'Session domain mismatch' });
     const id = params.id ?? (typeof body?.id === 'string' ? body.id : undefined);
-    const note = id && db.getVaultNote(id);
+    const note = id && (db.getVaultNote(id) ?? (req.method === 'GET' ? vault.noteAtPath(id) : undefined));
     // WORK sessions get an explicit 403 for cross-domain reads; other denials stay 404.
     if (note && !domainsCompatible(note.domain, session.domain) && session.domain === 'WORK' && req.method === 'GET')
       return reply.code(403).send({ error: 'Note belongs to another domain' });
@@ -115,6 +120,45 @@ export function registerVaultRoutes(
   app.get<{ Querystring: { domain?: string; sessionId?: string } }>('/api/vault/tree', async (req, reply) =>
     run(reply, () => vault.tree(domainOf(req.query.domain), req.query.sessionId))
   );
+
+  app.get<{ Querystring: { domain?: string; sessionId?: string } }>('/api/vault/graph', async ({ query }, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return run(reply, () => vault.graph(domainOf(query.domain)));
+  });
+
+  const wiki = deps.wiki;
+  if (wiki) {
+    app.get<{ Querystring: { domain?: string; sessionId?: string; projectId?: string } }>(
+      '/api/vault/wiki/jobs', async ({ query }, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        return run(reply, () => {
+          // Projectless legacy sessions have no known domain and are visible only in an unscoped listing.
+          const domain = query.domain === undefined && query.sessionId === undefined ? 'UNASSIGNED' : domainOf(query.domain);
+          return { jobs: wiki.jobs.list(domain, query.projectId === undefined ? undefined : str(query.projectId, 'projectId')) };
+        });
+      }
+    );
+    app.patch<{ Params: { jobId: string }; Body: Record<string, unknown> | undefined }>(
+      '/api/vault/wiki/jobs/:jobId', async ({ params, body }, reply) => run(reply, () => {
+        const domain = domainOf(body?.domain);
+        const action = body?.action;
+        if (action !== 'retry' && action !== 'dismiss') throw new VaultError(400, 'Invalid wiki job action');
+        if (!/^[1-9]\d{0,18}$/.test(params.jobId)) throw new VaultError(400, 'Invalid wiki job id');
+        wiki.jobs.change(domain, params.jobId, action);
+        return { ok: true };
+      })
+    );
+    app.post<{ Params: { projectId: string }; Body: Record<string, unknown> | undefined }>(
+      '/api/vault/wiki/projects/:projectId/update', async ({ params, body }, reply) => {
+        try {
+          await wiki.jobs.queueProject(domainOf(body?.domain), params.projectId, wiki.past);
+          return reply.code(202).send({ ok: true });
+        } catch (err) {
+          return run(reply, () => { throw err; });
+        }
+      }
+    );
+  }
 
   type FolderRequest = { Body: Record<string, unknown> | undefined };
   app.post<FolderRequest>('/api/vault/assets', async ({ body }, reply) =>
@@ -172,16 +216,22 @@ export function registerVaultRoutes(
   );
 
   app.get<{ Params: { id: string } }>('/api/vault/notes/:id', async (req, reply) =>
-    run(reply, () => ({ note: vault.detail(req.params.id) }))
+    run(reply, () => {
+      const { id } = req.params;
+      return { note: vault.detail(vault.row(id)?.id ?? vault.noteAtPath(id)?.id ?? id) };
+    })
   );
 
-  app.post<{ Body: Record<string, unknown> | undefined }>('/api/vault/notes', async (req, reply) =>
+  app.post<{ Body: Record<string, unknown> | undefined; Querystring: { sessionId?: string } }>('/api/vault/notes', async (req, reply) =>
     run(reply, () => {
       const body = req.body ?? {};
       const title = str(body.title, 'title');
       // The old view sends its own id and the text; it gets the old record shape back.
       if (typeof body.id === 'string') {
-        return { note: vault.legacySave(body as unknown as Parameters<VaultService['legacySave']>[0]) };
+        const sessionId = req.query.sessionId ?? body.sessionId;
+        const sessionDomain = typeof sessionId === 'string' ? deps.sessionInfo(sessionId)?.domain : undefined;
+        return { note: vault.legacySave(body as unknown as Parameters<VaultService['legacySave']>[0],
+          sessionDomain) };
       }
       const note = vault.create({
         title,
@@ -197,8 +247,9 @@ export function registerVaultRoutes(
 
   app.put<{
     Params: { id: string };
+    Querystring: { sessionId?: string };
     Body: { baseVersion?: unknown; markdown?: unknown; baseText?: unknown; baseHash?: string;
-      autosave?: unknown } | undefined;
+      autosave?: unknown; sessionId?: string } | undefined;
   }>(
     '/api/vault/notes/:id',
     async (req, reply) =>
@@ -209,6 +260,7 @@ export function registerVaultRoutes(
           baseText: baseText === undefined ? undefined : str(baseText, 'baseText'),
           baseHash,
           autosave: autosave === true,
+          agent: (req.query.sessionId ?? req.body?.sessionId) !== undefined,
         }) };
       })
   );
@@ -328,6 +380,7 @@ export function registerVaultRoutes(
   );
 
   app.post('/api/vault/rescan', async () => {
+    // Reconcile also files proposals whose project is now known, even when their text is unchanged.
     vault.reconcile();
     return { ok: true };
   });

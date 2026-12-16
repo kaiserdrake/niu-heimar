@@ -314,9 +314,8 @@ function createBlockBuilder(prefix: string) {
   };
 }
 
-function readJsonl(filePath: string, save?: SaveImage): Array<Record<string, unknown> | null> {
-  return fs
-    .readFileSync(filePath, 'utf8')
+function readJsonl(filePath: string, save?: SaveImage, source?: string): Array<Record<string, unknown> | null> {
+  return (source ?? fs.readFileSync(filePath, 'utf8'))
     .split('\n')
     .filter((l) => l.trim().length > 0)
     .map((l) => {
@@ -341,13 +340,13 @@ export function readClaudePermissionMode(filePath: string): string | undefined {
   return undefined;
 }
 
-function parseAgyJsonl(filePath: string, maxBlocks: number, save?: SaveImage): StructuredStreamBlock[] {
+function parseAgyJsonl(filePath: string, maxBlocks: number, save?: SaveImage, source?: string): StructuredStreamBlock[] {
   const out = createBlockBuilder('agy');
   // Antigravity writes one GENERIC result per tool call, in call order.
   let pending: Array<{ act: RunActivityItem; args: Record<string, unknown> }> = [];
   const background = new Map<string, string>();
 
-  readJsonl(filePath, save).forEach((rec, i) => {
+  readJsonl(filePath, save, source).forEach((rec, i) => {
     if (!rec) return;
     const type = String(rec.type || '');
     const key = typeof rec.step_index === 'number' ? rec.step_index : i;
@@ -494,7 +493,7 @@ function claudeToolResult(act: RunActivityItem, item: Record<string, unknown>, r
   }
 }
 
-function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage): StructuredStreamBlock[] {
+function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage, source?: string): StructuredStreamBlock[] {
   const out = createBlockBuilder('cc');
   const toolById = new Map<string, RunActivityItem>();
   const countedMessages = new Set<string>();
@@ -521,7 +520,7 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage)
     }
   };
 
-  readJsonl(filePath, save).forEach((rec, i) => {
+  readJsonl(filePath, save, source).forEach((rec, i) => {
     if (!rec || rec.isSidechain || rec.isMeta) return;
     const type = String(rec.type || '');
     const ts = parseIsoMs(rec.timestamp, Date.now());
@@ -624,6 +623,12 @@ export function readRichAgentTranscript(
   } catch {
     return { filePath, mtimeMs: 0, blocks: [] };
   }
+}
+
+/** Parse a bounded transcript copy for the wiki, with no attachment writes. */
+export function wikiTranscriptBlocks(kind: 'claude' | 'agy', source: string): StructuredStreamBlock[] {
+  const parse = kind === 'claude' ? parseClaudeJsonl : parseAgyJsonl;
+  return parse('', Infinity, undefined, source);
 }
 
 export interface TranscriptWrite {

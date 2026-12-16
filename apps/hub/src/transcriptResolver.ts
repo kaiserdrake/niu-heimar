@@ -2,6 +2,7 @@
  * Finds the transcript that the agent in a given hc terminal is writing, by its process instead of
  * by guessing from the folder: several agents (other sessions' leads, workers) can work in one cwd.
  *
+ * SSH projects also run agents on the hub. Only the agent’s host cwd matters for Claude.
  * Claude Code: `~/.claude/sessions/<pid>.json` names the conversation (`sessionId`, which changes on
  * /clear and resume) and the folder it was started in; the transcript is
  * `~/.claude/projects/<encoded cwd>/<sessionId>.jsonl`.
@@ -25,6 +26,8 @@ export interface ResolvedTranscript {
   kind: TranscriptKind;
   /** False when the agent has exited and this is the last transcript seen for the terminal. */
   live: boolean;
+  /** The resolver observed an earlier conversation in this same terminal. */
+  replaced?: boolean;
 }
 
 export interface TranscriptResolverOptions {
@@ -41,6 +44,9 @@ export interface TranscriptResolverOptions {
 interface Found {
   file: string;
   kind: TranscriptKind;
+  sessionId?: string;
+  terminalCreatedAt?: number;
+  replaced?: boolean;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -82,25 +88,34 @@ export class TranscriptResolver {
   }
 
   /** The transcript of the agent in terminal `address`, or null when it cannot be told for sure. */
-  async resolve(address: string, provider?: ProviderId): Promise<ResolvedTranscript | null> {
-    return this.resolveTerminal(address, await this.terminal(address), provider);
+  async resolve(address: string, provider?: ProviderId, owner?: { sessionId: string; domain: string }): Promise<ResolvedTranscript | null> {
+    const term = await this.terminal(address);
+    if (owner && term?.labels?.domain && term.labels.domain !== owner.domain) return null;
+    return this.resolveTerminal(address, term, provider, owner?.sessionId);
   }
 
   /** Same as `resolve`, for a terminal already fetched with `hc get`. */
-  resolveTerminal(address: string, term: HcTerminalInfo | null, provider?: ProviderId): ResolvedTranscript | null {
+  resolveTerminal(address: string, term: HcTerminalInfo | null, provider?: ProviderId, sessionId?: string): ResolvedTranscript | null {
+    if (sessionId !== undefined && term?.labels?.session !== sessionId) return null;
     const kinds: TranscriptKind[] =
       provider === 'claude' ? ['claude'] : provider === 'gemini-neon' ? ['agy'] : provider ? [] : ['claude', 'agy'];
     if (kinds.length === 0) return null;
+    const prev = this.last.get(address);
+    const sameTerminal = term?.created_ms !== undefined &&
+      term.created_ms === prev?.terminalCreatedAt && prev?.sessionId === term.labels?.session;
     const live = term && term.state !== 'finished' ? this.fromProcesses(term, kinds) : undefined;
     if (live !== undefined) {
       // The agent is running: its own conversation or nothing (a fresh /clear has no file yet).
       if (live === null) return null;
-      this.remember(address, live);
-      return fs.existsSync(live.file) ? { ...live, live: true } : null;
+      const replaced = sameTerminal && Boolean(prev?.replaced || prev?.file !== live.file);
+      this.remember(address, { ...live, sessionId: term?.labels?.session, terminalCreatedAt: term?.created_ms, replaced });
+      return fs.existsSync(live.file) ? {
+        file: live.file, kind: live.kind, live: true, ...(sessionId && replaced ? { replaced } : {}),
+      } : null;
     }
-    const prev = this.last.get(address);
     if (!prev || !kinds.includes(prev.kind) || !fs.existsSync(prev.file)) return null;
-    return { ...prev, live: false };
+    if (sessionId !== undefined && !sameTerminal) return null;
+    return { file: prev.file, kind: prev.kind, live: false, ...(sessionId && prev.replaced ? { replaced: true } : {}) };
   }
 
   private terminal(address: string): Promise<HcTerminalInfo | null> {
@@ -264,7 +279,9 @@ export class TranscriptResolver {
 
   private remember(address: string, found: Found): void {
     const prev = this.last.get(address);
-    if (prev && prev.file === found.file && prev.kind === found.kind) return;
+    if (prev && prev.file === found.file && prev.kind === found.kind &&
+        prev.sessionId === found.sessionId && prev.terminalCreatedAt === found.terminalCreatedAt &&
+        prev.replaced === found.replaced) return;
     this.last.delete(address);
     this.last.set(address, found);
     while (this.last.size > MAX_REMEMBERED) this.last.delete(this.last.keys().next().value as string);

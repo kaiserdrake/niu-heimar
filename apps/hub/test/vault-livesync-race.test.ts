@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { parseNote } from '../src/vault/frontmatter.js';
-import { setup } from './vaultHelpers.js';
+import { doc, PROJECTS, setup } from './vaultHelpers.js';
 
 const QUIET = 60_000;
 
@@ -93,4 +93,83 @@ test('metadata-only bumps for an external edit wait for a substantive save', (t)
   e.put(rel, edited + 'more text\n');
   e.vault.reconcile();
   assert.ok(Number(parseNote(e.read(rel)).meta.version) >= 2);
+});
+
+const OLD_PLAN = 'PERSONAL/Proposals/plan.md';
+const FILED_PLAN = 'PERSONAL/Wiki/Projects/Project One/proposals/plan.md';
+
+test('migration skips a LiveSync conflict and cannot recreate a source deleted during filing', (t) => {
+  let projectsLoaded = false;
+  const e = env(t, { project: id => projectsLoaded ? PROJECTS[id] : undefined });
+  e.put(OLD_PLAN, doc({ id: 'plan', project_id: 'p1' }, 'plan'));
+  e.vault.ingestChanged([OLD_PLAN]);
+  e.vault.reportLiveSync('PERSONAL', true, [OLD_PLAN]);
+  projectsLoaded = true;
+  assert.deepEqual(e.vault.migrateProjectProposals(), { moved: 0 });
+  assert.equal(e.has(OLD_PLAN), true);
+  e.vault.reportLiveSync('PERSONAL', true, [], [OLD_PLAN]);
+  const rename = e.vault.store.renameNote.bind(e.vault.store);
+  e.vault.store.renameNote = (...args) => {
+    fs.unlinkSync(path.join(e.vaultDir, OLD_PLAN));
+    return rename(...args);
+  };
+  assert.deepEqual(e.vault.migrateProjectProposals(), { moved: 0 });
+  e.vault.reconcile();
+  assert.equal(e.has(FILED_PLAN), false);
+  const row = e.vault.row('plan')!;
+  assert.ok(row.deleted_at || row.delete_pending);
+});
+
+test('replayed intake data cannot undo a newer revision or a delete of the filed note', (t) => {
+  const e = env(t, { project: id => PROJECTS[id] });
+  const plan = e.vault.create({ title: 'Plan', domain: 'PERSONAL', folder: '', isProposal: true, projectId: 'p1' });
+  const raw = e.read(FILED_PLAN);
+  e.vault.save(plan.id, 1, 'newer canonical text');
+  e.put(OLD_PLAN, raw);
+  e.vault.ingestChanged([OLD_PLAN]);
+  assert.equal(e.has(OLD_PLAN), false);
+  assert.equal(e.vault.detail(plan.id).markdown, 'newer canonical text');
+  assert.equal(e.rows().length, 1);
+
+  fs.unlinkSync(path.join(e.vaultDir, FILED_PLAN));
+  e.put(OLD_PLAN, raw);
+  e.vault.ingestChanged([FILED_PLAN, OLD_PLAN]);
+  assert.equal(e.has(FILED_PLAN), false);
+  assert.equal(e.vault.row(plan.id)?.returned_path, OLD_PLAN);
+  assert.equal(e.vault.row(plan.id)?.delete_pending, 1);
+  e.vault.confirmDeletes('PERSONAL', [plan.id]);
+  assert.equal(e.vault.tree('PERSONAL').deleted[0]?.cameBack, true);
+});
+
+test('a stale edited intake file remains available without a duplicate and can be retried', (t) => {
+  const e = env(t, { project: id => PROJECTS[id] });
+  const plan = e.vault.create({ title: 'Plan', domain: 'PERSONAL', folder: '', isProposal: true, projectId: 'p1' });
+  const old = e.read(FILED_PLAN);
+  e.vault.save(plan.id, 1, 'canonical update');
+  e.put(OLD_PLAN, old + '\nagent update');
+  e.vault.ingestChanged([OLD_PLAN]);
+  assert.equal(e.vault.detail(plan.id).conflict, true);
+  assert.equal(e.vault.detail(plan.id).markdown, 'canonical update');
+  assert.equal(e.has(OLD_PLAN), true);
+  assert.equal(e.rows().length, 1);
+
+  e.put(OLD_PLAN, e.read(FILED_PLAN) + '\nagent update');
+  e.vault.ingestChanged([OLD_PLAN]);
+  assert.equal(e.vault.detail(plan.id).conflict, false);
+  assert.match(e.vault.detail(plan.id).markdown, /canonical update\s+agent update/);
+  assert.equal(e.has(OLD_PLAN), false);
+});
+
+test('a synced destination arriving before its intake delete keeps the same note', (t) => {
+  let projectsLoaded = false;
+  const e = env(t, { project: id => projectsLoaded ? PROJECTS[id] : undefined });
+  e.put(OLD_PLAN, doc({ id: 'plan', project_id: 'p1' }, 'plan'));
+  e.vault.ingestChanged([OLD_PLAN]);
+  projectsLoaded = true;
+  e.put(FILED_PLAN, e.read(OLD_PLAN));
+  e.vault.ingestChanged([FILED_PLAN]);
+  fs.unlinkSync(path.join(e.vaultDir, OLD_PLAN));
+  e.vault.ingestChanged([OLD_PLAN]);
+  assert.deepEqual(e.rows().map(row => [row.id, row.rel_path, row.version]), [['plan', FILED_PLAN, 1]]);
+  assert.equal(e.vault.noteAtPath(OLD_PLAN)?.id, 'plan');
 });

@@ -136,6 +136,58 @@ async function writeNote(url: string, method: 'POST' | 'PUT' | 'PATCH', body: un
 export const fetchNoteTree = (domain: DomainName, sessionId?: string) =>
   hubFetch<NoteTree>(`/api/vault/tree?${new URLSearchParams({ domain, ...(sessionId ? { sessionId } : {}) })}`);
 
+export interface WikiJobNotice {
+  id: string;
+  projectId: string | null;
+  state: 'queued' | 'running' | 'paused' | 'succeeded' | 'failed' | 'skipped';
+  attempts: number;
+  reason: string | null;
+  availableAt: number;
+  finishedAt: number | null;
+  partial: boolean;
+}
+
+const wikiJobsPath = '/api/vault/wiki/jobs';
+const wikiJobListeners = new Set<() => void>();
+
+export function publishWikiJobsChanged() {
+  for (const listener of wikiJobListeners) listener();
+}
+
+export function subscribeWikiJobs(listener: () => void) {
+  wikiJobListeners.add(listener);
+  return () => { wikiJobListeners.delete(listener); };
+}
+
+export const fetchWikiJobs = (domain: DomainName, projectId: string, sessionId?: string, signal?: AbortSignal) =>
+  hubFetch<{ jobs: WikiJobNotice[] }>(
+    `${wikiJobsPath}?${new URLSearchParams({ domain, projectId, ...(sessionId ? { sessionId } : {}) })}`,
+    { signal, cache: 'no-store' },
+  ).then(result => result.jobs);
+
+export const changeWikiJob = (domain: DomainName, id: string, action: 'retry' | 'dismiss', sessionId?: string) =>
+  hubFetch<{ ok: true }>(`${wikiJobsPath}/${encodeURIComponent(id)}`, {
+    method: 'PATCH', body: JSON.stringify({ domain, sessionId, action }),
+  }).then(publishWikiJobsChanged);
+
+export const queueWikiUpdate = (domain: DomainName, projectId: string, sessionId?: string) =>
+  hubFetch<{ ok: true }>(`/api/vault/wiki/projects/${encodeURIComponent(projectId)}/update`, {
+    method: 'POST', body: JSON.stringify({ domain, sessionId }),
+  }).then(publishWikiJobsChanged);
+
+export interface NoteGraphEntry {
+  id: string;
+  version: number;
+  tags: string[];
+  links: string[];
+}
+
+export const fetchNoteGraph = (domain: DomainName, sessionId?: string, signal?: AbortSignal) =>
+  hubFetch<{ notes: NoteGraphEntry[] }>(
+    `/api/vault/graph?${new URLSearchParams({ domain, ...(sessionId ? { sessionId } : {}) })}`,
+    { signal, cache: 'no-store' }
+  ).then((result) => result.notes);
+
 export const searchNotes = (domain: DomainName, q: string, archived = false, sessionId?: string) =>
   hubFetch<{ ids: string[] }>(
     `/api/vault/search?${new URLSearchParams({ domain, q, ...(archived ? { archived: '1' } : {}), ...(sessionId ? { sessionId } : {}) })}`

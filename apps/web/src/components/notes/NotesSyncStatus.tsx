@@ -19,17 +19,19 @@ export function NotesSyncStatus({ entries, t }: { entries: SyncEntry[]; t: Theme
           {lines.map((l) => <li key={l} className="break-all">{l}</li>)}
         </ul>
       )}
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-label={`${text}. ${lines.join('. ')}`}
-        title={lines.join('\n')}
-        onClick={() => setOpen((v) => !v)}
-        className="w-full flex items-center gap-1.5 px-2 py-1 text-left niu-hover-surface"
-      >
-        <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: color }} aria-hidden />
-        <span className="truncate">{text}</span>
-      </button>
+      <div className="flex items-stretch">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-label={`${text}. ${lines.join('. ')}`}
+          title={lines.join('\n')}
+          onClick={() => setOpen((v) => !v)}
+          className="flex-1 min-w-0 flex items-center gap-1.5 px-2 py-1 text-left niu-hover-surface"
+        >
+          <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: color }} aria-hidden />
+          <span className="truncate">{text}</span>
+        </button>
+      </div>
     </div>
   );
 }

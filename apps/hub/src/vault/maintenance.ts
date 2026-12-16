@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { VaultNoteRecord } from '../types.js';
-import { domainOfPath, looseDomain, sha256, type VaultFileStore } from '../vaultfs.js';
+import { domainOfPath, folderOfPath, looseDomain, sha256, type VaultFileStore } from '../vaultfs.js';
 import { aliasesOf, parseNote, patchFields } from './frontmatter.js';
+import { isProposalFolder } from './wikiLayout.js';
 
 /** Read-only, including on pre-log databases. No service.init(), layout migration or sync. */
 export function migrationPreview(db: DatabaseSync, store: VaultFileStore) {
@@ -31,7 +32,8 @@ export function migrationPreview(db: DatabaseSync, store: VaultFileStore) {
     }
     seen.add(id);
     const title = row?.title ?? String(meta.title || path.split('/').pop()!.slice(0, -3));
-    const proposal = row ? Boolean(row.is_proposal) : meta.is_proposal === true || path.includes('/Proposals/');
+    const proposal = row ? Boolean(row.is_proposal)
+      : typeof meta.is_proposal === 'boolean' ? meta.is_proposal : isProposalFolder(folderOfPath(path));
     const status = row?.status ?? (proposal || meta.status === 'approved' ? 'review' : meta.status ?? 'evergreen');
     const version = row?.version ?? meta.version ?? 1;
     const fields = {

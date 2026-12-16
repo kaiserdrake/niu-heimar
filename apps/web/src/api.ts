@@ -12,6 +12,12 @@ export function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+export class HubHttpError extends Error {
+  constructor(message: string, readonly code?: string) {
+    super(message);
+  }
+}
+
 export async function hubFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -19,7 +25,18 @@ export async function hubFetch<T>(url: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const body = (await res.text()).trim();
-    if (body) throw new Error(extractErrorText(body));
+    if (body) {
+      let code: string | undefined;
+      if (res.status === 409) {
+        try {
+          const value = JSON.parse(body)?.code;
+          if (typeof value === 'string') code = value;
+        } catch {
+          // Some endpoints return a plain-text conflict.
+        }
+      }
+      throw new HubHttpError(extractErrorText(body), code);
+    }
     if (res.status >= 500) {
       throw new Error(`HTTP ${res.status} (Hub restarted or dropped the connection mid-request)`);
     }

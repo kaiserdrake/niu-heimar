@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ConfirmDialog } from './ConfirmDialog';
 import { compareWorktrees } from '../lib/worktreeOrder';
-import { hubFetch } from '../api';
+import { hubFetch, HubHttpError } from '../api';
 import type { ThemeTokens } from '../theme';
 
 interface Report {
@@ -28,7 +28,7 @@ interface Report {
 type Worktree = Report['projects'][number]['worktrees'][number];
 
 function archiveDate(timestamp: string) {
-  const date = new Date(timestamp.replace(' ', 'T') + 'Z');
+  const date = new Date(timestamp.includes('T') ? timestamp : timestamp.replace(' ', 'T') + 'Z');
   const minutes = Math.floor((Date.now() - date.getTime()) / 60000);
   const age = minutes < 1 ? 'just now' : minutes < 60 ? `${minutes}m ago`
     : minutes < 1440 ? `${Math.floor(minutes / 60)}h ago` : `${Math.floor(minutes / 1440)}d ago`;
@@ -52,27 +52,35 @@ export function WorktreeUsage({ t }: { t: ThemeTokens }) {
   const [error, setError] = useState('');
 
   const [pending, setPending] = useState<Worktree>();
+  const [skipSummary, setSkipSummary] = useState(false);
+  const [summaryError, setSummaryError] = useState('');
   const [warning, setWarning] = useState('');
 
   async function check(target?: Worktree) {
-    setPending(undefined);
+    if (busy) return;
     setWarning('');
     setBusy(true);
     setError('');
+    setSummaryError('');
     try {
       if (target?.sessionId) {
         const result = await hubFetch<{ worktreeError?: string }>(
           `/api/sessions/${encodeURIComponent(target.sessionId)}?removeWorktree=true`,
-          { method: 'DELETE', body: '{}' },
+          { method: 'DELETE', body: JSON.stringify({ skipWikiSummary: skipSummary }) },
         );
         if (result.worktreeError) {
           setWarning(`Session deleted, but the folder ${target.path} may remain. ${result.worktreeError}`);
         }
       }
+      setPending(undefined);
       setReport(undefined);
       setReport(await hubFetch<Report>('/api/worktrees/usage'));
     } catch (err) {
-      setError((err as Error).message);
+      if (err instanceof HubHttpError && err.code === 'WIKI_SNAPSHOT_FAILED') setSummaryError(err.message);
+      else {
+        setPending(undefined);
+        setError((err as Error).message);
+      }
     } finally {
       setBusy(false);
     }
@@ -98,15 +106,22 @@ export function WorktreeUsage({ t }: { t: ThemeTokens }) {
         {busy ? 'Checking disk usage…' : 'Check disk usage'}
       </button>
       {pending && (
-        <ConfirmDialog t={t} title="Delete session and worktree?" onClose={() => setPending(undefined)}
+        <ConfirmDialog t={t} title="Delete session and worktree?" onClose={() => { if (!busy) setPending(undefined); }}
           actions={[
-            { label: 'Cancel', onClick: () => setPending(undefined) },
-            { label: 'Delete both', color: t.red, onClick: () => void check(pending) },
+            { label: 'Cancel', onClick: () => { if (!busy) setPending(undefined); } },
+            { label: busy ? 'Deleting…' : 'Delete both', color: t.red, onClick: () => void check(pending) },
           ]}>
           <p className="break-all">{pending.title || pending.sessionId}</p>
           <p className="break-all">{pending.path}</p>
           <p>Uncommitted files will be lost. The wt/ branch will be force-deleted even if unmerged.</p>
           {pending.status === 'active' && <p>Running agents for this session will be stopped.</p>}
+          <p>Any new activity will be summarized in the project wiki.</p>
+          {summaryError && <p role="alert" style={{ color: t.red }}>{summaryError}</p>}
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={skipSummary} disabled={busy}
+              onChange={event => setSkipSummary(event.target.checked)} />
+            Delete without a wiki summary
+          </label>
         </ConfirmDialog>
       )}
       {warning && <p role="alert" className="break-all" style={{ color: t.yellow }}>{warning}</p>}
@@ -144,7 +159,11 @@ export function WorktreeUsage({ t }: { t: ThemeTokens }) {
                   {row.status}{!row.exists && ' · folder missing'}
                 </div>
                 {row.sessionId && references.get(row.path) === 1 && (
-                  <button type="button" disabled={busy} onClick={() => setPending(row)}
+                  <button type="button" disabled={busy} onClick={() => {
+                    setSkipSummary(false);
+                    setSummaryError('');
+                    setPending(row);
+                  }}
                     aria-label={`Delete session and worktree for ${row.title || row.sessionId}`}
                     className="mt-2 rounded-lg px-2 py-1 text-xs disabled:opacity-60"
                     style={{ color: t.red, backgroundColor: t.bgElevated }}>

@@ -1,5 +1,6 @@
 import type { DomainName } from '../../types';
 import type { NoteDomain, NoteSummary, NoteTree, TreeNote } from '../../lib/vaultApi';
+import { isWikiRoot, noteStem } from '../../lib/noteImages';
 
 import { defaultDomains, effectiveDomains, normalizeView, type NoteScope, type ViewState } from '../../lib/notesView';
 
@@ -42,8 +43,10 @@ export function viewFromFilter(scope: Scope, filter: Filter): ViewState {
   });
 }
 
-const rank = (name: string) => name === 'Proposals' ? 0 : name === 'Notes' ? 1 : name === 'Unsorted' ? 3 : 2;
+const rank = (name: string) => isWikiRoot(name) ? -1 : name === 'Proposals' ? 0 : name === 'Notes' ? 1 : name === 'Unsorted' ? 3 : 2;
 const compare = (a: string, b: string) => rank(a) - rank(b) || a.localeCompare(b);
+const wikiCorePages = ['index', 'architecture', 'runbook', 'log'];
+const wikiPageFolders = ['decisions', 'specs'];
 
 class Branch {
   children = new Map<string, Branch>();
@@ -172,7 +175,22 @@ export function buildRows(
     for (const note of notes) root.ensure(noteFolder(note)).notes.push(note);
 
     function visit(branch: Branch, parent: string, level: number) {
-      for (const label of [...branch.children.keys()].sort(compare)) {
+      const projectFolder = /^Wiki\/Projects\/[^/]+$/.test(parent);
+      const appendNote = (note: TreeNote) => rows.push({ type: 'note', key: `${domain}/note:${note.id}`, level, note });
+      if (projectFolder) {
+        for (const page of wikiCorePages) {
+          for (const note of branch.notes) {
+            if (!note.isProposal && noteStem(note) === page) appendNote(note);
+          }
+        }
+      }
+      const children = [...branch.children.keys()].sort(isWikiRoot(parent)
+        ? (a, b) => Number(/^projects$/i.test(b)) - Number(/^projects$/i.test(a)) || a.localeCompare(b)
+        : compare);
+      const labels = projectFolder
+        ? [...wikiPageFolders.filter(label => branch.children.has(label)), ...children.filter(label => !wikiPageFolders.includes(label))]
+        : children;
+      for (const label of labels) {
         const path = parent ? `${parent}/${label}` : label;
         const key = `${domain}/${archived ? 'archived' : 'folder'}/${path}`;
         const open = isOpen(key);
@@ -180,7 +198,7 @@ export function buildRows(
         if (open) visit(branch.children.get(label)!, path, level + 1);
       }
       for (const note of branch.notes.sort((a, b) => a.title.localeCompare(b.title))) {
-        rows.push({ type: 'note', key: `${domain}/note:${note.id}`, level, note });
+        if (!projectFolder || note.isProposal || !wikiCorePages.includes(noteStem(note))) appendNote(note);
       }
     }
     visit(root, '', level);

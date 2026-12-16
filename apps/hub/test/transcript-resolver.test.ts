@@ -41,12 +41,14 @@ function world(t: TestContext) {
     kill(pid: number) {
       fs.rmSync(path.join(proc, String(pid)), { recursive: true, force: true });
     },
-    claude(pid: number, sessionId: string, opts: { write?: boolean; procStart?: string } = {}) {
+    claude(pid: number, sessionId: string, opts: { write?: boolean; procStart?: string; cwd?: string } = {}) {
       fs.writeFileSync(
         path.join(home, '.claude', 'sessions', `${pid}.json`),
-        JSON.stringify({ pid, sessionId, cwd: CWD, procStart: opts.procStart ?? `${pid}00` })
+        JSON.stringify({ pid, sessionId, cwd: opts.cwd ?? CWD, procStart: opts.procStart ?? `${pid}00` })
       );
-      const file = path.join(projects, `${sessionId}.jsonl`);
+      const dir = opts.cwd ? path.join(home, '.claude', 'projects', encodeClaudeProjectDir(opts.cwd)) : projects;
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, `${sessionId}.jsonl`);
       if (opts.write !== false) fs.writeFileSync(file, '{"type":"user"}\n');
       return file;
     },
@@ -87,6 +89,27 @@ function world(t: TestContext) {
   };
   return w;
 }
+
+test('SSH WORK agents resolve from the hub home directory with session and domain checks', async t => {
+  const w = world(t);
+  const r = w.resolver();
+  const owner = { sessionId: 'w1', domain: 'WORK' };
+  w.process(101);
+  w.process(202);
+  const claude = w.claude(101, uuid(1), { cwd: w.home });
+  const [agy] = w.agy(202, [uuid(2)]);
+  for (const [provider, pid, file] of [['claude', 101, claude], ['gemini-neon', 202, agy]] as const) {
+    const term = {
+      address: provider, pid, cwd: w.home, argv: [provider], state: 'live', created_ms: 1,
+      labels: { session: 'w1', domain: 'WORK', provider },
+    };
+    w.terms.set(provider, term);
+    assert.equal((await r.resolve(provider, provider, owner))?.file, file);
+    assert.equal(r.resolveTerminal(provider, term, provider, 'w1')?.file, file);
+    assert.equal(await r.resolve(provider, undefined, { ...owner, sessionId: 's1' }), null);
+    assert.equal(await r.resolve(provider, undefined, { ...owner, domain: 'PERSONAL' }), null);
+  }
+});
 
 test('two claude terminals in one folder resolve to their own transcripts', async (t) => {
   const w = world(t);
@@ -152,6 +175,26 @@ test('an exited agent keeps its last transcript, across hub restarts too', async
   w.terminal('t', 101, 101, 'finished');
   assert.deepEqual(await w.resolver(stateFile).resolve('t', 'claude'), { file, kind: 'claude', live: false });
   assert.equal(await w.resolver(stateFile).resolve('t', 'gemini-neon'), null);
+});
+
+test('wiki capture detects a replaced conversation and refuses a reused terminal address', t => {
+  const w = world(t);
+  const stateFile = path.join(w.tmp, 'state', 'transcript-owners.json');
+  w.process(101);
+  w.terminal('t', 101);
+  const term = { ...w.terms.get('t')!, labels: { session: 's1' }, created_ms: 10 };
+  const first = w.claude(101, uuid(1));
+  const r = w.resolver(stateFile);
+  assert.equal(r.resolveTerminal('t', term, 'claude', 's1')?.file, first);
+  const next = w.claude(101, uuid(2));
+  assert.deepEqual(r.resolveTerminal('t', term, 'claude', 's1'), {
+    file: next, kind: 'claude', live: true, replaced: true,
+  });
+  const finished = { ...term, state: 'finished' };
+  const restarted = w.resolver(stateFile);
+  assert.equal(restarted.resolveTerminal('t', finished, 'claude', 's1')?.file, next);
+  assert.equal(restarted.resolveTerminal('t', { ...finished, created_ms: 20 }, 'claude', 's1'), null);
+  assert.equal(restarted.resolveTerminal('t', { ...finished, labels: { session: 'w1' } }, 'claude', 'w1'), null);
 });
 
 test('a session file left by a dead process whose pid was reused is ignored', async (t) => {
