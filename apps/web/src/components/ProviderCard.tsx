@@ -16,6 +16,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ProviderIcon } from '../HerdrChat';
+import { errorMessage, HubHttpError, hubFetch } from '../api';
 import { allProviderModels, displayModelName, isModelSentinel } from '../lib/providers';
 import type { ThemeTokens } from '../theme';
 import type { ProviderConfig, ProviderEntry } from '../types';
@@ -72,8 +73,12 @@ export function ProviderCard({
   const [defaultModel, setDefaultModel] = useState(provider.defaultModel || '');
   const [allowInWorkDomain, setAllowInWorkDomain] = useState(provider.allowInWorkDomain);
   const [latestOnly, setLatestOnly] = useState(provider.latestOnly ?? false);
+  const [savingLatestOnly, setSavingLatestOnly] = useState(false);
+  const [latestOnlyError, setLatestOnlyError] = useState<string>();
   const [savingConfig, setSavingConfig] = useState(false);
   const defaultModelId = useId();
+  const latestOnlyId = useId();
+  const latestOnlyDisabled = !provider.supportsLatestOnly || savingLatestOnly || fetching;
 
   useEffect(() => {
     setBaseUrl(provider.baseUrl || '');
@@ -81,8 +86,11 @@ export function ProviderCard({
     setModelsCmd(provider.modelsCmd || '');
     setDefaultModel(provider.defaultModel || '');
     setAllowInWorkDomain(provider.allowInWorkDomain);
+  }, [provider.baseUrl, provider.command, provider.modelsCmd, provider.defaultModel, provider.allowInWorkDomain]);
+
+  useEffect(() => {
     setLatestOnly(provider.latestOnly ?? false);
-  }, [provider.baseUrl, provider.command, provider.modelsCmd, provider.defaultModel, provider.allowInWorkDomain, provider.latestOnly]);
+  }, [provider.latestOnly]);
 
   const status = provider.status;
   const models = allProviderModels(provider);
@@ -119,6 +127,25 @@ export function ProviderCard({
   const handleFetchClick = async () => {
     await onFetchModels();
     setModelsOpen(true);
+  };
+
+  const handleLatestOnlyChange = async (enabled: boolean) => {
+    setSavingLatestOnly(true);
+    setLatestOnlyError(undefined);
+    try {
+      await hubFetch(`/api/providers/${encodeURIComponent(provider.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ latestOnly: enabled }),
+      });
+      setLatestOnly(enabled);
+      await onFetchModels();
+    } catch (err) {
+      setLatestOnlyError(err instanceof HubHttpError && err.code === 'latest-only-unsupported'
+        ? provider.supportsLatestOnlyReason ?? 'Latest-version filtering is unavailable for this provider.'
+        : errorMessage(err));
+    } finally {
+      setSavingLatestOnly(false);
+    }
   };
 
   return (
@@ -263,7 +290,7 @@ export function ProviderCard({
             <div className="flex flex-wrap items-center gap-1.5 pt-1">
               <button
                 type="button"
-                disabled={fetching}
+                disabled={fetching || savingLatestOnly}
                 onClick={() => void handleFetchClick()}
                 className="px-2 py-1 rounded-md text-[11px] font-mono inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
                 style={{
@@ -576,24 +603,36 @@ export function ProviderCard({
             )}
           </div>
 
-          {provider.supportsLatestOnly && (
-            <label className="flex items-start gap-2 cursor-pointer pt-1">
+          <div className="space-y-1 pt-1">
+            <label className={`flex items-start gap-2 ${latestOnlyDisabled ? '' : 'cursor-pointer'}`}>
               <input
                 type="checkbox"
+                role="switch"
                 checked={latestOnly}
-                onChange={async (e) => {
-                  const enabled = e.target.checked;
-                  setLatestOnly(enabled);
-                  await onUpdate({ latestOnly: enabled });
-                  await onFetchModels();
-                }}
+                disabled={latestOnlyDisabled}
+                aria-busy={savingLatestOnly}
+                aria-labelledby={latestOnlyId}
+                aria-describedby={`${latestOnlyId}-hint${latestOnlyError ? ` ${latestOnlyId}-error` : ''}`}
+                onChange={(e) => void handleLatestOnlyChange(e.target.checked)}
+                className="disabled:opacity-50"
               />
               <span>
-                <span className="block" style={{ color: t.textSecondary }}>Fetch only latest version of each model</span>
-                <span className="block text-[10.5px]" style={{ color: t.textMuted }}>e.g. Sonnet 5.5 only, hide Sonnet 4.6</span>
+                <span id={latestOnlyId} className="block" style={{ color: provider.supportsLatestOnly ? t.textSecondary : t.textMuted }}>
+                  Fetch only latest version of each model
+                </span>
+                <span id={`${latestOnlyId}-hint`} className="block text-[10.5px]" style={{ color: t.textMuted }}>
+                  {provider.supportsLatestOnly
+                    ? "Hide older versions of the same model family. Models whose family can't be determined stay visible."
+                    : provider.supportsLatestOnlyReason}
+                </span>
               </span>
             </label>
-          )}
+            {latestOnlyError && (
+              <p id={`${latestOnlyId}-error`} role="alert" className="text-[10.5px]" style={{ color: t.red }}>
+                {latestOnlyError}
+              </p>
+            )}
+          </div>
 
           <div className="flex items-center justify-between gap-2 pt-1">
             <label className="inline-flex items-center gap-2 cursor-pointer text-[11px]" style={{ color: t.textSecondary }}>

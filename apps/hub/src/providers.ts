@@ -6,7 +6,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { codexRequest } from './codexRpc.js';
 import type { DependencyManager, DependencyStatusItem } from './deps.js';
-import { buildHcEnv } from './herdr.js';
+import { buildHcEnv, resolveOpencodeBin } from './herdr.js';
+import { applyLatestOnly, parseModelFamily } from './modelFamily.js';
 import type {
   DomainName,
   ModelVariant,
@@ -21,6 +22,7 @@ import type {
   RouteTarget,
   RouteTargetStatus,
   RoutingConfigFile,
+  RoutingInfo,
   RoutingModelInfo,
   RoutingProblem,
 } from './types.js';
@@ -117,6 +119,94 @@ function isEffort(value: unknown): value is string {
   return typeof value === 'string' && EFFORT_RE.test(value);
 }
 
+type OpenCodeVariantFlags = { tui: boolean; run: boolean; reason?: string };
+let openCodeVariantProbe: Promise<OpenCodeVariantFlags> | undefined;
+
+function probeOpenCodeVariant(): Promise<OpenCodeVariantFlags> {
+  // This path is unverified until a real installation advertises the flag.
+  return openCodeVariantProbe ??= (async () => {
+    const probe = async (args: string[]) => {
+      try {
+        const { stdout, stderr } = await execFileAsync(resolveOpencodeBin(), args, {
+          env: buildHcEnv(), timeout: 5_000, maxBuffer: 256 * 1024,
+        });
+        return { variant: /^\s*(?:-\w,\s*)?--variant(?=\s|[=<])/m.test(`${stdout}\n${stderr}`) };
+      } catch (err) {
+        return { variant: false, missing: (err as NodeJS.ErrnoException).code === 'ENOENT' };
+      }
+    };
+    const [run, tui] = await Promise.all([probe(['run', '--help']), probe(['--help'])]);
+    // Do not cache a missing binary, so installing OpenCode later is picked up without a hub restart.
+    if (run.missing && tui.missing) openCodeVariantProbe = undefined;
+    return {
+      run: run.variant,
+      tui: tui.variant,
+      reason: run.variant || tui.variant ? undefined : run.missing && tui.missing
+        ? 'OpenCode is not installed here. The probe could not verify --variant.'
+        : 'The installed OpenCode help did not verify --variant.',
+    };
+  })();
+}
+
+async function fetchOpenCodeEfforts(): Promise<Map<string, string[]>> {
+  const efforts = new Map<string, string[]>();
+  try {
+    const { stdout } = await execFileAsync(resolveOpencodeBin(), ['models', '--verbose'], {
+      env: buildHcEnv(), timeout: 10_000, maxBuffer: 16 * 1024 * 1024,
+    });
+    // The v1 verbose catalog prints an unindented provider/model followed by its JSON record.
+    const records = stdout.split(/^([\w.-]+\/[\w./:@+-]+)[ \t]*\r?\n/gm);
+    for (let i = 1; i + 1 < records.length; i += 2) {
+      try {
+        const model = asRecord(JSON.parse(records[i + 1]));
+        const variants = asRecord(model?.variants);
+        const levels = Object.entries(variants ?? {})
+          .filter(([id, settings]) => {
+            const variant = asRecord(settings);
+            return isEffort(id) && variant !== undefined && variant.disabled !== true;
+          })
+          .map(([id]) => id);
+        efforts.set(records[i], levels);
+      } catch { /* Unrecognized metadata leaves this model unverified. */ }
+    }
+  } catch { /* Older versions may not expose a verbose catalog. */ }
+  return efforts;
+}
+
+const OLLAMA_THINK_LEVELS = ['low', 'medium', 'high'] as const;
+
+async function probeOllamaThinking(base: string, key: string, model: string, signal: AbortSignal): Promise<{
+  efforts?: string[];
+  toggleOnly?: boolean;
+}> {
+  // Unverified against a real install here. Require thinking capability from the actual endpoint.
+  try {
+    const res = await fetch(`${base}/api/show`, {
+      method: 'POST',
+      headers: { ...bearer(key), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model }),
+      signal,
+    });
+    if (!res.ok) return {};
+    const data = asRecord(await res.json());
+    if (!Array.isArray(data?.capabilities)) return {};
+    if (!data.capabilities.includes('thinking')) return { efforts: [] };
+    const values = asRecord(data.thinking)?.values;
+    if (Array.isArray(values)) {
+      const efforts = OLLAMA_THINK_LEVELS.filter((level) => values.includes(level));
+      return { efforts, toggleOnly: values.includes(true) && values.every((value) => typeof value === 'boolean') };
+    }
+    // Older Ollama responses omit thinking.values. GPT-OSS supports the documented named levels.
+    const family = asRecord(data.details)?.family;
+    const architecture = asRecord(data.model_info)?.['general.architecture'];
+    return family === 'gptoss' || architecture === 'gptoss'
+      ? { efforts: [...OLLAMA_THINK_LEVELS] }
+      : { efforts: [], toggleOnly: true };
+  } catch {
+    return {};
+  }
+}
+
 async function fetchCodexEfforts(): Promise<Map<string, Pick<ProviderModelOption, 'efforts' | 'defaultEffort'>>> {
   function parseCatalog(raw: string) {
     const models = asRecord(JSON.parse(raw))?.models;
@@ -190,7 +280,7 @@ function claudeModelDescription(capabilities: unknown, maxInputTokens: unknown, 
 }
 
 /** Pinned models offered to the signed-in Claude Code account via the Anthropic models endpoint. */
-async function fetchClaudeModels(latestOnly = false): Promise<ProviderModelOption[]> {
+async function fetchClaudeModels(): Promise<ProviderModelOption[]> {
   type ClaudeModel = {
     id?: string;
     display_name?: string;
@@ -236,15 +326,6 @@ async function fetchClaudeModels(latestOnly = false): Promise<ProviderModelOptio
       typeof m?.id === 'string' && m.id.length > 0 && !MODEL_SENTINELS.has(m.id) &&
       !CLAUDE_LEGACY_SYNONYMS.has(m.id) && !m.retires_at && (!m.lifecycle || m.lifecycle === 'active'))
     .sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0));
-  if (latestOnly) {
-    const seenLines = new Set<string>();
-    for (let i = 0; i < models.length;) {
-      const line = models[i].line;
-      if (typeof line !== 'string' || !line) { i++; continue; }
-      if (!seenLines.has(line)) { seenLines.add(line); i++; continue; }
-      models.splice(i, 1);
-    }
-  }
   if (models.length === 0) return [];
   const effortsByModel = new Map(models.map((model) => [model.id, claudeModelEfforts(model.capabilities)]));
   const fallbackEfforts = [...effortsByModel.values()].includes(undefined) ? await cliEfforts('claude') : undefined;
@@ -256,6 +337,7 @@ async function fetchClaudeModels(latestOnly = false): Promise<ProviderModelOptio
       kind: 'model',
       description: claudeModelDescription(m.capabilities, m.max_input_tokens, m.created_at),
       line: typeof m.line === 'string' || m.line === null ? m.line : undefined,
+      createdAt: typeof m.created_at === 'string' ? m.created_at : undefined,
       efforts: effortsByModel.get(m.id) ?? fallbackEfforts,
     })),
   ];
@@ -294,7 +376,7 @@ export interface RegisterProviderInput {
 }
 
 /** Header for an Ollama endpoint behind a gateway; a plain local Ollama ignores it. */
-function bearer(key: string): Record<string, string> {
+export function bearer(key: string): Record<string, string> {
   return key ? { Authorization: `Bearer ${key}` } : {};
 }
 
@@ -356,8 +438,52 @@ function hasModelOverrides(pref: ProviderModelPref): boolean {
   return Boolean(pref.alias || pref.usage || pref.effort || pref.enabled === false);
 }
 
+function latestOnlyReason(provider: ProviderConfig): string | undefined {
+  if (provider.id === 'ollama' || provider.transport === 'ollama-http') {
+    return "Local models are installed by you. Size tags like :32b aren't versions.";
+  }
+  return undefined;
+}
+
+function withModelFamily(provider: ProviderConfig, model: ProviderModelOption): ProviderModelOption {
+  if (latestOnlyReason(provider) || MODEL_SENTINELS.has(model.value) || model.kind === 'agent' ||
+      (model.family && model.version)) return model;
+  const family = parseModelFamily(provider.id, model.value, model);
+  return family ? { ...model, ...family } : model;
+}
+
+function referencesModel(provider: ProviderConfig, model: string, routes: ReadonlySet<string>): boolean {
+  const alias = getModelPref(provider, model)?.alias;
+  return routes.has(model) ||
+    (alias !== undefined && routes.has(alias.toLowerCase())) ||
+    (provider.variants?.some((variant) => variant.model === model && routes.has(variant.alias.toLowerCase())) ?? false);
+}
+
+type EffortDiscovery = {
+  models: Map<string, string[] | undefined>;
+  reason: string;
+  baseUrl?: string;
+  openCode?: OpenCodeVariantFlags;
+};
+
+function effortReason(provider: ProviderConfig, discovery?: EffortDiscovery): string | undefined {
+  if (!provider.builtIn) return 'No effort levels are advertised by this endpoint.';
+  switch (provider.id) {
+    case 'opencode':
+    case 'ollama':
+      if (discovery && [...discovery.models.values()].some((levels) => levels?.length)) return undefined;
+      return discovery?.reason ?? `${provider.name} effort support is unverified until a live model probe succeeds.`;
+    case 'claude':
+    case 'codex':
+    case 'gemini-neon':
+      return provider.cachedModels?.some((model) => model.efforts?.length)
+        ? undefined : 'No effort levels were discovered for the current models.';
+    default: return 'No effort levels are advertised by this provider.';
+  }
+}
+
 type ProviderUpdateError =
-  | { ok: false; code: 400; error: 'invalid-model-prefs' | 'invalid-alias' | 'invalid-usage' | 'invalid-default-model' | 'invalid-variants' | 'invalid-effort' }
+  | { ok: false; code: 400; error: 'invalid-model-prefs' | 'invalid-alias' | 'invalid-usage' | 'invalid-default-model' | 'invalid-variants' | 'invalid-effort' | 'latest-only-unsupported' }
   | { ok: false; code: 409; error: 'alias-conflict' | 'variant-conflict'; with: string };
 
 type ProviderUpdateResult =
@@ -371,11 +497,14 @@ export class ProviderRegistry {
   private readonly examplePath: string;
   private readonly ollamaConfigPath: string;
   private readonly routingPath: string;
+  private readonly routingExamplePath: string;
   private readonly depsManager: DependencyManager;
   private config: ProvidersConfigFile;
   private statusById = new Map<string, ProviderRuntimeStatus>();
   private checkedAt: string | null = null;
   private readonly warnedUnknownEfforts = new Set<string>();
+  // Only live discovery in this hub run can authorize effort for these two providers.
+  private readonly effortDiscoveries = new WeakMap<ProviderModelOption[], EffortDiscovery>();
 
   private readonly ollamaKey: string;
 
@@ -391,6 +520,7 @@ export class ProviderRegistry {
     this.examplePath = path.join(rootDir, 'config/providers.example.json');
     this.ollamaConfigPath = path.join(rootDir, 'config/ollama.json');
     this.routingPath = path.join(rootDir, 'config/routing.json');
+    this.routingExamplePath = path.join(rootDir, 'config/routing.example.json');
     this.depsManager = depsManager;
     this.config = this.loadInitialConfig(hasExistingSessions);
     this.migrateLegacyRouting();
@@ -553,7 +683,63 @@ export class ProviderRegistry {
 
   private toEntry(p: ProviderConfig): ProviderEntry {
     const status = this.statusById.get(p.id);
-    return { ...p, supportsLatestOnly: p.id === 'claude', ...(status ? { status } : {}) };
+    const supportsLatestOnlyReason = latestOnlyReason(p);
+    const supportsEffortReason = effortReason(p, this.effortDiscovery(p));
+    return {
+      ...p,
+      cachedModels: p.cachedModels.map((model) => this.withDiscoveredEfforts(p, model)),
+      staleModels: p.staleModels?.map((model) => this.withDiscoveredEfforts(p, model)),
+      supportsLatestOnly: supportsLatestOnlyReason === undefined,
+      supportsLatestOnlyReason,
+      supportsEffort: supportsEffortReason === undefined,
+      supportsEffortReason,
+      ...(status ? { status } : {}),
+    };
+  }
+
+  private effortDiscovery(provider: ProviderConfig): EffortDiscovery | undefined {
+    const discovery = this.effortDiscoveries.get(provider.cachedModels);
+    if (provider.id === 'ollama' && discovery?.baseUrl !== normalizeBaseUrl(provider.baseUrl || 'http://127.0.0.1:11434')) {
+      return undefined;
+    }
+    return discovery;
+  }
+
+  private withDiscoveredEfforts(provider: ProviderConfig, model: ProviderModelOption): ProviderModelOption {
+    if (provider.id !== 'opencode' && provider.id !== 'ollama') return model;
+    const efforts = this.effortDiscovery(provider)?.models.get(model.value);
+    return { ...model, efforts, defaultEffort: undefined };
+  }
+
+  /** Launches require a verified level for this exact model and CLI entry point. */
+  getProbedEffortLaunch(provider: string, model: string, effort: string | undefined, mode: 'tui' | 'run'):
+    { opencodeVariant?: boolean; ollamaBaseUrl?: string } {
+    const entry = this.config.providers.find((p) => p.id === provider);
+    if (!entry?.builtIn || !entry.enabled || !isEffort(effort)) return {};
+    const discovery = this.effortDiscovery(entry);
+    if (!discovery?.models.get(model.trim())?.includes(effort)) return {};
+    if (provider === 'opencode' && discovery.openCode?.[mode]) return { opencodeVariant: true };
+    if (provider === 'ollama') return { ollamaBaseUrl: discovery.baseUrl };
+    return {};
+  }
+
+  private routedModels(): Map<string, Set<string>> {
+    const models = new Map<string, Set<string>>();
+    try {
+      const file = fs.existsSync(this.routingPath) ? this.routingPath : this.routingExamplePath;
+      const routing = JSON.parse(fs.readFileSync(file, 'utf8')) as RoutingConfigFile;
+      for (const [, target] of routingTargets(routing)) {
+        if (typeof target.model !== 'string') continue;
+        const model = target.model.trim();
+        const routed = models.get(target.provider) ?? new Set<string>();
+        routed.add(model);
+        routed.add(model.toLowerCase());
+        const pinned = target.provider === 'claude' ? this.config.claudeLegacyModelPins?.[model.toLowerCase()] : undefined;
+        if (pinned) routed.add(pinned);
+        models.set(target.provider, routed);
+      }
+    } catch { /* A routing file may be unavailable. */ }
+    return models;
   }
 
   getState(): {
@@ -680,6 +866,9 @@ export class ProviderRegistry {
   updateProvider(id: string, patch: ProviderPatch): ProviderUpdateResult | null {
     const existing = this.config.providers.find((p) => p.id === id);
     if (!existing) return null;
+    if (patch.latestOnly === true && latestOnlyReason(existing)) {
+      return { ok: false, code: 400, error: 'latest-only-unsupported' };
+    }
     const prov = { ...existing };
 
     if (typeof patch.name === 'string' && patch.name.trim()) prov.name = patch.name.trim();
@@ -762,10 +951,13 @@ export class ProviderRegistry {
     if (typeof patch.allowInWorkDomain === 'boolean') {
       prov.allowInWorkDomain = patch.allowInWorkDomain;
     }
-    if (typeof patch.latestOnly === 'boolean' && prov.id === 'claude') prov.latestOnly = patch.latestOnly;
+    if (typeof patch.latestOnly === 'boolean') prov.latestOnly = patch.latestOnly;
 
     const next = { ...this.config, providers: this.config.providers.map((p) => p === existing ? prov : p) };
     this.persist(next);
+    if (prov.id === 'ollama' && prov.baseUrl !== existing.baseUrl) {
+      this.effortDiscoveries.delete(existing.cachedModels);
+    }
     Object.assign(existing, prov);
     if (prov.id === 'ollama') {
       this.syncOllamaConfig(prov.baseUrl, prov.defaultModel);
@@ -939,6 +1131,7 @@ export class ProviderRegistry {
     const now = new Date().toISOString();
     let discovered: ProviderModelOption[] = [];
     let fetchError: string | undefined;
+    let effortDiscovery: EffortDiscovery | undefined;
 
     try {
       if (prov.id === 'gemini-neon') {
@@ -967,23 +1160,45 @@ export class ProviderRegistry {
           }
         }
       } else if (prov.id === 'claude') {
-        discovered = await fetchClaudeModels(prov.latestOnly === true);
+        discovered = await fetchClaudeModels();
       } else if (prov.id === 'codex') {
         discovered = await fetchCodexModels();
       } else if (prov.id === 'opencode') {
+        const openCode = await probeOpenCodeVariant();
+        effortDiscovery = {
+          openCode,
+          models: new Map(),
+          reason: openCode.reason ?? 'OpenCode model variants remain unverified. The verbose catalog did not advertise effort levels.',
+        };
         const parsedCmd = splitSimpleCommand(prov.modelsCmd || 'opencode models');
         if (parsedCmd) {
-          const { stdout } = await execFileAsync(parsedCmd[0], parsedCmd[1], { timeout: 10_000, env });
+          const bin = parsedCmd[0] === 'opencode' ? resolveOpencodeBin() : parsedCmd[0];
+          const { stdout } = await execFileAsync(bin, parsedCmd[1], { timeout: 10_000, env });
           const parsed: ProviderModelOption[] = [{ value: 'default', label: 'Default', kind: 'model' }];
           for (const rawLine of stdout.split('\n')) {
             const line = rawLine.trim();
             if (!line || !line.includes('/')) continue;
             parsed.push({ value: line, label: line, kind: 'model' });
           }
-          if (parsed.length > 1) discovered = parsed;
+          if (parsed.length > 1) {
+            discovered = parsed;
+            if (openCode.tui || openCode.run) {
+              const levels = await fetchOpenCodeEfforts();
+              for (const model of discovered) {
+                model.efforts = levels.get(model.value);
+                effortDiscovery.models.set(model.value, model.efforts);
+              }
+            }
+          }
         }
       } else if (prov.transport === 'ollama-http') {
         const base = normalizeBaseUrl(prov.baseUrl || 'http://127.0.0.1:11434');
+        if (prov.id === 'ollama' && prov.builtIn) {
+          effortDiscovery = {
+            baseUrl: base, models: new Map(),
+            reason: 'Ollama effort levels are unverified. The endpoint has not advertised named thinking levels.',
+          };
+        }
         let httpOk = false;
         let refused: string | null = null;
         if (base) {
@@ -1001,6 +1216,19 @@ export class ProviderRegistry {
               const data = (await res.json()) as { models?: Array<{ name?: string }> };
               for (const m of data.models || []) {
                 if (m.name) discovered.push({ value: m.name, label: m.name, kind: 'model' });
+              }
+              if (effortDiscovery) {
+                let toggleOnly = false;
+                const signal = AbortSignal.timeout(5_000);
+                for (let i = 0; i < discovered.length && !signal.aborted; i += 8) {
+                  await Promise.all(discovered.slice(i, i + 8).map(async (model) => {
+                    const thinking = await probeOllamaThinking(base, this.ollamaKey, model.value, signal);
+                    model.efforts = thinking.efforts;
+                    toggleOnly ||= thinking.toggleOnly === true;
+                  }));
+                }
+                effortDiscovery.models = new Map(discovered.map((model) => [model.value, model.efforts]));
+                if (toggleOnly) effortDiscovery.reason = 'Ollama only verified on/off thinking. Named levels are unverified.';
               }
             }
           } catch (err) {
@@ -1025,9 +1253,12 @@ export class ProviderRegistry {
         if (base) {
           const res = await fetch(`${base}/v1/models`, { signal: AbortSignal.timeout(5_000) });
           if (!res.ok) throw new Error(`HTTP ${res.status} from ${base}/v1/models`);
-          const data = (await res.json()) as { data?: Array<{ id?: string }> };
+          const data = (await res.json()) as { data?: Array<{ id?: string; created?: number }> };
           for (const item of data.data || []) {
-            if (item.id) discovered.push({ value: item.id, label: item.id, kind: 'model' });
+            if (!item.id) continue;
+            const created = typeof item.created === 'number' && item.created > 0 ? new Date(item.created * 1000) : undefined;
+            const createdAt = created && Number.isFinite(created.getTime()) ? created.toISOString() : undefined;
+            discovered.push({ value: item.id, label: item.id, kind: 'model', createdAt });
           }
         }
       } else if (prov.modelsCmd) {
@@ -1055,23 +1286,34 @@ export class ProviderRegistry {
     if (!this.config.providers.includes(prov)) return null;
     if (discovered.length > 0) {
       const previous = new Map(this.modelOptions(prov).map((m) => [m.value, m]));
-      const liveValues = new Set(discovered.map((m) => m.value));
-      const cachedModels = discovered.map((m) => ({
+      const live = discovered.map((model) => withModelFamily(prov, model));
+      const liveValues = new Set(live.map((m) => m.value));
+      const outdated = new Set(applyLatestOnly(live).hidden.map((m) => m.value));
+      const latestOnly = prov.latestOnly === true && latestOnlyReason(prov) === undefined;
+      const routed = this.routedModels().get(prov.id) ?? new Set<string>();
+      const current = live.map((m) => ({
         ...m,
         description: m.description?.trim() ? m.description : previous.get(m.value)?.description,
+        notLatest: outdated.has(m.value) || undefined,
       }));
-      const latestHidden = prov.id === 'claude' && prov.latestOnly
-        ? new Set([...previous.values()].filter((m) => typeof m.line === 'string' && m.line && discovered.some((n) => n.line === m.line && n.value !== m.value)).map((m) => m.value))
-        : new Set<string>();
-      const routedModels = new Set<string>();
-      try {
-        const routing = JSON.parse(fs.readFileSync(this.routingPath, 'utf8')) as RoutingConfigFile;
-        for (const [, target] of routingTargets(routing)) if (target.provider === prov.id) routedModels.add(target.model);
-      } catch { /* routing file may not exist yet */ }
-      const staleModels = [...previous.values()].filter((m) =>
+      const cachedModels = latestOnly ? current.filter((m) => !m.notLatest) : current;
+      const staleModels: ProviderModelOption[] = [];
+      // Use the live catalog as the comparison baseline. A disappeared model
+      // cannot make another model outdated.
+      const missing = [...previous.values()].filter((m) =>
         !liveValues.has(m.value) && !MODEL_SENTINELS.has(m.value) &&
-        (!latestHidden.has(m.value) || routedModels.has(m.value) || prov.variants?.some((variant) => variant.model === m.value)) &&
         !(prov.id === 'claude' && CLAUDE_LEGACY_SYNONYMS.has(m.value)));
+      for (const old of missing) {
+        const model = withModelFamily(prov, old);
+        const peers = live.filter((candidate) => model.family && candidate.family === model.family);
+        const notLatest = peers.length > 0 && applyLatestOnly([...peers, model]).hidden.includes(model);
+        staleModels.push({ ...model, notLatest: notLatest || undefined });
+      }
+      if (latestOnly) staleModels.push(...current.filter((m) => m.notLatest));
+      const retainedModels = staleModels.filter((m) =>
+        !latestOnly || !m.notLatest || referencesModel(prov, m.value, routed) ||
+        (liveValues.has(m.value) && m.value === prov.defaultModel) ||
+        getModelPref(prov, m.value)?.alias || prov.variants?.some((variant) => variant.model === m.value));
       let defaultModel = prov.defaultModel;
       if (!liveValues.has(defaultModel)) {
         const claudeLine = prov.id === 'claude' ? CLAUDE_LEGACY_SYNONYMS.get(defaultModel) : undefined;
@@ -1082,8 +1324,11 @@ export class ProviderRegistry {
           cachedModels[0]).value;
       }
       const defaultEffort = defaultModel === prov.defaultModel ? prov.defaultEffort : undefined;
-      const next: ProviderConfig = { ...prov, defaultModel, defaultEffort, cachedModels, staleModels, modelsSource: 'live', modelsFetchedAt: now };
+      const next: ProviderConfig = {
+        ...prov, defaultModel, defaultEffort, cachedModels, staleModels: retainedModels, modelsSource: 'live', modelsFetchedAt: now,
+      };
       this.persist({ ...this.config, providers: this.config.providers.map((p) => p === prov ? next : p) });
+      if (effortDiscovery) this.effortDiscoveries.set(cachedModels, effortDiscovery);
       Object.assign(prov, next);
       if (prov.id === 'claude' && this.migrateLegacyRouting()) this.onRoutingMigrated?.();
       return {
@@ -1103,10 +1348,12 @@ export class ProviderRegistry {
     if (prov.modelsSource !== 'live') prov.modelsSource = 'preset';
     prov.modelsFetchedAt = now;
     this.persist();
+    // A failed refresh must not wipe levels that an earlier fetch already verified.
+    if (effortDiscovery && !this.effortDiscoveries.has(fallback)) this.effortDiscoveries.set(fallback, effortDiscovery);
 
     return {
       id: prov.id,
-      models: prov.cachedModels,
+      models: prov.cachedModels.map((model) => this.withDiscoveredEfforts(prov, model)),
       source: 'preset',
       fetchedAt: now,
       error: fetchError,
@@ -1127,12 +1374,12 @@ export class ProviderRegistry {
     return [...current, ...(provider.staleModels ?? [])];
   }
 
-  private routingModels(provider: ProviderConfig): RoutingModelInfo[] {
+  private routingModels(provider: ProviderConfig, routed?: ReadonlySet<string>): RoutingModelInfo[] {
     const stale = new Set(provider.staleModels?.map((m) => m.value));
     const models = new Map(this.modelOptions(provider).map((m) => [m.value, m]));
     for (const value of Object.keys(provider.modelPrefs ?? {})) {
       if (models.has(value) || MODEL_SENTINELS.has(value)) continue;
-      if (provider.latestOnly && provider.id === 'claude' && !stale.has(value)) continue;
+      if (provider.latestOnly && latestOnlyReason(provider) === undefined) continue;
       if (provider.id === 'claude' && CLAUDE_LEGACY_SYNONYMS.has(value)) continue;
       models.set(value, { value, label: value });
       stale.add(value);
@@ -1147,7 +1394,11 @@ export class ProviderRegistry {
       models.set(model, { value: model, label: model });
       stale.add(model);
     }
-    return [...models.values()].map(({ value, label, description, efforts, defaultEffort }) => {
+    return [...models.values()].map((option) => {
+      const discovered = this.withDiscoveredEfforts(provider, option);
+      const { value, label, description, defaultEffort, notLatest } = discovered;
+      // The CLI capability wins: [] rules effort out (unsupported provider, suffixed ids), undefined means unknown.
+      const efforts = this.modelEfforts(provider, value) ?? discovered.efforts;
       const pref = getModelPref(provider, value);
       const enabled = MODEL_SENTINELS.has(value) || pref?.enabled !== false;
       const variants = variantsByModel.get(value)?.map((variant) => ({ ...variant, enabled: enabled && variant.enabled }));
@@ -1155,19 +1406,23 @@ export class ProviderRegistry {
         value, label, description, alias: pref?.alias, usage: pref?.usage,
         enabled, efforts, defaultEffort, effort: pref?.effort,
         variants,
-        stale: stale.has(value) || undefined,
+        notLatest,
+        stale: (stale.has(value) && (!notLatest || !provider.latestOnly ||
+          (routed !== undefined && referencesModel(provider, value, routed)))) || undefined,
       };
     });
   }
 
   getRoutingModels(): Record<string, RoutingModelInfo[]> {
-    return Object.fromEntries(this.config.providers.map((p) => [p.id, this.routingModels(p)]));
+    const routed = this.routedModels();
+    return Object.fromEntries(this.config.providers.map((p) => [p.id, this.routingModels(p, routed.get(p.id))]));
   }
 
   getEnabledRoutingModels(domain?: DomainName): Record<string, RoutingModelInfo[]> {
+    const routed = this.routedModels();
     return Object.fromEntries(this.config.providers
       .filter((p) => p.enabled && (domain !== 'WORK' || p.allowInWorkDomain))
-      .map((p) => [p.id, this.routingModels(p).filter((m) => m.enabled).flatMap((model) => [
+      .map((p) => [p.id, this.routingModels(p, routed.get(p.id)).filter((m) => m.enabled).flatMap((model) => [
         model,
         ...(model.variants ?? []).filter((variant) => variant.enabled).map((variant): RoutingModelInfo => ({
           value: variant.model,
@@ -1176,6 +1431,7 @@ export class ProviderRegistry {
           usage: variant.usage,
           enabled: variant.enabled,
           stale: model.stale,
+          notLatest: model.notLatest,
           description: model.description,
           efforts: model.efforts,
           defaultEffort: model.defaultEffort,
@@ -1220,8 +1476,14 @@ export class ProviderRegistry {
   }
 
   private modelEfforts(provider: ProviderConfig, model: string): string[] | undefined {
-    if (MODEL_SENTINELS.has(model) || !['claude', 'codex', 'gemini-neon'].includes(provider.id) ||
+    if (!provider.builtIn || MODEL_SENTINELS.has(model) ||
         (provider.id === 'gemini-neon' && AGY_EFFORT_SUFFIX.test(model))) return [];
+    if (provider.id === 'opencode' || provider.id === 'ollama') {
+      const discovery = this.effortDiscovery(provider);
+      return effortReason(provider, discovery) ? [] : discovery?.models.get(model);
+    }
+    // Preserve the existing unknown-level behavior for the CLIs with established effort flags.
+    if (!['claude', 'codex', 'gemini-neon'].includes(provider.id)) return [];
     return this.modelOptions(provider).find(({ value }) => value === model)?.efforts;
   }
 
@@ -1302,5 +1564,20 @@ export class ProviderRegistry {
       }
     }
     return problems;
+  }
+
+  getRoutingInfo(routing: RoutingConfigFile, domain?: DomainName): RoutingInfo[] {
+    const outdated = new Map(this.config.providers
+      .filter((p) => p.enabled && (domain !== 'WORK' || p.allowInWorkDomain))
+      .map((p) => [p.id, new Set(this.modelOptions(p).filter((m) => m.notLatest).map((m) => m.value))] as const));
+    const info: RoutingInfo[] = [];
+    for (const [path, { provider, model }] of routingTargets(routing)) {
+      const models = outdated.get(provider);
+      if (!models?.size || typeof model !== 'string') continue;
+      if (models.has(this.resolveModel(provider, model).value)) {
+        info.push({ path, provider, model, reason: 'not-latest' });
+      }
+    }
+    return info;
   }
 }

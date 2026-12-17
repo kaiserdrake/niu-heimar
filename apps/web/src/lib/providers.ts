@@ -78,9 +78,8 @@ export function isModelSentinel(value: string): boolean {
   return value === 'default' || value === 'auto';
 }
 
-export function supportedModelEfforts(provider: string, model: RoutingModelInfo): string[] | undefined {
-  if (isModelSentinel(model.value) || !['claude', 'codex', 'gemini-neon'].includes(provider) ||
-      (provider === 'gemini-neon' && /-(?:none|low|medium|high|xhigh|max)$/i.test(model.value))) return [];
+export function supportedModelEfforts(provider: string | Pick<ProviderEntry, 'supportsEffort'>, model: RoutingModelInfo): string[] | undefined {
+  if (isModelSentinel(model.value) || (typeof provider !== 'string' && !provider.supportsEffort)) return [];
   return model.efforts;
 }
 
@@ -108,7 +107,7 @@ export function providerRoutingModels(entry: ProviderEntry): RoutingModelInfo[] 
     stale.add(model.value);
   }
   for (const value of [
-    ...Object.keys(entry.modelPrefs ?? {}).filter((value) => !(entry.id === 'claude' && entry.latestOnly)),
+    ...(!entry.latestOnly ? Object.keys(entry.modelPrefs ?? {}) : []),
     ...(entry.variants ?? []).map((variant) => variant.model),
   ]) {
     if (models.has(value) || isModelSentinel(value)) continue;
