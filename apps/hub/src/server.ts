@@ -53,8 +53,9 @@ import {
   type HcTerminalInfo,
   isAutoModeArgv,
   providerEffortArgs,
+  resolveOpencodeBin,
 } from './herdr.js';
-import { ProviderRegistry, type RegisterProviderInput } from './providers.js';
+import { bearer, ProviderRegistry, type RegisterProviderInput } from './providers.js';
 import { AgentRouter, RouteTargetError, WIKI_CURATOR_ROLE } from './routing.js';
 import { TerminalManager } from './terminal.js';
 import type {
@@ -189,7 +190,7 @@ const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSess
 });
 const createRouter = () => new AgentRouter(ROOT_DIR, provider => discord.limit(provider, true), providerRegistry);
 let router = createRouter();
-const herdr = new HerdrCoreBridge();
+const herdr = new HerdrCoreBridge(undefined, providerRegistry.getProbedEffortLaunch.bind(providerRegistry));
 const workspace = new WorkspaceService();
 const terminals = new TerminalManager();
 const eventClients = new Set<WebSocket>();
@@ -1450,7 +1451,11 @@ app.put<{ Body: { worktreeByDefault: boolean } }>('/api/settings/worktree', asyn
 
 app.get<{ Querystring: { domain?: DomainName } }>('/api/routing', async (req) => {
   const routing = router.getConfig();
-  return { routing, problems: providerRegistry.getRoutingProblems(routing, req.query.domain) };
+  return {
+    routing,
+    problems: providerRegistry.getRoutingProblems(routing, req.query.domain),
+    info: providerRegistry.getRoutingInfo(routing, req.query.domain),
+  };
 });
 
 async function getExhaustedProviders(): Promise<Set<ProviderId>> {
@@ -1779,7 +1784,11 @@ app.post('/api/usage/reset', async () => {
 });
 app.put<{ Body: RoutingConfigFile; Querystring: { domain?: DomainName } }>('/api/routing', async (req) => {
   const routing = router.updateConfig(providerRegistry.normalizeRoutingModels(req.body));
-  return { routing, problems: providerRegistry.getRoutingProblems(routing, req.query.domain) };
+  return {
+    routing,
+    problems: providerRegistry.getRoutingProblems(routing, req.query.domain),
+    info: providerRegistry.getRoutingInfo(routing, req.query.domain),
+  };
 });
 
 const scopedMcps = registerSessionMcps(app, vault, vaultSessionInfo, () => mcpServers,
@@ -3279,28 +3288,44 @@ async function runOneShotAgentPrompt(
 
   const trimmed = (model || '').trim();
   const hasExplicitModel = Boolean(trimmed && trimmed !== 'default' && trimmed !== 'auto');
+  const effortLaunch = providerRegistry.getProbedEffortLaunch(provider, trimmed, effort, 'run');
+  const timeoutMs = 180_000;
+
+  if (provider === 'ollama' && effortLaunch.ollamaBaseUrl && effort !== undefined) {
+    // Unverified against a real installation here. Use the same endpoint and model as /api/show.
+    const res = await fetch(`${effortLaunch.ollamaBaseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { ...bearer(OLLAMA_API_KEY), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: trimmed, messages: [{ role: 'user', content: prompt }], stream: false, think: effort }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`Ollama chat returned HTTP ${res.status}`);
+    const result = await res.json() as { message?: { content?: string } };
+    return result.message?.content ?? '';
+  }
 
   let cmd = 'agy';
   let args: string[] = [];
+  const effortFlags = providerEffortArgs(provider, effort, effortLaunch);
 
   switch (provider) {
     case 'opencode': {
-      const ocBin = path.join(process.env.HOME || '', '.opencode/bin/opencode');
-      cmd = fs.existsSync(ocBin) ? ocBin : 'opencode';
-      args = ['run'];
+      cmd = resolveOpencodeBin();
+      args = ['run', ...effortFlags];
       if (hasExplicitModel) args.push('-m', trimmed);
       args.push(prompt);
       break;
     }
     case 'claude': {
       cmd = 'claude';
-      args = ['-p', prompt, '--output-format', 'text'];
+      args = [...effortFlags, '-p', prompt, '--output-format', 'text'];
       if (hasExplicitModel) args.push('--model', trimmed);
       break;
     }
     case 'gemini-neon': {
       cmd = 'agy';
       args = [
+        ...effortFlags,
         '-p',
         prompt,
         '--output-format',
@@ -3313,7 +3338,7 @@ async function runOneShotAgentPrompt(
     }
     case 'codex': {
       cmd = 'codex';
-      args = hasExplicitModel ? ['exec', '--model', trimmed, prompt] : ['exec', prompt];
+      args = [...effortFlags, 'exec', ...(hasExplicitModel ? ['--model', trimmed] : []), prompt];
       break;
     }
     case 'ollama': {
@@ -3323,8 +3348,7 @@ async function runOneShotAgentPrompt(
     }
   }
 
-  const timeoutMs = 180_000;
-  const run = execAsync(cmd, [...providerEffortArgs(provider, effort), ...args], {
+  const run = execAsync(cmd, args, {
     cwd: fs.existsSync(cwd) ? cwd : undefined,
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
