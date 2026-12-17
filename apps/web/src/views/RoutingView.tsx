@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeftRight, CheckCircle2, Info, Layers, Loader2, Play, ShieldCheck, Wrench } from 'lucide-react';
 import { getRoutingProblems, hubFetch } from '../api';
 import { applyModelPreferences, displayModelName, getLeadProviderPreset, providerRoutingModels } from '../lib/providers';
@@ -59,6 +59,7 @@ function TargetSelector({
   providers,
   validation,
   notLatest,
+  allowVariants = true,
   onChange,
   t,
 }: {
@@ -68,13 +69,14 @@ function TargetSelector({
   providers: ProviderEntry[];
   validation: TargetValidation;
   notLatest?: boolean;
+  allowVariants?: boolean;
   onChange: (next: RouteTarget) => void;
   t: ThemeTokens;
 }) {
   const provider = Object.hasOwn(catalog, target.provider) ? catalog[target.provider] : undefined;
   const problem = validation.label;
   const provColor = validation.reason === 'provider-disabled' ? t.red : getProviderColor(target.provider, t);
-  const options = selectableRoutingModels(target.provider, catalog);
+  const options = selectableRoutingModels(target.provider, catalog).filter((item) => allowVariants || !item.variantId);
   const { model, variant, effort } = resolveCatalogTarget(provider?.models ?? [], target.model ?? '', target.effort);
   const modelId = model?.value ?? target.model;
   const selected = modelId ? modelOptionKey(modelId, effort) : '';
@@ -173,11 +175,46 @@ function SwapButton({ label, onClick, t }: { label: string; onClick: () => void;
 
 const EMPTY_PROVIDERS: ProviderEntry[] = [];
 
+// Compare the JSON sent to the hub, ignoring object key order but preserving preset order.
+function routingKey(config: RoutingConfig): string {
+  return JSON.stringify(config, (_, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+      : value
+  );
+}
+
 export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProvidersChange, onChange, t }: RoutingViewProps) {
-  // The dropdown only chooses which preset is shown; "Activate" is what changes the one in use.
+  const [saved, setSaved] = useState(live);
+  const [edits, setEdits] = useState<{ config: RoutingConfig; base: string }>();
+  const savedKey = useMemo(() => routingKey(saved), [saved]);
+  const dirty = useMemo(() => !!edits && routingKey(edits.config) !== savedKey, [edits, savedKey]);
+  const draft = edits && dirty ? edits.config : saved;
+  const changedElsewhere = dirty && edits?.base !== savedKey;
+
+  // App echoes the submitted object optimistically, even if the PUT later fails.
+  const submitted = useRef<RoutingConfig>();
+  useEffect(() => {
+    if (live !== submitted.current) setSaved(live);
+  }, [live]);
+  useEffect(() => {
+    if (!dirty) setEdits(undefined);
+  }, [dirty, edits]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
+
+  // Browsing presets leaves the draft untouched. Activate changes the draft’s active preset.
   const [viewedId, setViewedId] = useState<string | undefined>();
-  const viewId = live.presets?.some((p) => p.id === viewedId) ? viewedId : live.activePresetId;
-  const routing = viewConfig(live, viewId);
+  const viewId = draft.presets?.some((p) => p.id === viewedId) ? viewedId : draft.activePresetId;
+  const routing = viewConfig(draft, viewId);
   const [activeSection, setActiveSection] = useState<'workflow' | 'tasks'>(() =>
     localStorage.getItem('niu:routingSection') === 'tasks' ? 'tasks' : 'workflow'
   );
@@ -187,10 +224,23 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
   const [liveModels, setLiveModels] = useState<RoutingModels>({});
   const [serverRouting, setServerRouting] = useState<RoutingResponse>();
   const [modelRevision, setModelRevision] = useState(0);
+  const [focusRevision, setFocusRevision] = useState(0);
+  useEffect(() => {
+    if (!dirty) return;
+    const refresh = () => setFocusRevision((current) => current + 1);
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [dirty]);
   const revision = useRef(0);
   const providerSaveQueue = useRef<Promise<unknown>>(Promise.resolve());
   const [saving, setSaving] = useState(false);
   const [savedOk, setSavedOk] = useState(false);
+  useEffect(() => {
+    if (!savedOk) return;
+    const timer = window.setTimeout(() => setSavedOk(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [savedOk]);
+
   const [saveError, setSaveError] = useState<string | null>(null);
   const [testPrompt, setTestPrompt] = useState('');
   const [testBusy, setTestBusy] = useState(false);
@@ -206,6 +256,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
   } | null>(null);
 
   useEffect(() => {
+    if (saving) return;
     const controller = new AbortController();
     const init = { signal: controller.signal };
     const requestedRevision = revision.current;
@@ -216,12 +267,14 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
       // The provider cache supplies the catalog when the routing models endpoint is unavailable.
     });
     void hubFetch<RoutingResponse>('/api/routing', init).then((response) => {
-      if (isCurrent()) setServerRouting(response);
+      if (!isCurrent()) return;
+      setServerRouting(response);
+      setSaved(response.routing);
     }).catch(() => {
       // Local validation still covers changes when the hub is unavailable.
     });
     return () => controller.abort();
-  }, [live, modelRevision, providers]);
+  }, [live, modelRevision, focusRevision, providers, saving]);
 
   const saveProviderModels = useCallback((providerId: string, patch: Pick<ProviderPatch, 'defaultModel' | 'defaultEffort' | 'modelPrefs' | 'variants'>) => {
     const request = providerSaveQueue.current.then(async () => {
@@ -246,52 +299,73 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
   }, [onProvidersChange]);
 
   const catalog = buildModelCatalog(providers, liveModels);
-  const savedProblems = getRoutingProblems(live);
+  const savedProblems = getRoutingProblems(saved);
   const serverTargets = new Map(serverRouting ? routingTargets(serverRouting.routing) : []);
-  const checkedTargets = savedProblems ? new Map(routingTargets(live)) : serverTargets;
+  const checkedTargets = savedProblems ? new Map(routingTargets(saved)) : serverTargets;
   const serverProblems = new Map((savedProblems ?? serverRouting?.problems ?? []).map((problem) => [problem.path, problem]));
   const routingInfo = new Map(serverRouting?.info?.map((item) => [item.path, item]));
   const isNotLatest = (path: string, target?: RouteTarget) => {
+    if (!target) return false;
+    const provider = catalog[target.provider];
+    if (provider?.enabled === false) return false;
+    const local = resolveCatalogTarget(provider?.models ?? [], target.model, target.effort);
+    if (dirty && local.model) return Boolean(local.model.notLatest);
     const item = routingInfo.get(path);
-    return target !== undefined && item?.reason === 'not-latest' && item.provider === target.provider &&
-      item.model === target.model && sameTarget(serverTargets.get(path), target);
+    return Boolean(local.model?.notLatest) || (item?.reason === 'not-latest' &&
+      item.provider === target.provider && item.model === target.model && sameTarget(serverTargets.get(path), target));
   };
   const hasCatalog = Object.keys(catalog).length > 0;
   const validationFor = (path: string, target?: RouteTarget): TargetValidation => {
     if (!target) return { reason: 'ok' };
     const checked = checkedTargets.get(path);
-    const problem = sameTarget(checked, target) ? serverProblems.get(path) : undefined;
+    const problem = (!dirty || !hasCatalog) && sameTarget(checked, target) ? serverProblems.get(path) : undefined;
     const local = resolveCatalogTarget(catalog[target.provider]?.models ?? [], target.model, target.effort);
     let reason: RouteTargetStatus = problem?.reason ?? 'ok';
     if (!problem && hasCatalog) {
       const status = validateRouteTarget(target, catalog);
       // Some legacy aliases are resolved by the hub using pins absent from the web catalog.
-      if (status !== 'unknown-model' || !sameTarget(checked, target)) reason = status;
+      if (dirty || status !== 'unknown-model' || !sameTarget(checked, target)) reason = status;
     }
     return {
       reason,
       label: routeProblemLabel(reason, local.model?.value ?? target.model, problem?.effort ?? local.effort ?? local.model?.effort),
     };
   };
-  const targets = new Map(routingTargets(live));
-  const activePresetIndex = live.presets?.findIndex((preset) => preset.id === live.activePresetId) ?? -1;
+  const targets = new Map(routingTargets(draft));
+  const activePresetIndex = draft.presets?.findIndex((preset) => preset.id === draft.activePresetId) ?? -1;
   const activePrefix = `presets.${activePresetIndex}.`;
-  const viewedPresetIndex = live.presets?.findIndex((preset) => preset.id === viewId) ?? -1;
-  const viewedPrefix = viewId === live.activePresetId || viewedPresetIndex < 0 ? '' : `presets.${viewedPresetIndex}.`;
+  const viewedPresetIndex = draft.presets?.findIndex((preset) => preset.id === viewId) ?? -1;
+  const viewedPrefix = viewId === draft.activePresetId || viewedPresetIndex < 0 ? '' : `presets.${viewedPresetIndex}.`;
   const errorCount = [...targets].filter(([path, target]) =>
     !(path.startsWith(activePrefix) && sameTarget(targets.get(path.slice(activePrefix.length)), target)) &&
     validationFor(path, target).reason !== 'ok'
   ).length;
 
-  /** `whole` saves `next` as it is (used when a change already picks the active preset). */
-  const save = async (next: RoutingConfig, whole = false) => {
+  const edit = (next: RoutingConfig, whole = false) => {
+    const config = whole ? syncActivePreset(next) : commitView(draft, viewId, next);
+    setEdits({ config, base: edits?.base ?? savedKey });
+    setSavedOk(false);
+    setSaveError(null);
+  };
+
+  const discard = () => {
+    setEdits(undefined);
+    setViewedId(undefined);
+    setSaveError(null);
+    setSavedOk(false);
+  };
+
+  const save = async () => {
+    if (!dirty || saving) return;
+    submitted.current = draft;
     setSaving(true);
     setSaveError(null);
     setSavedOk(false);
     try {
-      await onChange(whole ? syncActivePreset(next) : commitView(live, viewId, next));
+      await onChange(draft);
+      setSaved(draft);
+      setEdits(undefined);
       setSavedOk(true);
-      window.setTimeout(() => setSavedOk(false), 2000);
     } catch (err: unknown) {
       setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -321,14 +395,14 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
   };
 
   const updateWorkflowRule = (key: string, nextRule: RoleRoutingRule) => {
-    void save({
+    edit({
       ...routing,
       roles: { ...routing.roles, [key]: nextRule },
     });
   };
 
   const updateTaskRule = (key: string, nextRule: RoleRoutingRule) => {
-    void save({
+    edit({
       ...routing,
       taskRoutes: { ...(routing.taskRoutes || {}), [key]: nextRule },
     });
@@ -353,18 +427,37 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
           <h1 className="text-lg font-semibold" style={{ color: t.textPrimary }}>
             Agent Routing &amp; Delegation Policy
           </h1>
-          <span role="status" className="text-xs inline-flex items-center gap-1" style={{ color: saving ? t.textMuted : t.green }}>
-            {saving ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" /> Saving…
-              </>
-            ) : savedOk ? (
-              <>
-                <CheckCircle2 className="w-3.5 h-3.5" /> Saved
-              </>
-            ) : null}
-          </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span role="status" aria-live="polite" className="text-xs inline-flex items-center gap-1"
+              style={{ color: saving ? t.textMuted : dirty ? t.yellow : t.green }}>
+              {saving ? (
+                <><Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> Saving…</>
+              ) : dirty ? 'Unsaved changes' : savedOk ? (
+                <><CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> Saved</>
+              ) : null}
+            </span>
+            <button type="button" disabled={!dirty || saving} onClick={discard}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium niu-hover-surface disabled:opacity-50"
+              style={{ color: t.textSecondary, border: `1px solid ${t.border}` }}>
+              Discard changes
+            </button>
+            <button type="button" disabled={!dirty || saving} onClick={() => void save()}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50"
+              style={{ backgroundColor: t.blue, color: '#fff' }}>
+              Save Changes
+            </button>
+          </div>
         </div>
+
+        {changedElsewhere && (
+          <div role="status" className="flex items-center gap-2 text-xs" style={{ color: t.textSecondary }}>
+            Routing changed elsewhere. Saving will overwrite those changes.
+            <button type="button" disabled={saving} onClick={discard} className="underline"
+              title="Discard your draft and reload the latest routing" style={{ color: t.blue }}>
+              Reload
+            </button>
+          </div>
+        )}
 
         {saveError && (
           <div
@@ -390,17 +483,22 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
           </div>
         )}
 
-        <ModelAliasSection
-          providers={providers}
-          catalog={catalog}
-          hasProblems={errorCount > 0}
-          onSave={saveProviderModels}
-          t={t}
-        />
+        <section className="space-y-1.5">
+          <p className="text-xs" style={{ color: t.textSecondary }}>
+            Set Alias and provider model preferences are saved automatically, separately from routing changes.
+          </p>
+          <ModelAliasSection
+            providers={providers}
+            catalog={catalog}
+            hasProblems={errorCount > 0}
+            onSave={saveProviderModels}
+            t={t}
+          />
+        </section>
 
         {/* Enforcement Policy & Default Lead */}
-        <div
-          className="rounded-xl p-4 space-y-3"
+        <fieldset disabled={saving}
+          className="min-w-0 rounded-xl p-4 space-y-3"
           style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
         >
           <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -413,7 +511,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                 <input
                   type="checkbox"
                   checked={routing.autoFallbackOnQuota !== false}
-                  onChange={(e) => void save({ ...routing, autoFallbackOnQuota: e.target.checked })}
+                  onChange={(e) => edit({ ...routing, autoFallbackOnQuota: e.target.checked })}
                 />
                 <span>Auto-fallback when quota ≥ 95%</span>
               </label>
@@ -421,7 +519,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                 <input
                   type="checkbox"
                   checked={routing.allowAgentOverride}
-                  onChange={(e) => void save({ ...routing, allowAgentOverride: e.target.checked })}
+                  onChange={(e) => edit({ ...routing, allowAgentOverride: e.target.checked })}
                 />
                 <span>Allow explicit overrides</span>
               </label>
@@ -440,14 +538,14 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                 notLatest={isNotLatest('defaultOrchestrator', routing.defaultOrchestrator)}
                 catalog={catalog}
                 providers={providers}
-                onChange={(next) => void save({ ...routing, defaultOrchestrator: next })}
+                onChange={(next) => edit({ ...routing, defaultOrchestrator: next })}
                 t={t}
               />
             </div>
             <SwapButton
               label="Default orchestrator"
               onClick={() =>
-                void save({
+                edit({
                   ...routing,
                   defaultOrchestrator: leadFallback,
                   defaultOrchestratorFallback: routing.defaultOrchestrator,
@@ -466,12 +564,28 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                 notLatest={isNotLatest('defaultOrchestratorFallback', routing.defaultOrchestratorFallback)}
                 catalog={catalog}
                 providers={providers}
-                onChange={(next) => void save({ ...routing, defaultOrchestratorFallback: next })}
+                onChange={(next) => edit({ ...routing, defaultOrchestratorFallback: next })}
                 t={t}
               />
             </div>
           </div>
-        </div>
+          <div className="space-y-1 lg:w-1/2">
+            <div className="text-[10px] uppercase tracking-wider" style={{ color: t.textMuted }}>
+              Research default
+            </div>
+            <TargetSelector
+              ariaPrefix="Research default"
+              allowVariants={false}
+              target={routing.researchDefault}
+              validation={validationFor('researchDefault', routing.researchDefault)}
+              notLatest={isNotLatest('researchDefault', routing.researchDefault)}
+              catalog={catalog}
+              providers={providers}
+              onChange={(next) => edit({ ...routing, researchDefault: { ...next, autoDeleteDays: routing.researchDefault.autoDeleteDays } })}
+              t={t}
+            />
+          </div>
+        </fieldset>
 
         {/* Live Route Tester */}
         <div
@@ -502,6 +616,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
             </button>
           </div>
 
+          {dirty && <p className="text-xs" style={{ color: t.textSecondary }}>Test Route uses saved routing.</p>}
           {testResult && (
             <div
               className="px-3 py-2 rounded-lg text-[11px] font-mono flex items-center justify-between gap-2 flex-wrap"
@@ -527,12 +642,12 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
         </div>
 
         {/* Presets cover the two route tables below, not the lead orchestrator */}
-        <div className="flex items-center justify-between gap-3 flex-wrap">
+        <fieldset disabled={saving} className="min-w-0 flex items-center justify-between gap-3 flex-wrap">
           <RoutingPresetBar
-            routing={live}
+            routing={draft}
             viewId={viewId}
             onView={setViewedId}
-            onChange={(next) => void save(next, true)}
+            onChange={(next) => edit(next, true)}
             t={t}
           />
           <RoutingTableTools
@@ -542,11 +657,11 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
               // Importing into another preset or a new one also activates it (the import dialog says so).
               const other = Boolean(next.activePresetId && next.activePresetId !== viewId);
               if (other) setViewedId(next.activePresetId);
-              void save(next, other);
+              edit(next, other);
             }}
             t={t}
           />
-        </div>
+        </fieldset>
 
         {/* Route Mode Tabs */}
         <div className="flex items-center gap-2">
@@ -579,8 +694,8 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
         </div>
 
         {/* Wide Clean Routing Table */}
-        <div
-          className="rounded-xl overflow-hidden"
+        <fieldset disabled={saving}
+          className="min-w-0 rounded-xl overflow-hidden"
           style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
         >
           <div className="overflow-x-auto">
@@ -675,7 +790,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
               </tbody>
             </table>
           </div>
-        </div>
+        </fieldset>
       </div>
     </div>
   );
