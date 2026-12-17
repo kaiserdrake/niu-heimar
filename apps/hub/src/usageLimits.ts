@@ -233,9 +233,12 @@ async function fetchAgyUsageLimits(): Promise<ProviderUsageLimitSnapshot> {
 
     const groups = parsed.command?.data?.groups || [];
     const limits: ProviderQuotaLimit[] = [];
+    // Match the other providers: the 5-hour window comes before the weekly one inside each group.
+    const windowRank = (w?: string) => (w === '5h' ? 0 : w === 'weekly' ? 1 : 2);
     for (const g of groups) {
       const groupPrefix = g.name || 'Gemini';
-      for (const b of g.buckets || []) {
+      const buckets = [...(g.buckets || [])].sort((a, b) => windowRank(a.window) - windowRank(b.window));
+      for (const b of buckets) {
         const remFrac = typeof b.remaining_fraction === 'number' ? Math.max(0, Math.min(1, b.remaining_fraction)) : 1;
         const remainingPct = Math.round(remFrac * 1000) / 10;
         const usedPct = Math.max(0, Math.round((100 - remainingPct) * 10) / 10);

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { codexRequest } from './codexRpc.js';
@@ -71,6 +72,65 @@ async function fetchCodexModels(): Promise<ProviderModelOption[]> {
     cursor = page.nextCursor;
   } while (cursor);
   return models.length > 0 ? [{ value: 'default', label: 'Default', kind: 'model' }, ...models] : [];
+}
+
+/**
+ * Models offered to the signed-in Claude Code account, read from the Anthropic models endpoint with
+ * the same OAuth token Claude Code uses. Each model line (sonnet, opus, haiku, ...) first gets its
+ * alias, which Claude Code resolves to the newest model of that line, then the pinned model ids.
+ */
+async function fetchClaudeModels(): Promise<ProviderModelOption[]> {
+  type ClaudeModel = {
+    id?: string;
+    display_name?: string;
+    line?: string;
+    created_at?: string;
+    lifecycle?: string;
+    retires_at?: string | null;
+  };
+  const credPath = path.join(os.homedir(), '.claude', '.credentials.json');
+  let token = '';
+  try {
+    const raw = JSON.parse(fs.readFileSync(credPath, 'utf8')) as { claudeAiOauth?: { accessToken?: string } };
+    token = raw.claudeAiOauth?.accessToken || '';
+  } catch {
+    throw new Error('Not signed in to Claude Code (~/.claude/.credentials.json unreadable)');
+  }
+  if (!token) throw new Error('No OAuth token found in ~/.claude/.credentials.json');
+  const live: ClaudeModel[] = [];
+  let after: string | undefined;
+  do {
+    const url = new URL('https://api.anthropic.com/v1/models');
+    url.searchParams.set('limit', '100');
+    if (after) url.searchParams.set('after_id', after);
+    const res = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'anthropic-beta': 'oauth-2025-04-20',
+        'anthropic-version': '2023-06-01',
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) throw new Error(`Anthropic models endpoint returned HTTP ${res.status}`);
+    const page = (await res.json()) as { data?: ClaudeModel[]; has_more?: boolean; last_id?: string };
+    live.push(...(page.data || []));
+    after = page.has_more ? page.last_id : undefined;
+  } while (after);
+
+  const models = live
+    .filter((m) => m.id && !m.retires_at && (!m.lifecycle || m.lifecycle === 'active'))
+    .sort((a, b) => Date.parse(b.created_at || '') - Date.parse(a.created_at || ''));
+  const out: ProviderModelOption[] = [];
+  const seen = new Set<string>();
+  for (const m of models) {
+    const line = m.line;
+    if (!line || seen.has(line)) continue;
+    seen.add(line);
+    out.push({ value: line, label: `Claude ${line.charAt(0).toUpperCase()}${line.slice(1)} (latest)`, kind: 'model' });
+  }
+  for (const m of models) out.push({ value: m.id as string, label: m.display_name || (m.id as string), kind: 'model' });
+  return out;
 }
 
 function splitSimpleCommand(cmd: string): [string, string[]] | null {
@@ -473,6 +533,8 @@ export class ProviderRegistry {
             }
           }
         }
+      } else if (prov.id === 'claude') {
+        discovered = await fetchClaudeModels();
       } else if (prov.id === 'codex') {
         discovered = await fetchCodexModels();
       } else if (prov.id === 'opencode') {
