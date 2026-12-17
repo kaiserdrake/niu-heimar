@@ -18,10 +18,15 @@ export function buildModelCatalog(providers: ProviderEntry[], models: RoutingMod
 
 export function resolveCatalogModel(models: RoutingModelInfo[], input: string): RoutingModelInfo | undefined {
   const value = input.trim();
-  const exact = models.find((model) => !model.variantId && model.value === value);
-  if (isModelSentinel(value)) return exact ?? { value, label: value === 'default' ? 'Default' : 'Auto', enabled: true };
+  const exact = findRealModel(models, value);
   const name = value.toLowerCase();
   return exact ?? models.find((model) => !model.variantId && model.alias?.toLowerCase() === name);
+}
+
+function findRealModel(models: RoutingModelInfo[], value: string): RoutingModelInfo | undefined {
+  const exact = models.find((model) => !model.variantId && model.value === value);
+  if (isModelSentinel(value)) return exact ?? { value, label: value === 'default' ? 'Default' : 'Auto', enabled: true };
+  return exact;
 }
 
 function variantModel(model: RoutingModelInfo, variant: ModelVariant): RoutingModelInfo {
@@ -61,11 +66,16 @@ export function validateRouteTarget(target: RouteTarget, catalog: ModelCatalog):
   const entry = Object.hasOwn(catalog, target.provider) ? catalog[target.provider] : undefined;
   if (!entry?.enabled) return 'provider-disabled';
   if (typeof target.model !== 'string') return 'unknown-model';
-  const { model, variant, effort } = resolveCatalogTarget(entry.models, target.model, target.effort);
+  const { model, effort } = resolveCatalogTarget(entry.models, target.model, target.effort);
   if (!model) return 'unknown-model';
+  return validateCatalogModel(target.provider, model, effort);
+}
+
+function validateCatalogModel(provider: string, model: RoutingModelInfo, effort?: string): RouteTargetStatus {
+  const variant = model.variants?.find((item) => item.effort === effort);
   if (!model.enabled || variant?.enabled === false) return 'disabled';
   const effectiveEffort = effort ?? model.effort;
-  if (effectiveEffort !== undefined && !supportsEffort(target.provider, model, effectiveEffort)) {
+  if (effectiveEffort !== undefined && !supportsEffort(provider, model, effectiveEffort)) {
     return 'unsupported-effort';
   }
   return 'ok';
@@ -107,7 +117,7 @@ export function* routingTargets(routing: RoutingConfig): Generator<[string, Rout
 
 export interface ImportCell {
   text: string;
-  /** Set only when the model is available. */
+  /** Set when the value can be applied, including disabled models and variants. */
   target?: RouteTarget;
   problem?: string;
 }
@@ -119,16 +129,15 @@ export interface ImportRow {
   fallback?: ImportCell;
 }
 
-const PROVIDER_ALIASES = new Map<string, ProviderId>([
-  ['claude-code', 'claude'],
-  ['antigravity', 'gemini-neon'],
-  ['gemini-cli', 'gemini-neon'],
-  ['codex-cli', 'codex'],
-]);
-
+// Keep this Markdown format in sync with apps/hub/src/routingExport.ts.
 export function exportRoutingMarkdown(routing: RoutingConfig, catalog: ModelCatalog, includeModels: boolean): string {
   const escape = (s: string) => s.replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ');
-  const targetText = (target?: RouteTarget) => target ? `\`${escape(formatRouteTarget(target))}\`` : '';
+  const targetText = (target?: RouteTarget) => {
+    if (!target) return '';
+    const entry = Object.hasOwn(catalog, target.provider) ? catalog[target.provider] : undefined;
+    const { model, effort } = resolveCatalogTarget(entry?.models ?? [], target.model, target.effort);
+    return `\`${escape(formatRouteTarget({ ...target, model: model?.value ?? target.model, effort }))}\``;
+  };
   const table = (title: string, rules: Record<string, RoleRoutingRule>) => [
     `## ${title}`,
     '',
@@ -155,12 +164,19 @@ export function exportRoutingMarkdown(routing: RoutingConfig, catalog: ModelCata
   ];
   if (includeModels) {
     lines.push('## Available models', '', 'Use only these:', '');
+    const note = (s?: string) => s?.replace(/\s+/g, ' ').trim().replace(/[\\`*_\[\]<>~|&]/g, '\\$&');
     for (const [provider, entry] of Object.entries(catalog)) {
       if (!entry?.enabled) continue;
-      for (const m of selectableRoutingModels(provider, catalog)) {
-        const usage = m.usage?.replace(/\s+/g, ' ').trim().replace(/[\\`*_\[\]<>~|&]/g, '\\$&');
-        const target = { provider: provider as ProviderId, model: m.value, effort: m.variantId ? m.effort : undefined };
-        lines.push(`${m.variantId ? '  ' : ''}- \`${formatRouteTarget(target)}\`${m.alias ? ` — \`${m.alias}\`` : ''}${usage ? ` — usage: ${usage}` : ''}`);
+      for (const model of entry.models) {
+        if (!model.enabled || model.variantId) continue;
+        const description = note(model.description);
+        const usage = note(model.usage);
+        lines.push(`- \`${provider}/${model.value}\`${description ? ` — ${description}` : ''}${usage ? ` — usage: ${usage}` : ''}`);
+        for (const variant of model.variants ?? []) {
+          if (!variant.enabled) continue;
+          const usage = note(variant.usage);
+          lines.push(`  - \`${provider}/${model.value}@${variant.effort}\`${usage ? ` — usage: ${usage}` : ''}`);
+        }
       }
     }
     lines.push('');
@@ -184,29 +200,27 @@ function checkModel(text: string, catalog: ModelCatalog): ImportCell | undefined
   const reference = suffix ? suffix[1].trim() : text;
   const explicitEffort = suffix?.[2];
   const entries = Object.entries(catalog) as Array<[ProviderId, NonNullable<ModelCatalog[ProviderId]>]>;
+  const unknown = { text, problem: `Unknown model "${text}" (aliases are not accepted, use the real model ID)` };
   const check = (provider: ProviderId, models: RoutingModelInfo[], name: string): ImportCell | undefined => {
-    const wanted = name.toLowerCase();
-    const resolved = resolveCatalogTarget(models, name, explicitEffort);
-    const model = resolved.model ?? models.find((m) => !m.variantId &&
-      (m.value.toLowerCase() === wanted || m.label.toLowerCase() === wanted));
+    const model = findRealModel(models, name);
     if (!model) return;
     const target: RouteTarget = { provider, model: model.value };
-    if (resolved.effort !== undefined) target.effort = resolved.effort;
-    const status = validateRouteTarget(target, catalog);
+    if (explicitEffort !== undefined) target.effort = explicitEffort;
+    const status = validateCatalogModel(provider, model, explicitEffort);
     const problem = routeProblemLabel(status, model.value, target.effort ?? model.effort);
-    return problem ? { text, problem } : { text, target };
+    return { text, problem, target: status === 'ok' || status === 'disabled' ? target : undefined };
   };
 
   const slash = reference.indexOf('/');
   if (slash > 0) {
-    const head = reference.slice(0, slash).trim().toLowerCase().replace(/\s+/g, '-');
-    const provider = PROVIDER_ALIASES.get(head) ?? head;
+    const provider = reference.slice(0, slash).trim();
     const match = entries.find(([id]) => id === provider);
     if (match) {
       const [id, entry] = match;
       const name = reference.slice(slash + 1).trim();
-      if (!entry.enabled) return { text, problem: `Provider ${id} is not enabled` };
-      return check(id, entry.models, name) ?? { text, problem: `${id} has no model "${name}"` };
+      const cell = check(id, entry.models, name);
+      if (!cell) return unknown;
+      return entry.enabled ? cell : { text, problem: `Provider ${id} is not enabled` };
     }
   }
 
@@ -215,10 +229,10 @@ function checkModel(text: string, catalog: ModelCatalog): ImportCell | undefined
     const cell = entry.enabled ? check(id, entry.models, reference) : undefined;
     return cell ? [cell] : [];
   });
-  const available = hits.filter((cell) => cell.target);
+  const available = hits.filter((cell) => !cell.problem);
   if (available.length === 1) return available[0];
   if (hits.length === 1) return hits[0];
-  return { text, problem: hits.length ? 'Offered by several providers; write provider/model' : 'Model not available' };
+  return hits.length ? { text, problem: 'Offered by several providers; write provider/model' } : unknown;
 }
 
 /** Reads every table that has a Key column and a Primary or Fallback column. */
@@ -262,7 +276,7 @@ export function parseRoutingMarkdown(markdown: string, routing: RoutingConfig, c
   return [...rows.values()];
 }
 
-/** Applies available models only; blank, unavailable and unknown entries keep their current value. */
+/** Applies resolved targets, including disabled models and variants. */
 export function applyImport(routing: RoutingConfig, rows: ImportRow[]): RoutingConfig {
   const next = structuredClone(routing);
   for (const row of rows) {

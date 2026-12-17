@@ -1441,6 +1441,39 @@ export class ProviderRegistry {
       ])]));
   }
 
+  getModelCatalog({ enabled, provider, domain }: { enabled: boolean; provider?: string; domain?: DomainName }) {
+    const catalog = enabled ? this.getEnabledRoutingModels(domain) : this.getRoutingModels();
+    return this.config.providers
+      .filter((p) => (provider === undefined || p.id === provider) &&
+        (domain !== 'WORK' || p.allowInWorkDomain) && (!enabled || p.enabled))
+      .map((p) => {
+        const defaultModel = this.resolveModel(p.id, p.defaultModel, p).value;
+        return {
+          id: p.id,
+          name: p.name,
+          enabled: p.enabled,
+          supportsEffort: effortReason(p, this.effortDiscovery(p)) === undefined,
+          supportsLatestOnly: latestOnlyReason(p) === undefined,
+          models: catalog[p.id].filter((model) => !model.variantId).map((model) => ({
+            value: model.value,
+            label: model.label,
+            alias: model.alias,
+            description: model.description,
+            usage: model.usage,
+            enabled: model.enabled,
+            efforts: model.efforts,
+            defaultEffort: model.defaultEffort,
+            effort: model.effort,
+            isDefault: model.value === defaultModel,
+            notLatest: model.notLatest,
+            stale: model.stale,
+            variants: (model.variants ?? []).filter((variant) => !enabled || variant.enabled)
+              .map(({ id, alias, effort, usage, enabled }) => ({ id, alias, effort, usage, enabled })),
+          })),
+        };
+      });
+  }
+
   /** Model-level enablement. Provider/domain availability is checked by validateRouteTarget. */
   resolveModel(
     provider: string,

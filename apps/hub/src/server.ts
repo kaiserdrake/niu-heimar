@@ -57,6 +57,7 @@ import {
 } from './herdr.js';
 import { bearer, ProviderRegistry, type RegisterProviderInput } from './providers.js';
 import { AgentRouter, RouteTargetError, WIKI_CURATOR_ROLE } from './routing.js';
+import { exportRoutingMarkdown, routingExportModels } from './routingExport.js';
 import { TerminalManager } from './terminal.js';
 import type {
   AgentRunRecord,
@@ -1456,6 +1457,22 @@ app.get<{ Querystring: { domain?: DomainName } }>('/api/routing', async (req) =>
     problems: providerRegistry.getRoutingProblems(routing, req.query.domain),
     info: providerRegistry.getRoutingInfo(routing, req.query.domain),
   };
+});
+
+app.get<{ Querystring: { enabled?: string; provider?: string; domain?: DomainName } }>('/api/models', async (req) => {
+  const { enabled, provider, domain } = req.query;
+  return { providers: providerRegistry.getModelCatalog({ enabled: enabled === 'true', provider, domain }) };
+});
+
+app.get<{ Querystring: { format?: string; domain?: DomainName; includeModels?: string } }>('/api/routing/export', async (req, reply) => {
+  const { format = 'markdown', domain, includeModels } = req.query;
+  if (format !== 'markdown' && format !== 'json') {
+    return reply.code(400).send({ error: 'format must be markdown or json' });
+  }
+  const routing = providerRegistry.normalizeRoutingModels(router.getConfig());
+  const models = includeModels === 'false' ? undefined : routingExportModels(providerRegistry.getEnabledRoutingModels(domain));
+  if (format === 'json') return { routing, models };
+  return reply.type('text/markdown; charset=utf-8').send(exportRoutingMarkdown(routing, models));
 });
 
 async function getExhaustedProviders(): Promise<Set<ProviderId>> {
