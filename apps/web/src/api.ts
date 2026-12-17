@@ -1,3 +1,12 @@
+import type { RoutingConfig, RoutingProblem } from './types';
+
+// Keep validation with the exact routing snapshot that the hub returned.
+let routingProblems = new WeakMap<RoutingConfig, RoutingProblem[]>();
+
+export function getRoutingProblems(routing: RoutingConfig): RoutingProblem[] | undefined {
+  return routingProblems.get(routing);
+}
+
 /** Reads a File as raw base64 (no data: prefix), as expected by POST /api/attachments. */
 export function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -13,7 +22,7 @@ export function readFileAsBase64(file: File): Promise<string> {
 }
 
 export class HubHttpError extends Error {
-  constructor(message: string, readonly code?: string) {
+  constructor(message: string, readonly code?: string, readonly conflictWith?: string) {
     super(message);
   }
 }
@@ -27,22 +36,36 @@ export async function hubFetch<T>(url: string, init?: RequestInit): Promise<T> {
     const body = (await res.text()).trim();
     if (body) {
       let code: string | undefined;
+      let conflictWith: string | undefined;
       if (res.status === 409) {
         try {
-          const value = JSON.parse(body)?.code;
+          const conflict = JSON.parse(body);
+          const value = conflict?.code ?? conflict?.error;
           if (typeof value === 'string') code = value;
+          if (typeof conflict?.with === 'string') conflictWith = conflict.with;
         } catch {
           // Some endpoints return a plain-text conflict.
         }
       }
-      throw new HubHttpError(extractErrorText(body), code);
+      throw new HubHttpError(extractErrorText(body), code, conflictWith);
     }
     if (res.status >= 500) {
       throw new Error(`HTTP ${res.status} (Hub restarted or dropped the connection mid-request)`);
     }
     throw new Error(`HTTP ${res.status}`);
   }
-  return res.json() as Promise<T>;
+  const result = await res.json() as T;
+  const pathname = url.split('?')[0];
+  if (pathname === '/api/routing') {
+    const response = result as { routing?: RoutingConfig; problems?: RoutingProblem[] } | null;
+    if (response?.routing && Array.isArray(response.problems)) {
+      routingProblems.set(response.routing, response.problems);
+    }
+  } else if ((pathname === '/api/providers' || pathname.startsWith('/api/providers/'))
+    && init?.method && init.method !== 'GET') {
+    routingProblems = new WeakMap();
+  }
+  return result;
 }
 
 /** Hub error bodies are usually JSON (`{"error": "..."}` or `{"message": "..."}`); surface just the text. */

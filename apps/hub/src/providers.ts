@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,23 +8,42 @@ import { codexRequest } from './codexRpc.js';
 import type { DependencyManager, DependencyStatusItem } from './deps.js';
 import { buildHcEnv } from './herdr.js';
 import type {
+  DomainName,
   ProviderConfig,
   ProviderEntry,
   ProviderModelOption,
+  ProviderModelPref,
+  ProviderPatch,
   ProviderRuntimeStatus,
   ProvidersConfigFile,
   ProviderTransport,
+  RouteTarget,
+  RouteTargetStatus,
+  RoutingConfigFile,
+  RoutingModelInfo,
+  RoutingProblem,
 } from './types.js';
 
 const execFileAsync = promisify(execFile);
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-_]{1,31}$/;
+const MODEL_ALIAS_RE = /^[A-Za-z0-9._-]{1,40}$/;
+const MODEL_SENTINELS = new Set(['default', 'auto']);
+
+// Until a live model can be pinned, Claude's CLI accepts these offline synonyms.
+const CLAUDE_LEGACY_SYNONYMS = new Map([
+  ['sonnet', /^claude-(?:\d+(?:[.-]\d+)*-)?sonnet(?:-|$)/i],
+  ['opus', /^claude-(?:\d+(?:[.-]\d+)*-)?opus(?:-|$)/i],
+  ['haiku', /^claude-(?:\d+(?:[.-]\d+)*-)?haiku(?:-|$)/i],
+  ['fable', /^claude-(?:\d+(?:[.-]\d+)*-)?fable(?:-|$)/i],
+]);
 
 const BUILTIN_PRESET_MODELS: Record<string, ProviderModelOption[]> = {
   claude: [
-    { value: 'sonnet', label: 'Claude Sonnet (default)', kind: 'model' },
+    { value: 'sonnet', label: 'Claude Sonnet', kind: 'model' },
     { value: 'opus', label: 'Claude Opus', kind: 'model' },
     { value: 'haiku', label: 'Claude Haiku', kind: 'model' },
+    { value: 'fable', label: 'Claude Fable', kind: 'model' },
   ],
   'gemini-neon': [
     { value: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', kind: 'model' },
@@ -66,25 +86,50 @@ async function fetchCodexModels(): Promise<ProviderModelOption[]> {
   do {
     const page: Page = await codexRequest<Page>('model/list', cursor ? { cursor } : {});
     for (const m of page.data || []) {
-      const retiring = Boolean(m.upgrade || m.upgradeInfo) || /^legacy\b/i.test(m.description || '');
-      if (m.model && !m.hidden && !retiring) models.push({ value: m.model, label: m.displayName || m.model, kind: 'model' });
+      const description = typeof m.description === 'string' ? m.description.trim().slice(0, 200).trimEnd() : '';
+      const retiring = Boolean(m.upgrade || m.upgradeInfo) || /^legacy\b/i.test(description);
+      if (m.model && !m.hidden && !retiring) {
+        models.push({ value: m.model, label: m.displayName || m.model, kind: 'model', description: description || undefined });
+      }
     }
     cursor = page.nextCursor;
   } while (cursor);
   return models.length > 0 ? [{ value: 'default', label: 'Default', kind: 'model' }, ...models] : [];
 }
 
-/**
- * Models offered to the signed-in Claude Code account, read from the Anthropic models endpoint with
- * the same OAuth token Claude Code uses. Each model line (sonnet, opus, haiku, ...) first gets its
- * alias, which Claude Code resolves to the newest model of that line, then the pinned model ids.
- */
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function claudeModelDescription(capabilities: unknown, maxInputTokens: unknown, createdAt: unknown): string | undefined {
+  const caps = asRecord(capabilities);
+  const parts: string[] = [];
+  for (const [capability, label] of [[caps?.image_input ?? caps?.vision, 'Vision'], [caps?.thinking, 'Thinking']] as const) {
+    if (capability === true || asRecord(capability)?.supported === true) parts.push(label);
+  }
+  const context = maxInputTokens ?? caps?.max_input_tokens ?? caps?.context_window;
+  if (typeof context === 'number' && Number.isSafeInteger(context) && context > 0) {
+    const size = context % 1_000_000 === 0 ? `${context / 1_000_000}M`
+      : context % 1_000 === 0 ? `${context / 1_000}K` : String(context);
+    parts.push(`${size} ${maxInputTokens != null || caps?.max_input_tokens != null ? 'input tokens' : 'context'}`);
+  }
+  if (typeof createdAt === 'string' && /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(createdAt) && Number.isFinite(Date.parse(createdAt))) {
+    parts.push(`Released ${createdAt.slice(0, 10)}`);
+  }
+  return parts.join(', ') || undefined;
+}
+
+/** Pinned models offered to the signed-in Claude Code account via the Anthropic models endpoint. */
 async function fetchClaudeModels(): Promise<ProviderModelOption[]> {
   type ClaudeModel = {
     id?: string;
     display_name?: string;
-    line?: string;
+    line?: unknown;
     created_at?: string;
+    capabilities?: unknown;
+    max_input_tokens?: unknown;
     lifecycle?: string;
     retires_at?: string | null;
   };
@@ -119,18 +164,21 @@ async function fetchClaudeModels(): Promise<ProviderModelOption[]> {
   } while (after);
 
   const models = live
-    .filter((m) => m.id && !m.retires_at && (!m.lifecycle || m.lifecycle === 'active'))
-    .sort((a, b) => Date.parse(b.created_at || '') - Date.parse(a.created_at || ''));
-  const out: ProviderModelOption[] = [];
-  const seen = new Set<string>();
-  for (const m of models) {
-    const line = m.line;
-    if (!line || seen.has(line)) continue;
-    seen.add(line);
-    out.push({ value: line, label: `Claude ${line.charAt(0).toUpperCase()}${line.slice(1)} (latest)`, kind: 'model' });
-  }
-  for (const m of models) out.push({ value: m.id as string, label: m.display_name || (m.id as string), kind: 'model' });
-  return out;
+    .filter((m): m is ClaudeModel & { id: string } =>
+      typeof m?.id === 'string' && m.id.length > 0 && !MODEL_SENTINELS.has(m.id) &&
+      !CLAUDE_LEGACY_SYNONYMS.has(m.id) && !m.retires_at && (!m.lifecycle || m.lifecycle === 'active'))
+    .sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0));
+  if (models.length === 0) return [];
+  return [
+    { value: 'default', label: 'Default', kind: 'model' },
+    ...models.map((m): ProviderModelOption => ({
+      value: m.id,
+      label: m.display_name || m.id,
+      kind: 'model',
+      description: claudeModelDescription(m.capabilities, m.max_input_tokens, m.created_at),
+      line: typeof m.line === 'string' || m.line === null ? m.line : undefined,
+    })),
+  ];
 }
 
 function splitSimpleCommand(cmd: string): [string, string[]] | null {
@@ -176,10 +224,64 @@ function keyProblem(status: number, key: string): string | null {
   return key ? `API key rejected (HTTP ${status})` : `API key required: set OLLAMA_API_KEY in .env (HTTP ${status})`;
 }
 
+function* routingTargets(routing: RoutingConfigFile): Generator<[string, RouteTarget]> {
+  if (routing.defaultOrchestrator) yield ['defaultOrchestrator', routing.defaultOrchestrator];
+  if (routing.defaultOrchestratorFallback) yield ['defaultOrchestratorFallback', routing.defaultOrchestratorFallback];
+  if (routing.researchDefault) yield ['researchDefault', routing.researchDefault];
+  const tables = [['', routing], ...(routing.presets ?? []).map((preset, i) =>
+    [`presets.${i}.`, preset] as const)] as const;
+  for (const [prefix, table] of tables) {
+    for (const section of ['roles', 'taskRoutes'] as const) {
+      for (const [key, rule] of Object.entries(table[section] ?? {})) {
+        const location = `${prefix}${section}.${key}`;
+        if (rule.default) yield [`${location}.default`, rule.default];
+        if (rule.fallback) yield [`${location}.fallback`, rule.fallback];
+        for (const [level, target] of Object.entries(rule.byComplexity ?? {})) {
+          if (target) yield [`${location}.byComplexity.${level}`, target];
+        }
+      }
+    }
+  }
+}
+
+function writeJson(file: string, value: unknown): void {
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+function foldLegacyModelPrefs(cfg: ProvidersConfigFile): ProvidersConfigFile {
+  cfg.providers = cfg.providers.map(({ disabledModels, ...provider }) => {
+    if (provider.id === 'claude') {
+      provider.cachedModels = provider.cachedModels.filter((m) =>
+        !CLAUDE_LEGACY_SYNONYMS.has(m.value) || !m.label.endsWith(' (latest)'));
+    }
+    if (!Array.isArray(disabledModels) || disabledModels.length === 0) return provider;
+    const legacyPrefs = Object.fromEntries(disabledModels.map((value) => [value, { enabled: false }]));
+    return { ...provider, modelPrefs: { ...legacyPrefs, ...provider.modelPrefs } };
+  });
+  return cfg;
+}
+
+function getModelPref(provider: ProviderConfig, value: string): ProviderModelPref | undefined {
+  const prefs = provider.modelPrefs;
+  return prefs && Object.hasOwn(prefs, value) ? prefs[value] : undefined;
+}
+
+type ProviderUpdateResult =
+  | { ok: true; provider: ProviderEntry }
+  | { ok: false; code: 400; error: 'invalid-model-prefs' | 'invalid-alias' }
+  | { ok: false; code: 409; error: 'alias-conflict'; with: string };
+
 export class ProviderRegistry {
   private readonly configPath: string;
   private readonly examplePath: string;
   private readonly ollamaConfigPath: string;
+  private readonly routingPath: string;
   private readonly depsManager: DependencyManager;
   private config: ProvidersConfigFile;
   private statusById = new Map<string, ProviderRuntimeStatus>();
@@ -187,13 +289,21 @@ export class ProviderRegistry {
 
   private readonly ollamaKey: string;
 
-  constructor(rootDir: string, depsManager: DependencyManager, hasExistingSessions: boolean, ollamaKey = '') {
+  constructor(
+    rootDir: string,
+    depsManager: DependencyManager,
+    hasExistingSessions: boolean,
+    ollamaKey = '',
+    private readonly onRoutingMigrated?: () => void,
+  ) {
     this.ollamaKey = ollamaKey.trim();
     this.configPath = path.join(rootDir, 'config/providers.json');
     this.examplePath = path.join(rootDir, 'config/providers.example.json');
     this.ollamaConfigPath = path.join(rootDir, 'config/ollama.json');
+    this.routingPath = path.join(rootDir, 'config/routing.json');
     this.depsManager = depsManager;
     this.config = this.loadInitialConfig(hasExistingSessions);
+    this.migrateLegacyRouting();
   }
 
   private loadInitialConfig(hasExistingSessions: boolean): ProvidersConfigFile {
@@ -201,7 +311,7 @@ export class ProviderRegistry {
       try {
         const parsed = JSON.parse(fs.readFileSync(this.configPath, 'utf8')) as ProvidersConfigFile;
         if (Array.isArray(parsed.providers)) {
-          return this.hydrateOllamaUrl(this.dropRetiredProviders(parsed));
+          return this.hydrateOllamaUrl(this.dropRetiredProviders(foldLegacyModelPrefs(parsed)));
         }
       } catch {
         // Fall through to example template
@@ -226,7 +336,7 @@ export class ProviderRegistry {
       base.onboardingCompletedAt = new Date().toISOString();
     }
 
-    const hydrated = this.hydrateOllamaUrl(base);
+    const hydrated = this.hydrateOllamaUrl(foldLegacyModelPrefs(base));
     this.persist(hydrated);
     return hydrated;
   }
@@ -278,7 +388,72 @@ export class ProviderRegistry {
 
   private persist(cfg: ProvidersConfigFile = this.config): void {
     fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
-    fs.writeFileSync(this.configPath, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8');
+    writeJson(this.configPath, cfg);
+  }
+
+  private migrateLegacyRouting(): boolean {
+    const claude = this.config.providers.find((p) => p.id === 'claude');
+    if (!claude) return false;
+    const pinnedByLine = new Map<string, string>();
+    for (const [line, pattern] of CLAUDE_LEGACY_SYNONYMS) {
+      const newest = claude.cachedModels.find((m) => m.line === undefined ? pattern.test(m.value) : m.line === line);
+      if (newest) pinnedByLine.set(line, newest.value);
+    }
+    const pins = { ...this.config.claudeLegacyModelPins };
+    if (pinnedByLine.size === 0 && Object.keys(pins).length === 0) return false;
+    // Without a routing.json the template is in use; the built-in synonyms keep it valid, so do not create an override.
+    const source = this.routingPath;
+    if (!fs.existsSync(source)) return false;
+    let raw: string;
+    let routing: RoutingConfigFile;
+    try {
+      raw = fs.readFileSync(source, 'utf8');
+      routing = JSON.parse(raw) as RoutingConfigFile;
+    } catch {
+      return false;
+    }
+    const prefs = { ...claude.modelPrefs };
+    let routingChanged = false;
+    let pinsChanged = false;
+    for (const [, target] of routingTargets(routing)) {
+      if (target.provider !== 'claude' || !CLAUDE_LEGACY_SYNONYMS.has(target.model)) continue;
+      const legacy = target.model;
+      const pinned = pins[legacy] ?? pinnedByLine.get(legacy);
+      if (!pinned) continue;
+      if (!pins[legacy]) {
+        const aliasTaken = Object.entries(prefs).some(([value, pref]) =>
+          value !== pinned && pref.alias?.toLowerCase() === legacy);
+        const alias = prefs[pinned]?.alias ?? (aliasTaken ? undefined : legacy);
+        const enabled = prefs[pinned]?.enabled !== false && prefs[legacy]?.enabled !== false;
+        prefs[pinned] = { alias, enabled };
+        pins[legacy] = pinned;
+        pinsChanged = true;
+      }
+      target.model = pinned;
+      routingChanged = true;
+    }
+    if (!routingChanged) return false;
+
+    // Persist pins before routing so an interrupted rewrite can retry with the same IDs.
+    if (pinsChanged) {
+      const next = {
+        ...this.config,
+        claudeLegacyModelPins: pins,
+        providers: this.config.providers.map((p) => p === claude ? { ...claude, modelPrefs: prefs } : p),
+      };
+      this.persist(next);
+      claude.modelPrefs = prefs;
+      this.config.claudeLegacyModelPins = pins;
+    }
+    const timestamp = new Date().toISOString().replaceAll(':', '-');
+    try {
+      fs.writeFileSync(`${this.routingPath}.bak-${timestamp}`, raw, { mode: 0o600, flag: 'wx' });
+    } catch (err) {
+      // An identical backup from the same instant already holds this text.
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    }
+    writeJson(this.routingPath, routing);
+    return true;
   }
 
   private toEntry(p: ProviderConfig): ProviderEntry {
@@ -407,9 +582,10 @@ export class ProviderRegistry {
     };
   }
 
-  updateProvider(id: string, patch: Partial<ProviderConfig>): ProviderEntry | null {
-    const prov = this.config.providers.find((p) => p.id === id);
-    if (!prov) return null;
+  updateProvider(id: string, patch: ProviderPatch): ProviderUpdateResult | null {
+    const existing = this.config.providers.find((p) => p.id === id);
+    if (!existing) return null;
+    const prov = { ...existing };
 
     if (typeof patch.name === 'string' && patch.name.trim()) prov.name = patch.name.trim();
     if (typeof patch.enabled === 'boolean') prov.enabled = patch.enabled;
@@ -420,19 +596,57 @@ export class ProviderRegistry {
     if (typeof patch.defaultModel === 'string' && patch.defaultModel.trim()) {
       prov.defaultModel = patch.defaultModel.trim();
     }
-    if (Array.isArray(patch.disabledModels)) {
-      prov.disabledModels = patch.disabledModels.map(String);
+    if (patch.modelPrefs !== undefined) {
+      const updates = asRecord(patch.modelPrefs);
+      if (!updates) return { ok: false, code: 400, error: 'invalid-model-prefs' };
+      const prefs = new Map(Object.entries(prov.modelPrefs ?? {}));
+      const editedAliases = new Set<string>();
+      for (const [value, input] of Object.entries(updates)) {
+        const update = asRecord(input);
+        if (!value.trim() || !update || ('enabled' in update && typeof update.enabled !== 'boolean')) {
+          return { ok: false, code: 400, error: 'invalid-model-prefs' };
+        }
+        const pref: ProviderModelPref = { enabled: true, ...prefs.get(value) };
+        if ('alias' in update) {
+          if (typeof update.alias !== 'string') return { ok: false, code: 400, error: 'invalid-alias' };
+          const alias = update.alias.trim();
+          pref.alias = alias && alias.toLowerCase() !== value.toLowerCase() ? alias : undefined;
+          if (pref.alias && !MODEL_ALIAS_RE.test(pref.alias)) return { ok: false, code: 400, error: 'invalid-alias' };
+          editedAliases.add(value);
+        }
+        if (typeof update.enabled === 'boolean') pref.enabled = update.enabled;
+        prefs.set(value, pref);
+      }
+
+      const realValues = new Set([
+        ...this.modelOptions(prov).map((m) => m.value),
+        ...MODEL_SENTINELS,
+      ]);
+      for (const value of [prov.defaultModel, ...prefs.keys()]) {
+        if (prov.id !== 'claude' || !CLAUDE_LEGACY_SYNONYMS.has(value)) realValues.add(value);
+      }
+      for (const value of editedAliases) {
+        const alias = prefs.get(value)?.alias?.toLowerCase();
+        if (!alias) continue;
+        const idConflict = [...realValues].find((other) => other !== value && other.toLowerCase() === alias);
+        const aliasConflict = [...prefs].find(([other, pref]) => other !== value && pref.alias?.toLowerCase() === alias);
+        const conflict = idConflict ?? aliasConflict?.[0];
+        if (conflict !== undefined) return { ok: false, code: 409, error: 'alias-conflict', with: conflict };
+      }
+      prov.modelPrefs = Object.fromEntries(prefs);
     }
     if (typeof patch.allowInWorkDomain === 'boolean') {
       prov.allowInWorkDomain = patch.allowInWorkDomain;
     }
 
+    const next = { ...this.config, providers: this.config.providers.map((p) => p === existing ? prov : p) };
+    this.persist(next);
+    Object.assign(existing, prov);
     if (prov.id === 'ollama') {
       this.syncOllamaConfig(prov.baseUrl, prov.defaultModel);
     }
 
-    this.persist();
-    return this.toEntry(prov);
+    return { ok: true, provider: this.toEntry(existing) };
   }
 
   registerProvider(input: RegisterProviderInput): { ok: true; provider: ProviderEntry } | { ok: false; code: number; error: string } {
@@ -618,14 +832,31 @@ export class ProviderRegistry {
       fetchError = err instanceof Error ? err.message : String(err);
     }
 
+    // A provider may have been deleted and registered again while the fetch was in flight.
+    if (!this.config.providers.includes(prov)) return null;
     if (discovered.length > 0) {
-      prov.cachedModels = discovered;
-      prov.modelsSource = 'live';
-      prov.modelsFetchedAt = now;
-      if (!discovered.some((m) => m.value === prov.defaultModel)) {
-        prov.defaultModel = (discovered.find((m) => !prov.disabledModels?.includes(m.value)) || discovered[0]).value;
+      const previous = new Map(this.modelOptions(prov).map((m) => [m.value, m]));
+      const liveValues = new Set(discovered.map((m) => m.value));
+      const cachedModels = discovered.map((m) => ({
+        ...m,
+        description: m.description?.trim() ? m.description : previous.get(m.value)?.description,
+      }));
+      const staleModels = [...previous.values()].filter((m) =>
+        !liveValues.has(m.value) && !MODEL_SENTINELS.has(m.value) &&
+        !(prov.id === 'claude' && CLAUDE_LEGACY_SYNONYMS.has(m.value)));
+      let defaultModel = prov.defaultModel;
+      if (!liveValues.has(defaultModel)) {
+        const claudeLine = prov.id === 'claude' ? CLAUDE_LEGACY_SYNONYMS.get(defaultModel) : undefined;
+        const pinnedDefault = claudeLine && cachedModels.find((m) =>
+          m.line === undefined ? claudeLine.test(m.value) : m.line === defaultModel);
+        defaultModel = (pinnedDefault ?? cachedModels.find((m) =>
+          MODEL_SENTINELS.has(m.value) || getModelPref(prov, m.value)?.enabled !== false) ??
+          cachedModels[0]).value;
       }
-      this.persist();
+      const next: ProviderConfig = { ...prov, defaultModel, cachedModels, staleModels, modelsSource: 'live', modelsFetchedAt: now };
+      this.persist({ ...this.config, providers: this.config.providers.map((p) => p === prov ? next : p) });
+      Object.assign(prov, next);
+      if (prov.id === 'claude' && this.migrateLegacyRouting()) this.onRoutingMigrated?.();
       return {
         id: prov.id,
         models: prov.cachedModels,
@@ -640,7 +871,7 @@ export class ProviderRegistry {
         ? prov.cachedModels
         : BUILTIN_PRESET_MODELS[prov.id] || [{ value: prov.defaultModel || 'default', label: prov.defaultModel || 'Default', kind: 'model' }];
     prov.cachedModels = fallback;
-    prov.modelsSource = 'preset';
+    if (prov.modelsSource !== 'live') prov.modelsSource = 'preset';
     prov.modelsFetchedAt = now;
     this.persist();
 
@@ -661,16 +892,93 @@ export class ProviderRegistry {
     return { onboardingCompleted: true, onboardingCompletedAt: now };
   }
 
-  getAllRoutingModels(): Record<string, Array<{ value: string; label: string }>> {
-    const out: Record<string, Array<{ value: string; label: string }>> = {};
-    for (const p of this.config.providers) {
-      const list =
-        p.cachedModels.length > 0
-          ? p.cachedModels
-          : BUILTIN_PRESET_MODELS[p.id] || [{ value: p.defaultModel || 'default', label: p.defaultModel || 'Default' }];
-      const disabled = new Set(p.disabledModels);
-      out[p.id] = list.filter((m) => !disabled.has(m.value)).map((m) => ({ value: m.value, label: m.label }));
+  private modelOptions(provider: ProviderConfig): ProviderModelOption[] {
+    const current = provider.cachedModels.length > 0 ? provider.cachedModels
+      : BUILTIN_PRESET_MODELS[provider.id] ?? [{ value: provider.defaultModel || 'default', label: provider.defaultModel || 'Default' }];
+    return [...current, ...(provider.staleModels ?? [])];
+  }
+
+  private routingModels(provider: ProviderConfig): RoutingModelInfo[] {
+    const stale = new Set(provider.staleModels?.map((m) => m.value));
+    const models = new Map(this.modelOptions(provider).map((m) => [m.value, m]));
+    for (const value of Object.keys(provider.modelPrefs ?? {})) {
+      if (models.has(value) || MODEL_SENTINELS.has(value)) continue;
+      if (provider.id === 'claude' && CLAUDE_LEGACY_SYNONYMS.has(value)) continue;
+      models.set(value, { value, label: value });
+      stale.add(value);
     }
-    return out;
+    return [...models.values()].map(({ value, label, description }) => {
+      const pref = getModelPref(provider, value);
+      return {
+        value, label, description, alias: pref?.alias,
+        enabled: MODEL_SENTINELS.has(value) || pref?.enabled !== false,
+        stale: stale.has(value) || undefined,
+      };
+    });
+  }
+
+  getRoutingModels(): Record<string, RoutingModelInfo[]> {
+    return Object.fromEntries(this.config.providers.map((p) => [p.id, this.routingModels(p)]));
+  }
+
+  getEnabledRoutingModels(): Record<string, RoutingModelInfo[]> {
+    return Object.fromEntries(this.config.providers.map((p) =>
+      [p.id, this.routingModels(p).filter((m) => m.enabled)]));
+  }
+
+  /** Model-level enablement. Provider/domain availability is checked by validateRouteTarget. */
+  resolveModel(provider: string, input: string): { value: string; enabled: boolean; known: boolean } {
+    const value = input.trim();
+    if (MODEL_SENTINELS.has(value)) return { value, enabled: true, known: true };
+    const entry = this.config.providers.find((p) => p.id === provider);
+    if (entry) {
+      const models = this.routingModels(entry);
+      const key = value.toLowerCase();
+      const model = models.find((m) => m.value === value) ??
+        models.find((m) => m.alias?.toLowerCase() === key);
+      if (model) return { value: model.value, enabled: model.enabled, known: true };
+      if (provider === 'claude' && CLAUDE_LEGACY_SYNONYMS.has(key)) {
+        const pinned = this.config.claudeLegacyModelPins?.[key];
+        const resolved = pinned ?? key;
+        return { value: resolved, enabled: getModelPref(entry, resolved)?.enabled !== false, known: true };
+      }
+    }
+    return { value, enabled: false, known: false };
+  }
+
+  validateRouteTarget(target: { provider: string; model: string }, domain?: DomainName): RouteTargetStatus {
+    const provider = this.config.providers.find((p) => p.id === target.provider);
+    if (!provider?.enabled || (domain === 'WORK' && !provider.allowInWorkDomain)) return 'provider-disabled';
+    if (typeof target.model !== 'string') return 'unknown-model';
+    const model = this.resolveModel(target.provider, target.model);
+    if (!model.known) return 'unknown-model';
+    return model.enabled ? 'ok' : 'disabled';
+  }
+
+  normalizeRoutingModels(routing: RoutingConfigFile): RoutingConfigFile {
+    const next = structuredClone(routing);
+    for (const [, target] of routingTargets(next)) {
+      if (typeof target.model !== 'string') continue;
+      const resolved = this.resolveModel(target.provider, target.model);
+      if (resolved.known) target.model = resolved.value;
+    }
+    return next;
+  }
+
+  getRoutingProblems(routing: RoutingConfigFile, domain?: DomainName): RoutingProblem[] {
+    const problems: RoutingProblem[] = [];
+    for (const [location, target] of routingTargets(routing)) {
+      const reason = this.validateRouteTarget(target, domain);
+      if (reason !== 'ok') problems.push({ path: location, provider: target.provider, model: target.model, reason });
+    }
+    for (const provider of this.config.providers) {
+      const model = this.resolveModel(provider.id, provider.defaultModel);
+      if (model.known && !model.enabled) {
+        problems.push({
+          path: `providers.${provider.id}.defaultModel`, provider: provider.id, model: provider.defaultModel, reason: 'disabled',
+        });
+      }
+    }
+    return problems;
   }
 }

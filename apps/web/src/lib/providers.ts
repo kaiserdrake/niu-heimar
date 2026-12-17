@@ -1,4 +1,4 @@
-import type { ProviderEntry, ProviderId, ProviderModelOption, RouteTarget, RoutingConfig } from '../types';
+import type { ProviderEntry, ProviderId, ProviderModelOption, RouteTarget, RoutingConfig, RoutingModelInfo } from '../types';
 
 export interface LeadProviderPreset {
   provider: ProviderId;
@@ -71,11 +71,40 @@ export function defaultModelForProvider(provider: ProviderId): string {
 
 /** Models the user has left enabled; use for pickers. */
 export function mergeProviderModels(entry: ProviderEntry): ProviderModelOption[] {
-  const disabled = new Set(entry.disabledModels);
-  return allProviderModels(entry).filter((m) => !disabled.has(m.value));
+  return providerRoutingModels(entry).filter((m) => m.enabled).map((m) => ({ ...m, label: m.alias ?? m.label }));
 }
 
-/** Every known model, including disabled ones. */
+export function isModelSentinel(value: string): boolean {
+  return value === 'default' || value === 'auto';
+}
+
+/** Catalog fallback when the routing models endpoint is unavailable. */
+export function providerRoutingModels(entry: ProviderEntry): RoutingModelInfo[] {
+  const models = new Map(allProviderModels(entry).map((model) => [model.value, model]));
+  const stale = new Set<string>();
+  for (const model of entry.staleModels ?? []) {
+    if (models.has(model.value)) continue;
+    models.set(model.value, model);
+    stale.add(model.value);
+  }
+  for (const value of Object.keys(entry.modelPrefs ?? {})) {
+    if (models.has(value) || isModelSentinel(value)) continue;
+    models.set(value, { value, label: value });
+    stale.add(value);
+  }
+  const disabled = new Set(entry.disabledModels);
+  return [...models.values()].map((model) => {
+    const pref = Object.hasOwn(entry.modelPrefs ?? {}, model.value) ? entry.modelPrefs?.[model.value] : undefined;
+    return {
+      ...model,
+      alias: pref?.alias,
+      enabled: isModelSentinel(model.value) || (pref?.enabled ?? !disabled.has(model.value)),
+      stale: stale.has(model.value) || undefined,
+    };
+  });
+}
+
+/** The latest fetched models, or the provider preset before its first fetch. */
 export function allProviderModels(entry: ProviderEntry): ProviderModelOption[] {
   if (entry.cachedModels && entry.cachedModels.length > 0) {
     return entry.cachedModels;
