@@ -82,6 +82,7 @@ export class HubDatabase {
         role TEXT NOT NULL,
         provider TEXT NOT NULL,
         model TEXT NOT NULL,
+        effort TEXT,
         status TEXT NOT NULL DEFAULT 'idle',
         tokens_in INTEGER NOT NULL DEFAULT 0,
         tokens_out INTEGER NOT NULL DEFAULT 0,
@@ -153,6 +154,9 @@ export class HubDatabase {
     const agentCols = this.db.prepare('PRAGMA table_info(agent_runs)').all();
     if (!agentCols.some(c => c.name === 'error_acked_at')) {
       this.db.exec('ALTER TABLE agent_runs ADD COLUMN error_acked_at TEXT');
+    }
+    if (!agentCols.some(c => c.name === 'effort')) {
+      this.db.exec('ALTER TABLE agent_runs ADD COLUMN effort TEXT');
     }
 
     const sessionCols = this.db
@@ -526,18 +530,21 @@ export class HubDatabase {
     role: string;
     provider: ProviderId;
     model: string;
+    effort?: string | null;
     status: AgentStatus;
     summary: string;
   }): AgentRunRecord {
     this.db
       .prepare(
-        `INSERT INTO agent_runs (id, session_id, herdr_id, parent_agent_id, name, role, provider, model, status, summary)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO agent_runs (id, session_id, herdr_id, parent_agent_id, name, role, provider, model, effort, status, summary)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            role = excluded.role,
            provider = excluded.provider,
            model = excluded.model,
+           effort = COALESCE(excluded.effort, CASE
+             WHEN agent_runs.provider = excluded.provider AND agent_runs.model = excluded.model THEN agent_runs.effort END),
            error_acked_at = CASE WHEN excluded.status = 'error' THEN agent_runs.error_acked_at END,
            status = excluded.status,
            summary = excluded.summary,
@@ -558,6 +565,7 @@ export class HubDatabase {
         input.role,
         input.provider,
         input.model,
+        input.effort ?? null,
         input.status,
         input.summary
       );

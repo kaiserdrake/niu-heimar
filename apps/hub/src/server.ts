@@ -52,9 +52,10 @@ import {
   mapHcTerminalStatus,
   type HcTerminalInfo,
   isAutoModeArgv,
+  providerEffortArgs,
 } from './herdr.js';
 import { ProviderRegistry, type RegisterProviderInput } from './providers.js';
-import { AgentRouter, ModelDisabledError, WIKI_CURATOR_ROLE } from './routing.js';
+import { AgentRouter, RouteTargetError, WIKI_CURATOR_ROLE } from './routing.js';
 import { TerminalManager } from './terminal.js';
 import type {
   AgentRunRecord,
@@ -714,6 +715,7 @@ async function syncHcTerminalToSession(term: HcTerminalInfo): Promise<void> {
     role: existing?.role || inferred.role,
     provider: existing?.provider || inferred.provider,
     model: existing?.model || inferred.model,
+    effort: existing?.effort ?? inferred.effort,
     status,
     summary,
   });
@@ -795,6 +797,7 @@ async function ensureSessionLeadTerminal(sessionId: string): Promise<string | nu
         role: 'orchestrator',
         provider: lead?.provider || inferred.provider,
         model: lead?.model || inferred.model,
+        effort: lead?.effort ?? inferred.effort,
         status: mapHcTerminalStatus(labeledLead),
         summary: `Attached to live hc PTY ${labeledLead.address}`,
       });
@@ -809,6 +812,7 @@ async function ensureSessionLeadTerminal(sessionId: string): Promise<string | nu
     const spawned = await herdr.spawnInteractiveAgent({
       provider,
       model,
+      effort: lead?.effort ?? undefined,
       cwd: sess.worktree_path || project.path,
       sessionId,
       role: 'orchestrator',
@@ -830,6 +834,7 @@ async function ensureSessionLeadTerminal(sessionId: string): Promise<string | nu
       role: 'orchestrator',
       provider,
       model,
+      effort: lead?.effort,
       status: spawned.simulated ? 'error' : 'idle',
       summary: spawned.output,
     });
@@ -900,26 +905,22 @@ let agentsBlocked = false;
 const wikiJobs = new WikiJobs(db, vault, {
   project: id => projectsById.get(id),
   blocked: () => agentsBlocked,
-  route(complexity) {
+  route(complexity, domain) {
     try {
-      return router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity });
+      const resolved = router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity, domain });
+      for (const warning of resolved.warnings) app.log.warn(redactSecrets(warning));
+      return resolved;
     } catch (err) {
-      if (!(err instanceof ModelDisabledError)) throw err;
+      if (!(err instanceof RouteTargetError)) throw err;
       const message = redactSecrets(err.message);
       app.log.warn(`Wiki curator skipped. ${message}`);
       throw new VaultError(422, message);
     }
   },
-  async run(target: RouteTarget & { fallback?: RouteTarget }, prompt, domain, signal) {
-    // WikiJobs supplies the job's domain at execution and tries the route's fallback on CuratorError.
-    const status = providerRegistry.validateRouteTarget(target, domain);
-    if (status !== 'ok') {
-      if (target.fallback && providerRegistry.validateRouteTarget(target.fallback, domain) === 'ok') {
-        throw new CuratorError('Primary curator route is unavailable in this domain');
-      }
-      const message = redactSecrets(new ModelDisabledError(target, WIKI_CURATOR_ROLE, status, false).message);
-      app.log.warn(`Wiki curator skipped. ${message}`);
-      throw new VaultError(422, message);
+  async run(target, prompt, domain, signal) {
+    const provider = providerRegistry.getProvider(target.provider);
+    if (!provider?.enabled || (domain === 'WORK' && !provider.allowInWorkDomain)) {
+      throw new CuratorError('Curator provider is unavailable in this domain');
     }
     const started = Date.now();
     const output = await runWikiCurator(target, `${INTERNAL_PROMPT_MARKER}\n${prompt}`, signal, buildHcEnv().PATH ?? '');
@@ -1476,6 +1477,7 @@ app.post<{
     complexity?: TaskComplexity;
     provider?: ProviderId;
     model?: string;
+    effort?: string;
   };
 }>('/api/routing/resolve', async (req, reply) => {
   const exhaustedProviders = await getExhaustedProviders();
@@ -1487,12 +1489,13 @@ app.post<{
       complexity: req.body?.complexity,
       provider: req.body?.provider,
       model: req.body?.model,
+      effort: req.body?.effort,
       domain: req.query.domain,
       exhaustedProviders,
     });
     return { resolved, exhaustedProviders: Array.from(exhaustedProviders) };
   } catch (err) {
-    if (!(err instanceof ModelDisabledError)) throw err;
+    if (!(err instanceof RouteTargetError)) throw err;
     return reply.code(422).send(err.toResponse());
   }
 });
@@ -2082,6 +2085,7 @@ app.post<{
     task: string;
     provider?: ProviderId;
     model?: string;
+    effort?: string;
     fromHerdrId?: string;
     bypassPermissions?: boolean;
     permissionMode?: PermissionMode;
@@ -2104,11 +2108,12 @@ app.post<{
       complexity: req.body.complexity,
       provider: req.body.provider,
       model: req.body.model,
+      effort: req.body.effort,
       domain: sess.project_domain ?? project.domain,
       exhaustedProviders,
     });
   } catch (err) {
-    if (!(err instanceof ModelDisabledError)) throw err;
+    if (!(err instanceof RouteTargetError)) throw err;
     return reply.code(422).send(err.toResponse());
   }
 
@@ -2148,6 +2153,7 @@ app.post<{
   let spawned = await herdr.spawnInteractiveAgent({
     provider: resolved.provider,
     model: resolved.model,
+    effort: resolved.effort,
     cwd: sess.worktree_path || project.path,
     sessionId: sess.id,
     role: resolved.normalizedRole,
@@ -2159,17 +2165,18 @@ app.post<{
   });
 
   // Automatic runtime fallback if primary CLI failed to spawn.
-  if (spawned.simulated && resolved.fallback && resolved.fallback.provider !== resolved.provider) {
+  const fallback = resolved.fallback;
+  if (spawned.simulated && fallback &&
+      (fallback.provider !== resolved.provider || fallback.effort !== resolved.effort)) {
     const retry = await herdr.spawnInteractiveAgent({
-      provider: resolved.fallback.provider,
-      model: resolved.fallback.model,
+      ...fallback,
       cwd: sess.worktree_path || project.path,
       sessionId: sess.id,
       role: resolved.normalizedRole,
       name: resolved.normalizedRole,
       parentHerdrId,
       task: workerTask,
-      permissionMode: workerMode(resolved.fallback.provider),
+      permissionMode: workerMode(fallback.provider),
       addDirs: sessionVaultDirs(sess.id),
     });
     if (!retry.simulated) {
@@ -2177,13 +2184,16 @@ app.post<{
       const fallbackReason = `${resolved.provider} CLI unavailable`;
       resolved = {
         ...resolved,
-        provider: resolved.fallback.provider,
-        model: resolved.fallback.model,
+        ...fallback,
+        effort: fallback.effort,
         fallback: undefined,
         fromModel: resolved.fromModel ?? resolved.model,
         usedFallback: true,
         fallbackReason,
-        warnings: [...resolved.warnings, `${fallbackReason}. Using ${resolved.fallback.provider}/${resolved.fallback.model}.`],
+        warnings: [
+          `${fallbackReason}. Using ${fallback.provider}/${fallback.model}.`,
+          ...router.effortWarnings(fallback),
+        ],
       };
     }
   }
@@ -2198,6 +2208,7 @@ app.post<{
     role: resolved.normalizedRole,
     provider: resolved.provider,
     model: resolved.model,
+    effort: resolved.effort,
     status: spawned.simulated ? 'error' : 'working',
     summary: resolved.usedFallback
       ? `[Fallback: ${resolved.fallbackReason}] ${req.body.task || spawned.output}`
@@ -2464,6 +2475,7 @@ app.post<{
     task: string;
     provider?: ProviderId;
     model?: string;
+    effort?: string;
     fromHerdrId?: string;
     bypassPermissions?: boolean;
     permissionMode?: PermissionMode;
@@ -2656,6 +2668,7 @@ app.post<{
     const spawned = await herdr.spawnInteractiveAgent({
       provider: agent.provider,
       model: agent.model,
+      effort: agent.effort ?? undefined,
       cwd: sess.worktree_path || project.path,
       sessionId: sess.id,
       role: agent.role,
@@ -2675,6 +2688,7 @@ app.post<{
       role: agent.role,
       provider: agent.provider,
       model: agent.model,
+      effort: agent.effort,
       status: spawned.simulated ? 'error' : 'idle',
       summary: spawned.output,
     });
@@ -2832,6 +2846,7 @@ app.post<{
       const btwRes = await herdr.sendMessage(req.params.herdrId, btwBody, {
         provider: resolvedProvider,
         model: resolvedModel,
+        effort: agent.effort ?? undefined,
         cwd: sess.worktree_path || project.path,
         allowPermissions: Boolean(req.body.approveOnce),
       }).catch((err: Error) => err);
@@ -2870,6 +2885,7 @@ app.post<{
     const res = await herdr.sendMessage(req.params.herdrId, promptText, {
       provider: resolvedProvider,
       model: resolvedModel,
+      effort: agent.effort ?? undefined,
       saveImage: saveImage(sess.id, project.domain),
       cwd: sess.worktree_path || project.path,
       allowPermissions: Boolean(req.body.approveOnce),
@@ -3248,8 +3264,7 @@ function sanitizeCommitMessage(raw: string): string {
 }
 
 async function runOneShotAgentPrompt(
-  provider: ProviderId,
-  model: string,
+  { provider, model, effort }: RouteTarget,
   prompt: string,
   cwd: string
 ): Promise<string> {
@@ -3309,7 +3324,7 @@ async function runOneShotAgentPrompt(
   }
 
   const timeoutMs = 180_000;
-  const run = execAsync(cmd, args, {
+  const run = execAsync(cmd, [...providerEffortArgs(provider, effort), ...args], {
     cwd: fs.existsSync(cwd) ? cwd : undefined,
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
@@ -3330,7 +3345,7 @@ async function runOneShotAgentPrompt(
   }
 }
 
-app.post<{ Params: { id: string } }>(
+app.post<{ Params: { id: string }; Body: Partial<RouteTarget> }>(
   '/api/sessions/:id/vcs/generate-commit-message',
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
@@ -3347,11 +3362,14 @@ app.post<{ Params: { id: string } }>(
       resolved = router.resolveRoute({
         role: 'git-ops',
         taskType: 'git-ops',
+        provider: req.body?.provider,
+        model: req.body?.model,
+        effort: req.body?.effort,
         domain: sess.project_domain ?? project.domain,
         exhaustedProviders,
       });
     } catch (err) {
-      if (!(err instanceof ModelDisabledError)) throw err;
+      if (!(err instanceof RouteTargetError)) throw err;
       return reply.code(422).send(err.toResponse());
     }
 
@@ -3390,15 +3408,15 @@ app.post<{ Params: { id: string } }>(
     ].join('\n');
 
     const cwd = sess.worktree_path || project.path;
-    let activeProvider = resolved.provider;
-    let activeModel = resolved.model;
+    let active: RouteTarget = resolved;
+    let warnings = resolved.warnings;
     let usedFallback = Boolean(resolved.usedFallback);
     let fallbackReason = resolved.fallbackReason;
     let rawOutput = '';
     let primaryErr = '';
 
     try {
-      rawOutput = await runOneShotAgentPrompt(activeProvider, activeModel, prompt, cwd);
+      rawOutput = await runOneShotAgentPrompt(active, prompt, cwd);
     } catch (err) {
       primaryErr = (err as Error).message || 'Primary git-ops agent failed';
     }
@@ -3406,11 +3424,11 @@ app.post<{ Params: { id: string } }>(
     let message = sanitizeCommitMessage(rawOutput);
     if (!message && resolved.fallback) {
       try {
-        activeProvider = resolved.fallback.provider;
-        activeModel = resolved.fallback.model;
+        active = resolved.fallback;
         usedFallback = true;
         fallbackReason = primaryErr ? `primary failed: ${primaryErr}` : 'primary returned empty output';
-        rawOutput = await runOneShotAgentPrompt(activeProvider, activeModel, prompt, cwd);
+        warnings = [`${fallbackReason}. Using ${active.provider}/${active.model}.`, ...router.effortWarnings(active)];
+        rawOutput = await runOneShotAgentPrompt(active, prompt, cwd);
         message = sanitizeCommitMessage(rawOutput);
       } catch (err) {
         return reply.code(502).send({
@@ -3421,14 +3439,16 @@ app.post<{ Params: { id: string } }>(
 
     if (!message) {
       return reply.code(502).send({
-        error: primaryErr || `Git agent (${activeProvider}/${activeModel}) returned an empty commit message.`,
+        error: primaryErr || `Git agent (${active.provider}/${active.model}) returned an empty commit message.`,
       });
     }
 
     return {
       message,
-      provider: activeProvider,
-      model: activeModel,
+      provider: active.provider,
+      model: active.model,
+      effort: active.effort,
+      warnings,
       route: resolved.normalizedRole,
       usedFallback,
       fallbackReason,

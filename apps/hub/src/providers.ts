@@ -9,6 +9,7 @@ import type { DependencyManager, DependencyStatusItem } from './deps.js';
 import { buildHcEnv } from './herdr.js';
 import type {
   DomainName,
+  ModelVariant,
   ProviderConfig,
   ProviderEntry,
   ProviderModelOption,
@@ -28,6 +29,10 @@ const execFileAsync = promisify(execFile);
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-_]{1,31}$/;
 const MODEL_ALIAS_RE = /^[A-Za-z0-9._-]{1,40}$/;
+const VARIANT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const EFFORT_RE = /^[a-z][a-z0-9_-]{0,39}$/;
+const AGY_EFFORT_SUFFIX = /-(?:none|low|medium|high|xhigh|max)$/i;
+const MAX_MODEL_USAGE_LENGTH = 300;
 const MODEL_SENTINELS = new Set(['default', 'auto']);
 
 // Until a live model can be pinned, Claude's CLI accepts these offline synonyms.
@@ -88,19 +93,82 @@ async function fetchCodexModels(): Promise<ProviderModelOption[]> {
     for (const m of page.data || []) {
       const description = typeof m.description === 'string' ? m.description.trim().slice(0, 200).trimEnd() : '';
       const retiring = Boolean(m.upgrade || m.upgradeInfo) || /^legacy\b/i.test(description);
-      if (m.model && !m.hidden && !retiring) {
+      if (m.model && !m.hidden && !retiring && !MODEL_SENTINELS.has(m.model)) {
         models.push({ value: m.model, label: m.displayName || m.model, kind: 'model', description: description || undefined });
       }
     }
     cursor = page.nextCursor;
   } while (cursor);
-  return models.length > 0 ? [{ value: 'default', label: 'Default', kind: 'model' }, ...models] : [];
+  if (!models.length) return [];
+  const metadata = await fetchCodexEfforts();
+  return [
+    { value: 'default', label: 'Default', kind: 'model' },
+    ...models.map((model) => ({ ...model, ...metadata.get(model.value) })),
+  ];
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+}
+
+function isEffort(value: unknown): value is string {
+  return typeof value === 'string' && EFFORT_RE.test(value);
+}
+
+async function fetchCodexEfforts(): Promise<Map<string, Pick<ProviderModelOption, 'efforts' | 'defaultEffort'>>> {
+  function parseCatalog(raw: string) {
+    const models = asRecord(JSON.parse(raw))?.models;
+    const result = new Map<string, Pick<ProviderModelOption, 'efforts' | 'defaultEffort'>>();
+    if (!Array.isArray(models)) return result;
+    for (const item of models) {
+      const model = asRecord(item);
+      if (typeof model?.slug !== 'string') continue;
+      const levels = model.supported_reasoning_levels;
+      const efforts = Array.isArray(levels)
+        ? levels.map((level) => asRecord(level)?.effort).filter(isEffort)
+        : undefined;
+      const defaultEffort = isEffort(model.default_reasoning_level) ? model.default_reasoning_level : undefined;
+      if (efforts !== undefined || defaultEffort !== undefined) {
+        result.set(model.slug, { efforts, defaultEffort });
+      }
+    }
+    return result;
+  }
+
+  const env = buildHcEnv();
+  try {
+    const { stdout } = await execFileAsync('codex', ['debug', 'models'], { env, timeout: 5_000, maxBuffer: 8 * 1024 * 1024 });
+    const models = parseCatalog(stdout);
+    if (models.size) return models;
+  } catch { /* Older Codex versions may only expose the on-disk catalog. */ }
+  try {
+    return parseCatalog(fs.readFileSync(path.join(env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'models_cache.json'), 'utf8'));
+  } catch {
+    return new Map();
+  }
+}
+
+async function cliEfforts(command: string): Promise<string[] | undefined> {
+  try {
+    const { stdout, stderr } = await execFileAsync(command, ['--help'], { env: buildHcEnv(), timeout: 4_000 });
+    const help = `${stdout}\n${stderr}`;
+    const match = /^\s*--effort\b[^\n(]*(?:\n[ \t]+)?\(([^\n)]+)\)/m.exec(help);
+    const levels = match?.[1].split(/[,|]/).map((level) => level.trim());
+    if (levels?.length && levels.every(isEffort)) return levels;
+  } catch { /* Leave capability unknown when help is unavailable. */ }
+  return undefined;
+}
+
+function claudeModelEfforts(capabilities: unknown): string[] | undefined {
+  const effort = asRecord(asRecord(capabilities)?.effort);
+  if (!effort) return undefined;
+  if (effort.supported === false) return [];
+  const levels = Object.entries(effort).filter(([level, capability]) =>
+    isEffort(level) && typeof asRecord(capability)?.supported === 'boolean');
+  return levels.length ? levels.filter(([, capability]) => asRecord(capability)?.supported === true)
+    .map(([level]) => level) : undefined;
 }
 
 function claudeModelDescription(capabilities: unknown, maxInputTokens: unknown, createdAt: unknown): string | undefined {
@@ -122,7 +190,7 @@ function claudeModelDescription(capabilities: unknown, maxInputTokens: unknown, 
 }
 
 /** Pinned models offered to the signed-in Claude Code account via the Anthropic models endpoint. */
-async function fetchClaudeModels(): Promise<ProviderModelOption[]> {
+async function fetchClaudeModels(latestOnly = false): Promise<ProviderModelOption[]> {
   type ClaudeModel = {
     id?: string;
     display_name?: string;
@@ -168,7 +236,18 @@ async function fetchClaudeModels(): Promise<ProviderModelOption[]> {
       typeof m?.id === 'string' && m.id.length > 0 && !MODEL_SENTINELS.has(m.id) &&
       !CLAUDE_LEGACY_SYNONYMS.has(m.id) && !m.retires_at && (!m.lifecycle || m.lifecycle === 'active'))
     .sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0));
+  if (latestOnly) {
+    const seenLines = new Set<string>();
+    for (let i = 0; i < models.length;) {
+      const line = models[i].line;
+      if (typeof line !== 'string' || !line) { i++; continue; }
+      if (!seenLines.has(line)) { seenLines.add(line); i++; continue; }
+      models.splice(i, 1);
+    }
+  }
   if (models.length === 0) return [];
+  const effortsByModel = new Map(models.map((model) => [model.id, claudeModelEfforts(model.capabilities)]));
+  const fallbackEfforts = [...effortsByModel.values()].includes(undefined) ? await cliEfforts('claude') : undefined;
   return [
     { value: 'default', label: 'Default', kind: 'model' },
     ...models.map((m): ProviderModelOption => ({
@@ -177,6 +256,7 @@ async function fetchClaudeModels(): Promise<ProviderModelOption[]> {
       kind: 'model',
       description: claudeModelDescription(m.capabilities, m.max_input_tokens, m.created_at),
       line: typeof m.line === 'string' || m.line === null ? m.line : undefined,
+      efforts: effortsByModel.get(m.id) ?? fallbackEfforts,
     })),
   ];
 }
@@ -272,10 +352,19 @@ function getModelPref(provider: ProviderConfig, value: string): ProviderModelPre
   return prefs && Object.hasOwn(prefs, value) ? prefs[value] : undefined;
 }
 
+function hasModelOverrides(pref: ProviderModelPref): boolean {
+  return Boolean(pref.alias || pref.usage || pref.effort || pref.enabled === false);
+}
+
+type ProviderUpdateError =
+  | { ok: false; code: 400; error: 'invalid-model-prefs' | 'invalid-alias' | 'invalid-usage' | 'invalid-default-model' | 'invalid-variants' | 'invalid-effort' }
+  | { ok: false; code: 409; error: 'alias-conflict' | 'variant-conflict'; with: string };
+
 type ProviderUpdateResult =
   | { ok: true; provider: ProviderEntry }
-  | { ok: false; code: 400; error: 'invalid-model-prefs' | 'invalid-alias' | 'invalid-default-model' }
-  | { ok: false; code: 409; error: 'alias-conflict'; with: string };
+  | ProviderUpdateError;
+
+type RouteValidation = { reason: 'ok' } | Pick<RoutingProblem, 'reason' | 'effort' | 'supported'>;
 
 export class ProviderRegistry {
   private readonly configPath: string;
@@ -286,6 +375,7 @@ export class ProviderRegistry {
   private config: ProvidersConfigFile;
   private statusById = new Map<string, ProviderRuntimeStatus>();
   private checkedAt: string | null = null;
+  private readonly warnedUnknownEfforts = new Set<string>();
 
   private readonly ollamaKey: string;
 
@@ -422,10 +512,15 @@ export class ProviderRegistry {
       if (!pinned) continue;
       if (!pins[legacy]) {
         const aliasTaken = Object.entries(prefs).some(([value, pref]) =>
-          value !== pinned && pref.alias?.toLowerCase() === legacy);
+          value !== pinned && pref.alias?.toLowerCase() === legacy) ||
+          claude.variants?.some((variant) => variant.alias.toLowerCase() === legacy);
         const alias = prefs[pinned]?.alias ?? (aliasTaken ? undefined : legacy);
+        const usage = prefs[pinned]?.usage ?? prefs[legacy]?.usage;
+        const effort = prefs[pinned]?.effort ?? prefs[legacy]?.effort;
         const enabled = prefs[pinned]?.enabled !== false && prefs[legacy]?.enabled !== false;
-        prefs[pinned] = { alias, enabled };
+        const pref = { alias, usage, effort, enabled };
+        if (hasModelOverrides(pref)) prefs[pinned] = pref;
+        else delete prefs[pinned];
         pins[legacy] = pinned;
         pinsChanged = true;
       }
@@ -458,7 +553,7 @@ export class ProviderRegistry {
 
   private toEntry(p: ProviderConfig): ProviderEntry {
     const status = this.statusById.get(p.id);
-    return status ? { ...p, status } : { ...p };
+    return { ...p, supportsLatestOnly: p.id === 'claude', ...(status ? { status } : {}) };
   }
 
   getState(): {
@@ -593,11 +688,11 @@ export class ProviderRegistry {
     if (Array.isArray(patch.args)) prov.args = patch.args.map((a) => String(a));
     if (typeof patch.baseUrl === 'string') prov.baseUrl = normalizeBaseUrl(patch.baseUrl);
     if (typeof patch.modelsCmd === 'string') prov.modelsCmd = patch.modelsCmd.trim() || undefined;
+    const editedAliases = new Set<string>();
     if (patch.modelPrefs !== undefined) {
       const updates = asRecord(patch.modelPrefs);
       if (!updates) return { ok: false, code: 400, error: 'invalid-model-prefs' };
       const prefs = new Map(Object.entries(prov.modelPrefs ?? {}));
-      const editedAliases = new Set<string>();
       for (const [value, input] of Object.entries(updates)) {
         const update = asRecord(input);
         if (!value.trim() || !update || ('enabled' in update && typeof update.enabled !== 'boolean')) {
@@ -611,40 +706,63 @@ export class ProviderRegistry {
           if (pref.alias && !MODEL_ALIAS_RE.test(pref.alias)) return { ok: false, code: 400, error: 'invalid-alias' };
           editedAliases.add(value);
         }
+        if ('usage' in update) {
+          if (typeof update.usage !== 'string') return { ok: false, code: 400, error: 'invalid-usage' };
+          const usage = update.usage.trim();
+          if (usage.length > MAX_MODEL_USAGE_LENGTH) return { ok: false, code: 400, error: 'invalid-usage' };
+          pref.usage = usage || undefined;
+        }
+        if ('effort' in update) {
+          if (update.effort === '') pref.effort = undefined;
+          else if (isEffort(update.effort) && this.isSupportedEffort(prov, value, update.effort)) {
+            pref.effort = update.effort;
+          } else return { ok: false, code: 400, error: 'invalid-effort' };
+        }
         if (typeof update.enabled === 'boolean') pref.enabled = update.enabled;
         prefs.set(value, pref);
       }
+      for (const [value, pref] of prefs) {
+        if (!hasModelOverrides(pref)) prefs.delete(value);
+      }
 
-      const realValues = new Set([
-        ...this.modelOptions(prov).map((m) => m.value),
-        ...MODEL_SENTINELS,
-      ]);
-      for (const value of [prov.defaultModel, ...prefs.keys()]) {
-        if (prov.id !== 'claude' || !CLAUDE_LEGACY_SYNONYMS.has(value)) realValues.add(value);
-      }
-      for (const value of editedAliases) {
-        const alias = prefs.get(value)?.alias?.toLowerCase();
-        if (!alias) continue;
-        const idConflict = [...realValues].find((other) => other !== value && other.toLowerCase() === alias);
-        const aliasConflict = [...prefs].find(([other, pref]) => other !== value && pref.alias?.toLowerCase() === alias);
-        const conflict = idConflict ?? aliasConflict?.[0];
-        if (conflict !== undefined) return { ok: false, code: 409, error: 'alias-conflict', with: conflict };
-      }
       prov.modelPrefs = Object.fromEntries(prefs);
     }
-    if (patch.defaultModel !== undefined) {
-      if (typeof patch.defaultModel !== 'string' || !patch.defaultModel.trim()) {
+    const editedVariantAliases = new Set<string>();
+    if (patch.variants !== undefined) {
+      const error = this.patchVariants(prov, patch.variants, editedVariantAliases);
+      if (error) return error;
+    }
+    const aliasError = this.checkAliases(prov, editedAliases, editedVariantAliases);
+    if (aliasError) return aliasError;
+
+    if (patch.defaultModel !== undefined || patch.defaultEffort !== undefined) {
+      const requested = patch.defaultModel === undefined ? prov.defaultModel : patch.defaultModel;
+      if (typeof requested !== 'string' || !requested.trim()) {
         return { ok: false, code: 400, error: 'invalid-default-model' };
       }
-      const model = this.resolveModel(id, patch.defaultModel, prov);
-      if (!model.known || !model.enabled || (patch.modelPrefs !== undefined && !this.resolveModel(id, model.value).known)) {
+      const model = this.resolveModel(id, requested, prov);
+      if (!model.known || (!MODEL_SENTINELS.has(model.value) && getModelPref(prov, model.value)?.enabled === false) ||
+          (patch.modelPrefs !== undefined && !this.resolveModel(id, model.value).known)) {
         return { ok: false, code: 400, error: 'invalid-default-model' };
+      }
+      const effort = patch.defaultEffort === '' ? undefined
+        : patch.defaultEffort === undefined ? model.effort : patch.defaultEffort;
+      if (effort !== undefined) {
+        if (!this.isSupportedEffort(prov, model.value, effort)) return { ok: false, code: 400, error: 'invalid-effort' };
+        if (!prov.variants?.some((variant) => variant.model === model.value && variant.effort === effort && variant.enabled)) {
+          return { ok: false, code: 400, error: 'invalid-default-model' };
+        }
       }
       prov.defaultModel = model.value;
+      prov.defaultEffort = effort;
+    } else if (patch.variants !== undefined && prov.defaultEffort !== undefined &&
+        !prov.variants?.some((variant) => variant.model === prov.defaultModel && variant.effort === prov.defaultEffort)) {
+      prov.defaultEffort = undefined;
     }
     if (typeof patch.allowInWorkDomain === 'boolean') {
       prov.allowInWorkDomain = patch.allowInWorkDomain;
     }
+    if (typeof patch.latestOnly === 'boolean' && prov.id === 'claude') prov.latestOnly = patch.latestOnly;
 
     const next = { ...this.config, providers: this.config.providers.map((p) => p === existing ? prov : p) };
     this.persist(next);
@@ -654,6 +772,94 @@ export class ProviderRegistry {
     }
 
     return { ok: true, provider: this.toEntry(existing) };
+  }
+
+  private patchVariants(
+    provider: ProviderConfig,
+    input: unknown,
+    editedAliases: Set<string>,
+  ): ProviderUpdateError | undefined {
+    const updates = asRecord(input);
+    if (!updates) return { ok: false, code: 400, error: 'invalid-variants' };
+    const variants = new Map<string, ModelVariant>(provider.variants?.map((variant) => [variant.id, variant]));
+    for (const [id, change] of Object.entries(updates)) {
+      if (!VARIANT_ID_RE.test(id)) return { ok: false, code: 400, error: 'invalid-variants' };
+      if (change === null) {
+        variants.delete(id);
+        continue;
+      }
+      const update = asRecord(change);
+      if (!update || ('enabled' in update && typeof update.enabled !== 'boolean')) {
+        return { ok: false, code: 400, error: 'invalid-variants' };
+      }
+      const previous = variants.get(id);
+      const modelInput = 'model' in update ? update.model : previous?.model;
+      if (typeof modelInput !== 'string' || !modelInput.trim()) return { ok: false, code: 400, error: 'invalid-variants' };
+      let model = modelInput;
+      if ('model' in update || !previous) {
+        const resolved = this.resolveModel(provider.id, modelInput, provider);
+        if (!resolved.known || resolved.effort !== undefined) return { ok: false, code: 400, error: 'invalid-variants' };
+        model = resolved.value;
+      }
+      const effort = 'effort' in update ? update.effort : previous?.effort;
+      if (!isEffort(effort) || ((model !== previous?.model || effort !== previous?.effort) &&
+          !this.isSupportedEffort(provider, model, effort))) return { ok: false, code: 400, error: 'invalid-effort' };
+      const aliasInput = 'alias' in update ? update.alias : previous?.alias;
+      if (typeof aliasInput !== 'string' || !MODEL_ALIAS_RE.test(aliasInput.trim())) {
+        return { ok: false, code: 400, error: 'invalid-alias' };
+      }
+      const alias = aliasInput.trim();
+      if (alias !== previous?.alias || model !== previous?.model) editedAliases.add(id);
+      const usageInput = 'usage' in update ? update.usage : previous?.usage ?? '';
+      if (typeof usageInput !== 'string' || usageInput.trim().length > MAX_MODEL_USAGE_LENGTH) {
+        return { ok: false, code: 400, error: 'invalid-usage' };
+      }
+      const enabled = typeof update.enabled === 'boolean' ? update.enabled : previous?.enabled ?? true;
+      variants.set(id, { id, model, effort, alias, usage: usageInput.trim() || undefined, enabled });
+    }
+    const pairs = new Map<string, string>();
+    for (const variant of variants.values()) {
+      const pair = JSON.stringify([variant.model, variant.effort]);
+      const conflict = pairs.get(pair);
+      if (conflict !== undefined) {
+        return { ok: false, code: 409, error: 'variant-conflict', with: Object.hasOwn(updates, variant.id) ? conflict : variant.id };
+      }
+      pairs.set(pair, variant.id);
+    }
+    provider.variants = [...variants.values()];
+    return undefined;
+  }
+
+  private checkAliases(
+    provider: ProviderConfig,
+    editedAliases: Set<string>,
+    editedVariants: Set<string>,
+  ): ProviderUpdateError | undefined {
+    if (!editedAliases.size && !editedVariants.size) return undefined;
+    const prefs = Object.entries(provider.modelPrefs ?? {});
+    const variants = provider.variants ?? [];
+    const realValues = new Set([...this.modelOptions(provider).map((m) => m.value), ...MODEL_SENTINELS]);
+    for (const value of [provider.defaultModel, ...prefs.map(([model]) => model), ...variants.map((variant) => variant.model)]) {
+      if (provider.id !== 'claude' || !CLAUDE_LEGACY_SYNONYMS.has(value)) realValues.add(value);
+    }
+    for (const [value, pref] of prefs) {
+      if (!editedAliases.has(value) || !pref.alias) continue;
+      const alias = pref.alias.toLowerCase();
+      const conflict = [...realValues].find((other) => other !== value && other.toLowerCase() === alias) ??
+        prefs.find(([other, p]) => other !== value && p.alias?.toLowerCase() === alias)?.[0] ??
+        variants.find((variant) => variant.alias.toLowerCase() === alias)?.alias;
+      if (conflict !== undefined) return { ok: false, code: 409, error: 'alias-conflict', with: conflict };
+    }
+    for (const variant of variants) {
+      if (!editedVariants.has(variant.id)) continue;
+      const alias = variant.alias.toLowerCase();
+      const conflict = (variant.model.toLowerCase() === alias ? variant.model : undefined) ??
+        [...realValues].find((value) => value.toLowerCase() === alias) ??
+        prefs.find(([, pref]) => pref.alias?.toLowerCase() === alias)?.[0] ??
+        variants.find((other) => other.id !== variant.id && other.alias.toLowerCase() === alias)?.alias;
+      if (conflict !== undefined) return { ok: false, code: 409, error: 'alias-conflict', with: conflict };
+    }
+    return undefined;
   }
 
   registerProvider(input: RegisterProviderInput): { ok: true; provider: ProviderEntry } | { ok: false; code: number; error: string } {
@@ -753,9 +959,15 @@ export class ProviderRegistry {
               });
             }
           }
+          if (discovered.some(({ value }) => !MODEL_SENTINELS.has(value) && !AGY_EFFORT_SUFFIX.test(value))) {
+            const efforts = await cliEfforts(parsedCmd[0]);
+            for (const model of discovered) {
+              if (!MODEL_SENTINELS.has(model.value) && !AGY_EFFORT_SUFFIX.test(model.value)) model.efforts = efforts;
+            }
+          }
         }
       } else if (prov.id === 'claude') {
-        discovered = await fetchClaudeModels();
+        discovered = await fetchClaudeModels(prov.latestOnly === true);
       } else if (prov.id === 'codex') {
         discovered = await fetchCodexModels();
       } else if (prov.id === 'opencode') {
@@ -848,8 +1060,17 @@ export class ProviderRegistry {
         ...m,
         description: m.description?.trim() ? m.description : previous.get(m.value)?.description,
       }));
+      const latestHidden = prov.id === 'claude' && prov.latestOnly
+        ? new Set([...previous.values()].filter((m) => typeof m.line === 'string' && m.line && discovered.some((n) => n.line === m.line && n.value !== m.value)).map((m) => m.value))
+        : new Set<string>();
+      const routedModels = new Set<string>();
+      try {
+        const routing = JSON.parse(fs.readFileSync(this.routingPath, 'utf8')) as RoutingConfigFile;
+        for (const [, target] of routingTargets(routing)) if (target.provider === prov.id) routedModels.add(target.model);
+      } catch { /* routing file may not exist yet */ }
       const staleModels = [...previous.values()].filter((m) =>
         !liveValues.has(m.value) && !MODEL_SENTINELS.has(m.value) &&
+        (!latestHidden.has(m.value) || routedModels.has(m.value) || prov.variants?.some((variant) => variant.model === m.value)) &&
         !(prov.id === 'claude' && CLAUDE_LEGACY_SYNONYMS.has(m.value)));
       let defaultModel = prov.defaultModel;
       if (!liveValues.has(defaultModel)) {
@@ -860,7 +1081,8 @@ export class ProviderRegistry {
           MODEL_SENTINELS.has(m.value) || getModelPref(prov, m.value)?.enabled !== false) ??
           cachedModels[0]).value;
       }
-      const next: ProviderConfig = { ...prov, defaultModel, cachedModels, staleModels, modelsSource: 'live', modelsFetchedAt: now };
+      const defaultEffort = defaultModel === prov.defaultModel ? prov.defaultEffort : undefined;
+      const next: ProviderConfig = { ...prov, defaultModel, defaultEffort, cachedModels, staleModels, modelsSource: 'live', modelsFetchedAt: now };
       this.persist({ ...this.config, providers: this.config.providers.map((p) => p === prov ? next : p) });
       Object.assign(prov, next);
       if (prov.id === 'claude' && this.migrateLegacyRouting()) this.onRoutingMigrated?.();
@@ -910,15 +1132,29 @@ export class ProviderRegistry {
     const models = new Map(this.modelOptions(provider).map((m) => [m.value, m]));
     for (const value of Object.keys(provider.modelPrefs ?? {})) {
       if (models.has(value) || MODEL_SENTINELS.has(value)) continue;
+      if (provider.latestOnly && provider.id === 'claude' && !stale.has(value)) continue;
       if (provider.id === 'claude' && CLAUDE_LEGACY_SYNONYMS.has(value)) continue;
       models.set(value, { value, label: value });
       stale.add(value);
     }
-    return [...models.values()].map(({ value, label, description }) => {
+    const variantsByModel = new Map<string, ModelVariant[]>();
+    for (const variant of provider.variants ?? []) {
+      const { model } = variant;
+      const variants = variantsByModel.get(model);
+      if (variants) variants.push(variant);
+      else variantsByModel.set(model, [variant]);
+      if (models.has(model)) continue;
+      models.set(model, { value: model, label: model });
+      stale.add(model);
+    }
+    return [...models.values()].map(({ value, label, description, efforts, defaultEffort }) => {
       const pref = getModelPref(provider, value);
+      const enabled = MODEL_SENTINELS.has(value) || pref?.enabled !== false;
+      const variants = variantsByModel.get(value)?.map((variant) => ({ ...variant, enabled: enabled && variant.enabled }));
       return {
-        value, label, description, alias: pref?.alias,
-        enabled: MODEL_SENTINELS.has(value) || pref?.enabled !== false,
+        value, label, description, alias: pref?.alias, usage: pref?.usage,
+        enabled, efforts, defaultEffort, effort: pref?.effort,
+        variants,
         stale: stale.has(value) || undefined,
       };
     });
@@ -928,9 +1164,25 @@ export class ProviderRegistry {
     return Object.fromEntries(this.config.providers.map((p) => [p.id, this.routingModels(p)]));
   }
 
-  getEnabledRoutingModels(): Record<string, RoutingModelInfo[]> {
-    return Object.fromEntries(this.config.providers.map((p) =>
-      [p.id, this.routingModels(p).filter((m) => m.enabled)]));
+  getEnabledRoutingModels(domain?: DomainName): Record<string, RoutingModelInfo[]> {
+    return Object.fromEntries(this.config.providers
+      .filter((p) => p.enabled && (domain !== 'WORK' || p.allowInWorkDomain))
+      .map((p) => [p.id, this.routingModels(p).filter((m) => m.enabled).flatMap((model) => [
+        model,
+        ...(model.variants ?? []).filter((variant) => variant.enabled).map((variant): RoutingModelInfo => ({
+          value: variant.model,
+          label: variant.alias,
+          alias: variant.alias,
+          usage: variant.usage,
+          enabled: variant.enabled,
+          stale: model.stale,
+          description: model.description,
+          efforts: model.efforts,
+          defaultEffort: model.defaultEffort,
+          effort: variant.effort,
+          variantId: variant.id,
+        })),
+      ])]));
   }
 
   /** Model-level enablement. Provider/domain availability is checked by validateRouteTarget. */
@@ -938,17 +1190,22 @@ export class ProviderRegistry {
     provider: string,
     input: string,
     entry = this.config.providers.find((p) => p.id === provider),
-  ): { value: string; enabled: boolean; known: boolean } {
+  ): { value: string; effort?: string; enabled: boolean; known: boolean } {
     const value = input.trim();
     if (MODEL_SENTINELS.has(value)) return { value, enabled: true, known: true };
     if (entry) {
-      const models = this.routingModels(entry);
       const key = value.toLowerCase();
-      const model = models.find((m) => m.value === value) ??
+      const legacy = provider === 'claude' && CLAUDE_LEGACY_SYNONYMS.has(key);
+      const pinned = legacy ? this.config.claudeLegacyModelPins?.[key] : undefined;
+      const models = this.routingModels(entry);
+      const model = models.find((m) => m.value === value && !pinned) ??
         models.find((m) => m.alias?.toLowerCase() === key);
       if (model) return { value: model.value, enabled: model.enabled, known: true };
-      if (provider === 'claude' && CLAUDE_LEGACY_SYNONYMS.has(key)) {
-        const pinned = this.config.claudeLegacyModelPins?.[key];
+      for (const base of models) {
+        const variant = base.variants?.find((item) => item.alias.toLowerCase() === key);
+        if (variant) return { value: base.value, effort: variant.effort, enabled: variant.enabled, known: true };
+      }
+      if (legacy) {
         const resolved = pinned ?? key;
         return { value: resolved, enabled: getModelPref(entry, resolved)?.enabled !== false, known: true };
       }
@@ -956,13 +1213,60 @@ export class ProviderRegistry {
     return { value, enabled: false, known: false };
   }
 
-  validateRouteTarget(target: { provider: string; model: string }, domain?: DomainName): RouteTargetStatus {
+  /** CLI capability. An empty list rules out effort, while undefined means discovery is unavailable. */
+  supportedEfforts(provider: string, model: string): string[] | undefined {
+    const entry = this.config.providers.find((p) => p.id === provider);
+    return entry ? this.modelEfforts(entry, this.resolveModel(provider, model, entry).value) : [];
+  }
+
+  private modelEfforts(provider: ProviderConfig, model: string): string[] | undefined {
+    if (MODEL_SENTINELS.has(model) || !['claude', 'codex', 'gemini-neon'].includes(provider.id) ||
+        (provider.id === 'gemini-neon' && AGY_EFFORT_SUFFIX.test(model))) return [];
+    return this.modelOptions(provider).find(({ value }) => value === model)?.efforts;
+  }
+
+  private isSupportedEffort(provider: ProviderConfig, model: string, effort: unknown): boolean {
+    if (!isEffort(effort)) return false;
+    const supported = this.modelEfforts(provider, model);
+    if (supported !== undefined) return supported.includes(effort);
+    const key = `${provider.id}/${model}`;
+    if (!this.warnedUnknownEfforts.has(key)) {
+      this.warnedUnknownEfforts.add(key);
+      console.warn(`[providers] Effort levels are unknown for ${key}; allowing any valid level`);
+    }
+    return true;
+  }
+
+  /** A named model uses its configured preference. Omit model to resolve the provider's starred default. */
+  defaultEffort(provider: string, model?: string): string | undefined {
+    const entry = this.config.providers.find((p) => p.id === provider);
+    if (!entry) return undefined;
+    const resolved = this.resolveModel(provider, model ?? entry.defaultModel, entry);
+    return (model === undefined ? entry.defaultEffort : undefined) ?? resolved.effort ?? getModelPref(entry, resolved.value)?.effort;
+  }
+
+  validateRouteTarget(target: { provider: string; model: string; effort?: string }, domain?: DomainName): RouteTargetStatus {
     const provider = this.config.providers.find((p) => p.id === target.provider);
     if (!provider?.enabled || (domain === 'WORK' && !provider.allowInWorkDomain)) return 'provider-disabled';
-    if (typeof target.model !== 'string') return 'unknown-model';
-    const model = this.resolveModel(target.provider, target.model);
-    if (!model.known) return 'unknown-model';
-    return model.enabled ? 'ok' : 'disabled';
+    return this.validateModelTarget(provider, target).reason;
+  }
+
+  private validateModelTarget(provider: ProviderConfig, target: { model: string; effort?: string }): RouteValidation {
+    if (typeof target.model !== 'string') return { reason: 'unknown-model' };
+    const model = this.resolveModel(provider.id, target.model, provider);
+    if (!model.known) return { reason: 'unknown-model' };
+    const explicit = target.effort === undefined ? model.effort : target.effort;
+    const pref = getModelPref(provider, model.value);
+    const effort = explicit === undefined ? pref?.effort : explicit;
+    if ((!MODEL_SENTINELS.has(model.value) && pref?.enabled === false) ||
+        (explicit !== undefined && provider.variants?.some((variant) =>
+          variant.model === model.value && variant.effort === explicit && !variant.enabled))) {
+      return { reason: 'disabled', effort };
+    }
+    if (effort !== undefined && !this.isSupportedEffort(provider, model.value, effort)) {
+      return { reason: 'unsupported-effort', effort, supported: this.modelEfforts(provider, model.value) };
+    }
+    return { reason: 'ok' };
   }
 
   normalizeRoutingModels(routing: RoutingConfigFile): RoutingConfigFile {
@@ -970,7 +1274,10 @@ export class ProviderRegistry {
     for (const [, target] of routingTargets(next)) {
       if (typeof target.model !== 'string') continue;
       const resolved = this.resolveModel(target.provider, target.model);
-      if (resolved.known) target.model = resolved.value;
+      if (resolved.known) {
+        target.model = resolved.value;
+        if (target.effort === undefined && resolved.effort !== undefined) target.effort = resolved.effort;
+      }
     }
     return next;
   }
@@ -978,14 +1285,19 @@ export class ProviderRegistry {
   getRoutingProblems(routing: RoutingConfigFile, domain?: DomainName): RoutingProblem[] {
     const problems: RoutingProblem[] = [];
     for (const [location, target] of routingTargets(routing)) {
-      const reason = this.validateRouteTarget(target, domain);
-      if (reason !== 'ok') problems.push({ path: location, provider: target.provider, model: target.model, reason });
+      const provider = this.config.providers.find((p) => p.id === target.provider);
+      const result = provider?.enabled && (domain !== 'WORK' || provider.allowInWorkDomain)
+        ? this.validateModelTarget(provider, target)
+        : { reason: 'provider-disabled' as const };
+      if (result.reason !== 'ok') {
+        problems.push({ path: location, provider: target.provider, model: target.model, ...result });
+      }
     }
     for (const provider of this.config.providers) {
-      const model = this.resolveModel(provider.id, provider.defaultModel);
-      if (model.known && !model.enabled) {
+      const result = this.validateModelTarget(provider, { model: provider.defaultModel, effort: provider.defaultEffort });
+      if (result.reason === 'disabled' || result.reason === 'unsupported-effort') {
         problems.push({
-          path: `providers.${provider.id}.defaultModel`, provider: provider.id, model: provider.defaultModel, reason: 'disabled',
+          path: `providers.${provider.id}.defaultModel`, provider: provider.id, model: provider.defaultModel, ...result,
         });
       }
     }

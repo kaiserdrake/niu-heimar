@@ -37,14 +37,14 @@ export async function hubFetch<T>(url: string, init?: RequestInit): Promise<T> {
     if (body) {
       let code: string | undefined;
       let conflictWith: string | undefined;
-      if (res.status === 409) {
+      if (res.status === 400 || res.status === 409) {
         try {
           const conflict = JSON.parse(body);
           const value = conflict?.code ?? conflict?.error;
           if (typeof value === 'string') code = value;
           if (typeof conflict?.with === 'string') conflictWith = conflict.with;
         } catch {
-          // Some endpoints return a plain-text conflict.
+          // Some endpoints return plain text.
         }
       }
       throw new HubHttpError(extractErrorText(body), code, conflictWith);

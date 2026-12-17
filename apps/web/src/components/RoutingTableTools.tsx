@@ -3,6 +3,7 @@ import { Copy, Download, Upload } from 'lucide-react';
 import {
   applyImport,
   exportRoutingMarkdown,
+  formatRouteTarget,
   parseRoutingMarkdown,
   type ImportCell,
   type ModelCatalog,
@@ -83,7 +84,7 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
     return (
       <div style={{ color: cell.problem ? t.red : t.green }}>
         <div className="font-mono break-all">
-          {cell.target ? `${cell.target.provider}/${cell.target.model}` : cell.text}
+          {cell.target ? formatRouteTarget(cell.target) : cell.text}
         </div>
         <div className="text-[10px]">{cell.problem ?? 'Available'}</div>
       </div>
