@@ -1,6 +1,29 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ProviderId, ResolvedRoute, RoleRoutingRule, RoutingConfigFile, TaskComplexity } from './types.js';
+import type { ProviderRegistry } from './providers.js';
+import type {
+  DomainName, ProviderId, ResolvedRoute, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfigFile, TaskComplexity,
+} from './types.js';
+
+type AgentRoute = ResolvedRoute & { warnings: string[]; fromModel?: string };
+
+export class ModelDisabledError extends Error {
+  constructor(
+    readonly target: RouteTarget,
+    readonly role: string,
+    reason: Exclude<RouteTargetStatus, 'ok'>,
+    explicit: boolean,
+  ) {
+    const detail = reason === 'provider-disabled' ? 'the provider is disabled or unavailable in this domain'
+      : reason === 'unknown-model' ? 'the model is unknown' : 'the model is disabled';
+    const action = explicit ? 'Choose an enabled provider/model override.' : 'Configure an enabled model or fallback in Agent Routing.';
+    super(`Cannot route ${role} to ${target.provider}/${target.model} because ${detail}. ${action}`);
+  }
+
+  toResponse() {
+    return { error: 'model-disabled', provider: this.target.provider, model: this.target.model, role: this.role, message: this.message };
+  }
+}
 
 const VALID_PROVIDERS = new Set<ProviderId>(['claude', 'gemini-neon', 'codex', 'opencode', 'ollama']);
 
@@ -102,7 +125,11 @@ export class AgentRouter {
   private readonly primaryPath: string;
   private readonly fallbackPath: string;
 
-  constructor(rootDir: string, private readonly onQuotaFallback?: (provider: ProviderId) => void) {
+  constructor(
+    rootDir: string,
+    private readonly onQuotaFallback?: (provider: ProviderId) => void,
+    private readonly providers?: Pick<ProviderRegistry, 'resolveModel' | 'validateRouteTarget'>,
+  ) {
     this.primaryPath = path.join(rootDir, 'config/routing.json');
     this.fallbackPath = path.join(rootDir, 'config/routing.example.json');
     const target = fs.existsSync(this.primaryPath) ? this.primaryPath : this.fallbackPath;
@@ -156,7 +183,7 @@ export class AgentRouter {
   private pickTargetForComplexity(
     rule: RoleRoutingRule,
     complexity?: TaskComplexity
-  ): { target: { provider: ProviderId; model: string }; usedComplexity: boolean } {
+  ): { target: RouteTarget; usedComplexity: boolean } {
     const level: TaskComplexity = complexity || 'medium';
     const tierTarget = rule.byComplexity?.[level];
     if (tierTarget) {
@@ -167,27 +194,78 @@ export class AgentRouter {
 
   private pickFallbackTarget(
     rule: RoleRoutingRule,
-    primary: { provider: ProviderId; model: string }
-  ): { provider: ProviderId; model: string } | undefined {
-    if (rule.fallback && rule.fallback.provider !== primary.provider) {
-      return rule.fallback;
-    }
+    primary: RouteTarget,
+    domain?: DomainName,
+    explicitOnly = false,
+  ): RouteTarget | undefined {
+    const fallback = this.enabledTarget(rule.fallback, domain);
+    if (explicitOnly || (fallback && fallback.provider !== primary.provider)) return fallback;
     const candidates = [
       rule.byComplexity?.high,
       rule.byComplexity?.medium,
       rule.byComplexity?.low,
       this.config.defaultOrchestratorFallback,
     ];
-    for (const c of candidates) {
-      if (c && c.provider !== primary.provider) return c;
+    for (const candidate of candidates) {
+      if (candidate && candidate.provider !== primary.provider) {
+        const enabled = this.enabledTarget(candidate, domain);
+        if (enabled) return enabled;
+      }
     }
-    return rule.fallback;
+    return fallback;
+  }
+
+  private targetStatus(target: RouteTarget, domain?: DomainName): RouteTargetStatus {
+    return this.providers?.validateRouteTarget(target, domain) ?? 'ok';
+  }
+
+  private canonicalTarget(target: RouteTarget): RouteTarget {
+    if (!this.providers || typeof target.model !== 'string') return target;
+    return { provider: target.provider, model: this.providers.resolveModel(target.provider, target.model).value };
+  }
+
+  private enabledTarget(target?: RouteTarget, domain?: DomainName): RouteTarget | undefined {
+    return target && this.targetStatus(target, domain) === 'ok' ? this.canonicalTarget(target) : undefined;
+  }
+
+  private resolveTarget(
+    route: ResolvedRoute,
+    params: { domain?: DomainName; exhaustedProviders?: Set<ProviderId> },
+    rule?: RoleRoutingRule,
+  ): AgentRoute {
+    const status = this.targetStatus(route, params.domain);
+    const primary = this.canonicalTarget(route);
+    const fallback = rule
+      ? this.pickFallbackTarget(rule, primary, params.domain, status !== 'ok')
+      : this.enabledTarget(route.fallback, params.domain);
+    const explicit = route.source === 'override';
+    if (status !== 'ok') {
+      if (explicit || !fallback) throw new ModelDisabledError(primary, route.normalizedRole, status, explicit);
+      const fallbackReason = `${route.model} disabled`;
+      return {
+        ...route,
+        ...fallback,
+        fallback: undefined,
+        fromModel: route.model,
+        usedFallback: true,
+        fallbackReason,
+        warnings: [`${fallbackReason}. Using ${fallback.provider}/${fallback.model}.`],
+      };
+    }
+    const resolved: AgentRoute = {
+      ...route,
+      ...primary,
+      fallback: fallback?.provider === primary.provider && fallback.model === primary.model ? undefined : fallback,
+      fromModel: primary.model !== route.model ? route.model : undefined,
+      warnings: [],
+    };
+    return explicit ? resolved : this.applyQuotaFallback(resolved, params.exhaustedProviders);
   }
 
   private applyQuotaFallback(
-    route: ResolvedRoute,
+    route: AgentRoute,
     exhaustedProviders?: Set<ProviderId>
-  ): ResolvedRoute {
+  ): AgentRoute {
     if (
       this.config.autoFallbackOnQuota === false ||
       !exhaustedProviders ||
@@ -198,12 +276,16 @@ export class AgentRouter {
       return route;
     }
     this.onQuotaFallback?.(route.provider);
+    const fallbackReason = `${route.provider} quota near limit`;
     return {
       ...route,
       provider: route.fallback.provider,
       model: route.fallback.model,
+      fallback: undefined,
+      fromModel: route.fromModel ?? route.model,
       usedFallback: true,
-      fallbackReason: `${route.provider} quota near limit`,
+      fallbackReason,
+      warnings: [...route.warnings, `${fallbackReason}. Using ${route.fallback.provider}/${route.fallback.model}.`],
     };
   }
 
@@ -214,8 +296,9 @@ export class AgentRouter {
     complexity?: TaskComplexity;
     provider?: ProviderId;
     model?: string;
+    domain?: DomainName;
     exhaustedProviders?: Set<ProviderId>;
-  }): ResolvedRoute {
+  }): AgentRoute {
     const rawRole = params.taskType || params.role;
     let normalizedRole = normalizeRole(rawRole);
     if (normalizedRole === 'implementer-medium' && params.complexity) {
@@ -232,33 +315,34 @@ export class AgentRouter {
       this.config.allowAgentOverride &&
       params.provider &&
       VALID_PROVIDERS.has(params.provider) &&
-      params.model?.trim()
+      typeof params.model === 'string' &&
+      params.model.trim()
     ) {
-      return {
+      return this.resolveTarget({
         provider: params.provider,
         model: params.model.trim(),
         normalizedRole: normalizedRole || 'custom',
         matchedRouteType: 'override',
         complexity: params.complexity,
         source: 'override',
-      };
+      }, params);
     }
 
     // 1. Explicit granular task route match
     if (normalizedRole && normalizedRole !== 'auto' && normalizedRole !== WIKI_CURATOR_ROLE && this.config.taskRoutes?.[normalizedRole]) {
       const rule = this.config.taskRoutes[normalizedRole];
       const { target } = this.pickTargetForComplexity(rule, params.complexity);
-      return this.applyQuotaFallback(
+      return this.resolveTarget(
         {
           provider: target.provider,
           model: target.model,
-          fallback: this.pickFallbackTarget(rule, target),
           normalizedRole,
           matchedRouteType: 'task',
           complexity: params.complexity || 'medium',
           source: 'task',
         },
-        params.exhaustedProviders
+        params,
+        rule,
       );
     }
 
@@ -266,17 +350,17 @@ export class AgentRouter {
     if (normalizedRole && normalizedRole !== 'auto' && this.config.roles[normalizedRole]) {
       const rule = this.config.roles[normalizedRole];
       const { target, usedComplexity } = this.pickTargetForComplexity(rule, params.complexity);
-      return this.applyQuotaFallback(
+      return this.resolveTarget(
         {
           provider: target.provider,
           model: target.model,
-          fallback: this.pickFallbackTarget(rule, target),
           normalizedRole,
           matchedRouteType: 'workflow',
           complexity: params.complexity || 'medium',
           source: usedComplexity ? 'role+complexity' : 'role',
         },
-        params.exhaustedProviders
+        params,
+        rule,
       );
     }
 
@@ -284,22 +368,22 @@ export class AgentRouter {
     const classified = this.classifyTask(params.task);
     if (classified) {
       const { target } = this.pickTargetForComplexity(classified.rule, params.complexity);
-      return this.applyQuotaFallback(
+      return this.resolveTarget(
         {
           provider: target.provider,
           model: target.model,
-          fallback: this.pickFallbackTarget(classified.rule, target),
           normalizedRole: classified.key,
           matchedRouteType: 'task',
           complexity: params.complexity || 'medium',
           source: 'task-auto',
         },
-        params.exhaustedProviders
+        params,
+        classified.rule,
       );
     }
 
     // 4. Default orchestrator fallback
-    return this.applyQuotaFallback(
+    return this.resolveTarget(
       {
         provider: this.config.defaultOrchestrator.provider,
         model: this.config.defaultOrchestrator.model,
@@ -309,22 +393,29 @@ export class AgentRouter {
         complexity: params.complexity || 'medium',
         source: 'fallback',
       },
-      params.exhaustedProviders
+      params,
     );
   }
 
-  renderDelegationPolicy(sessionId: string, hubUrl: string): string {
+  renderDelegationPolicy(sessionId: string, hubUrl: string, domain?: DomainName): string {
     const formatRule = ([k, r]: [string, RoleRoutingRule]) => {
-      if (r.byComplexity && (r.byComplexity.low || r.byComplexity.medium || r.byComplexity.high)) {
-        const low = r.byComplexity.low || r.default;
-        const med = r.byComplexity.medium || r.default;
-        const high = r.byComplexity.high || r.fallback || r.default;
-        return `- \`${k}\` (${r.label}): Low \`${low.provider}/${low.model}\` | Medium \`${med.provider}/${med.model}\` | High \`${high.provider}/${high.model}\``;
-      }
-      return `- \`${k}\` (${r.label}): Primary \`${r.default.provider}/${r.default.model}\`${r.fallback ? ` | Fallback \`${r.fallback.provider}/${r.fallback.model}\`` : ''}`;
+      const tiers = r.byComplexity && (r.byComplexity.low || r.byComplexity.medium || r.byComplexity.high);
+      const targets: [string, RouteTarget | undefined][] = tiers
+        ? [
+            ['Low', this.pickTargetForComplexity(r, 'low').target],
+            ['Medium', this.pickTargetForComplexity(r, 'medium').target],
+            ['High', this.pickTargetForComplexity(r, 'high').target],
+          ]
+        : [['Primary', r.default]];
+      targets.push(['Fallback', r.fallback]);
+      const enabled = targets.flatMap(([label, target]) => {
+        const model = this.enabledTarget(target, domain);
+        return model ? [`${label} \`${model.provider}/${model.model}\``] : [];
+      });
+      return enabled.length ? [`- \`${k}\` (${r.label}): ${enabled.join(' | ')}`] : [];
     };
-    const workflowLines = Object.entries(this.config.roles).filter(([key]) => !this.isHubOnlyRole(key)).map(formatRule);
-    const taskLines = Object.entries(this.config.taskRoutes || {}).filter(([key]) => !this.isHubOnlyRole(key)).map(formatRule);
+    const workflowLines = Object.entries(this.config.roles).filter(([key]) => !this.isHubOnlyRole(key)).flatMap(formatRule);
+    const taskLines = Object.entries(this.config.taskRoutes || {}).filter(([key]) => !this.isHubOnlyRole(key)).flatMap(formatRule);
     return [
       `# niu-heimar Agent Routing & Delegation Policy (Session ${sessionId})`,
       '',
@@ -335,6 +426,7 @@ export class AgentRouter {
       `  -d '{"role":"<route-key-or-auto>","complexity":"low|medium|high","task":"<clear task description>"}'`,
       '```',
       'Then monitor or steer workers with `hc wait <herdr_id>`, `hc read <herdr_id>`, and `hc send <herdr_id> "<msg>"`.',
+      'Check `resolved.warnings` for fallback details. A 422 `model-disabled` response identifies the route that needs an enabled model.',
       '',
       '## Workflow Stage Routes',
       ...workflowLines,

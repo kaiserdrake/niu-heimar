@@ -8,42 +8,19 @@ import {
   type ModelCatalog,
 } from '../lib/routingTable';
 import { copyToNewPreset, switchPreset } from '../lib/routingPresets';
-import { allProviderModels } from '../lib/providers';
 import type { ThemeTokens } from '../theme';
-import type { ProviderEntry, ProviderId, RoutingConfig } from '../types';
+import type { RoutingConfig } from '../types';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { Modal } from './Modal';
 
 export interface RoutingTableToolsProps {
   routing: RoutingConfig;
-  providers?: ProviderEntry[];
-  liveModels: Partial<Record<ProviderId, Array<{ value: string; label: string }>>>;
+  catalog: ModelCatalog;
   onApply: (next: RoutingConfig) => void;
   t: ThemeTokens;
 }
 
-function buildCatalog(
-  providers: ProviderEntry[] | undefined,
-  liveModels: RoutingTableToolsProps['liveModels']
-): ModelCatalog {
-  const catalog: ModelCatalog = {};
-  for (const [id, models] of Object.entries(liveModels)) {
-    catalog[id as ProviderId] = { enabled: !providers?.length, models: models || [] };
-  }
-  for (const p of providers ?? []) {
-    const disabled = new Set(p.disabledModels);
-    catalog[p.id as ProviderId] = {
-      enabled: p.enabled,
-      // Same list as the routing dropdowns: the hub's, else what the provider entry knows.
-      models: (liveModels[p.id as ProviderId]?.length ? liveModels[p.id as ProviderId]! : allProviderModels(p)).filter(
-        (m) => !disabled.has(m.value)
-      ),
-    };
-  }
-  return catalog;
-}
-
-export function RoutingTableTools({ routing, providers, liveModels, onApply, t }: RoutingTableToolsProps) {
+export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTableToolsProps) {
   const [dialog, setDialog] = useState<'export' | 'import' | null>(null);
   const [includeModels, setIncludeModels] = useState(true);
   const [copied, setCopied] = useState(false);
@@ -52,7 +29,6 @@ export function RoutingTableTools({ routing, providers, liveModels, onApply, t }
   /** Preset id to import into, `new`, or empty for the active preset / current routing. */
   const [targetId, setTargetId] = useState('');
 
-  const catalog = buildCatalog(providers, liveModels);
   const exported = dialog === 'export' ? exportRoutingMarkdown(routing, catalog, includeModels) : '';
   const rows = dialog === 'import' ? parseRoutingMarkdown(input, routing, catalog) : [];
   const cells = rows.filter((r) => r.section).flatMap((r) => [r.primary, r.fallback]);

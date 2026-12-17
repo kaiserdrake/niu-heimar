@@ -1,25 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeftRight, CheckCircle2, Layers, Loader2, Play, ShieldCheck, Wrench } from 'lucide-react';
-import { hubFetch } from '../api';
-import { displayModelName, getLeadProviderPreset, mergeProviderModels } from '../lib/providers';
+import { getRoutingProblems, hubFetch } from '../api';
+import { displayModelName, getLeadProviderPreset, providerRoutingModels } from '../lib/providers';
+import {
+  buildModelCatalog, resolveCatalogModel, routingTargets, validateRouteTarget, type ModelCatalog, type RoutingModels,
+} from '../lib/routingTable';
+import { ModelAliasSection } from '../components/ModelAliasSection';
 import { commitView, syncActivePreset, viewConfig } from '../lib/routingPresets';
 import { RoutingPresetBar } from '../components/RoutingPresetBar';
 import { RoutingTableTools } from '../components/RoutingTableTools';
 import { getProviderColor, type ThemeTokens } from '../theme';
-import type { ProviderEntry, ProviderId, RoleRoutingRule, RouteTarget, RoutingConfig } from '../types';
-
-const PROVIDER_OPTIONS: ProviderId[] = ['claude', 'gemini-neon', 'opencode', 'codex', 'ollama'];
-
-const PROVIDER_LABELS: Record<ProviderId, string> = {
-  claude: 'Claude Code',
-  'gemini-neon': 'Antigravity',
-  opencode: 'OpenCode',
-  codex: 'Codex CLI',
-  ollama: 'Ollama',
-};
-
-type ModelOption = { value: string; label: string };
-type ModelsByProvider = Partial<Record<ProviderId, ModelOption[]>>;
+import type {
+  ProviderEntry, ProviderId, ProviderModelPrefsPatch, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfig, RoutingProblem,
+} from '../types';
 
 export interface RoutingViewProps {
   routing: RoutingConfig;
@@ -29,40 +22,51 @@ export interface RoutingViewProps {
   t: ThemeTokens;
 }
 
-function getModelsForProvider(provider: ProviderId, liveModels: ModelsByProvider): ModelOption[] {
-  const fromLive = liveModels[provider];
-  if (fromLive && fromLive.length > 0) return fromLive;
-  const preset = getLeadProviderPreset(provider);
-  if (preset && preset.models.length > 0) return preset.models;
-  return [{ value: 'default', label: 'Default' }];
+interface RoutingResponse {
+  routing: RoutingConfig;
+  problems: RoutingProblem[];
+}
+
+function sameTarget(a: RouteTarget | undefined, b: RouteTarget): boolean {
+  return a?.provider === b.provider && a?.model === b.model;
+}
+
+function problemLabel(status: RouteTargetStatus): string | undefined {
+  switch (status) {
+    case 'disabled': return 'Model disabled';
+    case 'unknown-model': return 'Model not found';
+    case 'provider-disabled': return 'Provider disabled or unavailable';
+  }
 }
 
 function TargetSelector({
   ariaPrefix,
   target,
-  liveModels,
+  catalog,
   providers,
+  status,
   onChange,
   t,
 }: {
   ariaPrefix: string;
   target: RouteTarget;
-  liveModels: ModelsByProvider;
-  providers?: ProviderEntry[];
+  catalog: ModelCatalog;
+  providers: ProviderEntry[];
+  status: RouteTargetStatus;
   onChange: (next: RouteTarget) => void;
   t: ThemeTokens;
 }) {
-  const provColor = getProviderColor(target.provider, t);
-  const options = getModelsForProvider(target.provider, liveModels);
-  const hasCurrent = options.some((m) => m.value === target.model);
-
-  const orderedProviders: Array<{ id: string; label: string; enabled: boolean }> =
-    providers && providers.length > 0
-      ? [
-          ...providers.filter((p) => p.enabled).map((p) => ({ id: p.id, label: p.name, enabled: true })),
-          ...providers.filter((p) => !p.enabled).map((p) => ({ id: p.id, label: `${p.name} (disabled)`, enabled: false })),
-        ]
-      : PROVIDER_OPTIONS.map((p) => ({ id: p, label: PROVIDER_LABELS[p], enabled: true }));
+  const provider = Object.hasOwn(catalog, target.provider) ? catalog[target.provider] : undefined;
+  const problem = problemLabel(status);
+  const provColor = status === 'provider-disabled' ? t.red : getProviderColor(target.provider, t);
+  const options = provider?.enabled ? provider.models.filter((m) => m.enabled) : [];
+  const current = resolveCatalogModel(provider?.models ?? [], target.model ?? '');
+  const selected = problem ? target.model : current?.value ?? target.model;
+  const orderedProviders = Object.entries(catalog).map(([id, entry]) => ({
+    id,
+    label: providers.find((p) => p.id === id)?.name ?? getLeadProviderPreset(id)?.label ?? id,
+    enabled: entry?.enabled ?? false,
+  })).sort((a, b) => Number(b.enabled) - Number(a.enabled));
 
   return (
     <div className="flex items-center gap-1.5 min-w-0 w-full">
@@ -71,43 +75,49 @@ function TargetSelector({
         value={target.provider}
         onChange={(e) => {
           const nextProv = e.target.value as ProviderId;
-          const nextOpts = getModelsForProvider(nextProv, liveModels);
-          const nextModel = nextOpts.some((m) => m.value === target.model)
-            ? target.model
-            : nextOpts[0]?.value || 'default';
-          onChange({ provider: nextProv, model: nextModel });
+          const nextOptions = catalog[nextProv]?.models.filter((model) => model.enabled) ?? [];
+          const nextModel = nextOptions.find((model) => model.value === target.model) ?? nextOptions[0];
+          onChange({ provider: nextProv, model: nextModel?.value ?? 'default' });
         }}
         className="rounded-lg px-2 py-1.5 text-[11.5px] outline-none shrink-0"
-        style={{
-          backgroundColor: t.bgMain,
-          border: `1px solid ${provColor}66`,
-          color: provColor,
-        }}
+        style={{ backgroundColor: t.bgMain, border: `1px solid ${provColor}66`, color: provColor }}
       >
+        {!provider && <option value={target.provider} disabled>{target.provider}</option>}
         {orderedProviders.map((p) => (
-          <option key={p.id} value={p.id} style={{ backgroundColor: t.bgChrome, color: p.enabled ? t.textPrimary : t.textMuted }}>
-            {p.label}
+          <option key={p.id} value={p.id} disabled={!p.enabled} style={{ backgroundColor: t.bgChrome, color: p.enabled ? t.textPrimary : t.textMuted }}>
+            {p.label}{p.enabled ? '' : ' (disabled)'}
           </option>
         ))}
       </select>
       <select
         aria-label={`${ariaPrefix} model`}
-        title={target.model}
-        value={target.model}
+        aria-invalid={Boolean(problem)}
+        title={[problem, target.model, current?.description].filter(Boolean).join(' · ')}
+        value={selected ?? ''}
         onChange={(e) => onChange({ ...target, model: e.target.value })}
         className="w-0 flex-1 min-w-0 max-w-full rounded-lg px-2 py-1.5 text-[11.5px] font-mono outline-none truncate text-ellipsis overflow-hidden"
-        style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
+        style={{ backgroundColor: t.bgMain, border: `1px solid ${problem ? t.red : t.border}`, color: problem ? t.red : t.textPrimary }}
       >
-        {options.map((m) => (
-          <option key={m.value} value={m.value} title={m.value} style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
-            {displayModelName(m.label)}
+        {problem ? (
+          <option value={target.model ?? ''} disabled style={{ backgroundColor: t.bgChrome, color: t.red }}>
+            ⚠ {target.model || 'Model'} ({status === 'unknown-model' ? 'not found' : 'disabled'})
+          </option>
+        ) : (
+          <option value="" disabled>Choose model</option>
+        )}
+        {!problem && selected && !options.some((model) => model.value === selected) && (
+          <option value={selected}>{current?.label ?? displayModelName(selected)}</option>
+        )}
+        {options.filter((model) => !problem || model.value !== selected).map((model) => (
+          <option
+            key={model.value}
+            value={model.value}
+            title={[model.value, model.description].filter(Boolean).join(' · ')}
+            style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}
+          >
+            {model.alias ?? displayModelName(model.label)}
           </option>
         ))}
-        {!hasCurrent && target.model && (
-          <option value={target.model} style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
-            {displayModelName(target.model)}
-          </option>
-        )}
       </select>
     </div>
   );
@@ -128,7 +138,9 @@ function SwapButton({ label, onClick, t }: { label: string; onClick: () => void;
   );
 }
 
-export function RoutingView({ routing: live, providers, onChange, t }: RoutingViewProps) {
+const EMPTY_PROVIDERS: ProviderEntry[] = [];
+
+export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onChange, t }: RoutingViewProps) {
   // The dropdown only chooses which preset is shown; "Activate" is what changes the one in use.
   const [viewedId, setViewedId] = useState<string | undefined>();
   const viewId = live.presets?.some((p) => p.id === viewedId) ? viewedId : live.activePresetId;
@@ -139,7 +151,12 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
   useEffect(() => {
     localStorage.setItem('niu:routingSection', activeSection);
   }, [activeSection]);
-  const [liveModels, setLiveModels] = useState<ModelsByProvider>({});
+  const [liveModels, setLiveModels] = useState<RoutingModels>({});
+  const [updatedProviders, setUpdatedProviders] = useState<ProviderEntry[]>();
+  const [serverRouting, setServerRouting] = useState<RoutingResponse>();
+  const [modelRevision, setModelRevision] = useState(0);
+  const revision = useRef(0);
+  const prefsQueue = useRef<Promise<unknown>>(Promise.resolve());
   const [saving, setSaving] = useState(false);
   const [savedOk, setSavedOk] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -159,27 +176,76 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
   } | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    void hubFetch<{ models: ModelsByProvider }>('/api/routing/models')
-      .then((res) => {
-        if (!cancelled && res.models) setLiveModels(res.models);
-      })
-      .catch(() => {
-        // Fallback to static presets cleanly
-      });
-    return () => {
-      cancelled = true;
-    };
+    setUpdatedProviders(undefined);
   }, [providers]);
 
-  const mergedLiveModels: ModelsByProvider = { ...liveModels };
-  if (providers) {
-    for (const p of providers) {
-      if (p.cachedModels && p.cachedModels.length > 0) {
-        mergedLiveModels[p.id as ProviderId] = mergeProviderModels(p).map((m) => ({ value: m.value, label: m.label }));
-      }
+  useEffect(() => {
+    const controller = new AbortController();
+    const init = { signal: controller.signal };
+    const requestedRevision = revision.current;
+    const isCurrent = () => !controller.signal.aborted && requestedRevision === revision.current;
+    void hubFetch<{ models: RoutingModels }>('/api/routing/models', init).then(({ models }) => {
+      if (isCurrent()) setLiveModels(models);
+    }).catch(() => {
+      // The provider cache supplies the catalog when the routing models endpoint is unavailable.
+    });
+    if (!getRoutingProblems(live)) {
+      void hubFetch<RoutingResponse>('/api/routing', init).then((response) => {
+        if (isCurrent()) setServerRouting(response);
+      }).catch(() => {
+        // Local validation still covers changes when the hub is unavailable.
+      });
     }
-  }
+    return () => controller.abort();
+  }, [live, modelRevision, providers]);
+
+  const saveModelPrefs = useCallback((providerId: string, modelPrefs: ProviderModelPrefsPatch) => {
+    const request = prefsQueue.current.then(async () => {
+      const response = await hubFetch<{ provider: ProviderEntry; providers: ProviderEntry[] }>(
+        `/api/providers/${encodeURIComponent(providerId)}`,
+        { method: 'PATCH', body: JSON.stringify({ modelPrefs }) },
+      );
+      const provider = response.provider;
+      setUpdatedProviders(response.providers);
+      setLiveModels((previous) => ({
+        ...previous,
+        [providerId]: (previous[providerId] ?? providerRoutingModels(provider)).map((model) => {
+          if (!Object.hasOwn(modelPrefs, model.value)) return model;
+          const pref = provider.modelPrefs?.[model.value];
+          return { ...model, alias: pref?.alias, enabled: pref?.enabled ?? true };
+        }),
+      }));
+      setServerRouting(undefined);
+      setModelRevision(++revision.current);
+    });
+    prefsQueue.current = request.catch(() => {});
+    return request;
+  }, []);
+
+  const currentProviders = updatedProviders ?? providers;
+  const catalog = buildModelCatalog(currentProviders, liveModels);
+  const savedProblems = getRoutingProblems(live);
+  const checkedRouting = savedProblems ? live : serverRouting?.routing;
+  const checkedTargets = new Map(checkedRouting ? routingTargets(checkedRouting) : []);
+  const serverProblems = new Map((savedProblems ?? serverRouting?.problems ?? []).map((problem) => [problem.path, problem]));
+  const hasCatalog = Object.keys(catalog).length > 0;
+  const statusFor = (path: string, target?: RouteTarget): RouteTargetStatus => {
+    if (!target) return 'ok';
+    const problem = serverProblems.get(path);
+    if (problem?.provider === target.provider && problem.model === target.model) return problem.reason;
+    if (sameTarget(checkedTargets.get(path), target)) return 'ok';
+    if (!hasCatalog) return 'ok';
+    return validateRouteTarget(target, catalog);
+  };
+  const targets = new Map(routingTargets(live));
+  const activePresetIndex = live.presets?.findIndex((preset) => preset.id === live.activePresetId) ?? -1;
+  const activePrefix = `presets.${activePresetIndex}.`;
+  const viewedPresetIndex = live.presets?.findIndex((preset) => preset.id === viewId) ?? -1;
+  const viewedPrefix = viewId === live.activePresetId || viewedPresetIndex < 0 ? '' : `presets.${viewedPresetIndex}.`;
+  const errorCount = [...targets].filter(([path, target]) =>
+    !(path.startsWith(activePrefix) && sameTarget(targets.get(path.slice(activePrefix.length)), target)) &&
+    statusFor(path, target) !== 'ok'
+  ).length;
 
   /** `whole` saves `next` as it is (used when a change already picks the active preset). */
   const save = async (next: RoutingConfig, whole = false) => {
@@ -275,6 +341,23 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
           </div>
         )}
 
+        {errorCount > 0 && (
+          <div role="alert" className="flex items-center gap-2 rounded-xl px-4 py-3 text-xs"
+            style={{ backgroundColor: `${t.red}18`, border: `1px solid ${t.red}55`, color: t.red }}
+          >
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            {errorCount === 1 ? '1 routing entry uses an unavailable model.' : `${errorCount} routing entries use unavailable models.`}
+          </div>
+        )}
+
+        <ModelAliasSection
+          providers={currentProviders}
+          catalog={catalog}
+          hasProblems={errorCount > 0}
+          onSave={saveModelPrefs}
+          t={t}
+        />
+
         {/* Enforcement Policy & Default Lead */}
         <div
           className="rounded-xl p-4 space-y-3"
@@ -313,8 +396,9 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
               <TargetSelector
                 ariaPrefix="Default orchestrator primary"
                 target={routing.defaultOrchestrator}
-                liveModels={mergedLiveModels}
-                providers={providers}
+                status={statusFor('defaultOrchestrator', routing.defaultOrchestrator)}
+                catalog={catalog}
+                providers={currentProviders}
                 onChange={(next) => void save({ ...routing, defaultOrchestrator: next })}
                 t={t}
               />
@@ -336,9 +420,10 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
               </div>
               <TargetSelector
                 ariaPrefix="Default orchestrator fallback"
-                target={leadFallback}
-                liveModels={mergedLiveModels}
-                providers={providers}
+                target={routing.defaultOrchestratorFallback ?? { ...leadFallback, model: '' }}
+                status={statusFor('defaultOrchestratorFallback', routing.defaultOrchestratorFallback)}
+                catalog={catalog}
+                providers={currentProviders}
                 onChange={(next) => void save({ ...routing, defaultOrchestratorFallback: next })}
                 t={t}
               />
@@ -410,8 +495,7 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
           />
           <RoutingTableTools
             routing={routing}
-            providers={providers}
-            liveModels={mergedLiveModels}
+            catalog={catalog}
             onApply={(next) => {
               // Importing into another preset or a new one also activates it (the import dialog says so).
               const other = Boolean(next.activePresetId && next.activePresetId !== viewId);
@@ -474,7 +558,19 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
               </thead>
               <tbody>
                 {visibleEntries.map(([key, rule]) => {
-                  const onUpdate = routing.roles?.[key] === rule ? updateWorkflowRule : updateTaskRule;
+                  const section = routing.roles?.[key] === rule ? 'roles' : 'taskRoutes';
+                  const onUpdate = section === 'roles' ? updateWorkflowRule : updateTaskRule;
+                  const path = `${viewedPrefix}${section}.${key}`;
+                  const primaryStatus = statusFor(`${path}.default`, rule.default);
+                  const fallbackStatus = statusFor(`${path}.fallback`, rule.fallback);
+                  const rowProblems = [
+                    problemLabel(primaryStatus),
+                    problemLabel(fallbackStatus),
+                    ...Object.entries(rule.byComplexity ?? {}).map(([level, target]) => {
+                      const reason = problemLabel(statusFor(`${path}.byComplexity.${level}`, target));
+                      return reason && `${level}: ${reason}`;
+                    }),
+                  ].filter(Boolean).join(' · ');
                   const fallback = rule.fallback || {
                     provider: 'gemini-neon' as ProviderId,
                     model: 'gemini-4-neon-medium',
@@ -482,7 +578,12 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
                   return (
                     <tr key={key} style={{ borderBottom: `1px solid ${t.borderSubtle}` }}>
                       <td className="px-4 py-3 align-middle">
-                        <div className="text-xs font-semibold" style={{ color: t.textPrimary }}>
+                        <div className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: t.textPrimary }}>
+                          {rowProblems && (
+                            <span role="img" aria-label={rowProblems} title={rowProblems}>
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0" style={{ color: t.red }} />
+                            </span>
+                          )}
                           {rule.label}
                         </div>
                         <span
@@ -496,8 +597,9 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
                         <TargetSelector
                           ariaPrefix={`${key} primary`}
                           target={rule.default}
-                          liveModels={mergedLiveModels}
-                          providers={providers}
+                          status={primaryStatus}
+                          catalog={catalog}
+                          providers={currentProviders}
                           onChange={(next) => onUpdate(key, { ...rule, default: next })}
                           t={t}
                         />
@@ -512,9 +614,10 @@ export function RoutingView({ routing: live, providers, onChange, t }: RoutingVi
                       <td className="px-4 py-3 align-middle">
                         <TargetSelector
                           ariaPrefix={`${key} fallback`}
-                          target={fallback}
-                          liveModels={mergedLiveModels}
-                          providers={providers}
+                          target={rule.fallback ?? { ...fallback, model: '' }}
+                          status={fallbackStatus}
+                          catalog={catalog}
+                          providers={currentProviders}
                           onChange={(next) => onUpdate(key, { ...rule, fallback: next })}
                           t={t}
                         />
