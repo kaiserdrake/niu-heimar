@@ -454,7 +454,12 @@ export function NoteGraph({
     <div
       hidden={!active}
       className="relative flex-1 min-h-0 overflow-hidden"
-      style={{ backgroundColor: t.bgPty }}
+      style={{
+        // Same dotted canvas as the Agents graph in the right sidebar.
+        backgroundColor: t.bgMain,
+        backgroundImage: `radial-gradient(circle, ${t.canvasDot} 1px, transparent 1px)`,
+        backgroundSize: '18px 18px',
+      }}
       onKeyDown={event => {
         if (event.key !== 'Escape') return;
         setHovered(undefined);

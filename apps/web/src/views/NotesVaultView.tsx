@@ -13,6 +13,7 @@ import { useWikiJobs, useWikiUpdateActive, WikiJobsContext } from '../lib/useWik
 import { errorMessage } from '../api';
 import { queueWikiUpdate, readSession } from '../lib/vaultApi';
 import { WikiJobsNotice } from '../components/notes/WikiJobsNotice';
+import { FloatingGraphPanel } from '../components/notes/FloatingGraphPanel';
 import { isAllowedNote } from '../lib/notesViewModel';
 import { allTreeNotes, NotesTree, useNoteTree, type NoteDraftRequest } from '../components/notes/NotesTree';
 
@@ -60,7 +61,7 @@ export function NotesVaultView({
   const data = useNoteTree(activeDomain, sessionId, 'full');
   const notes = allTreeNotes(data.tree);
   const [mode, setMode] = useState<'Note' | 'Graph'>('Note');
-  const [localOpen, setLocalOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(true);
   const [wikiQueueRequests, setWikiQueueRequests] = useState(() => new Set<string>());
   const [depth, setDepth] = useState(1);
   const [graphSettings, changeGraphSettings] = useGraphSettings(activeDomain);
@@ -222,13 +223,6 @@ export function NotesVaultView({
               <BookOpen aria-hidden="true" className="h-3.5 w-3.5" />
             </button>
           )}
-          {reading && (
-            <button type="button" aria-pressed={localOpen} onClick={() => setLocalOpen(open => !open)}
-              className="rounded px-2 py-0.5"
-              style={{ color: localOpen ? t.textPrimary : t.textMuted, backgroundColor: localOpen ? t.bgElevated : undefined }}>
-              Local graph
-            </button>
-          )}
         </div>
         <NoteGraph
           key={graphKey}
@@ -267,9 +261,8 @@ export function NotesVaultView({
               notes={[...notes, ...(data.tree?.archived ?? [])]}
               graphLinks={selectedLinks}
               linksStatus={linksStatus}
-              renderLocalGraph={reading && localOpen ? openNote => (
-                <section aria-label="Local graph" className="flex h-[280px] max-h-[48%] shrink-0 flex-col border-t"
-                  style={{ borderColor: t.border }}>
+              renderLocalGraph={reading ? openNote => (
+                <FloatingGraphPanel title="Local Graph" enabled={localOpen} onToggleEnabled={() => setLocalOpen(open => !open)} t={t}>
                   <NoteGraph
                     key={JSON.stringify([graphKey, selectedId])}
                     active
@@ -287,7 +280,7 @@ export function NotesVaultView({
                     onCreateNote={(title) => requestDraft(title, false)}
                     t={t}
                   />
-                </section>
+                </FloatingGraphPanel>
               ) : undefined}
               highlightLine={highlightLine}
               onNavigate={(id) => navigate(id)}

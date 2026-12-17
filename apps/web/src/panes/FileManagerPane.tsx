@@ -26,6 +26,7 @@ import {
   Lock,
   MessageSquarePlus,
   MoreHorizontal,
+  Pencil,
   RefreshCw,
   Trash2,
   Upload,
@@ -47,6 +48,7 @@ import {
   fileStatus,
   listDir,
   makeDir,
+  renamePath,
   uploadFiles,
   type ConflictChoice,
 } from '../lib/filesApi';
@@ -180,6 +182,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
   const [focusPath, setFocusPath] = useState('');
   const [menu, setMenu] = useState<{ x: number; y: number; row: Row | null } | null>(null);
   const [newFolder, setNewFolder] = useState<{ dir: string; name: string } | null>(null);
+  const [renaming, setRenaming] = useState<{ path: string; name: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{
     row: Row;
     items: string | null;
@@ -507,6 +510,41 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
     setDeleteTarget((prev) => (prev?.row.path === row.path ? { ...prev, items } : prev));
   };
 
+  const startRename = (row: Row) => {
+    if (row.locked || row.ghost || row.name === '.git') return;
+    setNewFolder(null);
+    setRenaming({ path: row.path, name: row.name });
+  };
+
+  const commitRename = async () => {
+    if (!renaming || busy) return;
+    const { path } = renaming;
+    const name = renaming.name.trim();
+    if (name === nameOf(path)) {
+      setRenaming(null);
+      return;
+    }
+    const bad = nameProblem(name);
+    if (bad) {
+      notify(bad, 'error');
+      return;
+    }
+    setBusy('Renaming…');
+    try {
+      const done = await renamePath(sessionId, path, name);
+      setRenaming(null);
+      // Anything open under the old path is stale now.
+      collapse(path);
+      notify(`Renamed to ${done.path}`, 'success');
+      refresh();
+      focusRow(done.path);
+    } catch (err) {
+      notify(`Rename failed: ${errorMessage(err)}`, 'error');
+    } finally {
+      setBusy('');
+    }
+  };
+
   const confirmDelete = async () => {
     if (!deleteTarget) return;
     const { row } = deleteTarget;
@@ -550,9 +588,10 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
     if (!row) return [group('root', mkdir(''), up(''), reload)];
     if (row.locked || row.ghost) return [group('locked', reload)];
     const del = item('delete', 'Delete…', Trash2, () => void askDelete(row), t.red);
+    const rename = item('rename', 'Rename…', Pencil, () => startRename(row));
     const insert = item('insert', 'Insert into chat', MessageSquarePlus, () => insertPath(row));
     if (row.type === 'dir') {
-      return [group('create', insert, mkdir(row.path), up(row.path)), group('view', reload), group('delete', del)];
+      return [group('create', insert, mkdir(row.path), up(row.path)), group('edit', rename), group('view', reload), group('delete', del)];
     }
     const download = item('download', 'Download', Download, () => {
       downloadFile(sessionId, row.path, row.name).catch((err: Error) => notify(`Download failed: ${err.message}`, 'error'));
@@ -565,6 +604,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
         up(parentOf(row.path), 'Upload file(s) here…'),
         item('copy', 'Copy relative path', Copy, () => void copyPath(row.path))
       ),
+      group('edit', rename),
       group('delete', del),
     ];
   };
@@ -595,6 +635,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
       if (row.type !== 'dir') onOpenFile(row.path);
     }
     else if (e.key === 'Delete') void askDelete(row);
+    else if (e.key === 'F2') startRename(row);
     else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) openMenuAt(e.currentTarget, row);
     else return;
     e.preventDefault();
@@ -718,12 +759,42 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
           {isDir && row.name !== '.git' && <Chevron className="w-3 h-3" />}
         </span>
         <Icon className="w-3.5 h-3.5 shrink-0" style={{ color: muted || row.ghost ? t.textMuted : t.textSecondary }} />
-        <span
-          className={`flex-1 min-w-0 truncate ${row.ghost ? 'line-through' : ''}`}
-          style={{ color: muted || row.ghost ? t.textMuted : t.textPrimary, opacity: row.ignored ? 0.75 : 1 }}
-        >
-          {row.name}
-        </span>
+        {renaming?.path === row.path ? (
+          <input
+            autoFocus
+            aria-label={`New name for ${row.name}`}
+            value={renaming.name}
+            onFocus={(e) => {
+              // Select the name without its extension, as most file managers do.
+              const dot = row.type === 'dir' ? -1 : renaming.name.lastIndexOf('.');
+              e.currentTarget.setSelectionRange(0, dot > 0 ? dot : renaming.name.length);
+            }}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onChange={(e) => setRenaming({ ...renaming, name: e.target.value })}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') void commitRename();
+              else if (e.key === 'Escape') {
+                setRenaming(null);
+                focusRow(row.path);
+              } else return;
+              e.preventDefault();
+            }}
+            onBlur={() => {
+              if (!busy) setRenaming(null);
+            }}
+            className="flex-1 min-w-0 rounded px-1 outline-none"
+            style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.blue}`, color: t.textPrimary }}
+          />
+        ) : (
+          <span
+            className={`flex-1 min-w-0 truncate ${row.ghost ? 'line-through' : ''}`}
+            style={{ color: muted || row.ghost ? t.textMuted : t.textPrimary, opacity: row.ignored ? 0.75 : 1 }}
+          >
+            {row.name}
+          </span>
+        )}
         {roll && (
           <span
             className="w-1.5 h-1.5 rounded-full shrink-0"

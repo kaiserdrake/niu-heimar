@@ -1017,6 +1017,34 @@ export class WorkspaceService {
     return { path: rel };
   }
 
+  /** Renames a file or folder within its own directory; the destination may not exist. */
+  async renamePath(
+    project: ProjectConfig,
+    root: string,
+    relInput: string,
+    newName: unknown
+  ): Promise<{ path: string; from: string }> {
+    const name = validateName(newName);
+    const globs = await this.loadProtectedGlobs(project, root);
+    const rel = resolveSpacePath(relInput, globs);
+    if (!rel) throw new FileMgrError(403, 'The space root cannot be renamed', { reason: 'root' });
+    const dest = resolveSpacePath(parentOf(rel) ? `${parentOf(rel)}/${name}` : name, globs);
+    if (dest === rel) throw new FileMgrError(400, 'The name is unchanged');
+    const q = spaceArg(rel);
+    const d = spaceArg(dest);
+    await this.runFileScript(
+      project,
+      root,
+      [
+        requireRealDir(parentOf(rel)),
+        `[ -e ${q} ] || [ -L ${q} ] || exit 44`,
+        `[ -e ${d} ] || [ -L ${d} ] && exit 49`,
+        `mv -T -- ${q} ${d} || exit 46`,
+      ].join('\n')
+    );
+    return { path: dest, from: rel };
+  }
+
   async deletePath(
     project: ProjectConfig,
     root: string,

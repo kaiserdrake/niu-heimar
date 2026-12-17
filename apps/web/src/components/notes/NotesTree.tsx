@@ -272,7 +272,7 @@ export function useNoteTree(domain: DomainName, sessionId?: string, surface: Not
     if (currentKey.current !== key) return;
     const seq = ++seqRef.current;
     const sources = domainsKey.split(',') as DomainName[];
-    void Promise.allSettled(sources.map((d) => fetchNoteTree(d, d === domain ? sessionId || undefined : undefined)))
+    void Promise.allSettled(sources.map((d) => fetchNoteTree(d, d === domain || domain === 'WORK' ? sessionId || undefined : undefined)))
       .then((results) => {
         if (seq !== seqRef.current) return;
         const trees = new Map<DomainName, NoteTree>();

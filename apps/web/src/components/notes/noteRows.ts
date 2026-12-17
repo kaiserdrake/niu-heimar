@@ -99,11 +99,18 @@ export function mergeTrees(
     ...trees.get(home), active, home, sections, folders: trees.get(home)?.folders ?? [], notes: [], archived: [],
     deleted: [], pendingDeletes: [], sync: [],
   };
+  // The Wiki is one tree: every selected domain's wiki pages and folders are shown under the home section.
+  const isWikiFolder = (f: string) => /^wiki(?:\/|$)/i.test(f);
+  const isWikiPath = (rel: string | undefined) => !!rel && /^[^/]+\/(?:Archive\/)?Wiki(?:\/|$)/i.test(rel);
   const seenTrash = new Set<string>();
   const seenPending = new Set<string>();
   for (const domain of new Set([home, ...domains.filter((d) => selected.includes(d)), 'UNASSIGNED'] as const)) {
     const folders = domain === 'UNASSIGNED' ? [] : trees.get(domain)?.folders ?? [];
-    sections.set(domain, { folders, notes: [], archived: [] });
+    if (domain !== home && domain !== 'UNASSIGNED') {
+      const own = sections.get(home)!;
+      own.folders = [...new Set([...own.folders, ...folders.filter(isWikiFolder)])].sort();
+    }
+    sections.set(domain, { folders: domain === home ? folders : folders.filter(f => !isWikiFolder(f)), notes: [], archived: [] });
   }
   for (const domain of order) {
     const tree = trees.get(domain);
@@ -123,7 +130,7 @@ export function mergeTrees(
         const row = domain === active ? note : { ...note, inSession: false, inProject: false };
         merged[kind].push(row);
         // Unsorted notes arrive with PERSONAL and EXTRAS and belong to the home section (never WORK).
-        const into: NoteDomain = note.domain === 'UNASSIGNED' && home !== 'WORK' ? home : note.domain;
+        const into: NoteDomain = (note.domain === 'UNASSIGNED' && home !== 'WORK') || (note.domain !== 'UNASSIGNED' && isWikiPath(note.relPath)) ? home : note.domain;
         if (!sections.has(into)) sections.set(into, { folders: [], notes: [], archived: [] });
         sections.get(into)![kind].push(row);
       }

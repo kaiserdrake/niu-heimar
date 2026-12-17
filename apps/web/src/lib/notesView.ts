@@ -19,13 +19,13 @@ export interface ViewState {
 export const ALL_DOMAINS: DomainName[] = ['PERSONAL', 'EXTRAS', 'WORK'];
 
 /**
- * What a session may pick from. A WORK session is isolated (the hub rejects cross-domain reads for it),
- * so it only ever sees WORK; PERSONAL and EXTRAS sessions may also pick WORK, as an explicit choice.
+ * What a session may pick from. Every session may pick every domain. A WORK session is still isolated:
+ * for PERSONAL and EXTRAS the hub returns only their Wiki, never their notes or proposals.
  */
-export const selectableDomains = (active: DomainName): DomainName[] => active === 'WORK' ? ['WORK'] : [...ALL_DOMAINS];
+export const selectableDomains = (_active: DomainName): DomainName[] => [...ALL_DOMAINS];
 
-/** What a session shows until the user chooses otherwise (unsorted notes arrive with PERSONAL and EXTRAS). */
-export const defaultDomains = (active: DomainName): DomainName[] => active === 'WORK' ? ['WORK'] : ['PERSONAL', 'EXTRAS'];
+/** What a session shows until the user chooses otherwise (unsorted notes arrive with PERSONAL and EXTRAS; a WORK session gets only their Wiki). */
+export const defaultDomains = (active: DomainName): DomainName[] => active === 'WORK' ? [...ALL_DOMAINS] : ['PERSONAL', 'EXTRAS'];
 
 export const sameDomains = (a: DomainName[], b: DomainName[]) => a.length === b.length && a.every((d) => b.includes(d));
 
@@ -104,7 +104,8 @@ export function loadView(surface: NotesSurface, domain: DomainName, ctx: ViewCon
   if (saved !== null) {
     try {
       const parsed = parseView(JSON.parse(saved), domain);
-      if (parsed) return parsed;
+      // Before wikis were shared, a WORK view was always saved as WORK only; show the shared wikis once.
+      if (parsed) return domain === 'WORK' && sameDomains(parsed.domains, ['WORK']) ? { ...parsed, domains: defaultDomains('WORK') } : parsed;
     } catch {
       // Malformed JSON falls through to defaults.
     }

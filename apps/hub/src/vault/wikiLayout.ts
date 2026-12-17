@@ -1,6 +1,8 @@
 export const WIKI_FOLDER = 'Wiki/Projects';
 export const isWikiFolder = (folder: string) => /^wiki(?:\/|$)/i.test(folder);
 export const isProtectedWikiFolder = (folder: string) => /^wiki(?:\/projects(?:\/|$)|$)/i.test(folder);
+/** A note path inside any domain's Wiki; WORK sessions may read these across domains. */
+export const isWikiRelPath = (rel: string | null) => rel !== null && /^[^/]+\/(?:Archive\/)?Wiki(?:\/|$)/i.test(rel);
 export const isProjectProposalFolder = (folder: string) => /^Wiki\/Projects\/[^/]+\/proposals$/i.test(folder);
 export const isProposalFolder = (folder: string) => /^Proposals(?:\/|$)/i.test(folder) || isProjectProposalFolder(folder);
 
