@@ -56,7 +56,7 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
     setTargetId('');
   };
   const apply = () => {
-    // Importing into another preset also switches to it, so the imported values take effect.
+    // Importing into another preset also switches to it, within the draft.
     const base =
       target === 'new'
         ? copyToNewPreset(routing, newName)
@@ -155,6 +155,9 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
               <>
                 <p className="text-xs" style={{ color: t.textSecondary }}>
                   Use real <code>provider/model</code> IDs or <code>provider/model@effort</code> for an explicit effort.
+                </p>
+                <p className="text-xs" style={{ color: t.textSecondary }}>
+                  Apply updates the draft. Press <strong>Save Changes</strong> on the routing page to save the import.
                 </p>
                 <textarea
                   autoFocus
