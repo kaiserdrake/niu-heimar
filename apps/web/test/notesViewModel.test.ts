@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { defaultView, effectiveScope, type ViewState } from '../src/lib/notesView';
 import {
   collidingTitles, emptyKind, emptyMessage, isAllowedNote, isRestricted, loadState, membershipContext,
-  resultAnnouncement, scopeOptions, secondaryText, setType, showEverything, toggleStatus, viewChips, domainOptions, resetFilters, toggleDomain, WORK_ISOLATED,
+  resultAnnouncement, scopeOptions, secondaryText, setType, showEverything, toggleStatus, viewChips, domainOptions, resetFilters, toggleDomain,
 } from '../src/lib/notesViewModel';
 import {
   archivedLabel, confirmDeletesBody, filterDeleted, deleteAgainBody, noticeText, trashLabel, ARCHIVE_NO_HEARTBEAT,
@@ -127,7 +127,7 @@ test('reads carry the session so the hub enforces WORK, without breaking PERSONA
   assert.equal(readSession('WORK', 's1', 'WORK'), 's1');
   assert.equal(readSession('WORK', 's1', 'PERSONAL'), undefined); // WORK item viewed from a PERSONAL session
   assert.equal(readSession('WORK', 's1', 'EXTRAS'), undefined);
-  assert.equal(readSession('PERSONAL', 's1', 'WORK'), undefined);
+  assert.equal(readSession('PERSONAL', 's1', 'WORK'), 's1'); // another domain's Wiki read from a WORK session
   assert.equal(readSession('WORK', undefined, 'WORK'), undefined);
   assert.equal(readSession('WORK', undefined), undefined);
   assert.equal(readSession('PERSONAL', 's1'), undefined);
@@ -359,12 +359,10 @@ test('WORK sends its session id on delete, purge, restore and restore-preview; o
 test('domain options, toggling and chips', () => {
   const opts = domainOptions('PERSONAL', base);
   assert.deepEqual(opts.map((o) => [o.id, o.selected, o.disabled]), [['PERSONAL', true, null], ['EXTRAS', true, null], ['WORK', false, null]]);
-  // A WORK session may only pick WORK; the rest say why.
+  // A WORK session may pick every domain (the hub limits the others to their Wiki).
   const work = domainOptions('WORK', { domains: ['WORK'] });
-  assert.deepEqual(work.map((o) => [o.id, o.selected, o.disabled]), [['PERSONAL', false, WORK_ISOLATED], ['EXTRAS', false, WORK_ISOLATED], ['WORK', true, null]]);
-  assert.equal(WORK_ISOLATED, 'Not available in WORK sessions');
-  assert.deepEqual(toggleDomain(base, 'PERSONAL', 'WORK'), base);
-  assert.deepEqual(toggleDomain({ ...base, domains: ['WORK'] }, 'PERSONAL', 'WORK').domains, ['WORK']);
+  assert.deepEqual(work.map((o) => [o.id, o.selected, o.disabled]), [['PERSONAL', false, null], ['EXTRAS', false, null], ['WORK', true, null]]);
+  assert.deepEqual(toggleDomain({ ...base, domains: ['WORK'] }, 'PERSONAL', 'WORK').domains, ['PERSONAL', 'WORK']);
 
   const withWork = toggleDomain(base, 'WORK', 'PERSONAL');
   assert.deepEqual(withWork.domains, ['PERSONAL', 'EXTRAS', 'WORK']);

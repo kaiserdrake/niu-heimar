@@ -117,6 +117,14 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
     }
   );
 
+  app.post<IdRoute & { Body: { path?: string; name?: string } }>('/api/sessions/:id/files/rename', (req, reply) => {
+    const rel = req.body?.path as string;
+    const name = req.body?.name;
+    return handle(req, reply, { op: 'rename', path: { path: rel, name } }, ({ project, root }) =>
+      workspace.renamePath(project, root, rel, name)
+    );
+  });
+
   app.delete<IdRoute & { Querystring: { path?: string; recursive?: string } }>(
     '/api/sessions/:id/files',
     (req, reply) => {

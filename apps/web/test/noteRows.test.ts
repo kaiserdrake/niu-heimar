@@ -71,9 +71,9 @@ test('one collapsed Archived group holds the domains, not the other way around',
   assert.deepEqual(open.slice(from).filter(r => r.type === 'note').map(r => r.note.id), ['pa', 'ea']);
 });
 
-test('WORK merges and fans out to WORK only; PERSONAL never includes WORK', () => {
-  assert.deepEqual(selectableDomains('WORK'), ['WORK']);
-  assert.deepEqual(defaultDomains('WORK'), ['WORK']);
+test('WORK sessions may select every domain (others show their Wiki only); PERSONAL never includes WORK by default', () => {
+  assert.deepEqual(selectableDomains('WORK'), ['PERSONAL', 'EXTRAS', 'WORK']);
+  assert.deepEqual(defaultDomains('WORK'), ['PERSONAL', 'EXTRAS', 'WORK']);
   assert.deepEqual(selectableDomains('PERSONAL'), ['PERSONAL', 'EXTRAS', 'WORK']);
   assert.deepEqual(selectableDomains('EXTRAS'), ['PERSONAL', 'EXTRAS', 'WORK']);
   assert.deepEqual(defaultDomains('PERSONAL'), ['PERSONAL', 'EXTRAS']);

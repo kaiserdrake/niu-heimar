@@ -65,13 +65,11 @@ export interface DomainOption {
   disabled: string | null;
 }
 
-export const WORK_ISOLATED = 'Not available in WORK sessions';
-
-/** One option per domain; a WORK session may only pick WORK. */
+/** One option per domain; every session may pick any of them (a WORK session sees only the other domains' Wiki). */
 export function domainOptions(active: DomainName, view: Pick<ViewState, 'domains'>): DomainOption[] {
   const allowed = selectableDomains(active);
   const picked = effectiveDomains(view.domains, active);
-  return ALL_DOMAINS.map((id) => ({ id, selected: picked.includes(id), disabled: allowed.includes(id) ? null : WORK_ISOLATED }));
+  return ALL_DOMAINS.map((id) => ({ id, selected: picked.includes(id), disabled: allowed.includes(id) ? null : 'Not available' }));
 }
 
 /** Toggles one domain. The last selected domain cannot be turned off, and unavailable ones are ignored. */

@@ -73,6 +73,12 @@ export const makeDir = (sessionId: string, path: string) =>
     body: JSON.stringify({ path }),
   });
 
+export const renamePath = (sessionId: string, path: string, name: string) =>
+  request<{ path: string; from: string }>(`${base(sessionId)}/rename`, {
+    method: 'POST',
+    body: JSON.stringify({ path, name }),
+  });
+
 export const deletePath = (sessionId: string, path: string) =>
   request<{ deleted: string; count: number }>(
     `${base(sessionId)}?path=${encodeURIComponent(path)}&recursive=1`,

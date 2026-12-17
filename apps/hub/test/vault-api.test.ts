@@ -294,7 +294,7 @@ test('folder lifecycle includes empty directories and broadcasts reloads', async
   const folder = 'Research/Empty';
   assert.deepEqual((await e.call('POST', '/folders', { domain, folder })).body, { folder });
   const tree = (await e.call('GET', '/tree?domain=PERSONAL')).body;
-  assert.deepEqual(tree, { syncRunning: false, pendingDeletes: [], deleted: [], notes: [], archived: [], folders: ['Notes', 'Proposals', 'Research', folder] });
+  assert.deepEqual(tree, { syncRunning: false, pendingDeletes: [], deleted: [], notes: [], archived: [], folders: ['Notes', 'Proposals', 'Research', folder, 'Wiki'] });
   assert.equal((await e.call('DELETE', '/folders', { domain, folder: 'Research' })).status, 409);
   assert.deepEqual((await e.call('PATCH', '/folders', { domain, from: folder, to: 'Moved' })).body, { folder: 'Moved' });
   assert.deepEqual((await e.call('DELETE', '/folders', { domain, folder: 'Moved' })).body, { ok: true });

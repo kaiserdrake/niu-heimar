@@ -511,6 +511,8 @@ export function NoteReader({
         </div>
       )}
 
+      {/* The local graph floats over the note, above the links bar below. */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
       <div key={current.id} ref={scrollContainerRef} className="flex-1 overflow-y-auto px-5 py-4" style={{ backgroundColor: t.bgPty }}>
         <article ref={articleRef} className="max-w-[76ch] mx-auto space-y-3">
           {!startsWithHeading && (
@@ -530,6 +532,8 @@ export function NoteReader({
             isMissingLink={(target) => !resolveWikilink(target, notes)}
           />
         </article>
+      </div>
+      {!deleted && renderLocalGraph?.(current)}
       </div>
 
       <div
@@ -555,7 +559,7 @@ export function NoteReader({
                 type="button"
                 onClick={() => onNavigate(b.id)}
                 className="hover:underline"
-                style={{ color: t.purple }}
+                style={{ color: t.textSecondary }}
               >
                 ← {b.title}
               </button>
@@ -567,7 +571,7 @@ export function NoteReader({
                   type="button"
                   onClick={() => hit ? onNavigate(hit.id) : onCreateNote(target)}
                   className="hover:underline"
-                  style={{ color: hit ? t.cyan : t.textMuted }}
+                  style={{ color: hit ? t.textSecondary : t.textMuted }}
                   disabled={!hit && !local}
                   title={hit || !local ? undefined : 'Create note'}
                 >
@@ -578,8 +582,6 @@ export function NoteReader({
           </div>
         )}
       </div>
-
-      {!deleted && renderLocalGraph?.(current)}
 
       {draftMenuPos && draftState?.hasDraft && (
         <TerminalContextMenu
