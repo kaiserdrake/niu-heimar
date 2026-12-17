@@ -1,5 +1,5 @@
 import { copyTextToClipboard } from '../lib/clipboard';
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -16,7 +16,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ProviderIcon } from '../HerdrChat';
-import { allProviderModels, displayModelName } from '../lib/providers';
+import { allProviderModels, displayModelName, isModelSentinel } from '../lib/providers';
 import type { ThemeTokens } from '../theme';
 import type { ProviderConfig, ProviderEntry } from '../types';
 
@@ -72,6 +72,7 @@ export function ProviderCard({
   const [defaultModel, setDefaultModel] = useState(provider.defaultModel || '');
   const [allowInWorkDomain, setAllowInWorkDomain] = useState(provider.allowInWorkDomain);
   const [savingConfig, setSavingConfig] = useState(false);
+  const defaultModelId = useId();
 
   useEffect(() => {
     setBaseUrl(provider.baseUrl || '');
@@ -83,6 +84,9 @@ export function ProviderCard({
 
   const status = provider.status;
   const models = allProviderModels(provider);
+  const canEditDefaultModel = !models.some((model) =>
+    !isModelSentinel(model.value) && (provider.modelsSource === 'live' || model.value !== provider.defaultModel),
+  );
   const filteredModels = modelQuery.trim()
     ? models.filter(
         (m) =>
@@ -97,11 +101,12 @@ export function ProviderCard({
     e.preventDefault();
     setSavingConfig(true);
     try {
+      const nextDefault = defaultModel.trim();
       await onUpdate({
         baseUrl: isHttp ? baseUrl.trim() : undefined,
         command: command.trim() || undefined,
         modelsCmd: modelsCmd.trim() || undefined,
-        defaultModel: defaultModel.trim() || provider.defaultModel,
+        ...(canEditDefaultModel && nextDefault && nextDefault !== provider.defaultModel ? { defaultModel: nextDefault } : {}),
         allowInWorkDomain,
       });
     } finally {
@@ -534,15 +539,23 @@ export function ProviderCard({
             </div>
 
             <div className="space-y-1">
-              <label className="block text-[10.5px] font-medium" style={{ color: t.textSecondary }}>
+              <label htmlFor={defaultModelId} className="block text-[10.5px] font-medium" style={{ color: t.textSecondary }}>
                 Default Model
               </label>
               <input
-                value={defaultModel}
+                id={defaultModelId}
+                value={canEditDefaultModel ? defaultModel : provider.defaultModel}
+                readOnly={!canEditDefaultModel}
+                aria-describedby={canEditDefaultModel ? undefined : `${defaultModelId}-hint`}
                 onChange={(e) => setDefaultModel(e.target.value)}
                 className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
                 style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
               />
+              {!canEditDefaultModel && (
+                <p id={`${defaultModelId}-hint`} className="text-[10.5px]" style={{ color: t.textMuted }}>
+                  Change in Agent Routing &gt; Set Alias
+                </p>
+              )}
             </div>
 
             {!isHttp && (

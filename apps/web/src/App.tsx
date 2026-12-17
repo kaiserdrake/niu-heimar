@@ -3240,6 +3240,7 @@ export default function App() {
         <RoutingView
           routing={routing}
           providers={providers}
+          onProvidersChange={setProviders}
           onChange={saveRouting}
           t={t}
         />
