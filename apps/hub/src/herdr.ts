@@ -127,7 +127,7 @@ export function mapHcTerminalStatus(term: Partial<HcTerminalInfo>): AgentStatus 
   return 'idle';
 }
 
-function resolveOpencodeBin(): string {
+export function resolveOpencodeBin(): string {
   const candidate = path.join(os.homedir(), '.opencode/bin/opencode');
   return fs.existsSync(candidate) ? candidate : 'opencode';
 }
@@ -144,7 +144,9 @@ export function isAutoModeArgv(argv: string[] | undefined): boolean {
   return Boolean(argv?.some((a) => AUTO_MODE_FLAGS.includes(a)));
 }
 
-export function providerEffortArgs(provider: ProviderId, effort?: string): string[] {
+type ProbedEffortLaunch = { opencodeVariant?: boolean; ollamaBaseUrl?: string };
+
+export function providerEffortArgs(provider: ProviderId, effort?: string, launch?: ProbedEffortLaunch): string[] {
   // Effort can come back from the database or a terminal label, so check it before it reaches argv.
   if (effort === undefined || !/^[a-z][a-z0-9_-]{0,39}$/.test(effort)) return [];
   switch (provider) {
@@ -153,6 +155,11 @@ export function providerEffortArgs(provider: ProviderId, effort?: string): strin
       return ['--effort', effort];
     case 'codex':
       return ['-c', `model_reasoning_effort=${effort}`];
+    // These launch paths are unverified here. Only live discovery supplies a launch capability.
+    case 'opencode':
+      return launch?.opencodeVariant ? ['--variant', effort] : [];
+    case 'ollama':
+      return launch?.ollamaBaseUrl && ['low', 'medium', 'high'].includes(effort) ? [`--think=${effort}`] : [];
     default:
       return [];
   }
@@ -161,7 +168,14 @@ export function providerEffortArgs(provider: ProviderId, effort?: string): strin
 export function providerToCliBinary(
   provider: ProviderId,
   model: string,
-  options?: { task?: string; effort?: string; bypassPermissions?: boolean; permissionMode?: PermissionMode; addDirs?: string[] }
+  options?: {
+    task?: string;
+    effort?: string;
+    effortLaunch?: ProbedEffortLaunch;
+    bypassPermissions?: boolean;
+    permissionMode?: PermissionMode;
+    addDirs?: string[];
+  },
 ): string[] {
   const trimmed = (model || '').trim();
   const hasExplicitModel = Boolean(trimmed && trimmed !== 'default' && trimmed !== 'auto');
@@ -199,14 +213,19 @@ export function providerToCliBinary(
       return args;
     }
     case 'opencode': {
-      const args = [resolveOpencodeBin()];
+      const args = [resolveOpencodeBin(), ...providerEffortArgs(provider, options?.effort, options?.effortLaunch)];
       if (hasExplicitModel) args.push('-m', trimmed);
       if (mode === 'auto') args.push('--auto');
       if (task) args.push('--prompt', task);
       return args;
     }
-    case 'ollama':
-      return ['ollama', 'run', trimmed || 'qwen2.5-coder:32b'];
+    case 'ollama': {
+      const flags = providerEffortArgs(provider, options?.effort, options?.effortLaunch);
+      const base = options?.effortLaunch?.ollamaBaseUrl;
+      // hc launches in its own environment. Target the same server that advertised these levels.
+      const argv = flags.length && base ? ['env', `OLLAMA_HOST=${base}`, 'ollama'] : ['ollama'];
+      return [...argv, 'run', ...flags, trimmed || 'qwen2.5-coder:32b'];
+    }
     default: {
       const args = ['agy', '--model', hasExplicitModel ? trimmed : 'gemini-4-neon-medium'];
       if (mode === 'auto') args.push('--dangerously-skip-permissions');
@@ -225,12 +244,13 @@ function providerToHeadlessArgs(
   allowPermissions = false,
   addDirs: string[] = [],
   effort?: string,
+  effortLaunch?: ProbedEffortLaunch,
 ): { cmd: string; args: string[]; streamMode: 'agy-json' | 'claude-json' | 'plain' } {
   const trimmed = (model || '').trim();
   const hasExplicitModel = Boolean(trimmed && trimmed !== 'default' && trimmed !== 'auto');
   const resolvedModel = hasExplicitModel ? trimmed : 'gemini-4-neon-medium';
   const addDirFlags = addDirs.flatMap((dir) => ['--add-dir', dir]);
-  const effortFlags = providerEffortArgs(provider, effort);
+  const effortFlags = providerEffortArgs(provider, effort, effortLaunch);
   switch (provider) {
     case 'gemini-neon':
       return {
@@ -276,7 +296,7 @@ function providerToHeadlessArgs(
         args: [...effortFlags, 'exec', ...(hasExplicitModel ? ['--model', resolvedModel] : []), prompt],
       };
     case 'opencode': {
-      const args = ['run'];
+      const args = ['run', ...effortFlags];
       if (hasExplicitModel) args.push('-m', resolvedModel);
       if (allowPermissions) args.push('--auto');
       args.push(prompt);
@@ -285,6 +305,10 @@ function providerToHeadlessArgs(
         streamMode: 'plain',
         args,
       };
+    }
+    case 'ollama': {
+      const [cmd, ...args] = providerToCliBinary(provider, model, { effort, effortLaunch });
+      return { cmd, args: [...args, prompt], streamMode: 'plain' };
     }
     default:
       return {
@@ -705,7 +729,12 @@ export function interactiveAgentCwd(requested: string): string {
 export class HerdrCoreBridge {
   private readonly bin: string;
 
-  constructor(bin = process.env.HERDR_BIN || 'hc') {
+  constructor(
+    bin = process.env.HERDR_BIN || 'hc',
+    private readonly probedEffortLaunch?: (
+      provider: ProviderId, model: string, effort: string | undefined, mode: 'tui' | 'run',
+    ) => ProbedEffortLaunch,
+  ) {
     this.bin = bin;
   }
 
@@ -908,6 +937,7 @@ export class HerdrCoreBridge {
     const cli = providerToCliBinary(params.provider, params.model, {
       task: fullTask,
       effort: params.effort,
+      effortLaunch: this.probedEffortLaunch?.(params.provider, params.model, params.effort, 'tui'),
       bypassPermissions: params.bypassPermissions,
       permissionMode: params.permissionMode,
       addDirs: params.addDirs?.filter((dir) => fs.existsSync(dir)),
@@ -1218,6 +1248,7 @@ export class HerdrCoreBridge {
         Boolean(fallback.allowPermissions),
         fallback.addDirs || [],
         fallback.effort,
+        this.probedEffortLaunch?.(fallback.provider, fallback.model, fallback.effort, 'run'),
       );
 
       return await new Promise((resolve) => {

@@ -25,6 +25,11 @@ export interface RoutingProblem {
   reason: Exclude<RouteTargetStatus, 'ok'>;
 }
 
+/** Informational only. Shares routing paths with RoutingProblem. */
+export interface RoutingInfo extends Pick<RoutingProblem, 'path' | 'provider' | 'model'> {
+  reason: 'not-latest';
+}
+
 export interface RoutingPreset {
   id: string;
   name: string;
@@ -133,6 +138,14 @@ export interface ProviderModelOption {
   description?: string;
   /** Model family from the provider, when supplied. */
   line?: string | null;
+  family?: string;
+  version?: number[];
+  /** Date-derived versions are only comparable with other date-derived versions. */
+  versionFromDate?: boolean;
+  createdAt?: string;
+  qualifier?: 'preview' | 'dated' | 'latest';
+  effortSuffix?: string;
+  notLatest?: boolean;
   efforts?: string[];
   defaultEffort?: string;
 }
@@ -165,6 +178,7 @@ export interface RoutingModelInfo {
   usage?: string;
   enabled: boolean;
   stale?: boolean;
+  notLatest?: boolean;
   description?: string;
   efforts?: string[];
   defaultEffort?: string;
@@ -189,7 +203,7 @@ export interface ProviderConfig {
   defaultModel: string;
   defaultEffort?: string;
   cachedModels: ProviderModelOption[];
-  /** Models absent from the last live fetch. */
+  /** Models absent from the last live fetch or retained for routing, a default, an alias or a variant. */
   staleModels?: ProviderModelOption[];
   /** Missing entries are enabled by default. */
   modelPrefs?: Record<string, ProviderModelPref>;
@@ -220,7 +234,10 @@ export interface ProviderRuntimeStatus {
 }
 
 export interface ProviderEntry extends ProviderConfig {
-  supportsLatestOnly?: boolean;
+  supportsLatestOnly: boolean;
+  supportsLatestOnlyReason?: string;
+  supportsEffort: boolean;
+  supportsEffortReason?: string;
   status?: ProviderRuntimeStatus;
 }
 

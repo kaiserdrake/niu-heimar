@@ -34,6 +34,7 @@ const modelRowGrid = 'grid-cols-[minmax(0,1fr)_auto] gap-x-2 gap-y-1 px-2 @2xl:g
 const aliasCell = 'col-start-1 col-end-3 row-start-2 min-w-0 @2xl:col-start-2 @2xl:col-end-3 @2xl:row-start-1';
 const usageCell = 'col-start-1 col-end-3 row-start-3 min-w-0 @2xl:col-start-3 @2xl:col-end-4 @2xl:row-start-1';
 const effortCell = 'col-start-1 col-end-3 row-start-4 min-w-0 @2xl:col-start-4 @2xl:col-end-5 @2xl:row-start-1';
+const effortPattern = /^[a-z][a-z0-9_-]{0,39}$/;
 
 function InlineError({ message, t }: { message?: string; t: ThemeTokens }) {
   return message && <p role="alert" className="mt-1 break-words text-[11px]" style={{ color: t.red }}>{message}</p>;
@@ -47,12 +48,13 @@ interface ModelAliasSectionProps {
   t: ThemeTokens;
 }
 
-function ModelPreferenceField({ field, model, providerId, variant, onSave, t }: {
-  field: 'alias' | 'usage';
+function ModelPreferenceField({ field, model, providerId, variant, onSave, disabled, t }: {
+  field: 'alias' | 'usage' | 'effort';
   model: RoutingModelInfo;
   providerId: string;
   variant?: ModelVariant;
   onSave: SaveProviderModels;
+  disabled?: boolean;
   t: ThemeTokens;
 }) {
   const [draft, setDraft] = useState<string>();
@@ -61,7 +63,6 @@ function ModelPreferenceField({ field, model, providerId, variant, onSave, t }: 
   const errorId = useId();
   const inFlight = useRef(false);
   const saved = (variant ?? model)[field] ?? '';
-  const isAlias = field === 'alias';
 
   const save = useCallback(async () => {
     if (draft === undefined || inFlight.current) return;
@@ -70,13 +71,17 @@ function ModelPreferenceField({ field, model, providerId, variant, onSave, t }: 
       setDraft(undefined);
       return;
     }
-    if (isAlias && (variant || value) && !/^[A-Za-z0-9._-]{1,40}$/.test(value) &&
+    if (field === 'alias' && (variant || value) && !/^[A-Za-z0-9._-]{1,40}$/.test(value) &&
         (variant || value.toLowerCase() !== model.value.toLowerCase())) {
       setError('Use up to 40 letters, numbers, periods, underscores, or hyphens.');
       return;
     }
-    if (!isAlias && value.length > 300) {
+    if (field === 'usage' && value.length > 300) {
       setError('Use up to 300 characters.');
+      return;
+    }
+    if (field === 'effort' && (variant || value) && !effortPattern.test(value)) {
+      setError('Start with a lowercase letter and use up to 40 lowercase letters, numbers, underscores, or hyphens.');
       return;
     }
     inFlight.current = true;
@@ -94,15 +99,15 @@ function ModelPreferenceField({ field, model, providerId, variant, onSave, t }: 
       setSaving(false);
       inFlight.current = false;
     }
-  }, [draft, field, isAlias, model.value, onSave, providerId, saved, variant]);
+  }, [draft, field, model.value, onSave, providerId, saved, variant]);
 
   useEffect(() => {
-    if (draft === undefined || saving || variant) return;
+    if (draft === undefined || saving || variant || field === 'effort') return;
     const timer = window.setTimeout(() => void save(), 600);
     return () => window.clearTimeout(timer);
-  }, [draft, save, saving, variant]);
+  }, [draft, field, save, saving, variant]);
 
-  const label = isAlias ? 'Alias' : 'Recommended Usage';
+  const label = field === 'alias' ? 'Alias' : field === 'effort' ? 'Effort' : 'Recommended Usage';
   const props = {
     'aria-label': `${label} for ${providerId}/${model.value}${variant ? `@${variant.effort}` : ''}`,
     'aria-invalid': Boolean(error),
@@ -120,15 +125,17 @@ function ModelPreferenceField({ field, model, providerId, variant, onSave, t }: 
 
   return (
     <>
-      {!isAlias && <div className="mb-1 text-[11px] @2xl:hidden" style={{ color: t.textMuted }}>{label}</div>}
-      {isAlias ? (
+      {field !== 'alias' && <div className="mb-1 text-[11px] @2xl:hidden" style={{ color: t.textMuted }}>{label}</div>}
+      {field !== 'usage' ? (
         <input
           {...props}
-          placeholder={model.label}
+          placeholder={field === 'alias' ? model.label : 'Default'}
+          disabled={disabled}
+          maxLength={field === 'effort' ? 40 : undefined}
           onKeyDown={(e) => {
             if (e.key === 'Enter') e.currentTarget.blur();
           }}
-          className={`${inputClass} font-mono`}
+          className={`${inputClass} font-mono disabled:opacity-50`}
         />
       ) : (
         <textarea
@@ -175,7 +182,7 @@ function EffortSelect({ label, value, levels, base, disabled, onChange, t }: {
 
 function NewVariantRow({ model, levels, providerId, onSave, onClose, t }: {
   model: RoutingModelInfo;
-  levels: string[];
+  levels?: string[];
   providerId: string;
   onSave: SaveProviderModels;
   onClose: () => void;
@@ -184,18 +191,20 @@ function NewVariantRow({ model, levels, providerId, onSave, onClose, t }: {
   const [id] = useState(() => `variant-${Array.from(crypto.getRandomValues(new Uint32Array(2)), (value) => value.toString(36)).join('-')}`);
   const [alias, setAlias] = useState('');
   const [usage, setUsage] = useState('');
-  const [effort, setEffort] = useState(() => levels.find((level) => !model.variants?.some((variant) => variant.effort === level)) ?? levels[0]);
+  const [effort, setEffort] = useState(() =>
+    levels?.find((level) => !model.variants?.some((variant) => variant.effort === level)) ?? levels?.[0] ?? '');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const fieldClass = 'w-full rounded-lg px-2 py-1.5 text-[11.5px]';
   const style = { backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary };
+  const canSave = !saving && Boolean(alias.trim()) && (levels?.includes(effort) ?? effortPattern.test(effort));
 
   return (
     <form
       className={`${modelRowGrid} grid items-start rounded-md py-1 niu-hover-surface`}
       onSubmit={async (e) => {
         e.preventDefault();
-        if (saving) return;
+        if (!canSave) return;
         setSaving(true);
         setError(undefined);
         try {
@@ -217,10 +226,18 @@ function NewVariantRow({ model, levels, providerId, onSave, onClose, t }: {
           value={usage} onChange={(e) => setUsage(e.target.value)} className={`${fieldClass} resize-y`} style={style} />
       </div>
       <div className={effortCell}>
-        <EffortSelect label="New variant effort" value={effort} levels={levels} onChange={setEffort} t={t} />
+        {levels === undefined ? (
+          <>
+            <input required maxLength={40} aria-label="New variant effort" placeholder="Effort level" value={effort}
+              onChange={(e) => setEffort(e.target.value)} className={fieldClass} style={style} />
+            <p className="mt-0.5 text-[10px]" style={{ color: t.textMuted }}>Effort levels not confirmed</p>
+          </>
+        ) : (
+          <EffortSelect label="New variant effort" value={effort} levels={levels} onChange={setEffort} t={t} />
+        )}
       </div>
       <div className="col-span-full flex flex-wrap items-center gap-2 text-[11px]">
-        <button type="submit" disabled={saving || !alias.trim() || !levels.includes(effort)}
+        <button type="submit" disabled={!canSave}
           className="rounded-md px-2 py-1 niu-hover-surface disabled:opacity-50" style={style}>
           {saving ? 'Saving…' : 'Save variant'}
         </button>
@@ -237,6 +254,7 @@ function ModelAliasRow({
   model,
   variant,
   providerId,
+  levels,
   isDefault,
   protectEnabled = isDefault,
   saving,
@@ -250,6 +268,7 @@ function ModelAliasRow({
   model: RoutingModelInfo;
   variant?: ModelVariant;
   providerId: string;
+  levels: string[] | undefined;
   isDefault: boolean;
   protectEnabled?: boolean;
   saving: boolean;
@@ -263,7 +282,6 @@ function ModelAliasRow({
   const defaultErrorId = useId();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
-  const levels = supportedModelEfforts(providerId, model);
   const enabled = variant?.enabled ?? model.enabled;
   const label = variant ? `${model.value}@${variant.effort}` : model.value;
   const available = model.enabled && enabled;
@@ -319,6 +337,14 @@ function ModelAliasRow({
               Stale
             </span>
           )}
+          {model.notLatest && !variant && (
+            <span
+              className="px-1.5 py-0.5 rounded text-[10px]"
+              style={{ backgroundColor: t.bgElevated, color: t.textMuted, border: `1px solid ${t.borderSubtle}` }}
+            >
+              Not latest
+            </span>
+          )}
         </div>
         {savingDefault && <p role="status" className="mt-1 text-[11px]" style={{ color: t.textMuted }}>Saving default…</p>}
         {defaultError && (
@@ -347,20 +373,27 @@ function ModelAliasRow({
       <div className={usageCell}>
         <ModelPreferenceField field="usage" model={model} variant={variant} providerId={providerId} onSave={onSave} t={t} />
       </div>
-      {(variant || Boolean(levels?.length)) && (
+      {levels?.length !== 0 && (
         <div className={effortCell}>
-          <div className="mb-1 text-[11px] @2xl:hidden" style={{ color: t.textMuted }}>Effort</div>
-          <EffortSelect
-            label={`Effort for ${providerId}/${label}`}
-            value={variant?.effort ?? model.effort ?? ''}
-            levels={levels ?? []}
-            base={!variant}
-            disabled={saving || pending || Boolean(variant && !levels?.length)}
-            onChange={(effort) => void changeRow(variant
-              ? { variants: { [variant.id]: { effort } } }
-              : { modelPrefs: { [model.value]: { effort } } })}
-            t={t}
-          />
+          {levels === undefined ? (
+            <ModelPreferenceField field="effort" model={model} variant={variant} providerId={providerId}
+              onSave={onSave} disabled={saving || pending} t={t} />
+          ) : (
+            <>
+              <div className="mb-1 text-[11px] @2xl:hidden" style={{ color: t.textMuted }}>Effort</div>
+              <EffortSelect
+                label={`Effort for ${providerId}/${label}`}
+                value={variant?.effort ?? model.effort ?? ''}
+                levels={levels}
+                base={!variant}
+                disabled={saving || pending}
+                onChange={(effort) => void changeRow(variant
+                  ? { variants: { [variant.id]: { effort } } }
+                  : { modelPrefs: { [model.value]: { effort } } })}
+                t={t}
+              />
+            </>
+          )}
           {!variant && model.defaultEffort && (
             <div className="mt-0.5 text-[10px]" style={{ color: t.textMuted }}>Default: {model.defaultEffort}</div>
           )}
@@ -535,6 +568,11 @@ function ModelAliasGroup({
           ))}
         </div>
       </div>
+      {!provider.supportsEffort && (
+        <p className="text-[11px]" style={{ color: t.textMuted }}>
+          {provider.supportsEffortReason ?? 'Reasoning effort is unavailable for this provider.'}
+        </p>
+      )}
       {error && (
         <div
           role="alert"
@@ -550,35 +588,41 @@ function ModelAliasGroup({
           <span>Model</span>
           <span>Alias</span>
           <span>Recommended Usage</span>
-          <span>Effort</span>
+          <span>{provider.supportsEffort && 'Effort'}</span>
           <span />
         </div>
         {visible.map((model) => {
-          const levels = supportedModelEfforts(provider.id, model) ?? [];
+          const levels = supportedModelEfforts(provider, model);
+          const canAddVariant = levels?.length !== 0;
           const creating = adding.includes(model.value);
           return (
             <Fragment key={model.value}>
-              <ModelAliasRow model={model} providerId={provider.id} {...defaultProps(model)}
+              <ModelAliasRow model={model} providerId={provider.id} levels={levels} {...defaultProps(model)}
                 protectEnabled={model.value === defaultValue} onToggle={() => void changeEnabled([model], !model.enabled)}
                 onSave={onSave} t={t} />
-              {(Boolean(model.variants?.length) || levels.length > 0) && (
+              {(Boolean(model.variants?.length) || canAddVariant) && (
                 <div className="ml-3 space-y-1 border-l pl-2" style={{ borderColor: t.borderSubtle }}>
                   {model.variants?.map((variant) => {
                     const configured = provider.variants?.find((item) => item.id === variant.id) ?? variant;
                     return (
-                      <ModelAliasRow key={variant.id} model={model} variant={configured} providerId={provider.id}
+                      <ModelAliasRow key={variant.id} model={model} variant={configured} providerId={provider.id} levels={levels}
                         {...defaultProps(model, variant)} onSave={onSave} t={t} />
                     );
                   })}
-                  {levels.length > 0 && (creating ? (
+                  {canAddVariant && (creating ? (
                     <NewVariantRow model={model} levels={levels} providerId={provider.id} onSave={onSave}
                       onClose={() => setAdding((current) => current.filter((value) => value !== model.value))} t={t} />
                   ) : (
-                    <button type="button" aria-label={`Add variant for ${model.value}`}
-                      onClick={() => setAdding((current) => [...current, model.value])}
-                      className="rounded-md px-2 py-1 text-[11px] niu-hover-surface" style={{ color: t.blue }}>
-                      Add variant
-                    </button>
+                    <div className="flex flex-wrap items-center gap-x-1">
+                      <button type="button" aria-label={`Add variant for ${model.value}`}
+                        onClick={() => setAdding((current) => [...current, model.value])}
+                        className="rounded-md px-2 py-1 text-[11px] niu-hover-surface" style={{ color: t.blue }}>
+                        Add variant
+                      </button>
+                      {levels === undefined && (
+                        <span className="text-[10px]" style={{ color: t.textMuted }}>Effort levels not confirmed</span>
+                      )}
+                    </div>
                   ))}
                 </div>
               )}

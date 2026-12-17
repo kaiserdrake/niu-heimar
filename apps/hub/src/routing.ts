@@ -247,6 +247,10 @@ export class AgentRouter {
   effortWarnings(target: RouteTarget): string[] {
     if (target.effort === undefined || !this.providers ||
         this.providers.supportedEfforts(target.provider, target.model) !== undefined) return [];
+    const provider = this.providers.getProvider(target.provider);
+    if (provider?.supportsEffort && (target.provider === 'opencode' || target.provider === 'ollama')) {
+      return [`Effort levels are unverified for ${target.provider}/${target.model}; launching without "${target.effort}".`];
+    }
     return [`Effort levels are unknown for ${target.provider}/${target.model}; using "${target.effort}".`];
   }
 

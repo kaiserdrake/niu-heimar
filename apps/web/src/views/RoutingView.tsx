@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, ArrowLeftRight, CheckCircle2, Layers, Loader2, Play, ShieldCheck, Wrench } from 'lucide-react';
+import { AlertCircle, ArrowLeftRight, CheckCircle2, Info, Layers, Loader2, Play, ShieldCheck, Wrench } from 'lucide-react';
 import { getRoutingProblems, hubFetch } from '../api';
 import { applyModelPreferences, displayModelName, getLeadProviderPreset, providerRoutingModels } from '../lib/providers';
 import {
@@ -12,7 +12,7 @@ import { RoutingPresetBar } from '../components/RoutingPresetBar';
 import { RoutingTableTools } from '../components/RoutingTableTools';
 import { getProviderColor, type ThemeTokens } from '../theme';
 import type {
-  ProviderEntry, ProviderId, ProviderPatch, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfig, RoutingProblem,
+  ProviderEntry, ProviderId, ProviderPatch, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfig, RoutingInfo, RoutingProblem,
 } from '../types';
 
 export interface RoutingViewProps {
@@ -27,6 +27,7 @@ export interface RoutingViewProps {
 interface RoutingResponse {
   routing: RoutingConfig;
   problems: RoutingProblem[];
+  info: RoutingInfo[];
 }
 
 function sameTarget(a: RouteTarget | undefined, b: RouteTarget): boolean {
@@ -42,12 +43,22 @@ function modelOptionKey(model: string, effort?: string): string {
   return JSON.stringify([model, effort]);
 }
 
+function NotLatestMarker({ t }: { t: ThemeTokens }) {
+  const label = 'A newer version of this model is available';
+  return (
+    <span className="inline-flex shrink-0 rounded" role="img" tabIndex={0} aria-label={label} title={label}>
+      <Info className="h-3.5 w-3.5" style={{ color: t.textMuted }} aria-hidden="true" />
+    </span>
+  );
+}
+
 function TargetSelector({
   ariaPrefix,
   target,
   catalog,
   providers,
   validation,
+  notLatest,
   onChange,
   t,
 }: {
@@ -56,6 +67,7 @@ function TargetSelector({
   catalog: ModelCatalog;
   providers: ProviderEntry[];
   validation: TargetValidation;
+  notLatest?: boolean;
   onChange: (next: RouteTarget) => void;
   t: ThemeTokens;
 }) {
@@ -139,6 +151,7 @@ function TargetSelector({
           );
         })}
       </select>
+      {notLatest && <NotLatestMarker t={t} />}
     </div>
   );
 }
@@ -202,13 +215,11 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
     }).catch(() => {
       // The provider cache supplies the catalog when the routing models endpoint is unavailable.
     });
-    if (!getRoutingProblems(live)) {
-      void hubFetch<RoutingResponse>('/api/routing', init).then((response) => {
-        if (isCurrent()) setServerRouting(response);
-      }).catch(() => {
-        // Local validation still covers changes when the hub is unavailable.
-      });
-    }
+    void hubFetch<RoutingResponse>('/api/routing', init).then((response) => {
+      if (isCurrent()) setServerRouting(response);
+    }).catch(() => {
+      // Local validation still covers changes when the hub is unavailable.
+    });
     return () => controller.abort();
   }, [live, modelRevision, providers]);
 
@@ -236,9 +247,15 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
 
   const catalog = buildModelCatalog(providers, liveModels);
   const savedProblems = getRoutingProblems(live);
-  const checkedRouting = savedProblems ? live : serverRouting?.routing;
-  const checkedTargets = new Map(checkedRouting ? routingTargets(checkedRouting) : []);
+  const serverTargets = new Map(serverRouting ? routingTargets(serverRouting.routing) : []);
+  const checkedTargets = savedProblems ? new Map(routingTargets(live)) : serverTargets;
   const serverProblems = new Map((savedProblems ?? serverRouting?.problems ?? []).map((problem) => [problem.path, problem]));
+  const routingInfo = new Map(serverRouting?.info?.map((item) => [item.path, item]));
+  const isNotLatest = (path: string, target?: RouteTarget) => {
+    const item = routingInfo.get(path);
+    return target !== undefined && item?.reason === 'not-latest' && item.provider === target.provider &&
+      item.model === target.model && sameTarget(serverTargets.get(path), target);
+  };
   const hasCatalog = Object.keys(catalog).length > 0;
   const validationFor = (path: string, target?: RouteTarget): TargetValidation => {
     if (!target) return { reason: 'ok' };
@@ -420,6 +437,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                 ariaPrefix="Default orchestrator primary"
                 target={routing.defaultOrchestrator}
                 validation={validationFor('defaultOrchestrator', routing.defaultOrchestrator)}
+                notLatest={isNotLatest('defaultOrchestrator', routing.defaultOrchestrator)}
                 catalog={catalog}
                 providers={providers}
                 onChange={(next) => void save({ ...routing, defaultOrchestrator: next })}
@@ -445,6 +463,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                 ariaPrefix="Default orchestrator fallback"
                 target={routing.defaultOrchestratorFallback ?? { ...leadFallback, model: '' }}
                 validation={validationFor('defaultOrchestratorFallback', routing.defaultOrchestratorFallback)}
+                notLatest={isNotLatest('defaultOrchestratorFallback', routing.defaultOrchestratorFallback)}
                 catalog={catalog}
                 providers={providers}
                 onChange={(next) => void save({ ...routing, defaultOrchestratorFallback: next })}
@@ -586,10 +605,14 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                   const path = `${viewedPrefix}${section}.${key}`;
                   const primaryValidation = validationFor(`${path}.default`, rule.default);
                   const fallbackValidation = validationFor(`${path}.fallback`, rule.fallback);
+                  const complexityTargets = Object.entries(rule.byComplexity ?? {});
+                  const notLatest = isNotLatest(`${path}.default`, rule.default) ||
+                    isNotLatest(`${path}.fallback`, rule.fallback) ||
+                    complexityTargets.some(([level, target]) => isNotLatest(`${path}.byComplexity.${level}`, target));
                   const rowProblems = [
                     primaryValidation.label,
                     fallbackValidation.label,
-                    ...Object.entries(rule.byComplexity ?? {}).map(([level, target]) => {
+                    ...complexityTargets.map(([level, target]) => {
                       const reason = validationFor(`${path}.byComplexity.${level}`, target).label;
                       return reason && `${level}: ${reason}`;
                     }),
@@ -608,6 +631,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                             </span>
                           )}
                           {rule.label}
+                          {notLatest && <NotLatestMarker t={t} />}
                         </div>
                         <span
                           className="inline-block mt-0.5 text-[10px] font-mono px-1.5 py-0.5 rounded"
