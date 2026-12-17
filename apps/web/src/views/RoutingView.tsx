@@ -11,12 +11,13 @@ import { RoutingPresetBar } from '../components/RoutingPresetBar';
 import { RoutingTableTools } from '../components/RoutingTableTools';
 import { getProviderColor, type ThemeTokens } from '../theme';
 import type {
-  ProviderEntry, ProviderId, ProviderModelPrefsPatch, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfig, RoutingProblem,
+  ProviderEntry, ProviderId, ProviderPatch, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfig, RoutingProblem,
 } from '../types';
 
 export interface RoutingViewProps {
   routing: RoutingConfig;
   providers?: ProviderEntry[];
+  onProvidersChange: (providers: ProviderEntry[]) => void;
   /** Applies and saves the change; rejects if saving fails. */
   onChange: (next: RoutingConfig) => Promise<void>;
   t: ThemeTokens;
@@ -140,7 +141,7 @@ function SwapButton({ label, onClick, t }: { label: string; onClick: () => void;
 
 const EMPTY_PROVIDERS: ProviderEntry[] = [];
 
-export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onChange, t }: RoutingViewProps) {
+export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProvidersChange, onChange, t }: RoutingViewProps) {
   // The dropdown only chooses which preset is shown; "Activate" is what changes the one in use.
   const [viewedId, setViewedId] = useState<string | undefined>();
   const viewId = live.presets?.some((p) => p.id === viewedId) ? viewedId : live.activePresetId;
@@ -152,11 +153,10 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onChan
     localStorage.setItem('niu:routingSection', activeSection);
   }, [activeSection]);
   const [liveModels, setLiveModels] = useState<RoutingModels>({});
-  const [updatedProviders, setUpdatedProviders] = useState<ProviderEntry[]>();
   const [serverRouting, setServerRouting] = useState<RoutingResponse>();
   const [modelRevision, setModelRevision] = useState(0);
   const revision = useRef(0);
-  const prefsQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const providerSaveQueue = useRef<Promise<unknown>>(Promise.resolve());
   const [saving, setSaving] = useState(false);
   const [savedOk, setSavedOk] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -174,10 +174,6 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onChan
     };
     exhaustedProviders: string[];
   } | null>(null);
-
-  useEffect(() => {
-    setUpdatedProviders(undefined);
-  }, [providers]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -199,31 +195,33 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onChan
     return () => controller.abort();
   }, [live, modelRevision, providers]);
 
-  const saveModelPrefs = useCallback((providerId: string, modelPrefs: ProviderModelPrefsPatch) => {
-    const request = prefsQueue.current.then(async () => {
+  const saveProviderModels = useCallback((providerId: string, patch: Pick<ProviderPatch, 'defaultModel' | 'modelPrefs'>) => {
+    const request = providerSaveQueue.current.then(async () => {
       const response = await hubFetch<{ provider: ProviderEntry; providers: ProviderEntry[] }>(
         `/api/providers/${encodeURIComponent(providerId)}`,
-        { method: 'PATCH', body: JSON.stringify({ modelPrefs }) },
+        { method: 'PATCH', body: JSON.stringify(patch) },
       );
       const provider = response.provider;
-      setUpdatedProviders(response.providers);
-      setLiveModels((previous) => ({
-        ...previous,
-        [providerId]: (previous[providerId] ?? providerRoutingModels(provider)).map((model) => {
-          if (!Object.hasOwn(modelPrefs, model.value)) return model;
-          const pref = provider.modelPrefs?.[model.value];
-          return { ...model, alias: pref?.alias, enabled: pref?.enabled ?? true };
-        }),
-      }));
+      onProvidersChange(response.providers);
+      const modelPrefs = patch.modelPrefs;
+      if (modelPrefs) {
+        setLiveModels((previous) => ({
+          ...previous,
+          [providerId]: (previous[providerId] ?? providerRoutingModels(provider)).map((model) => {
+            if (!Object.hasOwn(modelPrefs, model.value)) return model;
+            const pref = provider.modelPrefs?.[model.value];
+            return { ...model, alias: pref?.alias, enabled: pref?.enabled ?? true };
+          }),
+        }));
+      }
       setServerRouting(undefined);
       setModelRevision(++revision.current);
     });
-    prefsQueue.current = request.catch(() => {});
+    providerSaveQueue.current = request.catch(() => {});
     return request;
-  }, []);
+  }, [onProvidersChange]);
 
-  const currentProviders = updatedProviders ?? providers;
-  const catalog = buildModelCatalog(currentProviders, liveModels);
+  const catalog = buildModelCatalog(providers, liveModels);
   const savedProblems = getRoutingProblems(live);
   const checkedRouting = savedProblems ? live : serverRouting?.routing;
   const checkedTargets = new Map(checkedRouting ? routingTargets(checkedRouting) : []);
@@ -342,19 +340,23 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onChan
         )}
 
         {errorCount > 0 && (
-          <div role="alert" className="flex items-center gap-2 rounded-xl px-4 py-3 text-xs"
+          <div
+            role="alert"
+            className="rounded-xl p-3 font-mono text-xs flex items-start gap-2"
             style={{ backgroundColor: `${t.red}18`, border: `1px solid ${t.red}55`, color: t.red }}
           >
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            {errorCount === 1 ? '1 routing entry uses an unavailable model.' : `${errorCount} routing entries use unavailable models.`}
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              {errorCount === 1 ? '1 routing entry uses an unavailable model.' : `${errorCount} routing entries use unavailable models.`}
+            </span>
           </div>
         )}
 
         <ModelAliasSection
-          providers={currentProviders}
+          providers={providers}
           catalog={catalog}
           hasProblems={errorCount > 0}
-          onSave={saveModelPrefs}
+          onSave={saveProviderModels}
           t={t}
         />
 
@@ -398,7 +400,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onChan
                 target={routing.defaultOrchestrator}
                 status={statusFor('defaultOrchestrator', routing.defaultOrchestrator)}
                 catalog={catalog}
-                providers={currentProviders}
+                providers={providers}
                 onChange={(next) => void save({ ...routing, defaultOrchestrator: next })}
                 t={t}
               />
@@ -423,7 +425,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onChan
                 target={routing.defaultOrchestratorFallback ?? { ...leadFallback, model: '' }}
                 status={statusFor('defaultOrchestratorFallback', routing.defaultOrchestratorFallback)}
                 catalog={catalog}
-                providers={currentProviders}
+                providers={providers}
                 onChange={(next) => void save({ ...routing, defaultOrchestratorFallback: next })}
                 t={t}
               />
@@ -599,7 +601,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onChan
                           target={rule.default}
                           status={primaryStatus}
                           catalog={catalog}
-                          providers={currentProviders}
+                          providers={providers}
                           onChange={(next) => onUpdate(key, { ...rule, default: next })}
                           t={t}
                         />
@@ -617,7 +619,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onChan
                           target={rule.fallback ?? { ...fallback, model: '' }}
                           status={fallbackStatus}
                           catalog={catalog}
-                          providers={currentProviders}
+                          providers={providers}
                           onChange={(next) => onUpdate(key, { ...rule, fallback: next })}
                           t={t}
                         />

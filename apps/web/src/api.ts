@@ -88,5 +88,8 @@ function extractErrorText(body: string): string {
 
 /** Human-readable message for anything thrown. */
 export function errorMessage(err: unknown): string {
+  if (err instanceof HubHttpError && err.message === 'invalid-default-model') {
+    return 'Choose a known, enabled model as the provider default.';
+  }
   return err instanceof Error ? err.message : String(err);
 }

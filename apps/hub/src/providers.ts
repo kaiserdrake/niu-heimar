@@ -274,7 +274,7 @@ function getModelPref(provider: ProviderConfig, value: string): ProviderModelPre
 
 type ProviderUpdateResult =
   | { ok: true; provider: ProviderEntry }
-  | { ok: false; code: 400; error: 'invalid-model-prefs' | 'invalid-alias' }
+  | { ok: false; code: 400; error: 'invalid-model-prefs' | 'invalid-alias' | 'invalid-default-model' }
   | { ok: false; code: 409; error: 'alias-conflict'; with: string };
 
 export class ProviderRegistry {
@@ -593,9 +593,6 @@ export class ProviderRegistry {
     if (Array.isArray(patch.args)) prov.args = patch.args.map((a) => String(a));
     if (typeof patch.baseUrl === 'string') prov.baseUrl = normalizeBaseUrl(patch.baseUrl);
     if (typeof patch.modelsCmd === 'string') prov.modelsCmd = patch.modelsCmd.trim() || undefined;
-    if (typeof patch.defaultModel === 'string' && patch.defaultModel.trim()) {
-      prov.defaultModel = patch.defaultModel.trim();
-    }
     if (patch.modelPrefs !== undefined) {
       const updates = asRecord(patch.modelPrefs);
       if (!updates) return { ok: false, code: 400, error: 'invalid-model-prefs' };
@@ -634,6 +631,16 @@ export class ProviderRegistry {
         if (conflict !== undefined) return { ok: false, code: 409, error: 'alias-conflict', with: conflict };
       }
       prov.modelPrefs = Object.fromEntries(prefs);
+    }
+    if (patch.defaultModel !== undefined) {
+      if (typeof patch.defaultModel !== 'string' || !patch.defaultModel.trim()) {
+        return { ok: false, code: 400, error: 'invalid-default-model' };
+      }
+      const model = this.resolveModel(id, patch.defaultModel, prov);
+      if (!model.known || !model.enabled || (patch.modelPrefs !== undefined && !this.resolveModel(id, model.value).known)) {
+        return { ok: false, code: 400, error: 'invalid-default-model' };
+      }
+      prov.defaultModel = model.value;
     }
     if (typeof patch.allowInWorkDomain === 'boolean') {
       prov.allowInWorkDomain = patch.allowInWorkDomain;
@@ -927,10 +934,13 @@ export class ProviderRegistry {
   }
 
   /** Model-level enablement. Provider/domain availability is checked by validateRouteTarget. */
-  resolveModel(provider: string, input: string): { value: string; enabled: boolean; known: boolean } {
+  resolveModel(
+    provider: string,
+    input: string,
+    entry = this.config.providers.find((p) => p.id === provider),
+  ): { value: string; enabled: boolean; known: boolean } {
     const value = input.trim();
     if (MODEL_SENTINELS.has(value)) return { value, enabled: true, known: true };
-    const entry = this.config.providers.find((p) => p.id === provider);
     if (entry) {
       const models = this.routingModels(entry);
       const key = value.toLowerCase();
