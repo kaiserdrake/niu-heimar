@@ -30,10 +30,11 @@ function matchesQuery(model: RoutingModelInfo, query: string): boolean {
       .some((text) => text?.toLowerCase().includes(query))));
 }
 
-const modelRowGrid = 'grid-cols-[minmax(0,1fr)_auto] gap-x-2 gap-y-1 px-2 @2xl:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)_minmax(0,1.5fr)_minmax(5.5rem,0.65fr)_4rem] @2xl:gap-x-3';
-const aliasCell = 'col-start-1 col-end-3 row-start-2 min-w-0 @2xl:col-start-2 @2xl:col-end-3 @2xl:row-start-1';
-const usageCell = 'col-start-1 col-end-3 row-start-3 min-w-0 @2xl:col-start-3 @2xl:col-end-4 @2xl:row-start-1';
-const effortCell = 'col-start-1 col-end-3 row-start-4 min-w-0 @2xl:col-start-4 @2xl:col-end-5 @2xl:row-start-1';
+const modelRowGrid = 'grid-cols-[minmax(0,1fr)_2.25rem_1.5rem] gap-x-2 gap-y-1 px-2 @2xl:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)_minmax(0,1.5fr)_minmax(5.5rem,0.65fr)_2.75rem_2.75rem] @2xl:gap-x-3';
+const aliasCell = 'col-start-1 col-end-4 row-start-2 min-w-0 @2xl:col-start-2 @2xl:col-end-3 @2xl:row-start-1';
+const usageCell = 'col-start-1 col-end-4 row-start-3 min-w-0 @2xl:col-start-3 @2xl:col-end-4 @2xl:row-start-1';
+const effortCell = 'col-start-1 col-end-4 row-start-4 min-w-0 @2xl:col-start-4 @2xl:col-end-5 @2xl:row-start-1';
+const usageText = 'text-[10.5px] leading-tight';
 const effortPattern = /^[a-z][a-z0-9_-]{0,39}$/;
 
 function InlineError({ message, t }: { message?: string; t: ThemeTokens }) {
@@ -60,6 +61,8 @@ function ModelPreferenceField({ field, model, providerId, variant, onSave, disab
   const [draft, setDraft] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
+  const [editingUsage, setEditingUsage] = useState(false);
+  const restoreUsageFocus = useRef(false);
   const errorId = useId();
   const inFlight = useRef(false);
   const saved = (variant ?? model)[field] ?? '';
@@ -137,13 +140,46 @@ function ModelPreferenceField({ field, model, providerId, variant, onSave, disab
           }}
           className={`${inputClass} font-mono disabled:opacity-50`}
         />
-      ) : (
+      ) : editingUsage || draft !== undefined ? (
         <textarea
           {...props}
+          autoFocus
           rows={1}
-          placeholder="e.g. Daily driver for coding, bug fixes, tests"
-          className={`${inputClass} resize-y`}
+          placeholder="Add recommended usage"
+          onFocus={() => setEditingUsage(true)}
+          onBlur={() => {
+            setEditingUsage(false);
+            if (!restoreUsageFocus.current) void save();
+          }}
+          onKeyDown={(e) => {
+            if (e.key !== 'Escape') return;
+            e.preventDefault();
+            e.stopPropagation();
+            restoreUsageFocus.current = true;
+            setDraft(undefined);
+            setError(undefined);
+            setEditingUsage(false);
+          }}
+          className={`block w-full resize-none rounded-lg px-2 py-1.5 [field-sizing:content] placeholder:text-[color:var(--niu-text-muted)] ${usageText}`}
         />
+      ) : (
+        <button
+          type="button"
+          ref={(button) => {
+            if (button && restoreUsageFocus.current) {
+              restoreUsageFocus.current = false;
+              button.focus();
+            }
+          }}
+          aria-label={`${saved ? 'Edit' : 'Add'} ${props['aria-label']}${saved ? `. ${saved}` : ''}`}
+          aria-busy={saving}
+          aria-describedby={error ? errorId : undefined}
+          onClick={() => setEditingUsage(true)}
+          className={`block w-full cursor-text whitespace-pre-wrap rounded py-1.5 text-left [overflow-wrap:anywhere] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--niu-focus-ring)] ${usageText}`}
+          style={{ color: saved ? t.textSecondary : t.textMuted }}
+        >
+          {saved || 'Add recommended usage'}
+        </button>
       )}
       {error && (
         <p id={errorId} role="alert" className="mt-1 flex items-start gap-1.5 text-[11px]" style={{ color: t.red }}>
@@ -216,14 +252,15 @@ function NewVariantRow({ model, levels, providerId, onSave, onClose, t }: {
         }
       }}
     >
-      <span className="col-start-1 row-start-1 pt-1 text-[11px]" style={{ color: t.textSecondary }}>New variant</span>
+      <span className="col-start-1 row-start-1 pl-4 pt-1 text-[11px]" style={{ color: t.textSecondary }}>New variant</span>
       <div className={aliasCell}>
         <input required maxLength={40} aria-label={`New alias for ${model.value}`} placeholder="Variant alias" value={alias}
           onChange={(e) => setAlias(e.target.value)} className={fieldClass} style={style} />
       </div>
       <div className={usageCell}>
         <textarea rows={1} maxLength={300} aria-label="New variant usage" placeholder="Recommended Usage"
-          value={usage} onChange={(e) => setUsage(e.target.value)} className={`${fieldClass} resize-y`} style={style} />
+          value={usage} onChange={(e) => setUsage(e.target.value)}
+          className={`w-full resize-none rounded-lg px-2 py-1.5 [field-sizing:content] ${usageText}`} style={style} />
       </div>
       <div className={effortCell}>
         {levels === undefined ? (
@@ -300,7 +337,7 @@ function ModelAliasRow({
   };
   return (
     <div className={`${modelRowGrid} grid items-start rounded-md py-1 niu-hover-surface`}>
-      <div className="col-start-1 row-start-1 min-w-0 pt-1">
+      <div className={`col-start-1 row-start-1 min-w-0 pt-1 ${variant ? 'pl-4' : ''}`}>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono">
           <span className="min-w-0 break-all" style={{ color: t.textPrimary }}>{variant ? `@${variant.effort}` : model.value}</span>
           {isDefault ? (
@@ -399,7 +436,7 @@ function ModelAliasRow({
           )}
         </div>
       )}
-      <div className="col-start-2 row-start-1 flex items-center justify-end gap-1 pt-1 @2xl:col-start-5">
+      <div className="col-start-2 row-start-1 flex justify-center pt-1 @2xl:col-start-5">
         <button
           type="button"
           role="switch"
@@ -419,6 +456,8 @@ function ModelAliasRow({
             style={{ transform: enabled ? 'translateX(17px)' : 'translateX(2px)' }}
           />
         </button>
+      </div>
+      <div className="col-start-3 row-start-1 flex justify-center pt-1 @2xl:col-start-6">
         {variant && (
           <button type="button" aria-label={`Delete ${variant.alias}`} title="Delete variant" disabled={pending || saving}
             onClick={() => void changeRow({ variants: { [variant.id]: null } })}
@@ -563,7 +602,7 @@ function ModelAliasGroup({
               className="inline-flex items-center rounded-md px-2 py-1 text-[11px] font-mono transition-colors niu-hover-surface enabled:cursor-pointer disabled:opacity-50"
               style={{ border: `1px solid ${t.borderSubtle}`, color: t.textSecondary }}
             >
-              {next ? 'Enable all' : 'Enable none'}
+              {next ? 'Enable all' : 'Disable all'}
             </button>
           ))}
         </div>
@@ -589,7 +628,8 @@ function ModelAliasGroup({
           <span>Alias</span>
           <span>Recommended Usage</span>
           <span>{provider.supportsEffort && 'Effort'}</span>
-          <span />
+          <span className="text-center">Enable</span>
+          <span className="text-center">Actions</span>
         </div>
         {visible.map((model) => {
           const levels = supportedModelEfforts(provider, model);
@@ -601,7 +641,7 @@ function ModelAliasGroup({
                 protectEnabled={model.value === defaultValue} onToggle={() => void changeEnabled([model], !model.enabled)}
                 onSave={onSave} t={t} />
               {(Boolean(model.variants?.length) || canAddVariant) && (
-                <div className="ml-3 space-y-1 border-l pl-2" style={{ borderColor: t.borderSubtle }}>
+                <div className="space-y-1">
                   {model.variants?.map((variant) => {
                     const configured = provider.variants?.find((item) => item.id === variant.id) ?? variant;
                     return (
@@ -613,15 +653,17 @@ function ModelAliasGroup({
                     <NewVariantRow model={model} levels={levels} providerId={provider.id} onSave={onSave}
                       onClose={() => setAdding((current) => current.filter((value) => value !== model.value))} t={t} />
                   ) : (
-                    <div className="flex flex-wrap items-center gap-x-1">
-                      <button type="button" aria-label={`Add variant for ${model.value}`}
-                        onClick={() => setAdding((current) => [...current, model.value])}
-                        className="rounded-md px-2 py-1 text-[11px] niu-hover-surface" style={{ color: t.blue }}>
-                        Add variant
-                      </button>
-                      {levels === undefined && (
-                        <span className="text-[10px]" style={{ color: t.textMuted }}>Effort levels not confirmed</span>
-                      )}
+                    <div className={`${modelRowGrid} grid`}>
+                      <div className="col-start-1 row-start-1 flex min-w-0 flex-wrap items-center gap-x-1 pl-2">
+                        <button type="button" aria-label={`Add variant for ${model.value}`}
+                          onClick={() => setAdding((current) => [...current, model.value])}
+                          className="rounded-md px-2 py-1 text-[11px] niu-hover-surface" style={{ color: t.blue }}>
+                          Add variant
+                        </button>
+                        {levels === undefined && (
+                          <span className="text-[10px]" style={{ color: t.textMuted }}>Effort levels not confirmed</span>
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>
