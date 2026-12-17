@@ -7,21 +7,34 @@ import type {
 
 type AgentRoute = ResolvedRoute & { warnings: string[]; fromModel?: string };
 
-export class ModelDisabledError extends Error {
+function formatTarget(target: RouteTarget): string {
+  return `${target.provider}/${target.model}${target.effort === undefined ? '' : ` @${target.effort}`}`;
+}
+
+function targetProblem(target: RouteTarget, reason: Exclude<RouteTargetStatus, 'ok'>): string {
+  if (reason === 'unsupported-effort') return `the model does not support effort "${target.effort}"`;
+  if (reason === 'provider-disabled') return 'the provider is disabled or unavailable in this domain';
+  return reason === 'unknown-model' ? 'the model is unknown' : 'the model is disabled';
+}
+
+export class RouteTargetError extends Error {
   constructor(
     readonly target: RouteTarget,
     readonly role: string,
-    reason: Exclude<RouteTargetStatus, 'ok'>,
+    readonly reason: Exclude<RouteTargetStatus, 'ok'>,
     explicit: boolean,
+    readonly supported?: string[],
   ) {
-    const detail = reason === 'provider-disabled' ? 'the provider is disabled or unavailable in this domain'
-      : reason === 'unknown-model' ? 'the model is unknown' : 'the model is disabled';
     const action = explicit ? 'Choose an enabled provider/model override.' : 'Configure an enabled model or fallback in Agent Routing.';
-    super(`Cannot route ${role} to ${target.provider}/${target.model} because ${detail}. ${action}`);
+    super(`Cannot route ${role} to ${formatTarget(target)} because ${targetProblem(target, reason)}. ${action}`);
   }
 
   toResponse() {
-    return { error: 'model-disabled', provider: this.target.provider, model: this.target.model, role: this.role, message: this.message };
+    const { provider, model, effort } = this.target;
+    if (this.reason === 'unsupported-effort') {
+      return { error: 'unsupported-effort', provider, model, effort, supported: this.supported };
+    }
+    return { error: 'model-disabled', provider, model, effort, role: this.role, message: this.message };
   }
 }
 
@@ -128,7 +141,8 @@ export class AgentRouter {
   constructor(
     rootDir: string,
     private readonly onQuotaFallback?: (provider: ProviderId) => void,
-    private readonly providers?: Pick<ProviderRegistry, 'resolveModel' | 'validateRouteTarget'>,
+    private readonly providers?: Pick<ProviderRegistry,
+      'resolveModel' | 'validateRouteTarget' | 'getEnabledRoutingModels' | 'supportedEfforts' | 'defaultEffort' | 'getProvider'>,
   ) {
     this.primaryPath = path.join(rootDir, 'config/routing.json');
     this.fallbackPath = path.join(rootDir, 'config/routing.example.json');
@@ -221,7 +235,19 @@ export class AgentRouter {
 
   private canonicalTarget(target: RouteTarget): RouteTarget {
     if (!this.providers || typeof target.model !== 'string') return target;
-    return { provider: target.provider, model: this.providers.resolveModel(target.provider, target.model).value };
+    const { provider } = target;
+    const model = this.providers.resolveModel(provider, target.model);
+    return {
+      provider,
+      model: model.value,
+      effort: target.effort === undefined ? model.effort ?? this.providers.defaultEffort(provider, model.value) : target.effort,
+    };
+  }
+
+  effortWarnings(target: RouteTarget): string[] {
+    if (target.effort === undefined || !this.providers ||
+        this.providers.supportedEfforts(target.provider, target.model) !== undefined) return [];
+    return [`Effort levels are unknown for ${target.provider}/${target.model}; using "${target.effort}".`];
   }
 
   private enabledTarget(target?: RouteTarget, domain?: DomainName): RouteTarget | undefined {
@@ -230,36 +256,44 @@ export class AgentRouter {
 
   private resolveTarget(
     route: ResolvedRoute,
-    params: { domain?: DomainName; exhaustedProviders?: Set<ProviderId> },
+    params: { domain?: DomainName; effort?: string; exhaustedProviders?: Set<ProviderId> },
     rule?: RoleRoutingRule,
   ): AgentRoute {
+    const effortOverride = this.config.allowAgentOverride ? params.effort : undefined;
+    if (effortOverride !== undefined) route = { ...route, effort: effortOverride };
     const status = this.targetStatus(route, params.domain);
     const primary = this.canonicalTarget(route);
     const fallback = rule
       ? this.pickFallbackTarget(rule, primary, params.domain, status !== 'ok')
       : this.enabledTarget(route.fallback, params.domain);
-    const explicit = route.source === 'override';
+    const explicit = route.source === 'override' || effortOverride !== undefined;
     if (status !== 'ok') {
-      if (explicit || !fallback) throw new ModelDisabledError(primary, route.normalizedRole, status, explicit);
-      const fallbackReason = `${route.model} disabled`;
+      if (explicit || !fallback) {
+        const supported = status === 'unsupported-effort' ? this.providers?.supportedEfforts(primary.provider, primary.model) : undefined;
+        throw new RouteTargetError(primary, route.normalizedRole, status, explicit, supported);
+      }
+      const fallbackReason = status === 'disabled' ? `${route.model} disabled`
+        : `${formatTarget(primary)} unavailable because ${targetProblem(primary, status)}`;
       return {
         ...route,
         ...fallback,
+        effort: fallback.effort,
         fallback: undefined,
         fromModel: route.model,
         usedFallback: true,
         fallbackReason,
-        warnings: [`${fallbackReason}. Using ${fallback.provider}/${fallback.model}.`],
+        warnings: [`${fallbackReason}. Using ${formatTarget(fallback)}.`, ...this.effortWarnings(fallback)],
       };
     }
     const resolved: AgentRoute = {
       ...route,
       ...primary,
-      fallback: fallback?.provider === primary.provider && fallback.model === primary.model ? undefined : fallback,
+      fallback: fallback?.provider === primary.provider && fallback.model === primary.model &&
+        fallback.effort === primary.effort ? undefined : fallback,
       fromModel: primary.model !== route.model ? route.model : undefined,
-      warnings: [],
+      warnings: this.effortWarnings(primary),
     };
-    return explicit ? resolved : this.applyQuotaFallback(resolved, params.exhaustedProviders);
+    return route.source === 'override' ? resolved : this.applyQuotaFallback(resolved, params.exhaustedProviders);
   }
 
   private applyQuotaFallback(
@@ -281,11 +315,12 @@ export class AgentRouter {
       ...route,
       provider: route.fallback.provider,
       model: route.fallback.model,
+      effort: route.fallback.effort,
       fallback: undefined,
       fromModel: route.fromModel ?? route.model,
       usedFallback: true,
       fallbackReason,
-      warnings: [...route.warnings, `${fallbackReason}. Using ${route.fallback.provider}/${route.fallback.model}.`],
+      warnings: [`${fallbackReason}. Using ${formatTarget(route.fallback)}.`, ...this.effortWarnings(route.fallback)],
     };
   }
 
@@ -296,6 +331,7 @@ export class AgentRouter {
     complexity?: TaskComplexity;
     provider?: ProviderId;
     model?: string;
+    effort?: string;
     domain?: DomainName;
     exhaustedProviders?: Set<ProviderId>;
   }): AgentRoute {
@@ -311,21 +347,18 @@ export class AgentRouter {
       if (this.config.roles[mapped]) normalizedRole = mapped;
     }
 
-    if (
-      this.config.allowAgentOverride &&
-      params.provider &&
-      VALID_PROVIDERS.has(params.provider) &&
-      typeof params.model === 'string' &&
-      params.model.trim()
-    ) {
-      return this.resolveTarget({
-        provider: params.provider,
-        model: params.model.trim(),
-        normalizedRole: normalizedRole || 'custom',
-        matchedRouteType: 'override',
-        complexity: params.complexity,
-        source: 'override',
-      }, params);
+    if (this.config.allowAgentOverride && params.provider && VALID_PROVIDERS.has(params.provider)) {
+      const model = typeof params.model === 'string' ? params.model.trim() : '';
+      if (model) {
+        return this.resolveTarget({
+          provider: params.provider,
+          model,
+          normalizedRole: normalizedRole || 'custom',
+          matchedRouteType: 'override',
+          complexity: params.complexity,
+          source: 'override',
+        }, params);
+      }
     }
 
     // 1. Explicit granular task route match
@@ -334,8 +367,7 @@ export class AgentRouter {
       const { target } = this.pickTargetForComplexity(rule, params.complexity);
       return this.resolveTarget(
         {
-          provider: target.provider,
-          model: target.model,
+          ...target,
           normalizedRole,
           matchedRouteType: 'task',
           complexity: params.complexity || 'medium',
@@ -352,8 +384,7 @@ export class AgentRouter {
       const { target, usedComplexity } = this.pickTargetForComplexity(rule, params.complexity);
       return this.resolveTarget(
         {
-          provider: target.provider,
-          model: target.model,
+          ...target,
           normalizedRole,
           matchedRouteType: 'workflow',
           complexity: params.complexity || 'medium',
@@ -370,8 +401,7 @@ export class AgentRouter {
       const { target } = this.pickTargetForComplexity(classified.rule, params.complexity);
       return this.resolveTarget(
         {
-          provider: target.provider,
-          model: target.model,
+          ...target,
           normalizedRole: classified.key,
           matchedRouteType: 'task',
           complexity: params.complexity || 'medium',
@@ -385,8 +415,7 @@ export class AgentRouter {
     // 4. Default orchestrator fallback
     return this.resolveTarget(
       {
-        provider: this.config.defaultOrchestrator.provider,
-        model: this.config.defaultOrchestrator.model,
+        ...this.config.defaultOrchestrator,
         fallback: this.config.defaultOrchestratorFallback,
         normalizedRole: normalizedRole || 'implementer-medium',
         matchedRouteType: 'fallback',
@@ -410,12 +439,19 @@ export class AgentRouter {
       targets.push(['Fallback', r.fallback]);
       const enabled = targets.flatMap(([label, target]) => {
         const model = this.enabledTarget(target, domain);
-        return model ? [`${label} \`${model.provider}/${model.model}\``] : [];
+        return model ? [`${label} \`${formatTarget(model)}\``] : [];
       });
       return enabled.length ? [`- \`${k}\` (${r.label}): ${enabled.join(' | ')}`] : [];
     };
     const workflowLines = Object.entries(this.config.roles).filter(([key]) => !this.isHubOnlyRole(key)).flatMap(formatRule);
     const taskLines = Object.entries(this.config.taskRoutes || {}).filter(([key]) => !this.isHubOnlyRole(key)).flatMap(formatRule);
+    const modelLines = Object.entries(this.providers?.getEnabledRoutingModels(domain) ?? {}).flatMap(([provider, models]) =>
+      models.map(({ value, alias, effort, usage, variantId }) => {
+        const note = usage?.replace(/\s+/g, ' ').trim() ?? '';
+        const brief = note.length > 160 ? `${note.slice(0, 159).trimEnd()}…` : note;
+        const target = variantId && effort !== undefined ? `${provider}/${value} @${effort}` : `${provider}/${value}`;
+        return `- \`${target}\`${alias ? ` — ${alias}` : ''}${!variantId && effort ? ` — effort: ${effort}` : ''}${brief ? ` — usage: ${brief}` : ''}`;
+      }));
     return [
       `# niu-heimar Agent Routing & Delegation Policy (Session ${sessionId})`,
       '',
@@ -427,12 +463,16 @@ export class AgentRouter {
       '```',
       'Then monitor or steer workers with `hc wait <herdr_id>`, `hc read <herdr_id>`, and `hc send <herdr_id> "<msg>"`.',
       'Check `resolved.warnings` for fallback details. A 422 `model-disabled` response identifies the route that needs an enabled model.',
+      ...(this.config.allowAgentOverride
+        ? ['Optional `effort` (e.g. `high`) in the delegate body overrides the route’s effort. A 422 `unsupported-effort` response lists the supported levels.']
+        : []),
       '',
       '## Workflow Stage Routes',
       ...workflowLines,
       '',
       '## Granular Task Routes',
       ...taskLines,
+      ...(modelLines.length ? ['', '## Available Models', ...modelLines] : []),
     ].join('\n');
   }
 }

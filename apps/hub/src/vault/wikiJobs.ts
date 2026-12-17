@@ -38,7 +38,7 @@ interface WikiJob {
 interface WikiJobsOptions {
   project(id: string): WikiProject | undefined;
   blocked(): boolean;
-  route(complexity: TaskComplexity): RouteTarget & { fallback?: RouteTarget };
+  route(complexity: TaskComplexity, domain: DomainName): RouteTarget & { fallback?: RouteTarget };
   run(target: RouteTarget, prompt: string, domain: DomainName, signal: AbortSignal): Promise<string>;
   changed?(): void;
   log?(message: string): void;
@@ -541,7 +541,7 @@ export class WikiJobs {
     conflict?: { page: WikiCuratedPage; base: WikiPageBase; source: WikiPlan['source']; newLimit: number }) {
     const approval = 'approvedText' in snapshot;
     const route = this.options.route(approval ? 'low' : snapshot.event.action === 'update' &&
-      !this.pageBase(project, 'index').note ? 'high' : 'medium');
+      !this.pageBase(project, 'index').note ? 'high' : 'medium', job.domain);
     const targets = [route, route.fallback].filter((target): target is RouteTarget => Boolean(target));
     const failures: string[] = [];
     for (const target of targets) {

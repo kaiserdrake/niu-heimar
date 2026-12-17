@@ -92,13 +92,16 @@ export interface AgentEdge {
 export interface RouteTarget {
   provider: ProviderId;
   model: string;
+  effort?: string;
 }
 
-export type RouteTargetStatus = 'ok' | 'disabled' | 'unknown-model' | 'provider-disabled';
+export type RouteTargetStatus = 'ok' | 'disabled' | 'unknown-model' | 'provider-disabled' | 'unsupported-effort';
 
 export interface RoutingProblem {
   provider: string;
   model: string;
+  effort?: string;
+  supported?: string[];
   /** Dot-separated location in routing, or providers.<id>.defaultModel. */
   path: string;
   reason: Exclude<RouteTargetStatus, 'ok'>;
@@ -186,22 +189,44 @@ export interface ProviderModelOption {
   description?: string;
   /** Model family from the provider, when supplied. */
   line?: string | null;
+  efforts?: string[];
+  defaultEffort?: string;
 }
 
 export interface ProviderModelPref {
   alias?: string;
+  usage?: string;
+  effort?: string;
   enabled: boolean;
 }
 
 export type ProviderModelPrefsPatch = Record<string, Partial<ProviderModelPref>>;
 
+export interface ModelVariant {
+  id: string;
+  model: string;
+  effort: string;
+  alias: string;
+  usage?: string;
+  enabled: boolean;
+}
+
+/** Merge by stable ID. New IDs need model, effort and alias. Null deletes an entry. */
+export type ProviderVariantsPatch = Record<string, Partial<Omit<ModelVariant, 'id'>> | null>;
+
 export interface RoutingModelInfo {
   value: string;
   label: string;
   alias?: string;
+  usage?: string;
   enabled: boolean;
   stale?: boolean;
   description?: string;
+  efforts?: string[];
+  defaultEffort?: string;
+  effort?: string;
+  variants?: ModelVariant[];
+  variantId?: string;
 }
 
 export interface ProviderConfig {
@@ -216,20 +241,24 @@ export interface ProviderConfig {
   baseUrl?: string;
   modelsCmd?: string;
   allowInWorkDomain: boolean;
+  latestOnly?: boolean;
   defaultModel: string;
+  defaultEffort?: string;
   cachedModels: ProviderModelOption[];
   /** Models absent from the last live fetch. */
   staleModels?: ProviderModelOption[];
   /** Missing entries are enabled by default. */
   modelPrefs?: Record<string, ProviderModelPref>;
+  variants?: ModelVariant[];
   /** Legacy input folded into modelPrefs when the hub loads this config. */
   readonly disabledModels?: string[];
   modelsFetchedAt: string | null;
   modelsSource: 'live' | 'preset';
 }
 
-export type ProviderPatch = Partial<Omit<ProviderConfig, 'modelPrefs' | 'disabledModels'>> & {
+export type ProviderPatch = Partial<Omit<ProviderConfig, 'modelPrefs' | 'variants' | 'disabledModels'>> & {
   modelPrefs?: ProviderModelPrefsPatch;
+  variants?: ProviderVariantsPatch;
 };
 
 export interface ProviderRuntimeStatus {
@@ -247,6 +276,7 @@ export interface ProviderRuntimeStatus {
 }
 
 export interface ProviderEntry extends ProviderConfig {
+  supportsLatestOnly?: boolean;
   status?: ProviderRuntimeStatus;
 }
 
