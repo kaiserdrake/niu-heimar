@@ -71,6 +71,7 @@ export function ProviderCard({
   const [modelsCmd, setModelsCmd] = useState(provider.modelsCmd || '');
   const [defaultModel, setDefaultModel] = useState(provider.defaultModel || '');
   const [allowInWorkDomain, setAllowInWorkDomain] = useState(provider.allowInWorkDomain);
+  const [latestOnly, setLatestOnly] = useState(provider.latestOnly ?? false);
   const [savingConfig, setSavingConfig] = useState(false);
   const defaultModelId = useId();
 
@@ -80,7 +81,8 @@ export function ProviderCard({
     setModelsCmd(provider.modelsCmd || '');
     setDefaultModel(provider.defaultModel || '');
     setAllowInWorkDomain(provider.allowInWorkDomain);
-  }, [provider.baseUrl, provider.command, provider.modelsCmd, provider.defaultModel, provider.allowInWorkDomain]);
+    setLatestOnly(provider.latestOnly ?? false);
+  }, [provider.baseUrl, provider.command, provider.modelsCmd, provider.defaultModel, provider.allowInWorkDomain, provider.latestOnly]);
 
   const status = provider.status;
   const models = allProviderModels(provider);
@@ -573,6 +575,25 @@ export function ProviderCard({
               </div>
             )}
           </div>
+
+          {provider.supportsLatestOnly && (
+            <label className="flex items-start gap-2 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={latestOnly}
+                onChange={async (e) => {
+                  const enabled = e.target.checked;
+                  setLatestOnly(enabled);
+                  await onUpdate({ latestOnly: enabled });
+                  await onFetchModels();
+                }}
+              />
+              <span>
+                <span className="block" style={{ color: t.textSecondary }}>Fetch only latest version of each model</span>
+                <span className="block text-[10.5px]" style={{ color: t.textMuted }}>e.g. Sonnet 5.5 only, hide Sonnet 4.6</span>
+              </span>
+            </label>
+          )}
 
           <div className="flex items-center justify-between gap-2 pt-1">
             <label className="inline-flex items-center gap-2 cursor-pointer text-[11px]" style={{ color: t.textSecondary }}>

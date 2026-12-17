@@ -65,6 +65,7 @@ export function buildHcEnv(): NodeJS.ProcessEnv {
 export function inferProviderFromArgv(argv: string[] = [], labels: Record<string, string> = {}): {
   provider: ProviderId;
   model: string;
+  effort?: string;
   role: string;
   name: string;
 } {
@@ -92,7 +93,7 @@ export function inferProviderFromArgv(argv: string[] = [], labels: Record<string
 
   const role = labelRole || (bin === 'sh' || bin === 'bash' || bin === 'zsh' ? 'shell' : 'worker');
   const name = labelName || (role === 'orchestrator' ? 'Main Lead' : role);
-  return { provider, model, role, name };
+  return { provider, model, effort: labels.effort || undefined, role, name };
 }
 
 export function sessionSendTarget(nodes: AgentRunRecord[], sessionId: string, domain: DomainName,
@@ -143,10 +144,24 @@ export function isAutoModeArgv(argv: string[] | undefined): boolean {
   return Boolean(argv?.some((a) => AUTO_MODE_FLAGS.includes(a)));
 }
 
+export function providerEffortArgs(provider: ProviderId, effort?: string): string[] {
+  // Effort can come back from the database or a terminal label, so check it before it reaches argv.
+  if (effort === undefined || !/^[a-z][a-z0-9_-]{0,39}$/.test(effort)) return [];
+  switch (provider) {
+    case 'claude':
+    case 'gemini-neon':
+      return ['--effort', effort];
+    case 'codex':
+      return ['-c', `model_reasoning_effort=${effort}`];
+    default:
+      return [];
+  }
+}
+
 export function providerToCliBinary(
   provider: ProviderId,
   model: string,
-  options?: { task?: string; bypassPermissions?: boolean; permissionMode?: PermissionMode; addDirs?: string[] }
+  options?: { task?: string; effort?: string; bypassPermissions?: boolean; permissionMode?: PermissionMode; addDirs?: string[] }
 ): string[] {
   const trimmed = (model || '').trim();
   const hasExplicitModel = Boolean(trimmed && trimmed !== 'default' && trimmed !== 'auto');
@@ -156,7 +171,7 @@ export function providerToCliBinary(
 
   switch (provider) {
     case 'claude': {
-      const args = ['claude'];
+      const args = ['claude', ...providerEffortArgs(provider, options?.effort)];
       if (hasExplicitModel) args.push('--model', trimmed);
       if (mode === 'auto') args.push('--dangerously-skip-permissions');
       else if (mode === 'accept-edits') args.push('--permission-mode', 'acceptEdits');
@@ -165,7 +180,7 @@ export function providerToCliBinary(
       return args;
     }
     case 'gemini-neon': {
-      const args = ['agy', '--model', hasExplicitModel ? trimmed : 'gemini-4-neon-medium'];
+      const args = ['agy', '--model', hasExplicitModel ? trimmed : 'gemini-4-neon-medium', ...providerEffortArgs(provider, options?.effort)];
       if (mode === 'auto') args.push('--dangerously-skip-permissions');
       else if (mode === 'accept-edits') args.push('--mode', 'accept-edits');
       else if (mode === 'plan') args.push('--mode', 'plan');
@@ -173,7 +188,7 @@ export function providerToCliBinary(
       return args;
     }
     case 'codex': {
-      const args = ['codex', '--no-daemon'];
+      const args = ['codex', '--no-daemon', ...providerEffortArgs(provider, options?.effort)];
       if (hasExplicitModel) args.push('--model', trimmed);
       // Auto keeps the workspace-write sandbox and has approval requests reviewed automatically.
       if (mode === 'auto') {
@@ -208,12 +223,14 @@ function providerToHeadlessArgs(
   model: string,
   prompt: string,
   allowPermissions = false,
-  addDirs: string[] = []
+  addDirs: string[] = [],
+  effort?: string,
 ): { cmd: string; args: string[]; streamMode: 'agy-json' | 'claude-json' | 'plain' } {
   const trimmed = (model || '').trim();
   const hasExplicitModel = Boolean(trimmed && trimmed !== 'default' && trimmed !== 'auto');
   const resolvedModel = hasExplicitModel ? trimmed : 'gemini-4-neon-medium';
   const addDirFlags = addDirs.flatMap((dir) => ['--add-dir', dir]);
+  const effortFlags = providerEffortArgs(provider, effort);
   switch (provider) {
     case 'gemini-neon':
       return {
@@ -228,6 +245,7 @@ function providerToHeadlessArgs(
               '--dangerously-skip-permissions',
               '--model',
               resolvedModel,
+              ...effortFlags,
               ...addDirFlags,
             ]
           : [
@@ -239,6 +257,7 @@ function providerToHeadlessArgs(
               'accept-edits',
               '--model',
               resolvedModel,
+              ...effortFlags,
               ...addDirFlags,
             ],
       };
@@ -247,14 +266,14 @@ function providerToHeadlessArgs(
         cmd: 'claude',
         streamMode: 'claude-json',
         args: hasExplicitModel
-          ? ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--model', resolvedModel, ...addDirFlags]
-          : ['-p', prompt, '--output-format', 'stream-json', '--verbose', ...addDirFlags],
+          ? ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--model', resolvedModel, ...effortFlags, ...addDirFlags]
+          : ['-p', prompt, '--output-format', 'stream-json', '--verbose', ...effortFlags, ...addDirFlags],
       };
     case 'codex':
       return {
         cmd: 'codex',
         streamMode: 'plain',
-        args: hasExplicitModel ? ['exec', '--model', resolvedModel, prompt] : ['exec', prompt],
+        args: [...effortFlags, 'exec', ...(hasExplicitModel ? ['--model', resolvedModel] : []), prompt],
       };
     case 'opencode': {
       const args = ['run'];
@@ -867,6 +886,7 @@ export class HerdrCoreBridge {
   async spawnInteractiveAgent(params: {
     provider: ProviderId;
     model: string;
+    effort?: string;
     cwd: string;
     sessionId: string;
     role: string;
@@ -887,6 +907,7 @@ export class HerdrCoreBridge {
 
     const cli = providerToCliBinary(params.provider, params.model, {
       task: fullTask,
+      effort: params.effort,
       bypassPermissions: params.bypassPermissions,
       permissionMode: params.permissionMode,
       addDirs: params.addDirs?.filter((dir) => fs.existsSync(dir)),
@@ -910,6 +931,7 @@ export class HerdrCoreBridge {
       '--label',
       `name=${params.name}`,
     ];
+    if (params.effort !== undefined) args.push('--label', `effort=${params.effort}`);
     if (params.parentHerdrId) {
       args.push('--parent', params.parentHerdrId);
     } else {
@@ -1107,6 +1129,7 @@ export class HerdrCoreBridge {
     fallback?: {
       provider: ProviderId;
       model: string;
+      effort?: string;
       cwd: string;
       allowPermissions?: boolean;
       addDirs?: string[];
@@ -1193,7 +1216,8 @@ export class HerdrCoreBridge {
         fallback.model,
         message,
         Boolean(fallback.allowPermissions),
-        fallback.addDirs || []
+        fallback.addDirs || [],
+        fallback.effort,
       );
 
       return await new Promise((resolve) => {

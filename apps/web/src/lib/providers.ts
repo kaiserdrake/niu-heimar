@@ -78,6 +78,26 @@ export function isModelSentinel(value: string): boolean {
   return value === 'default' || value === 'auto';
 }
 
+export function supportedModelEfforts(provider: string, model: RoutingModelInfo): string[] | undefined {
+  if (isModelSentinel(model.value) || !['claude', 'codex', 'gemini-neon'].includes(provider) ||
+      (provider === 'gemini-neon' && /-(?:none|low|medium|high|xhigh|max)$/i.test(model.value))) return [];
+  return model.efforts;
+}
+
+export function applyModelPreferences(entry: ProviderEntry, model: RoutingModelInfo): RoutingModelInfo {
+  const pref = Object.hasOwn(entry.modelPrefs ?? {}, model.value) ? entry.modelPrefs?.[model.value] : undefined;
+  const enabled = isModelSentinel(model.value) || (pref?.enabled ?? !entry.disabledModels?.includes(model.value));
+  return {
+    ...model,
+    alias: pref?.alias,
+    usage: pref?.usage,
+    effort: pref?.effort,
+    enabled,
+    variants: entry.variants?.filter((variant) => variant.model === model.value)
+      .map((variant) => ({ ...variant, enabled: enabled && variant.enabled })),
+  };
+}
+
 /** Catalog fallback when the routing models endpoint is unavailable. */
 export function providerRoutingModels(entry: ProviderEntry): RoutingModelInfo[] {
   const models = new Map(allProviderModels(entry).map((model) => [model.value, model]));
@@ -87,21 +107,17 @@ export function providerRoutingModels(entry: ProviderEntry): RoutingModelInfo[] 
     models.set(model.value, model);
     stale.add(model.value);
   }
-  for (const value of Object.keys(entry.modelPrefs ?? {})) {
+  for (const value of [
+    ...Object.keys(entry.modelPrefs ?? {}).filter((value) => !(entry.id === 'claude' && entry.latestOnly)),
+    ...(entry.variants ?? []).map((variant) => variant.model),
+  ]) {
     if (models.has(value) || isModelSentinel(value)) continue;
     models.set(value, { value, label: value });
     stale.add(value);
   }
-  const disabled = new Set(entry.disabledModels);
-  return [...models.values()].map((model) => {
-    const pref = Object.hasOwn(entry.modelPrefs ?? {}, model.value) ? entry.modelPrefs?.[model.value] : undefined;
-    return {
-      ...model,
-      alias: pref?.alias,
-      enabled: isModelSentinel(model.value) || (pref?.enabled ?? !disabled.has(model.value)),
-      stale: stale.has(model.value) || undefined,
-    };
-  });
+  return [...models.values()].map((model) => applyModelPreferences(entry, {
+    ...model, enabled: true, stale: stale.has(model.value) || undefined,
+  }));
 }
 
 /** The latest fetched models, or the provider preset before its first fetch. */
