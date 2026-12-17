@@ -33,8 +33,9 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
   const exported = dialog === 'export' ? exportRoutingMarkdown(routing, catalog, includeModels) : '';
   const rows = dialog === 'import' ? parseRoutingMarkdown(input, routing, catalog) : [];
   const cells = rows.filter((r) => r.section).flatMap((r) => [r.primary, r.fallback]);
-  const usable = cells.filter((c) => c?.target).length;
-  const unavailable = cells.filter((c) => c?.problem).length;
+  const available = cells.filter((c) => c?.target && !c.problem).length;
+  const disabled = cells.filter((c) => c?.target && c.problem).length;
+  const skipped = cells.filter((c) => c?.problem && !c.target).length;
   const unknown = rows.filter((r) => !r.section).length;
 
   const taken = new Set((routing.presets ?? []).map((p) => p.name.toLowerCase()));
@@ -93,10 +94,10 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
 
   return (
     <div className="flex items-center gap-2">
-      <button type="button" onClick={() => setDialog('export')} className={buttonClass} style={buttonStyle}>
+      <button type="button" title="Export Markdown with real model IDs" onClick={() => setDialog('export')} className={buttonClass} style={buttonStyle}>
         <Download className="w-3.5 h-3.5" /> Export table
       </button>
-      <button type="button" onClick={() => setDialog('import')} className={buttonClass} style={buttonStyle}>
+      <button type="button" title="Import Markdown with real model IDs" onClick={() => setDialog('import')} className={buttonClass} style={buttonStyle}>
         <Upload className="w-3.5 h-3.5" /> Import table
       </button>
 
@@ -128,7 +129,7 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
                       setCopied(false);
                     }}
                   />
-                  Include the list of available models
+                  Include the list of enabled models
                 </label>
                 <div className="flex justify-end gap-2">
                   <button type="button" onClick={close} className={buttonClass} style={buttonStyle}>
@@ -152,6 +153,9 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
               </>
             ) : (
               <>
+                <p className="text-xs" style={{ color: t.textSecondary }}>
+                  Use real <code>provider/model</code> IDs or <code>provider/model@effort</code> for an explicit effort.
+                </p>
                 <textarea
                   autoFocus
                   aria-label="Paste the filled Markdown table"
@@ -204,8 +208,10 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
                         </tbody>
                       </table>
                     </div>
-                    <div role="status" className="text-xs" style={{ color: unavailable || unknown ? t.red : t.textSecondary }}>
-                      {usable} available · {unavailable} unavailable (kept as is)
+                    <div role="status" className="text-xs" style={{ color: disabled || skipped || unknown ? t.red : t.textSecondary }}>
+                      {available} available
+                      {disabled > 0 && ` · ${disabled} disabled (will be applied)`}
+                      {skipped > 0 && ` · ${skipped} skipped (kept as is)`}
                       {unknown > 0 && ` · ${unknown} unknown key${unknown === 1 ? '' : 's'}`}
                     </div>
                   </>
@@ -246,7 +252,7 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
                   )}
                   <button
                     type="button"
-                    disabled={!usable || (target === 'new' && taken.has(newName.toLowerCase()))}
+                    disabled={available + disabled === 0 || (target === 'new' && taken.has(newName.toLowerCase()))}
                     onClick={apply}
                     className={buttonClass}
                     style={{ color: t.blue, border: `1px solid ${t.blue}55` }}
