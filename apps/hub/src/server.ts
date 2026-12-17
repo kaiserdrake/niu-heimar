@@ -1,6 +1,6 @@
 import { settleTypedAnswer } from './answerSettle.js';
 import { registerSessionMcps } from './vault/mcp.js';
-import { isMcpAllowedInDomain } from './guard.js';
+import { isMcpAllowedInDomain, redactSecrets } from './guard.js';
 import { parseBlockedTerminalPrompt } from './promptParse.js';
 import { registerPluginRoutes } from './pluginRoutes.js';
 import { latestLeadRun, sessionAttention, statusDrifted } from './sessionWaiting.js';
@@ -28,9 +28,10 @@ import { TranscriptResolver } from './transcriptResolver.js';
 import { notifyApproval, notifyFeedback, type ApprovalDeps } from './vault/approval.js';
 import { buildVaultBrief } from './vault/brief.js';
 import { forwardVaultEvents, registerVaultRoutes } from './vault/routes.js';
-import { VaultService, type SessionInfo } from './vault/service.js';
+import { VaultError, VaultService, type SessionInfo } from './vault/service.js';
 import { WikiJobs } from './vault/wikiJobs.js';
 import { runWikiCurator } from './vault/wikiCurator.js';
+import { CuratorError } from './vault/wikiResponse.js';
 import { copyWikiSession, wikiWorkerEvidence } from './vault/wikiSessionContext.js';
 import type { WikiSessionEvent } from './vault/wikiPage.js';
 import { wikiNoteEvidence, type SessionCapture } from './vault/wikiSnapshot.js';
@@ -53,7 +54,7 @@ import {
   isAutoModeArgv,
 } from './herdr.js';
 import { ProviderRegistry, type RegisterProviderInput } from './providers.js';
-import { AgentRouter, WIKI_CURATOR_ROLE } from './routing.js';
+import { AgentRouter, ModelDisabledError, WIKI_CURATOR_ROLE } from './routing.js';
 import { TerminalManager } from './terminal.js';
 import type {
   AgentRunRecord,
@@ -63,8 +64,8 @@ import type {
   PermissionMode,
   ProjectConfig,
   ProposalStatus,
-  ProviderConfig,
   ProviderId,
+  ProviderPatch,
   RouteTarget,
   RoutingConfigFile,
   SessionRecord,
@@ -181,8 +182,12 @@ const imageScope = (id: string, domain: string) => JSON.stringify([domain, id]);
 const saveImage = (id: string, domain: string) => (data: string) => traceImages.store(imageScope(id, domain), data);
 const usageLimits = new UsageLimitsMonitor();
 const discord = createDiscord(expandHome(process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide'));
-const router = new AgentRouter(ROOT_DIR, provider => discord.limit(provider, true));
 const depsManager = new DependencyManager(ROOT_DIR);
+const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSessions().length > 0, OLLAMA_API_KEY, () => {
+  router = createRouter();
+});
+const createRouter = () => new AgentRouter(ROOT_DIR, provider => discord.limit(provider, true), providerRegistry);
+let router = createRouter();
 const herdr = new HerdrCoreBridge();
 const workspace = new WorkspaceService();
 const terminals = new TerminalManager();
@@ -581,7 +586,7 @@ function buildLeadDelegationBrief(sessionId: string): string {
     `  curl -sS -X POST ${hubUrl}/api/vault/notes/<note id>/decision -H 'Content-Type: application/json' -d '{"sessionId":"${sessionId}","decision":"approved|rejected","baseVersion":<version the user saw>}'`,
     "  The note id and version are in the note's frontmatter. Only record the user's own decision, never your judgement or a worker's report; if it is unclear which proposal or decision they mean, ask. Do not edit the status in the file.",
     '',
-    router.renderDelegationPolicy(sessionId, hubUrl),
+    router.renderDelegationPolicy(sessionId, hubUrl, vaultSessionInfo(sessionId)?.domain),
     '',
     buildSessionVaultBrief(sessionId),
     DELEGATION_BRIEF_CLOSE,
@@ -838,8 +843,6 @@ async function ensureSessionLeadTerminal(sessionId: string): Promise<string | nu
   return task;
 }
 
-const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSessions().length > 0, OLLAMA_API_KEY);
-
 usageLimits.startBackgroundPolling();
 
 if (db.listSessions().length === 0) {
@@ -897,8 +900,27 @@ let agentsBlocked = false;
 const wikiJobs = new WikiJobs(db, vault, {
   project: id => projectsById.get(id),
   blocked: () => agentsBlocked,
-  route: complexity => router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity }),
-  async run(target, prompt, domain, signal) {
+  route(complexity) {
+    try {
+      return router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity });
+    } catch (err) {
+      if (!(err instanceof ModelDisabledError)) throw err;
+      const message = redactSecrets(err.message);
+      app.log.warn(`Wiki curator skipped. ${message}`);
+      throw new VaultError(422, message);
+    }
+  },
+  async run(target: RouteTarget & { fallback?: RouteTarget }, prompt, domain, signal) {
+    // WikiJobs supplies the job's domain at execution and tries the route's fallback on CuratorError.
+    const status = providerRegistry.validateRouteTarget(target, domain);
+    if (status !== 'ok') {
+      if (target.fallback && providerRegistry.validateRouteTarget(target.fallback, domain) === 'ok') {
+        throw new CuratorError('Primary curator route is unavailable in this domain');
+      }
+      const message = redactSecrets(new ModelDisabledError(target, WIKI_CURATOR_ROLE, status, false).message);
+      app.log.warn(`Wiki curator skipped. ${message}`);
+      throw new VaultError(422, message);
+    }
     const started = Date.now();
     const output = await runWikiCurator(target, `${INTERNAL_PROMPT_MARKER}\n${prompt}`, signal, buildHcEnv().PATH ?? '');
     try {
@@ -1425,7 +1447,10 @@ app.put<{ Body: { worktreeByDefault: boolean } }>('/api/settings/worktree', asyn
   return { worktreeByDefault };
 });
 
-app.get('/api/routing', async () => ({ routing: router.getConfig() }));
+app.get<{ Querystring: { domain?: DomainName } }>('/api/routing', async (req) => {
+  const routing = router.getConfig();
+  return { routing, problems: providerRegistry.getRoutingProblems(routing, req.query.domain) };
+});
 
 async function getExhaustedProviders(): Promise<Set<ProviderId>> {
   const exhausted = new Set<ProviderId>();
@@ -1443,6 +1468,7 @@ async function getExhaustedProviders(): Promise<Set<ProviderId>> {
 }
 
 app.post<{
+  Querystring: { domain?: DomainName };
   Body: {
     role?: string;
     taskType?: string;
@@ -1451,24 +1477,30 @@ app.post<{
     provider?: ProviderId;
     model?: string;
   };
-}>('/api/routing/resolve', async (req) => {
+}>('/api/routing/resolve', async (req, reply) => {
   const exhaustedProviders = await getExhaustedProviders();
-  const resolved = router.resolveRoute({
-    role: req.body?.role,
-    taskType: req.body?.taskType,
-    task: req.body?.task,
-    complexity: req.body?.complexity,
-    provider: req.body?.provider,
-    model: req.body?.model,
-    exhaustedProviders,
-  });
-  return { resolved, exhaustedProviders: Array.from(exhaustedProviders) };
+  try {
+    const resolved = router.resolveRoute({
+      role: req.body?.role,
+      taskType: req.body?.taskType,
+      task: req.body?.task,
+      complexity: req.body?.complexity,
+      provider: req.body?.provider,
+      model: req.body?.model,
+      domain: req.query.domain,
+      exhaustedProviders,
+    });
+    return { resolved, exhaustedProviders: Array.from(exhaustedProviders) };
+  } catch (err) {
+    if (!(err instanceof ModelDisabledError)) throw err;
+    return reply.code(422).send(err.toResponse());
+  }
 });
 
 app.get<{ Querystring: { sessionId?: string } }>('/api/routing/policy', async (req) => {
   const sid = req.query?.sessionId || '<session-id>';
   const hubUrl = `http://${HUB_HOST === '0.0.0.0' ? '127.0.0.1' : HUB_HOST}:${HUB_PORT}`;
-  return { policy: router.renderDelegationPolicy(sid, hubUrl) };
+  return { policy: router.renderDelegationPolicy(sid, hubUrl, vaultSessionInfo(sid)?.domain) };
 });
 
 app.get<{ Querystring: { check?: string } }>('/api/providers', async (req) => {
@@ -1492,16 +1524,21 @@ app.post<{ Body: RegisterProviderInput }>('/api/providers', async (req, reply) =
   return reply.code(201).send({ provider, providers: state.providers });
 });
 
-app.patch<{ Params: { id: string }; Body: Partial<ProviderConfig> }>(
+app.patch<{ Params: { id: string }; Body: ProviderPatch }>(
   '/api/providers/:id',
   async (req, reply) => {
     const updated = providerRegistry.updateProvider(req.params.id, req.body || {});
     if (!updated) return reply.code(404).send({ error: 'Provider not found' });
+    if (!updated.ok) {
+      return reply.code(updated.code).send(updated.code === 409
+        ? { error: updated.error, with: updated.with }
+        : { error: updated.error });
+    }
     if (typeof req.body?.baseUrl === 'string' || typeof req.body?.command === 'string') {
-      await providerRegistry.checkAll([updated.id]);
+      await providerRegistry.checkAll([updated.provider.id]);
     }
     const state = providerRegistry.getState();
-    const provider = state.providers.find((p) => p.id === updated.id) || updated;
+    const provider = state.providers.find((p) => p.id === updated.provider.id) || updated.provider;
     return { provider, providers: state.providers };
   }
 );
@@ -1588,14 +1625,14 @@ app.post<{
   }
   let routingCfg = router.getConfig();
   if (!req.body?.skipped && (req.body?.defaultOrchestrator || req.body?.defaultOrchestratorFallback)) {
-    routingCfg = router.updateConfig({
+    routingCfg = router.updateConfig(providerRegistry.normalizeRoutingModels({
       ...routingCfg,
       defaultOrchestrator: req.body.defaultOrchestrator || routingCfg.defaultOrchestrator,
       defaultOrchestratorFallback:
         req.body.defaultOrchestratorFallback !== undefined
           ? req.body.defaultOrchestratorFallback
           : routingCfg.defaultOrchestratorFallback,
-    });
+    }));
   }
   return {
     ok: true,
@@ -1607,7 +1644,7 @@ app.post<{
 });
 
 app.get('/api/routing/models', async () => {
-  return { models: providerRegistry.getAllRoutingModels() };
+  return { models: providerRegistry.getRoutingModels() };
 });
 
 function filterLimitsByEnabledProviders<T extends { provider: string }>(limits: T[]): T[] {
@@ -1737,7 +1774,10 @@ app.post('/api/usage/reset', async () => {
   db.clearUsageEvents();
   return { ok: true };
 });
-app.put<{ Body: RoutingConfigFile }>('/api/routing', async (req) => ({ routing: router.updateConfig(req.body) }));
+app.put<{ Body: RoutingConfigFile; Querystring: { domain?: DomainName } }>('/api/routing', async (req) => {
+  const routing = router.updateConfig(providerRegistry.normalizeRoutingModels(req.body));
+  return { routing, problems: providerRegistry.getRoutingProblems(routing, req.query.domain) };
+});
 
 const scopedMcps = registerSessionMcps(app, vault, vaultSessionInfo, () => mcpServers,
   `http://${HUB_HOST === '0.0.0.0' ? '127.0.0.1' : HUB_HOST}:${HUB_PORT}`);
@@ -2055,15 +2095,22 @@ app.post<{
   const project = projectsById.get(sess.project_id)!;
 
   const exhaustedProviders = await getExhaustedProviders();
-  let resolved = router.resolveRoute({
-    role: req.body.role,
-    taskType: req.body.taskType,
-    task: req.body.task,
-    complexity: req.body.complexity,
-    provider: req.body.provider,
-    model: req.body.model,
-    exhaustedProviders,
-  });
+  let resolved: ReturnType<AgentRouter['resolveRoute']>;
+  try {
+    resolved = router.resolveRoute({
+      role: req.body.role,
+      taskType: req.body.taskType,
+      task: req.body.task,
+      complexity: req.body.complexity,
+      provider: req.body.provider,
+      model: req.body.model,
+      domain: sess.project_domain ?? project.domain,
+      exhaustedProviders,
+    });
+  } catch (err) {
+    if (!(err instanceof ModelDisabledError)) throw err;
+    return reply.code(422).send(err.toResponse());
+  }
 
   if (router.isHubOnlyRole(resolved.normalizedRole)) {
     return reply.code(403).send({ error: 'This role is reserved for the hub' });
@@ -2127,12 +2174,16 @@ app.post<{
     });
     if (!retry.simulated) {
       spawned = retry;
+      const fallbackReason = `${resolved.provider} CLI unavailable`;
       resolved = {
         ...resolved,
         provider: resolved.fallback.provider,
         model: resolved.fallback.model,
+        fallback: undefined,
+        fromModel: resolved.fromModel ?? resolved.model,
         usedFallback: true,
-        fallbackReason: `${resolved.provider} CLI unavailable`,
+        fallbackReason,
+        warnings: [...resolved.warnings, `${fallbackReason}. Using ${resolved.fallback.provider}/${resolved.fallback.model}.`],
       };
     }
   }
@@ -2411,6 +2462,8 @@ app.post<{
     taskType?: string;
     complexity?: TaskComplexity;
     task: string;
+    provider?: ProviderId;
+    model?: string;
     fromHerdrId?: string;
     bypassPermissions?: boolean;
     permissionMode?: PermissionMode;
@@ -3289,11 +3342,18 @@ app.post<{ Params: { id: string } }>(
     }
 
     const exhaustedProviders = await getExhaustedProviders();
-    const resolved = router.resolveRoute({
-      role: 'git-ops',
-      taskType: 'git-ops',
-      exhaustedProviders,
-    });
+    let resolved: ReturnType<AgentRouter['resolveRoute']>;
+    try {
+      resolved = router.resolveRoute({
+        role: 'git-ops',
+        taskType: 'git-ops',
+        domain: sess.project_domain ?? project.domain,
+        exhaustedProviders,
+      });
+    } catch (err) {
+      if (!(err instanceof ModelDisabledError)) throw err;
+      return reply.code(422).send(err.toResponse());
+    }
 
     const maxDiffChars = 12_000;
     const diffSnippet =

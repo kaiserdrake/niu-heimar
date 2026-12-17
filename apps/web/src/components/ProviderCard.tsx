@@ -7,8 +7,6 @@ import {
   ChevronUp,
   Copy,
   Download,
-  ListChecks,
-  ListX,
   Loader2,
   LogIn,
   RefreshCw,
@@ -85,17 +83,6 @@ export function ProviderCard({
 
   const status = provider.status;
   const models = allProviderModels(provider);
-  const disabled = new Set(provider.disabledModels);
-  const enabledCount = models.filter((m) => !disabled.has(m.value)).length;
-  const setModelsEnabled = (values: string[], enabled: boolean) => {
-    const next = new Set(disabled);
-    for (const value of values) {
-      // The default model must stay selectable.
-      if (enabled || value === provider.defaultModel) next.delete(value);
-      else next.add(value);
-    }
-    void onUpdate({ disabledModels: [...next] });
-  };
   const filteredModels = modelQuery.trim()
     ? models.filter(
         (m) =>
@@ -247,7 +234,7 @@ export function ProviderCard({
               <span>{provider.id}</span>
               <span>·</span>
               <span>
-                {enabledCount}/{models.length} models enabled ({provider.modelsSource})
+                {models.length} models ({provider.modelsSource})
               </span>
               {provider.modelsFetchedAt && (
                 <>
@@ -293,7 +280,7 @@ export function ProviderCard({
                   border: `1px solid ${t.borderSubtle}`,
                 }}
               >
-                Models ({enabledCount}/{models.length})
+                Models ({models.length})
                 {modelsOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
               </button>
 
@@ -399,24 +386,6 @@ export function ProviderCard({
                 ({provider.modelsSource})
               </span>
             </span>
-            <div className="flex items-center gap-0.5 ml-auto" style={{ color: t.textSecondary }}>
-              {[true, false].map((enable) => {
-                const Icon = enable ? ListChecks : ListX;
-                const label = `${enable ? 'Enable' : 'Disable'} all${modelQuery.trim() ? ' matching' : ''}`;
-                return (
-                  <button
-                    key={String(enable)}
-                    type="button"
-                    title={label}
-                    aria-label={label}
-                    onClick={() => setModelsEnabled(filteredModels.map((m) => m.value), enable)}
-                    className="p-1 rounded-md niu-hover-surface"
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                  </button>
-                );
-              })}
-            </div>
             {models.length > 5 && (
               <div className="relative w-44">
                 <Search
@@ -433,6 +402,10 @@ export function ProviderCard({
               </div>
             )}
           </div>
+
+          <p className="text-[11px]" style={{ color: t.textMuted }}>
+            Manage in Agent Routing
+          </p>
 
           {fetchError && (
             <div
@@ -462,72 +435,35 @@ export function ProviderCard({
                 No matching models.
               </div>
             ) : (
-              filteredModels.map((m) => {
-                const isDefault = m.value === provider.defaultModel;
-                const isEnabled = !disabled.has(m.value);
-                return (
-                  <div
-                    key={m.value}
-                    className="flex items-center justify-between gap-2 px-2 py-1 rounded hover:bg-white/5"
-                    title={m.label && m.label !== m.value ? `${m.value} — ${m.label}` : m.value}
-                  >
-                    <div className="min-w-0 flex-1 flex items-center gap-2">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={isEnabled}
-                        aria-label={`Enable ${m.value}`}
-                        disabled={isDefault}
-                        title={isDefault ? 'The default model is always enabled' : undefined}
-                        onClick={() => setModelsEnabled([m.value], !isEnabled)}
-                        className={`w-7 h-4 rounded-full p-0.5 flex shrink-0 transition-colors disabled:opacity-50 ${
-                          isEnabled ? 'justify-end' : 'justify-start'
-                        }`}
-                        style={{ backgroundColor: isEnabled ? t.green : t.bgElevated }}
-                      >
-                        <span className="w-3 h-3 rounded-full bg-white shadow-sm" />
-                      </button>
-                      <span className="truncate min-w-0" style={{ color: isEnabled ? t.textPrimary : t.textMuted }}>
-                        {displayModelName(m.value)}
-                      </span>
-                      {m.label && m.label !== m.value && (
-                        <span className="truncate min-w-0 text-[10.5px]" style={{ color: t.textMuted }}>
-                          {m.label}
-                        </span>
-                      )}
-                      {m.kind === 'agent' && (
-                        <span
-                          className="px-1 py-0.2 rounded text-[9.5px]"
-                          style={{ backgroundColor: `${t.purple}22`, color: t.purple }}
-                        >
-                          agent
-                        </span>
-                      )}
-                    </div>
-                    {isDefault ? (
-                      <span
-                        className="p-1 shrink-0"
-                        title="Default model"
-                        aria-label="Default model"
-                        style={{ color: t.blue }}
-                      >
-                        <Star className="w-3.5 h-3.5" fill="currentColor" />
-                      </span>
-                    ) : isEnabled ? (
-                      <button
-                        type="button"
-                        title="Set as default"
-                        aria-label={`Set ${m.value} as default`}
-                        onClick={() => void onUpdate({ defaultModel: m.value })}
-                        className="p-1 rounded-md shrink-0 opacity-60 hover:opacity-100 niu-hover-surface"
-                        style={{ color: t.textSecondary }}
-                      >
-                        <Star className="w-3.5 h-3.5" />
-                      </button>
-                    ) : null}
-                  </div>
-                );
-              })
+              filteredModels.map((m) => (
+                <div
+                  key={m.value}
+                  className="flex items-center gap-2 px-2 py-1"
+                  title={m.description ?? m.value}
+                >
+                  <span className="truncate min-w-0" style={{ color: t.textPrimary }}>
+                    {displayModelName(m.value)}
+                  </span>
+                  {m.label && m.label !== m.value && (
+                    <span className="truncate min-w-0 text-[10.5px]" style={{ color: t.textMuted }}>
+                      {m.label}
+                    </span>
+                  )}
+                  {m.kind === 'agent' && (
+                    <span className="px-1 rounded text-[9.5px]" style={{ backgroundColor: `${t.purple}22`, color: t.purple }}>
+                      agent
+                    </span>
+                  )}
+                  {m.value === provider.defaultModel && (
+                    <Star
+                      className="w-3.5 h-3.5 shrink-0 ml-auto"
+                      aria-label="Default model"
+                      style={{ color: t.blue }}
+                      fill="currentColor"
+                    />
+                  )}
+                </div>
+              ))
             )}
           </div>
         </div>

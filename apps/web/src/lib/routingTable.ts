@@ -1,10 +1,54 @@
-import type { ProviderId, RoleRoutingRule, RouteTarget, RoutingConfig } from '../types';
+import type { DomainName, ProviderEntry, ProviderId, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfig, RoutingModelInfo } from '../types';
+import { isModelSentinel, providerRoutingModels } from './providers';
 
 /** Markdown export / import of the workflow and task routing tables. */
 
-export type ModelCatalog = Partial<
-  Record<ProviderId, { enabled: boolean; models: Array<{ value: string; label: string }> }>
->;
+export type RoutingModels = Record<string, RoutingModelInfo[]>;
+export type ModelCatalog = Partial<Record<string, { enabled: boolean; models: RoutingModelInfo[] }>>;
+
+export function buildModelCatalog(providers: ProviderEntry[], models: RoutingModels, domain?: DomainName): ModelCatalog {
+  if (!providers.length) {
+    return Object.fromEntries(Object.entries(models).map(([id, entries]) => [id, { enabled: domain !== 'WORK', models: entries }]));
+  }
+  return Object.fromEntries(providers.map((provider) => [provider.id, {
+    enabled: provider.enabled && (domain !== 'WORK' || provider.allowInWorkDomain),
+    models: Object.hasOwn(models, provider.id) ? models[provider.id] : providerRoutingModels(provider),
+  }]));
+}
+
+export function resolveCatalogModel(models: RoutingModelInfo[], input: string): RoutingModelInfo | undefined {
+  const value = input.trim();
+  if (isModelSentinel(value)) return { value, label: value === 'default' ? 'Default' : 'Auto', enabled: true };
+  return models.find((m) => m.value === value) ?? models.find((m) => m.alias?.toLowerCase() === value.toLowerCase());
+}
+
+export function validateRouteTarget(target: RouteTarget, catalog: ModelCatalog): RouteTargetStatus {
+  const entry = Object.hasOwn(catalog, target.provider) ? catalog[target.provider] : undefined;
+  if (!entry?.enabled) return 'provider-disabled';
+  if (typeof target.model !== 'string') return 'unknown-model';
+  const model = resolveCatalogModel(entry.models, target.model);
+  if (!model) return 'unknown-model';
+  return model.enabled ? 'ok' : 'disabled';
+}
+
+export function* routingTargets(routing: RoutingConfig): Generator<[string, RouteTarget]> {
+  if (routing.defaultOrchestrator) yield ['defaultOrchestrator', routing.defaultOrchestrator];
+  if (routing.defaultOrchestratorFallback) yield ['defaultOrchestratorFallback', routing.defaultOrchestratorFallback];
+  if (routing.researchDefault) yield ['researchDefault', routing.researchDefault];
+  const tables = [['', routing], ...(routing.presets ?? []).map((preset, i) => [`presets.${i}.`, preset] as const)] as const;
+  for (const [prefix, table] of tables) {
+    for (const section of ['roles', 'taskRoutes'] as const) {
+      for (const [key, rule] of Object.entries(table[section] ?? {})) {
+        const path = `${prefix}${section}.${key}`;
+        if (rule.default) yield [`${path}.default`, rule.default];
+        if (rule.fallback) yield [`${path}.fallback`, rule.fallback];
+        for (const [level, target] of Object.entries(rule.byComplexity ?? {})) {
+          if (target) yield [`${path}.byComplexity.${level}`, target];
+        }
+      }
+    }
+  }
+}
 
 export interface ImportCell {
   text: string;
@@ -20,12 +64,12 @@ export interface ImportRow {
   fallback?: ImportCell;
 }
 
-const PROVIDER_ALIASES: Record<string, ProviderId> = {
-  'claude-code': 'claude',
-  antigravity: 'gemini-neon',
-  'gemini-cli': 'gemini-neon',
-  'codex-cli': 'codex',
-};
+const PROVIDER_ALIASES = new Map<string, ProviderId>([
+  ['claude-code', 'claude'],
+  ['antigravity', 'gemini-neon'],
+  ['gemini-cli', 'gemini-neon'],
+  ['codex-cli', 'codex'],
+]);
 
 export function exportRoutingMarkdown(routing: RoutingConfig, catalog: ModelCatalog, includeModels: boolean): string {
   const escape = (s: string) => s.replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ');
@@ -57,7 +101,9 @@ export function exportRoutingMarkdown(routing: RoutingConfig, catalog: ModelCata
     lines.push('## Available models', '', 'Use only these:', '');
     for (const [provider, entry] of Object.entries(catalog)) {
       if (!entry?.enabled) continue;
-      for (const m of entry.models) lines.push(`- \`${provider}/${m.value}\``);
+      for (const m of entry.models) {
+        if (m.enabled) lines.push(`- \`${provider}/${m.value}\``);
+      }
     }
     lines.push('');
   }
@@ -77,17 +123,26 @@ function plain(cell: string): string {
 function checkModel(text: string, catalog: ModelCatalog): ImportCell | undefined {
   if (!text || /^(-+|—|–|n\/a|none|tbd)$/i.test(text)) return undefined;
   const entries = Object.entries(catalog) as Array<[ProviderId, NonNullable<ModelCatalog[ProviderId]>]>;
-  const findModel = (models: Array<{ value: string; label: string }>, name: string) => {
+  const findModel = (models: RoutingModelInfo[], name: string) => {
     const wanted = name.toLowerCase();
     return (
-      models.find((m) => m.value.toLowerCase() === wanted) || models.find((m) => m.label.toLowerCase() === wanted)
+      resolveCatalogModel(models, name)
+      ?? models.find((m) => m.value.toLowerCase() === wanted)
+      ?? models.find((m) => m.label.toLowerCase() === wanted)
     );
+  };
+  const check = (provider: ProviderId, model: RoutingModelInfo): ImportCell => {
+    const target = { provider, model: model.value };
+    const status = validateRouteTarget(target, catalog);
+    if (status === 'provider-disabled') return { text, problem: `Provider ${provider} is not enabled` };
+    if (status === 'disabled') return { text, problem: `${provider}/${model.value} is disabled` };
+    return { text, target };
   };
 
   const slash = text.indexOf('/');
   if (slash > 0) {
     const head = text.slice(0, slash).trim().toLowerCase().replace(/\s+/g, '-');
-    const provider = PROVIDER_ALIASES[head] || head;
+    const provider = PROVIDER_ALIASES.get(head) ?? head;
     const match = entries.find(([id]) => id === provider);
     if (match) {
       const [id, entry] = match;
@@ -95,7 +150,7 @@ function checkModel(text: string, catalog: ModelCatalog): ImportCell | undefined
       if (!entry.enabled) return { text, problem: `Provider ${id} is not enabled` };
       const model = findModel(entry.models, name);
       return model
-        ? { text, target: { provider: id, model: model.value } }
+        ? check(id, model)
         : { text, problem: `${id} has no model "${name}"` };
     }
   }
@@ -103,9 +158,11 @@ function checkModel(text: string, catalog: ModelCatalog): ImportCell | undefined
   // No known provider prefix: accept a model name that only one enabled provider offers.
   const hits = entries.flatMap(([id, entry]) => {
     const model = entry.enabled ? findModel(entry.models, text) : undefined;
-    return model ? [{ provider: id, model: model.value }] : [];
+    return model ? [check(id, model)] : [];
   });
-  if (hits.length === 1) return { text, target: hits[0] };
+  const available = hits.filter((cell) => cell.target);
+  if (available.length === 1) return available[0];
+  if (hits.length === 1) return hits[0];
   return { text, problem: hits.length ? 'Offered by several providers; write provider/model' : 'Model not available' };
 }
 

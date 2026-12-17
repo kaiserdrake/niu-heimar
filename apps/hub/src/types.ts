@@ -12,6 +12,16 @@ export interface RouteTarget {
   model: string;
 }
 
+export type RouteTargetStatus = 'ok' | 'disabled' | 'unknown-model' | 'provider-disabled';
+
+export interface RoutingProblem {
+  provider: string;
+  model: string;
+  /** Dot-separated location in routing, or providers.<id>.defaultModel. */
+  path: string;
+  reason: Exclude<RouteTargetStatus, 'ok'>;
+}
+
 export interface RoutingPreset {
   id: string;
   name: string;
@@ -119,6 +129,25 @@ export interface ProviderModelOption {
   value: string;
   label: string;
   kind?: 'model' | 'agent';
+  description?: string;
+  /** Model family from the provider, when supplied. */
+  line?: string | null;
+}
+
+export interface ProviderModelPref {
+  alias?: string;
+  enabled: boolean;
+}
+
+export type ProviderModelPrefsPatch = Record<string, Partial<ProviderModelPref>>;
+
+export interface RoutingModelInfo {
+  value: string;
+  label: string;
+  alias?: string;
+  enabled: boolean;
+  stale?: boolean;
+  description?: string;
 }
 
 export interface ProviderConfig {
@@ -135,11 +164,19 @@ export interface ProviderConfig {
   allowInWorkDomain: boolean;
   defaultModel: string;
   cachedModels: ProviderModelOption[];
-  /** Model values hidden from the model pickers. Newly discovered models start enabled. */
-  disabledModels?: string[];
+  /** Models absent from the last live fetch. */
+  staleModels?: ProviderModelOption[];
+  /** Missing entries are enabled by default. */
+  modelPrefs?: Record<string, ProviderModelPref>;
+  /** Legacy input folded into modelPrefs when the hub loads this config. */
+  readonly disabledModels?: string[];
   modelsFetchedAt: string | null;
   modelsSource: 'live' | 'preset';
 }
+
+export type ProviderPatch = Partial<Omit<ProviderConfig, 'modelPrefs' | 'disabledModels'>> & {
+  modelPrefs?: ProviderModelPrefsPatch;
+};
 
 export interface ProviderRuntimeStatus {
   installed: boolean;
@@ -164,6 +201,8 @@ export interface ProvidersConfigFile {
   onboardingCompleted: boolean;
   onboardingCompletedAt: string | null;
   providers: ProviderConfig[];
+  /** Keep Claude's migrated synonyms pinned across fetches and user alias edits. */
+  claudeLegacyModelPins?: Record<string, string>;
 }
 
 export interface SessionRecord {
