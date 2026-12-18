@@ -33,6 +33,8 @@ import { refreshWikiProposals, wikiSections, type WikiPageLink } from './wikiPag
 import { WIKI_FOLDER, isProjectProposalFolder, isProposalFolder, isProtectedWikiFolder, isWikiFolder, wikiAdrNumber, wikiIdentity, wikiPageGeneration, wikiPageId,
   isWikiSpec, validWikiSpecPath, wikiMigrationMove, wikiPaths, wikiProjectFolder, type WikiPath } from './wikiLayout.js';
 
+import type { AutomationNoteInput, RevisionSource } from './types.js';
+
 export type WikiProject = { id: string; domain: DomainName; name: string; machineId: string };
 
 function wikiFileId(note: Pick<VaultNoteRecord, 'id' | 'author' | 'domain' | 'project_id' | 'is_proposal'>): string {
@@ -59,7 +61,7 @@ export const WIKI_EDIT_GRACE = 120_000;
 
 
 /** 'couch' only labels revisions recorded by the retired CouchDB bridge. */
-export type RevisionSource = 'autosave' | 'disk' | 'ui' | 'couch' | 'migration' | 'status';
+export type { AutomationNoteInput, RevisionSource } from './types.js';
 export type LinkKind = 'created' | 'edited' | 'referenced';
 
 export interface SessionInfo {
@@ -144,6 +146,45 @@ const RECONCILE_MS = 60_000;
 const TOO_LARGE = 'The note is larger than the 1 MiB limit';
 const ID_RE = /^[A-Za-z0-9/_ .-]{1,200}$/;
 const ARCHIVED = 'This note is archived; restore it first';
+
+function automationBody(input: AutomationNoteInput, current = ''): string {
+  switch (input.writeMode) {
+    case 'create_only':
+    case 'upsert':
+      return input.body;
+    case 'append':
+      return current.trim() ? current.trimEnd() + '\n\n---\n\n' + input.body : input.body;
+    case 'replace_section': {
+      const heading = input.sectionHeading?.trim();
+      if (!heading || /[\r\n]/.test(heading)) throw new VaultError(400, 'Expected a single section heading');
+      // Unlike wiki pages, ordinary notes can have more sections after Manual notes.
+      let start: number | undefined;
+      let fence: string | undefined;
+      for (const match of current.matchAll(/^([^\r\n]*)(?:\r?\n|$)/gm)) {
+        const line = match[1];
+        const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+        if (delimiter) {
+          if (!fence) fence = delimiter[1];
+          else if (delimiter[1].startsWith(fence) && !delimiter[2].trim()) fence = undefined;
+          continue;
+        }
+        if (fence || !/^ {0,3}#{1,2}[ \t]+/.test(line)) continue;
+        if (start !== undefined) {
+          return current.slice(0, start) + '\n\n' + input.body.trimEnd() + '\n\n' + current.slice(match.index);
+        }
+        if (line.trim().replace(/^##[ \t]+/, '') === heading && line.trimStart().startsWith('##')) {
+          start = match.index! + line.length;
+        }
+      }
+      const prefix = start === undefined
+        ? (current ? current.trimEnd() + '\n\n' : '') + '## ' + heading
+        : current.slice(0, start);
+      return prefix + '\n\n' + input.body;
+    }
+    default:
+      throw new VaultError(400, 'Unknown automation write mode');
+  }
+}
 
 function validFolder(folder: string): boolean {
   const parts = folder.split('/');
@@ -1352,6 +1393,9 @@ export class VaultService {
       next = { ...next, rel_path: rel };
     }
     const file = this.store.read(rel);
+    if (source === 'automation' && Boolean(next.disk_sha) !== Boolean(file)) {
+      throw new VaultError(409, 'Automation note path changed on disk');
+    }
     if (!file && this.store.size(rel) > MAX_NOTE_BYTES) {
       throw new VaultError(413, 'The file on disk is over the 1 MiB limit; shrink it outside the hub');
     }
@@ -1632,7 +1676,8 @@ export class VaultService {
     status?: ProposalStatus;
     tags?: string[];
     fileName?: string;
-    author?: typeof WIKI_CURATOR_ROLE;
+    author?: typeof WIKI_CURATOR_ROLE | 'automation';
+    agent?: boolean;
     wikiReplaces?: VaultNoteRecord[];
     wikiPath?: string;
   }): VaultNoteRecord {
@@ -1654,7 +1699,10 @@ export class VaultService {
         .replace(/^-+|-+$/g, '')
         .slice(0, 80) ||
       'note';
+    const automation = input.author === 'automation';
+    if (automation && (input.wikiPath || input.wikiReplaces)) throw new VaultError(403, WIKI_WRITE_PROTECTED);
     const rel = input.wikiPath ?? this.unusedPath(input.domain, folder, slug);
+    if (automation && rel !== `${input.domain}/${folder}/${slug}.md`) throw new VaultError(409, 'Note path unavailable');
     const stem = rel.split('/').pop()!.slice(0, -3);
     const id = input.fileName && input.id ? input.id : this.unusedId(stem, rel);
     if (!ID_RE.test(id) || this.row(id)) throw new VaultError(409, 'Note ID is unavailable');
@@ -1687,9 +1735,53 @@ export class VaultService {
       deleted_at: null,
       conflict: 0,
     };
-    const note = this.commit(draft, 'ui', author, input.wikiReplaces);
+    if (input.agent || automation) assertAgentWritable(draft);
+    const note = this.commit(draft, automation ? 'automation' : 'ui', author, input.wikiReplaces);
     if (input.sessionId && this.link(note.id, input.sessionId, 'created')) this.emitUpdated(note.id, 'link');
     return this.row(note.id)!;
+  }
+
+  public upsertAutomationNote(input: AutomationNoteInput) {
+    const { domain, targetMode, projectId } = input;
+    if (!isDomain(domain)) throw new VaultError(400, 'Unknown domain');
+    if (projectId && this.options.project?.(projectId)?.domain !== domain) {
+      throw new VaultError(403, 'Project unavailable in this domain');
+    }
+    const folder = input.folder || (input.isProposal ? 'Proposals' : 'Notes');
+    const slug = (input.slug ?? input.noteId)?.trim();
+    let existing: VaultNoteRecord | undefined;
+    if (targetMode === 'by_id') {
+      if (!input.noteId || !ID_RE.test(input.noteId)) throw new VaultError(400, 'Invalid note ID');
+      existing = this.row(input.noteId);
+    } else if (targetMode === 'by_slug' && input.slug && slug && safeSegment(slug, '') === slug) {
+      this.folderPath(domain, folder);
+      existing = this.rowByPath(`${domain}/${folder}/${slug}.md`);
+    } else {
+      throw new VaultError(400, 'Invalid automation note target');
+    }
+    if (!existing) {
+      if (!slug || safeSegment(slug, '') !== slug) throw new VaultError(400, 'Invalid note slug');
+      const note = this.create({
+        domain, folder, projectId, fileName: slug, id: targetMode === 'by_id' ? input.noteId : undefined,
+        title: input.title ?? slug, tags: input.tags, markdown: automationBody(input),
+        isProposal: input.isProposal ?? false, agent: true, author: 'automation',
+      });
+      return { noteId: note.id, relPath: note.rel_path!, title: note.title, version: note.version, created: true, updated: false };
+    }
+    if (existing.domain !== domain) throw new VaultError(403, 'Note belongs to another domain');
+    assertAgentWritable(existing);
+    if (input.writeMode === 'create_only') throw new VaultError(409, 'Note already exists');
+    const note = this.current(existing.id);
+    if (note.domain !== domain || note.rel_path !== existing.rel_path || note.deleted_at || note.delete_pending ||
+        !note.rel_path || !this.store.exists(note.rel_path) || (projectId && note.project_id !== projectId) ||
+        (input.isProposal !== undefined && Boolean(note.is_proposal) !== input.isProposal)) {
+      throw new VaultError(409, 'Automation note target changed or unavailable');
+    }
+    const saved = this.save(note.id, note.version, automationBody(input, note.markdown), {
+      baseHash: sha256(note.markdown), agent: true, automation: input,
+    });
+    return { noteId: saved.id, relPath: saved.relPath, title: saved.title, version: saved.version,
+      created: false, updated: saved.version !== note.version };
   }
 
   public wikiAvailable(): boolean {
@@ -2020,12 +2112,16 @@ export class VaultService {
     id: string,
     baseVersion: number,
     markdown: string,
-    { autosave, baseText, baseHash, agent }: {
+    { autosave, baseText, baseHash, agent, automation }: {
+      automation?: AutomationNoteInput;
       autosave?: boolean; baseText?: string; baseHash?: string; agent?: boolean;
     } = {}
   ): NoteDetail {
     const note = this.current(id);
-    if (agent) assertAgentWritable(note);
+    if (agent || automation) assertAgentWritable(note);
+    if (automation && (automation.domain !== note.domain || autosave || note.deleted_at || note.delete_pending)) {
+      throw new VaultError(409, 'Invalid automation save');
+    }
     if (!note.rel_path) throw new VaultError(404, 'Note not found');
     if (isArchivedPath(note.rel_path)) throw new VaultError(409, ARCHIVED);
     if (autosave && (note.deleted_at || !this.store.exists(note.rel_path))) throw new VaultError(404, 'Note not found');
@@ -2036,8 +2132,13 @@ export class VaultService {
     if (autosave && baseHash === undefined && baseText === undefined) throw new VaultConflictError(this.detail(id));
     if (!note.deleted_at && note.version !== baseVersion) throw new VaultConflictError(this.detail(id));
     const body = normalizeBody(markdown);
+    const title = automation?.title?.trim().replace(/\s*\n\s*/g, ' ') ?? note.title;
+    if (automation && !title) throw new VaultError(400, 'title is required');
+    const tags = automation?.tags ? JSON.stringify(tagsOf(automation.tags)) : note.tags_json;
+    const status = automation && note.is_proposal ? 'review' : revisedStatus(note, body !== note.markdown, title);
+    const unchanged = title === note.title && tags === note.tags_json && status === note.status;
     // Saving a note that was deleted on disk recreates it.
-    if (body === note.markdown && (autosave || !note.autosave_stamp) && !note.deleted_at && this.store.exists(note.rel_path)) {
+    if (unchanged && body === note.markdown && (autosave || !note.autosave_stamp) && !note.deleted_at && this.store.exists(note.rel_path)) {
       if (note.conflict) this.db.db.prepare('UPDATE vault_notes SET conflict = 0 WHERE id = ?').run(id);
       return this.detail(id);
     }
@@ -2050,15 +2151,15 @@ export class VaultService {
       {
         ...note,
         markdown: body,
-        status: revisedStatus(note, body !== note.markdown, note.title),
+        title, tags_json: tags, status,
         version: autosave ? note.version : note.version + 1,
         autosave_stamp: autosave ? stamp : null,
         // Give successive saves on one integer a strict order, even within a millisecond.
         updated_at: new Date(Math.max(now.getTime(), (Date.parse(note.updated_at) || 0) + 1)).toISOString(),
         conflict: 0,
       },
-      autosave ? 'autosave' : 'ui',
-      UI_AUTHOR
+      automation ? 'automation' : autosave ? 'autosave' : 'ui',
+      automation ? 'automation' : UI_AUTHOR
     );
     return this.detail(id);
   }

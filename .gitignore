@@ -16,6 +16,7 @@ config/plugins.json
 config/providers.json
 config/livesync.json
 config/skills.json
+config/automations.json
 .DS_Store
 ~/
 apps/hub/~/

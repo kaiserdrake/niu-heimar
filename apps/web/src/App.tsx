@@ -38,6 +38,7 @@ import {
   SquareTerminal,
   Terminal,
   Trash2,
+  Workflow,
   Command,
 } from 'lucide-react';
 import { setTabStatus, type TabStatus } from './lib/tabStatus';
@@ -68,7 +69,8 @@ import {
   syncViewScale,
 } from './theme';
 import { classifyBlockedOptionResolution, type BlockedResolutionRecord, type NiuTranscriptBlock } from './HerdrChat';
-import type { AgentEdge, AgentNode, ChatAttachment, DomainName, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchTopicRecord, ResearchTopicSummary, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, SkillsSyncStatus, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
+import type { AgentEdge, AgentNode, Automation, ChatAttachment, DomainName, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchTopicRecord, ResearchTopicSummary, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, SkillsSyncStatus, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
+import { normalizeAutomation, type NormalizedAutomation } from './components/automation/helpers';
 import { ResearchTopicsSidebar } from './components/ResearchTopicsSidebar';
 import type { EphemeralResearchDraft } from './views/ResearchView';
 import { useConfirm } from './lib/useConfirm';
@@ -127,13 +129,13 @@ import { MobileSessionsList, type MobileSessionAttention } from './components/mo
 const GitVcsPluginPane = lazy(() => import('./panes/GitVcsPluginPane').then((m) => ({ default: m.GitVcsPluginPane })));
 const DiffView = lazy(() => import('./views/DiffView').then((m) => ({ default: m.DiffView })));
 const NotesVaultView = lazy(() => import('./views/NotesVaultView').then((m) => ({ default: m.NotesVaultView })));
-const NotificationsView = lazy(() => import('./views/NotificationsView').then((m) => ({ default: m.NotificationsView })));
 const ResearchView = lazy(() => import('./views/ResearchView').then((m) => ({ default: m.ResearchView })));
 const RoutingView = lazy(() => import('./views/RoutingView').then((m) => ({ default: m.RoutingView })));
 const ProvidersView = lazy(() => import('./views/ProvidersView').then((m) => ({ default: m.ProvidersView })));
 const SettingsView = lazy(() => import('./views/SettingsView').then((m) => ({ default: m.SettingsView })));
 const PluginsView = lazy(() => import('./views/PluginsView').then((m) => ({ default: m.PluginsView })));
 const SkillsView = lazy(() => import('./views/SkillsView').then((m) => ({ default: m.SkillsView })));
+const AutomationView = lazy(() => import('./views/AutomationView').then((m) => ({ default: m.AutomationView })));
 const UsageView = lazy(() => import('./views/UsageView').then((m) => ({ default: m.UsageView })));
 
 const VIEW_TABS: Array<{ id: ViewId; label: string; title?: string; icon: typeof Code2 }> = [
@@ -198,11 +200,11 @@ const VALID_NAV_IDS: ReadonlySet<NavId> = new Set([
   'tmux',
   'notes',
   'skills',
+  'automation',
   'plugins',
   'research',
   'routing',
   'usage',
-  'notifications',
   'providers',
   'settings',
 ]);
@@ -216,12 +218,21 @@ function isEditableEventTarget(target: EventTarget | null): boolean {
   return false;
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function loadInitialRoute(): {
   activeNav: NavId;
   activeView: ViewId;
   settingsOpen: boolean;
   settingsTab: SettingsTabId;
   initialQuakeOpen: boolean;
+  initialAutomationId: string | null;
 } {
   const savedNavRaw = localStorage.getItem('niu:activeNav') as NavId | null;
   const savedViewRaw = localStorage.getItem('niu:activeView');
@@ -229,6 +240,7 @@ function loadInitialRoute(): {
 
   let activeNav: NavId = savedNavRaw && VALID_NAV_IDS.has(savedNavRaw) ? savedNavRaw : 'workspace';
   let initialQuakeOpen = savedViewRaw === 'terminal';
+  let initialAutomationId: string | null = null;
   const savedRoute = workspaceRoute(savedViewRaw);
   let activeView = savedRoute.activeView;
   if (activeNav === 'workspace') activeNav = savedRoute.activeNav;
@@ -246,9 +258,17 @@ function loadInitialRoute(): {
       // Legacy deep link: Plugins moved out of Settings into its own page.
       settingsOpen = false;
       activeNav = 'plugins';
+    } else if (head === 'notifications') {
+      // Legacy deep link: Discord Notifications moved into Settings -> Alerts.
+      settingsOpen = true;
+      settingsTab = 'alerts';
     } else if (settings) {
       settingsOpen = true;
       settingsTab = settings.tab;
+    } else if (head === 'automation') {
+      settingsOpen = false;
+      activeNav = 'automation';
+      if (sub) initialAutomationId = safeDecodeURIComponent(sub);
     } else if (head === 'workspace') {
       settingsOpen = false;
       activeNav = 'workspace';
@@ -264,7 +284,7 @@ function loadInitialRoute(): {
     }
   }
 
-  return { activeNav, activeView, settingsOpen, settingsTab, initialQuakeOpen };
+  return { activeNav, activeView, settingsOpen, settingsTab, initialQuakeOpen, initialAutomationId };
 }
 
 function SessionCheckoutIcon({ session, projectPath }: { session: SessionRecord; projectPath?: string }) {
@@ -328,6 +348,13 @@ export default function App() {
   const [activeNav, setActiveNav] = useState<NavId>(initialRoute.activeNav);
   const activeNavRef = useRef(activeNav);
   activeNavRef.current = activeNav;
+  const [selectedAutomationId, setSelectedAutomationId] = useState<string | null>(initialRoute.initialAutomationId);
+  const [automations, setAutomations] = useState<NormalizedAutomation[]>([]);
+  const [automationRefreshSeq, setAutomationRefreshSeq] = useState(0);
+  const [runningAutomationIds, setRunningAutomationIds] = useState<Record<string, boolean>>({});
+  const [automationLiveSteps, setAutomationLiveSteps] = useState<
+    Record<string, Record<string, { status: string; tokensIn?: number; tokensOut?: number; durationMs?: number; error?: string }>>
+  >({});
   const [activeView, setActiveView] = useState<ViewId>(initialRoute.activeView);
   const [quakeOpen, setQuakeOpen] = useState<boolean>(initialRoute.initialQuakeOpen);
   const [quakeFocusSeq, setQuakeFocusSeq] = useState(0);
@@ -427,6 +454,19 @@ export default function App() {
 
   useEffect(() => {
     function onHashChange() {
+      const hash = window.location.hash.replace(/^#\/?/, '').trim();
+      const [head, sub] = hash.split('/');
+      if (head === 'notifications') {
+        setSettingsTab('alerts');
+        setSettingsOpen(true);
+        return;
+      }
+      if (head === 'automation') {
+        setSettingsOpen(false);
+        setActiveNav('automation');
+        setSelectedAutomationId(sub ? safeDecodeURIComponent(sub) : null);
+        return;
+      }
       const route = parseSettingsHash(window.location.hash);
       if (route) {
         setSettingsTab(route.tab);
@@ -449,7 +489,9 @@ export default function App() {
       ? settingsHash(settingsTab)
       : activeNav === 'workspace'
         ? `#/workspace/${activeView}`
-        : `#/${activeNav}`;
+        : activeNav === 'automation' && selectedAutomationId
+          ? `#/automation/${encodeURIComponent(selectedAutomationId)}`
+          : `#/${activeNav}`;
     if (window.location.hash !== nextHash) {
       if (settingsOpen && previous && previous.tab !== settingsTab) {
         window.history.pushState(null, '', nextHash);
@@ -457,7 +499,7 @@ export default function App() {
         window.history.replaceState(null, '', nextHash);
       }
     }
-  }, [activeNav, activeView, settingsOpen, settingsTab]);
+  }, [activeNav, activeView, settingsOpen, settingsTab, selectedAutomationId]);
 
   useEffect(() => {
     if (activeSessionId) {
@@ -955,6 +997,42 @@ export default function App() {
     setResearchTopics(res.topics || []);
   }, []);
 
+  const loadAutomations = useCallback(async () => {
+    try {
+      const res = await hubFetch<{ automations?: Automation[] } | Automation[]>('/api/automations');
+      const raw = Array.isArray(res) ? res : res.automations || [];
+      setAutomations(raw.map(normalizeAutomation));
+    } catch {
+      // Backend automation routes may not be enabled yet
+    }
+  }, []);
+
+  const hasRunningAutomation = useMemo(
+    () =>
+      Object.values(runningAutomationIds).some(Boolean) ||
+      automations.some((a) => a.running),
+    [runningAutomationIds, automations]
+  );
+
+  const automationUnreadFailures = useMemo(
+    () => automations.reduce((sum, a) => sum + (a.unreadFailures || 0), 0),
+    [automations]
+  );
+
+  const triggerAutomationById = useCallback(async (automation: NormalizedAutomation) => {
+    try {
+      await hubFetch(`/api/automations/${encodeURIComponent(automation.id)}/run`, {
+        method: 'POST',
+        body: JSON.stringify({ dryRun: false }),
+      });
+      flashPill(`Started automation "${automation.name}"`);
+      setAutomationRefreshSeq((n) => n + 1);
+      void loadAutomations();
+    } catch (err) {
+      notifyError(`Failed to run "${automation.name}": ${errorMessage(err)}`);
+    }
+  }, [loadAutomations]);
+
   /**
    * Load everything the shell needs. Each endpoint is independent: one failing endpoint only loses its own
    * panel. Workspaces + sessions are essential; without them we show an error with Retry.
@@ -971,6 +1049,7 @@ export default function App() {
       loadSkills(),
       hubFetch<{ topics: ResearchTopicSummary[] }>('/api/research/topics'),
       hubFetch<ProvidersStatePayload>('/api/providers'),
+      loadAutomations(),
     ]);
     if (ws.status === 'fulfilled') {
       setMachines(ws.value.machines);
@@ -1574,6 +1653,53 @@ export default function App() {
             setResearchTopicRefreshSeq((n) => n + 1);
           }
         }
+      } else if (event === 'automation:updated') {
+        setAutomationRefreshSeq((n) => n + 1);
+        void loadAutomations();
+      } else if (event === 'automation:run:start') {
+        const autoId = String(p.automationId || '');
+        if (autoId) {
+          setRunningAutomationIds((prev) => ({ ...prev, [autoId]: true }));
+        }
+        setAutomationRefreshSeq((n) => n + 1);
+      } else if (event === 'automation:step:updated') {
+        const runId = String(p.runId || '');
+        const stepId = String(p.stepId || '');
+        if (runId && stepId) {
+          setAutomationLiveSteps((prev) => ({
+            ...prev,
+            [runId]: {
+              ...(prev[runId] || {}),
+              [stepId]: {
+                status: String(p.status || 'running'),
+                tokensIn: typeof p.tokensIn === 'number' ? p.tokensIn : undefined,
+                tokensOut: typeof p.tokensOut === 'number' ? p.tokensOut : undefined,
+                durationMs: typeof p.durationMs === 'number' ? p.durationMs : undefined,
+                error: typeof p.error === 'string' ? p.error : undefined,
+              },
+            },
+          }));
+        }
+        setAutomationRefreshSeq((n) => n + 1);
+      } else if (event === 'automation:limit:reached') {
+        const preset = typeof p.preset === 'string' ? p.preset : 'custom';
+        flashPill(`Automation stopped at ${preset} token limit`);
+        setAutomationRefreshSeq((n) => n + 1);
+      } else if (event === 'automation:run:done') {
+        const autoId = String(p.automationId || '');
+        if (autoId) {
+          setRunningAutomationIds((prev) => {
+            if (!prev[autoId]) return prev;
+            const next = { ...prev };
+            delete next[autoId];
+            return next;
+          });
+        }
+        if (p.status === 'failed') {
+          notifyError(`Automation run failed: ${typeof p.error === 'string' ? p.error : 'see Runs & Logs'}`);
+        }
+        setAutomationRefreshSeq((n) => n + 1);
+        void loadAutomations();
       }
     },
     () => {
@@ -1582,7 +1708,9 @@ export default function App() {
       // attention snapshot marks the ones still working.
       setActiveRunsByKey({});
       setResearchRefreshingIds({});
+      setRunningAutomationIds({});
       void loadResearchTopics();
+      void loadAutomations();
       setFilesDirtySeq((n) => n + 1);
       publishNoteEvent({ type: 'resync' });
       publishWikiJobsChanged();
@@ -2771,6 +2899,20 @@ export default function App() {
     attached: ChatAttachment[] = [],
     pluginInput?: { skillSlug?: string }
   ): Promise<boolean> => {
+    const briefMatch = !pluginInput && !isRetryApproval ? /^\/brief(?:\s+([\s\S]*))?$/i.exec(message.trim()) : null;
+    if (briefMatch) {
+      const arg = (briefMatch[1] || '').trim();
+      if (arg) {
+        try {
+          const response = await fetch('/api/notifications/brief', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: activeSession?.title || activeProject?.name || 'Workspace Brief', summary: arg, source: 'workspace', domain: activeDomain }) });
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
+          flashPill('Sent brief to Discord');
+        } catch (error) { flashPill(error instanceof Error ? error.message : String(error)); }
+        return true;
+      }
+      message = 'Summarize the current session progress, then POST the summary to http://127.0.0.1:8766/api/notifications/brief with JSON {"title": "' + (activeSession?.title || activeProject?.name || 'Workspace Brief') + '", "summary": "<your summary>"}. Report whether it was sent.';
+    }
     if (!pluginInput && !isRetryApproval && message.trim().toLowerCase() === WIKI_UPDATE_COMMAND) {
       void runWikiUpdate();
       return true;
@@ -3158,6 +3300,7 @@ export default function App() {
   };
 
   const allPaletteCommands: PaletteCommand[] = [
+    { id: 'sys-brief', label: '/brief', desc: 'Report a summary to the Discord Briefs webhook (DISCORD_WEBHOOK_BRIEFS)', run: () => { setActiveNav('workspace'); setActiveView('chat'); setPromptValue('/brief '); } },
     { id: 'wiki-update', label: WIKI_UPDATE_COMMAND, desc: 'Queue a wiki update for this session’s project', run: runWikiUpdate },
     {
       id: 'v-ade',
@@ -3255,6 +3398,14 @@ export default function App() {
     { id: 'n-new', label: '/note new', desc: 'New note', run: () => openNotesView({ draft: { isProposal: false } }) },
     { id: 'v-plugins', label: '/plugins', desc: 'Plugins', run: () => setActiveNav('plugins') },
     { id: 'v-skills', label: '/skills', desc: 'Skills, Wizard & Stats', run: () => setActiveNav('skills') },
+    { id: 'v-automation', label: '/automation', desc: 'Open Automation workflows & schedules', run: () => setActiveNav('automation') },
+    {
+      id: 'v-automation-run',
+      label: '/run',
+      desc: 'Manually trigger an automation (/run <automation-name>)',
+      insert: '/run ',
+      run: () => setActiveNav('automation'),
+    },
     {
       id: 'v-research',
       label: '/research',
@@ -3300,10 +3451,34 @@ export default function App() {
         setSettingsOpen(true);
       },
     },
+    {
+      id: 'sys-notifications',
+      label: '/notifications',
+      desc: 'Open Alerts & Discord Webhook Notifications in Settings',
+      run: () => {
+        setSettingsTab('alerts');
+        setSettingsOpen(true);
+      },
+    },
   ];
   const paletteCommands = useMemo(() => {
     const base = filterPaletteCommands([...runtime.commands, ...allPaletteCommands], paletteQuery);
     const trimmed = paletteQuery.trim();
+    const runMatch = /^\/?run(?:\s+([\s\S]*))?$/i.exec(trimmed);
+    if (runMatch) {
+      const arg = (runMatch[1] || '').trim().toLowerCase();
+      const matched = automations
+        .filter((a) => !arg || a.name.toLowerCase().includes(arg) || a.id.toLowerCase().includes(arg))
+        .slice(0, 8);
+      if (matched.length > 0) {
+        return matched.map((a) => ({
+          id: `dyn-auto-run-${a.id}`,
+          label: `/run ${a.name}`,
+          desc: `Trigger automation (${a.steps.length} step${a.steps.length === 1 ? '' : 's'})`,
+          run: () => void triggerAutomationById(a),
+        }));
+      }
+    }
     const resMatch = /^\/?research(?:\s+([\s\S]*))?$/i.exec(trimmed);
     if (!resMatch) return base;
 
@@ -3401,7 +3576,7 @@ export default function App() {
       });
     }
     return dynamic;
-  }, [runtime.commands, allPaletteCommands, paletteQuery, researchTopics, dispatchResearchCommand]);
+  }, [runtime.commands, allPaletteCommands, paletteQuery, researchTopics, dispatchResearchCommand, automations, triggerAutomationById]);
 
   const isMobile = useIsMobile();
   const keyboardOpen = useVirtualKeyboardOpen();
@@ -3846,6 +4021,11 @@ export default function App() {
                 onOpenProviders={() => notify('Configure providers on desktop')}
                 onOpenRouting={() => notify('Configure agent routing on desktop')}
                 domain={activeDomain}
+                automations={automations}
+                onOpenAutomation={(id) => {
+                  setSelectedAutomationId(id);
+                  setActiveNav('automation');
+                }}
                 onNotify={flashPill}
                 nowTick={nowTick}
                 fontSize={fontSize}
@@ -4013,6 +4193,14 @@ export default function App() {
             { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
             { id: 'tmux' as const, icon: LayoutGrid, label: 'Global tmux terminal' },
             { id: 'skills' as const, icon: Sparkles, label: 'Skills' },
+            {
+              id: 'automation' as const,
+              icon: Workflow,
+              label: 'Automation',
+              badge: automationUnreadFailures,
+              badgeColor: t.red,
+              pulsingDot: hasRunningAutomation,
+            },
             { id: 'providers' as const, icon: Cpu, label: 'Providers' },
             { id: 'routing' as const, icon: Route, label: 'Agent Routing' },
           ].map((item) => {
@@ -4038,6 +4226,7 @@ export default function App() {
                   setActiveNav(item.id);
                 }}
                 title={item.label}
+                aria-label={item.label}
                 className="w-9 h-9 rounded-lg flex items-center justify-center relative transition-colors"
                 style={{
                   backgroundColor: active ? t.bgElevated : 'transparent',
@@ -4048,10 +4237,16 @@ export default function App() {
                   <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r" style={{ backgroundColor: t.blue }} />
                 )}
                 <Icon className="w-4 h-4" />
+                {item.pulsingDot && (
+                  <span
+                    className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full animate-pulse"
+                    style={{ backgroundColor: t.blue }}
+                  />
+                )}
                 {item.badge && item.badge > 0 ? (
                   <span
                     className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full text-[9px] font-bold flex items-center justify-center"
-                    style={{ backgroundColor: t.purple, color: '#ffffff' }}
+                    style={{ backgroundColor: item.badgeColor || t.purple, color: '#ffffff' }}
                   >
                     {item.badge}
                   </span>
@@ -4339,6 +4534,34 @@ export default function App() {
         />
       )}
 
+      {activeNav === 'automation' && (
+        <AutomationView
+          selectedAutomationId={selectedAutomationId}
+          onSelectAutomationId={setSelectedAutomationId}
+          projects={projects}
+          sessions={sessions}
+          skills={skills}
+          researchTopics={researchTopics}
+          roleKeys={routing ? Object.keys(routing.roles) : ['planner', 'ui-design', 'implementer-complex', 'implementer-medium', 'implementer-low', 'reviewer', 'tester', 'doc-writer']}
+          providers={providers}
+          refreshSeq={automationRefreshSeq}
+          liveStepUpdates={automationLiveSteps}
+          onAutomationsChanged={() => void loadAutomations()}
+          onOpenNoteInVault={(noteId) => openNotesView({ noteId })}
+          onOpenResearchTopic={(topicId) => {
+            setSelectedResearchTopicId(topicId);
+            setActiveNav('research');
+          }}
+          onOpenSession={(sessionId) => {
+            setActiveSessionId(sessionId);
+            setActiveNav('workspace');
+          }}
+          onNotify={(msg, kind) => notify(msg, kind === 'error' ? 'error' : 'info')}
+          nowTick={nowTick}
+          t={t}
+        />
+      )}
+
       {activeNav === 'routing' && routing && (
         <RoutingView
           routing={routing}
@@ -4352,8 +4575,6 @@ export default function App() {
       {activeNav === 'usage' && (
         <UsageView sessions={sessions} agents={agents} skills={skills} notes={vaultNotes} t={t} />
       )}
-
-      {activeNav === 'notifications' && <NotificationsView t={t} fontSize={fontSize} />}
 
       {activeNav === 'providers' && (
         <ProvidersView
@@ -5065,6 +5286,11 @@ export default function App() {
                 onOpenProviders={() => setActiveNav('providers')}
                 onOpenRouting={() => setActiveNav('routing')}
                 domain={activeDomain}
+                automations={automations}
+                onOpenAutomation={(id) => {
+                  setSelectedAutomationId(id);
+                  setActiveNav('automation');
+                }}
                 onOpenVaultNote={(noteId) => openNotesView({ noteId })}
                 onNotify={flashPill}
                 nowTick={nowTick}
@@ -5942,7 +6168,6 @@ export default function App() {
                 onRunHealthcheckFix={runHealthcheckFix}
                 worktreeByDefault={worktreeByDefault}
                 onWorktreeByDefaultChange={setWorktreeByDefault}
-                onOpenNotifications={() => setActiveNav('notifications')}
                 themeId={themeId}
                 onThemeChange={setThemeId}
                 fontId={fontId}

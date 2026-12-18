@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "timezone": "local",
+  "maxConcurrentRuns": 3,
+  "defaultStepTimeoutSec": 300,
+  "runHistoryRetentionDays": 30,
+  "limiterPresets": {
+    "low": 50000,
+    "medium": 200000,
+    "high": 750000
+  },
+  "maxCustomTokenLimit": 10000000
+}

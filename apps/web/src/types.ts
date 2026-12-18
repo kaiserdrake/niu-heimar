@@ -7,7 +7,7 @@ export type ProviderId = BuiltInProviderId | (string & {});
 export type DomainName = 'WORK' | 'PERSONAL' | 'EXTRAS';
 export type VcsType = 'github' | 'gitlab' | 'other';
 export type ProposalStatus = 'draft' | 'review' | 'approved' | 'changes_requested' | 'rejected' | 'evergreen';
-export type NavId = 'workspace' | 'tmux' | 'notes' | 'skills' | 'plugins' | 'research' | 'routing' | 'usage' | 'notifications' | 'providers' | 'settings';
+export type NavId = 'workspace' | 'tmux' | 'notes' | 'skills' | 'automation' | 'plugins' | 'research' | 'routing' | 'usage' | 'notifications' | 'providers' | 'settings';
 /** "focus" hides both sidebars. */
 export type IdeLayout = 'default' | 'focus';
 
@@ -610,4 +610,334 @@ export interface FileStatusEntry {
   y: string;
   kind: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflict';
   origPath?: string;
+}
+
+// ============================================================================
+// Automation Engine, Pipelines & Scheduled Workflows
+// ============================================================================
+
+export type PermissionMode = 'ask' | 'accept-edits' | 'plan' | 'auto';
+export type TaskComplexity = 'low' | 'medium' | 'high';
+
+export type AutomationTrigger =
+  | { kind: 'manual' }
+  | {
+      kind: 'cron';
+      /** Standard 5-field cron: "min hour dom month dow" (e.g. "0 8 * * 1-5") */
+      expression: string;
+      /** IANA timezone (e.g. "Asia/Tokyo") or "local" (host timezone) */
+      timezone?: string;
+      /** Behavior if hub was offline during a scheduled slot */
+      catchUp?: 'none' | 'latest';
+    }
+  | {
+      kind: 'interval';
+      everyMinutes: number; // min 5, max 10080 (7 days)
+      catchUp?: 'none' | 'latest';
+    }
+  | {
+      kind: 'event';
+      event:
+        | 'research:topic:refreshed'
+        | 'vault:proposal:approved'
+        | 'session:archived';
+      /** Optional filters, e.g. { topicId, projectId, hasNewInfo: true } */
+      filter?: Record<string, string | boolean>;
+    };
+
+export type TokenLimitPreset = 'low' | 'medium' | 'high' | 'custom';
+export type TokenLimitScope = 'per_run' | 'daily' | 'weekly';
+
+export interface AutomationLimiter {
+  enabled: boolean;
+  preset: TokenLimitPreset;
+  customMaxTokens?: number;
+  scope: TokenLimitScope;
+  dailyMaxTokens?: number;
+  allowZeroTokenCleanup?: boolean;
+}
+
+export type AutomationTokenLimiter = AutomationLimiter;
+
+export interface AutomationStepBase {
+  id: string;
+  name: string;
+  enabled?: boolean;
+  condition?: 'always' | 'on_previous_change';
+  continueOnError?: boolean;
+  timeoutSec?: number;
+}
+
+export type AutomationStep = AutomationStepBase & (
+  | {
+      type: 'research.refresh';
+      topicIds?: string[];
+      matchTags?: string[];
+      allTracked?: boolean;
+      queryOverride?: string;
+      provider?: string;
+      model?: string;
+      concurrency?: number;
+    }
+  | {
+      type: 'research.ask';
+      mode: 'resume' | 'create';
+      topicId?: string;
+      titleTemplate?: string;
+      promptTemplate: string;
+      tags?: string[];
+      trackingEnabled?: boolean;
+      provider?: string;
+      model?: string;
+      grounding?: ResearchGroundingMode;
+    }
+  | {
+      type: 'skill.invoke';
+      skillSlug: string;
+      promptTemplate?: string;
+      target: 'headless' | 'session_lead' | 'session_worker';
+      sessionId?: string;
+      projectId?: string;
+      roleOverride?: string;
+      complexity?: TaskComplexity;
+      waitForDone?: boolean;
+    }
+  | {
+      type: 'agent.run';
+      role?: string;
+      taskType?: string;
+      complexity?: TaskComplexity;
+      provider?: string;
+      model?: string;
+      effort?: string;
+      execution: 'headless_http' | 'headless_cli' | 'session_worker';
+      sessionId?: string;
+      promptTemplate: string;
+      systemPrompt?: string;
+      waitForDone?: boolean;
+    }
+  | {
+      type: 'vault.write_note';
+      domain?: DomainName;
+      folder: string;
+      targetMode: 'by_slug' | 'by_id';
+      noteId?: string;
+      slugTemplate?: string;
+      titleTemplate?: string;
+      writeMode: 'upsert' | 'create_only' | 'append' | 'replace_section';
+      sectionHeading?: string;
+      bodyTemplate: string;
+      tags?: string[];
+      isProposal?: boolean;
+      projectId?: string;
+    }
+  | {
+      type: 'session.resume';
+      targetMode: 'by_id' | 'latest_for_project' | 'create_new';
+      sessionId?: string;
+      projectId?: string;
+      unarchiveIfArchived?: boolean;
+      permissionMode?: PermissionMode;
+      initialPromptTemplate?: string;
+      skillSlug?: string;
+      waitForReadySec?: number;
+    }
+  | {
+      type: 'session.stop';
+      targetMode: 'by_id' | 'all_in_project' | 'idle_older_than';
+      sessionId?: string;
+      projectId?: string;
+      idleMinutes?: number;
+      stopMode: 'interrupt' | 'terminate' | 'archive';
+    }
+  | {
+      type: 'notify.discord';
+      channel: 'briefs' | 'alerts';
+      titleTemplate: string;
+      bodyTemplate: string;
+    }
+);
+
+export type VaultWriteNoteStep = Extract<AutomationStep, { type: 'vault.write_note' }>;
+export type AutomationStepType = AutomationStep['type'];
+export type AutomationRunStatus = 'queued' | 'running' | 'succeeded' | 'partial' | 'limit_reached' | 'failed' | 'cancelled' | 'skipped';
+export type AutomationStepStatus = Exclude<AutomationRunStatus, 'queued' | 'partial'> | 'pending';
+export type TokenSource = 'exact' | 'estimated' | 'mixed';
+export type AutomationConcurrencyPolicy = 'skip' | 'queue' | 'cancel_previous';
+export type AutomationOnLockPolicy = 'skip' | 'defer' | 'run_non_agent';
+export type AutomationNotifyPolicy = 'never' | 'on_error' | 'on_change' | 'always';
+
+export interface AutomationConfig {
+  schemaVersion: 1;
+  enabled: boolean;
+  timezone: string;
+  maxConcurrentRuns: number;
+  defaultStepTimeoutSec: number;
+  runHistoryRetentionDays: number;
+  limiterPresets: Record<Exclude<TokenLimitPreset, 'custom'>, number>;
+  maxCustomTokenLimit: number;
+}
+
+export interface AutomationLimiterSummary {
+  enabled?: boolean;
+  preset?: TokenLimitPreset;
+  maxTokens?: number;
+  scope?: TokenLimitScope;
+  windowTokensUsed?: number;
+  windowUsed?: number;
+  priorWindowTokens?: number;
+}
+
+export interface Automation {
+  id: string;
+  name: string;
+  description: string;
+  domain?: DomainName;
+  project_id?: string | null;
+  projectId?: string | null;
+  enabled: boolean | number;
+  trigger?: AutomationTrigger;
+  trigger_json?: string;
+  steps?: AutomationStep[];
+  steps_json?: string;
+  limiter?: AutomationLimiter | null;
+  limiter_json?: string;
+  concurrency_policy?: AutomationConcurrencyPolicy;
+  concurrencyPolicy?: AutomationConcurrencyPolicy;
+  on_lock_policy?: AutomationOnLockPolicy;
+  onLockPolicy?: AutomationOnLockPolicy;
+  notify_policy?: AutomationNotifyPolicy;
+  notifyPolicy?: AutomationNotifyPolicy;
+  next_run_at?: string | null;
+  nextRunAt?: string | null;
+  last_run_at?: string | null;
+  lastRunAt?: string | null;
+  last_run_status?: AutomationRunStatus | null;
+  lastRunStatus?: AutomationRunStatus | null;
+  last_run_id?: string | null;
+  lastRunId?: string | null;
+  unread_failures?: number;
+  unreadFailures?: number;
+  running?: boolean;
+  limiterSummary?: AutomationLimiterSummary | null;
+  windowTokensUsed?: number;
+  latestRun?: AutomationRun | null;
+  created_at?: string;
+  createdAt?: string;
+  updated_at?: string;
+  updatedAt?: string;
+}
+
+export interface AutomationRun {
+  id: string;
+  automation_id?: string;
+  automationId?: string;
+  automation_name?: string;
+  automationName?: string;
+  domain?: DomainName;
+  trigger_kind?: 'manual' | 'schedule' | 'catchup' | 'event';
+  triggerKind?: 'manual' | 'schedule' | 'catchup' | 'event';
+  trigger_meta_json?: string;
+  status: AutomationRunStatus;
+  dry_run?: number | boolean;
+  dryRun?: boolean;
+  has_changes?: number | boolean;
+  hasChanges?: boolean;
+  summary: string;
+  error?: string | null;
+  total_tokens_in?: number;
+  totalTokensIn?: number;
+  total_tokens_out?: number;
+  totalTokensOut?: number;
+  token_source?: TokenSource;
+  tokenSource?: TokenSource;
+  token_limit_preset?: TokenLimitPreset | null;
+  tokenLimitPreset?: TokenLimitPreset | null;
+  token_limit_scope?: TokenLimitScope | null;
+  tokenLimitScope?: TokenLimitScope | null;
+  token_limit_max?: number | null;
+  tokenLimitMax?: number | null;
+  token_limit_prior_used?: number;
+  tokenLimitPriorUsed?: number;
+  limit_reached?: number | boolean;
+  limitReached?: boolean;
+  limit_reached_step_id?: string | null;
+  limitReachedStepId?: string | null;
+  duration_ms?: number;
+  durationMs?: number;
+  started_at?: string;
+  startedAt?: string;
+  finished_at?: string | null;
+  finishedAt?: string | null;
+  steps?: AutomationStepRun[];
+}
+
+export interface AutomationStepRun {
+  id: string;
+  run_id?: string;
+  runId?: string;
+  step_id?: string;
+  stepId?: string;
+  step_index?: number;
+  stepIndex?: number;
+  step_name?: string;
+  stepName?: string;
+  step_type?: AutomationStepType;
+  stepType?: AutomationStepType;
+  status: AutomationStepStatus;
+  input_json?: string;
+  input?: Record<string, unknown>;
+  output_json?: string;
+  output?: Record<string, unknown>;
+  logs_text?: string;
+  logsText?: string;
+  provider?: string | null;
+  model?: string | null;
+  tokens_in?: number;
+  tokensIn?: number;
+  tokens_out?: number;
+  tokensOut?: number;
+  token_source?: 'exact' | 'estimated';
+  tokenSource?: 'exact' | 'estimated';
+  duration_ms?: number;
+  durationMs?: number;
+  error?: string | null;
+  started_at?: string | null;
+  startedAt?: string | null;
+  finished_at?: string | null;
+  finishedAt?: string | null;
+}
+
+export interface StarterTemplate {
+  id: string;
+  name: string;
+  description: string;
+  domain?: DomainName;
+  enabled: boolean;
+  projectId?: string;
+  trigger: AutomationTrigger;
+  limiter?: AutomationLimiter;
+  onLockPolicy?: AutomationOnLockPolicy;
+  notifyPolicy?: AutomationNotifyPolicy;
+  concurrencyPolicy?: AutomationConcurrencyPolicy;
+  steps: AutomationStep[];
+}
+
+export interface DryRunStepPreview {
+  stepId: string;
+  type: AutomationStepType;
+  target: string;
+  preview: Record<string, unknown>;
+  estimatedTokens: number;
+  warnings: string[];
+}
+
+export interface DryRunResult {
+  automationId: string;
+  steps: DryRunStepPreview[];
+  estimatedTokens: number;
+  tokenLimitMax?: number;
+  priorWindowTokens: number;
+  wouldExceedLimit: boolean;
+  warnings: string[];
 }

@@ -60,6 +60,10 @@ import { captureAndStripProviderEnvKeys, ProviderSecretStore } from './providerS
 import { ResearchConflictError, ResearchNotFoundError, ResearchService, serializeMessage, serializeRun, serializeTopic, type ResearchSseEvent } from './research.js';
 import { draftSkillFromSpecs, registerSkillRoutes } from './skills/routes.js';
 import { SkillHttpError, SkillsService } from './skills/service.js';
+import { loadAutomationConfig } from './automation/config.js';
+import { AutomationService } from './automation/engine.js';
+import { registerAutomationRoutes } from './automation/routes.js';
+import type { SessionControlFacade } from './automation/steps.js';
 import { AgentRouter, RouteTargetError, WIKI_CURATOR_ROLE } from './routing.js';
 import { buildCommitMessagePrompt, loadCommitFormats, resolveCommitFormat, saveCommitFormats } from './commitFormat.js';
 import { exportRoutingMarkdown, routingExportModels } from './routingExport.js';
@@ -499,10 +503,19 @@ leadPtyStreamPoller.unref?.();
 const discordSummaryTimer = setInterval(() => void discord.flush(false), 15_000);
 discordSummaryTimer.unref();
 
+let automationService: AutomationService | null = null;
+
 function emitEvent(event: string, payload: unknown): void {
   const msg = JSON.stringify({ event, payload, ts: Date.now() });
   for (const c of eventClients) {
     if (c.readyState === 1) c.send(msg);
+  }
+  if (automationService && payload && typeof payload === 'object') {
+    if (event === 'research:run:done' && (payload as { status?: string }).status !== 'error') {
+      automationService.handleInternalEvent('research:topic:refreshed', payload as Record<string, unknown>);
+    } else if (event === 'session:updated' && (payload as { status?: string }).status === 'archived') {
+      automationService.handleInternalEvent('session:archived', payload as Record<string, unknown>);
+    }
   }
 }
 
@@ -518,6 +531,7 @@ const vault = new VaultService(db, { sessionInfo: vaultSessionInfo, project: id 
 forwardVaultEvents(vault, emitEvent);
 
 const researchService = new ResearchService({
+  discord,
   db,
   providerRegistry,
   providerSecrets,
@@ -1056,6 +1070,7 @@ app.get('/api/lock/agents-blocked', async () => ({ blocked: agentsBlocked }));
 app.post('/api/lock/agents-blocked', async () => {
   agentsBlocked = true;
   wikiJobs.pause();
+  automationService?.onLock();
   emitEvent('vault:wiki-jobs', {});
   return { blocked: true, stopped: await stopAllAgents() };
 });
@@ -1065,10 +1080,21 @@ app.delete('/api/lock/agents-blocked', async () => {
   agentsBlocked = false;
   emitEvent('vault:wiki-jobs', {});
   void wikiJobs.poll();
+  automationService?.onUnlock();
   return { blocked: false };
 });
 
-app.get('/api/notifications', async () => ({ quietHours: discord.quietHours }));
+app.get('/api/notifications', async () => ({ quietHours: discord.quietHours, configured: discord.configured }));
+app.post('/api/notifications/brief', async (request, reply) => {
+  const body = request.body as { title?: string; summary?: string; topicId?: string; source?: string; domain?: string } | null;
+  if (!body || typeof body.summary !== 'string' || !body.summary.trim() || body.summary.length > 8000) {
+    return reply.code(400).send({ error: 'summary must be a non-empty string of at most 8000 characters' });
+  }
+  const res = await discord.postBrief({ ...body, summary: body.summary });
+  if (!res.configured) return reply.code(422).send({ error: 'DISCORD_WEBHOOK_BRIEFS is not configured' });
+  if (!res.ok) return reply.code(502).send({ ok: false, status: res.status });
+  return reply.code(200).send({ ok: true, status: res.status });
+});
 app.post('/api/notifications/test', async () => discord.test());
 
 app.get('/api/deps/status', async () => {
@@ -3728,7 +3754,16 @@ registerVaultRoutes(app, {
   vault,
   sessionInfo: vaultSessionInfo,
   wiki: { jobs: wikiJobs, past: pastWikiSessions },
-  onApproved: (note, targetSessionId) => notifyApproval(note, approvalDeps(note, targetSessionId)),
+  onApproved: (note, targetSessionId) => {
+    const result = notifyApproval(note, approvalDeps(note, targetSessionId));
+    automationService?.handleInternalEvent('vault:proposal:approved', {
+      noteId: note.id,
+      proposalId: note.id,
+      projectId: note.projectId ?? undefined,
+      domain: note.domain,
+    });
+    return result;
+  },
   onFeedback: (note, verdict, feedback) => notifyFeedback(note, verdict, feedback, approvalDeps(note)),
 });
 
@@ -3748,6 +3783,198 @@ registerSkillRoutes(app, {
     const existingSlugs = skillsService.listSkills().map(skill => skill.slug);
     return draftSkillFromSpecs(specs, existing, roles, taskRoutes, mcpServers, existingSlugs, researchService);
   },
+});
+
+const sessionControlFacade: SessionControlFacade = {
+  getProject(projectId) {
+    const p = projectsById.get(projectId);
+    return p ? { id: p.id, domain: p.domain, name: p.name } : null;
+  },
+  getSession(sessionId) {
+    return db.getSession(sessionId) ?? null;
+  },
+  listSessionsForProject(projectId) {
+    return db.listSessions().filter((s) => s.project_id === projectId);
+  },
+  listIdleSessions(idleMinutes) {
+    const cutoff = Date.now() - idleMinutes * 60_000;
+    return db.listSessions().filter((s) => {
+      if (s.status !== 'active') return false;
+      const updatedMs = Date.parse(s.updated_at);
+      if (!Number.isFinite(updatedMs) || updatedMs > cutoff) return false;
+      const { nodes } = db.listSessionAgents(s.id);
+      return nodes.every((n) => n.status === 'idle' || n.status === 'done');
+    });
+  },
+  async createSession(projectId, opts) {
+    const project = projectsById.get(projectId);
+    if (!project) throw new Error(`Project "${projectId}" not found.`);
+    const id = `sess-${crypto.randomUUID().slice(0, 6)}`;
+    const session = db.createSession({
+      id,
+      projectId: project.id,
+      projectDomain: project.domain,
+      title: opts?.title || `${project.name} Automation`,
+      worktreeEnabled: false,
+      worktreeBranch: null,
+      worktreePath: project.path ? expandHome(project.path) : null,
+    });
+    emitEvent('session:updated', { sessionId: session.id, status: 'active' });
+    return session;
+  },
+  async unarchiveSession(sessionId) {
+    return withSessionTransition(sessionId, async () => {
+      const sess = db.getSession(sessionId);
+      if (!sess) throw new Error(`Session "${sessionId}" not found.`);
+      db.updateSessionStatus(sessionId, 'active');
+      emitEvent('session:updated', { sessionId, status: 'active' });
+      return db.getSession(sessionId)!;
+    });
+  },
+  async archiveSession(sessionId) {
+    await withSessionTransition(sessionId, async () => {
+      const sess = db.getSession(sessionId);
+      if (!sess) return;
+      await cleanupSessionProcesses(sessionId);
+      db.updateSessionStatus(sessionId, 'archived');
+      emitEvent('session:updated', { sessionId, status: 'archived', projectId: sess.project_id, domain: sess.project_domain });
+    });
+  },
+  async ensureSessionLeadTerminal(sessionId, opts) {
+    const herdrId = await ensureSessionLeadTerminal(sessionId, {
+      permissionMode: opts?.permissionMode,
+    });
+    if (!herdrId) throw new Error(`Failed to start lead terminal for session "${sessionId}".`);
+    return herdrId;
+  },
+  async cleanupSessionProcesses(sessionId) {
+    await cleanupSessionProcesses(sessionId);
+  },
+  async interruptSession(sessionId) {
+    const { nodes } = db.listSessionAgents(sessionId);
+    await Promise.allSettled(
+      nodes
+        .filter((n) => n.status === 'working' || n.status === 'blocked')
+        .map((n) => herdr.interruptTerminal(n.herdr_id)),
+    );
+  },
+  checkWorktree(sessionId) {
+    const sess = db.getSession(sessionId);
+    if (!sess) return `Session "${sessionId}" not found.`;
+    if (sess.worktree_path && !fs.existsSync(sess.worktree_path)) {
+      return `Worktree path does not exist: ${sess.worktree_path}`;
+    }
+    return null;
+  },
+  async spawnWorker(sessionId, opts) {
+    const sess = db.getSession(sessionId);
+    if (!sess) throw new Error(`Session "${sessionId}" not found.`);
+    const resolved = router.resolveRoute({
+      role: opts.role,
+      taskType: opts.taskType,
+      complexity: opts.complexity,
+      provider: opts.provider as ProviderId | undefined,
+      model: opts.model,
+      effort: opts.effort,
+      domain: opts.domain,
+    });
+    const prompt = opts.skillSlug
+      ? withPickedSkill(opts.prompt, opts.skillSlug, opts.domain, skillsService.listSkills(opts.domain), mcpServers)
+      : opts.prompt;
+    if (prompt === null) {
+      throw new Error(`Skill "${opts.skillSlug}" is unavailable or blocked in domain "${opts.domain}".`);
+    }
+    const leadHerdrId = await ensureSessionLeadTerminal(sessionId);
+    if (!leadHerdrId) throw new Error(`Could not resolve lead terminal for session "${sessionId}".`);
+    await herdr.sendMessage(leadHerdrId, prompt);
+    return {
+      herdrId: leadHerdrId,
+      provider: resolved.provider,
+      model: resolved.model,
+      effort: resolved.effort,
+      usedFallback: Boolean(resolved.usedFallback),
+    };
+  },
+  async sendToAgent(sessionId, herdrId, opts) {
+    const msg = opts.skillSlug
+      ? withPickedSkill(opts.message, opts.skillSlug, opts.domain, skillsService.listSkills(opts.domain), mcpServers)
+      : opts.message;
+    if (msg === null) {
+      throw new Error(`Skill "${opts.skillSlug}" is unavailable or blocked in domain "${opts.domain}".`);
+    }
+    await herdr.sendMessage(herdrId, msg);
+  },
+  async waitForLeadReady(sessionId, herdrId, timeoutSec, signal) {
+    const deadline = Date.now() + Math.max(1, timeoutSec) * 1000;
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted();
+      const term = await herdr.getTerminal(herdrId).catch(() => null);
+      if (term && term.state !== 'finished' && mapHcTerminalStatus(term) !== 'blocked') {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  },
+  async waitForWorkerDone(sessionId, herdrId, opts) {
+    const deadline = Date.now() + Math.max(5, opts.timeoutSec) * 1000;
+    while (Date.now() < deadline) {
+      if (opts.signal?.aborted) {
+        await herdr.interruptTerminal(herdrId).catch(() => {});
+        opts.signal.throwIfAborted();
+      }
+      if (opts.checkLimit?.()) {
+        await herdr.interruptTerminal(herdrId).catch(() => {});
+        return { status: 'limit_reached', summary: 'Stopped due to token limit', text: '', tokensIn: 0, tokensOut: 0, tokenSource: 'exact' };
+      }
+      const term = await herdr.getTerminal(herdrId).catch(() => null);
+      if (!term || term.state === 'finished') {
+        const st = term ? mapHcTerminalStatus(term) : 'done';
+        return {
+          status: st === 'error' ? 'error' : 'done',
+          summary: `Worker ${herdrId} finished (${st})`,
+          text: '',
+          tokensIn: 0,
+          tokensOut: 0,
+          tokenSource: 'exact',
+        };
+      }
+      const st = mapHcTerminalStatus(term);
+      if (st === 'done' || st === 'idle') {
+        return { status: 'done', summary: `Worker ${herdrId} completed`, text: '', tokensIn: 0, tokensOut: 0, tokenSource: 'exact' };
+      }
+      if (st === 'blocked' || st === 'error') {
+        return { status: st, summary: `Worker ${herdrId} entered ${st} state`, text: '', tokensIn: 0, tokensOut: 0, tokenSource: 'exact' };
+      }
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+    return { status: 'timeout', summary: `Worker ${herdrId} timed out`, text: '', tokensIn: 0, tokensOut: 0, tokenSource: 'exact' };
+  },
+};
+
+const automationConfig = loadAutomationConfig();
+automationService = new AutomationService({
+  db,
+  config: automationConfig,
+  researchService,
+  vaultService: vault,
+  skillsService,
+  getRouter: () => router,
+  getMcpServers: () => mcpServers,
+  sessions: sessionControlFacade,
+  discord,
+  isAgentsBlocked: () => agentsBlocked,
+  broadcastEvent: (event, payload) => emitEvent(event, payload),
+});
+
+registerAutomationRoutes(app, {
+  db,
+  automationService,
+  researchService,
+  skillsService,
+  getRouter: () => router,
+  getMcpServers: () => mcpServers,
+  sessions: sessionControlFacade,
+  broadcastEvent: (event, payload) => emitEvent(event, payload),
 });
 
 // ---- Research API (Ephemeral Streaming, Saved Topics, Delta Refresh) ----
@@ -3885,6 +4112,7 @@ app.patch<{
   };
 }>('/api/research/topics/:id', async (req, reply) => {
   const body = req.body || {};
+  const previousBrief = typeof body.briefMarkdown === 'string' ? db.getResearchTopic(req.params.id)?.brief_markdown : undefined;
   const updated = db.updateResearchTopic(req.params.id, {
     title: typeof body.title === 'string' ? body.title.trim() : undefined,
     queryPrompt: typeof body.queryPrompt === 'string' ? body.queryPrompt : undefined,
@@ -3899,6 +4127,12 @@ app.patch<{
     automationMeta: body.automationMeta && typeof body.automationMeta === 'object' ? body.automationMeta : undefined,
   });
   if (!updated) return reply.code(404).send({ error: 'Research topic not found' });
+  if (previousBrief !== undefined && updated.brief_markdown.trim() && updated.brief_markdown !== previousBrief) {
+    discord.brief({
+      kind: 'topic_refreshed', topicId: updated.id, title: updated.title,
+      summary: updated.brief_markdown, provider: updated.provider, model: updated.model,
+    });
+  }
   emitEvent('research:topic:updated', { topicId: updated.id, action: 'updated' });
   return { topic: serializeTopic(updated) };
 });
@@ -4158,12 +4392,15 @@ app.addHook('onClose', async () => {
   stopHcEvents();
   clearInterval(transcriptLinkTimer);
   await wikiJobs.stop();
+  await automationService?.stop();
   vault.stop();
   skillsService.stop();
 });
 
 await app.listen({ host: HUB_HOST, port: HUB_PORT });
 skillsService.init();
+automationService?.init();
+automationService?.start();
 // After listen, so a second hub that fails to bind never migrates or writes the vault.
 // A failed init leaves the vault unwatched: ingesting before the import finished would drop approvals.
 try {

@@ -6,6 +6,7 @@
     "~/.herdr/bin"
   ],
   "configTemplates": [
+    { "example": "config/automations.example.json", "target": "config/automations.json" },
     { "example": ".env.example", "target": ".env", "mode": "600" },
     { "example": "config/workspaces.example.json", "target": "config/workspaces.json" },
     { "example": "config/ollama.example.json", "target": "config/ollama.json" },

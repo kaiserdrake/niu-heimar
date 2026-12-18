@@ -24,6 +24,7 @@ import { WorktreeUsage } from '../components/WorktreeUsage';
 import { SecuritySettings } from '../components/SecuritySettings';
 import { HealthcheckPanel, type HealthcheckReport } from '../components/HealthcheckPanel';
 import { UpdatesSettings } from '../components/UpdatesSettings';
+import { DiscordNotificationsSection } from './NotificationsView';
 import { hubFetch } from '../api';
 import {
   FONT_SIZE_OPTIONS,
@@ -63,7 +64,6 @@ export interface SettingsViewProps {
   onRunHealthcheckFix: (opts: HealthcheckFixOptions) => Promise<void>;
   worktreeByDefault: boolean;
   onWorktreeByDefaultChange: (value: boolean) => void;
-  onOpenNotifications?: () => void;
   themeId: string;
   onThemeChange: (themeId: string) => void;
   fontId: string;
@@ -166,7 +166,6 @@ export function SettingsView({
   onRunHealthcheckFix,
   worktreeByDefault,
   onWorktreeByDefaultChange,
-  onOpenNotifications,
   themeId,
   onThemeChange,
   fontId,
@@ -1017,34 +1016,23 @@ export function SettingsView({
 
           {/* ======================== ALERTS TAB ======================== */}
           {activeTab === 'alerts' && (
-            <div className="space-y-4 max-w-2xl">
-              <h2 className="text-[15px] font-semibold" style={{ color: t.textPrimary }}>
-                Alerts
-              </h2>
-              <div
-                className="rounded-2xl p-4 space-y-3"
-                style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.borderSubtle}` }}
-              >
-                <div className="text-xs leading-relaxed" style={{ color: t.textSecondary }}>
-                  Agents that block for approval or require your input automatically surface under{' '}
-                  <strong style={{ color: t.textPrimary }}>ATTENTION NEEDED</strong> in the workspace sidebar.
-                  You can also configure Discord webhook notifications for long-running turns.
+            <div className="space-y-6 max-w-2xl">
+              <section className="space-y-3">
+                <h2 className="text-[15px] font-semibold" style={{ color: t.textPrimary }}>
+                  Alerts
+                </h2>
+                <div
+                  className="rounded-2xl p-4"
+                  style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.borderSubtle}` }}
+                >
+                  <div className="text-xs leading-relaxed" style={{ color: t.textSecondary }}>
+                    Agents that block for approval or require your input automatically surface under{' '}
+                    <strong style={{ color: t.textPrimary }}>ATTENTION NEEDED</strong> in the workspace sidebar.
+                  </div>
                 </div>
-                {onOpenNotifications && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose?.();
-                      onOpenNotifications();
-                    }}
-                    className="px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
-                    style={{ backgroundColor: t.blue, color: '#fff' }}
-                  >
-                    <Bell className="w-3.5 h-3.5" />
-                    Open Discord Notifications
-                  </button>
-                )}
-              </div>
+              </section>
+
+              <DiscordNotificationsSection t={t} />
             </div>
           )}
 
