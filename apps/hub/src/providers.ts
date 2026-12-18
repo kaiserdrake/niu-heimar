@@ -6,11 +6,15 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { codexRequest } from './codexRpc.js';
 import type { DependencyManager, DependencyStatusItem } from './deps.js';
+import { redactSecrets } from './guard.js';
 import { buildHcEnv, resolveOpencodeBin } from './herdr.js';
 import { applyLatestOnly, parseModelFamily } from './modelFamily.js';
+import { ProviderSecretStore } from './providerSecrets.js';
 import type {
   DomainName,
   ModelVariant,
+  ProviderApiKeyInfo,
+  ProviderCapability,
   ProviderConfig,
   ProviderEntry,
   ProviderModelOption,
@@ -19,7 +23,6 @@ import type {
   ProviderRuntimeStatus,
   ProvidersConfigFile,
   ProviderTransport,
-  RouteTarget,
   RouteTargetStatus,
   RoutingConfigFile,
   RoutingInfo,
@@ -71,7 +74,43 @@ const BUILTIN_PRESET_MODELS: Record<string, ProviderModelOption[]> = {
     { value: 'qwen2.5-coder:32b', label: 'qwen2.5-coder:32b', kind: 'model' },
     { value: 'deepseek-r1:32b', label: 'deepseek-r1:32b', kind: 'model' },
   ],
+  'gemini-api': [
+    { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', kind: 'model' },
+    { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', kind: 'model' },
+    { value: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite', kind: 'model' },
+  ],
 };
+
+function defaultCapabilitiesForTransport(transport: ProviderTransport): ProviderCapability[] {
+  switch (transport) {
+    case 'gemini-http':
+      return ['research'];
+    case 'ollama-http':
+      return ['agent', 'research'];
+    case 'openai-http':
+      return ['research'];
+    default:
+      return ['agent'];
+  }
+}
+
+function defaultGeminiApiProvider(enabled: boolean): ProviderConfig {
+  return {
+    id: 'gemini-api',
+    name: 'Google Gemini API',
+    builtIn: true,
+    enabled,
+    transport: 'gemini-http',
+    capabilities: ['research'],
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    apiKeyEnv: 'GEMINI_API_KEY',
+    allowInWorkDomain: true,
+    defaultModel: 'gemini-2.5-flash',
+    cachedModels: BUILTIN_PRESET_MODELS['gemini-api'].map((m) => ({ ...m })),
+    modelsFetchedAt: null,
+    modelsSource: 'preset',
+  };
+}
 
 /**
  * Current models for the signed-in Codex account; `default` stays first so Codex may pick its own.
@@ -386,10 +425,11 @@ function keyProblem(status: number, key: string): string | null {
   return key ? `API key rejected (HTTP ${status})` : `API key required: set OLLAMA_API_KEY in .env (HTTP ${status})`;
 }
 
-function* routingTargets(routing: RoutingConfigFile): Generator<[string, RouteTarget]> {
+function* routingTargets(routing: RoutingConfigFile): Generator<[string, { provider: string; model: string; effort?: string }]> {
   if (routing.defaultOrchestrator) yield ['defaultOrchestrator', routing.defaultOrchestrator];
   if (routing.defaultOrchestratorFallback) yield ['defaultOrchestratorFallback', routing.defaultOrchestratorFallback];
   if (routing.researchDefault) yield ['researchDefault', routing.researchDefault];
+  if (routing.researchDefault?.fallback) yield ['researchDefault.fallback', routing.researchDefault.fallback];
   const tables = [['', routing], ...(routing.presets ?? []).map((preset, i) =>
     [`presets.${i}.`, preset] as const)] as const;
   for (const [prefix, table] of tables) {
@@ -506,16 +546,24 @@ export class ProviderRegistry {
   // Only live discovery in this hub run can authorize effort for these two providers.
   private readonly effortDiscoveries = new WeakMap<ProviderModelOption[], EffortDiscovery>();
 
-  private readonly ollamaKey: string;
+  private readonly secretStore: ProviderSecretStore;
 
   constructor(
     rootDir: string,
     depsManager: DependencyManager,
     hasExistingSessions: boolean,
-    ollamaKey = '',
+    secretStoreOrOllamaKey: ProviderSecretStore | string = new ProviderSecretStore(),
     private readonly onRoutingMigrated?: () => void,
   ) {
-    this.ollamaKey = ollamaKey.trim();
+    if (typeof secretStoreOrOllamaKey === 'string') {
+      const envKeys = new Map<string, { key: string; envVar: string }>();
+      if (secretStoreOrOllamaKey.trim()) {
+        envKeys.set('ollama', { key: secretStoreOrOllamaKey.trim(), envVar: 'OLLAMA_API_KEY' });
+      }
+      this.secretStore = new ProviderSecretStore(undefined, envKeys);
+    } else {
+      this.secretStore = secretStoreOrOllamaKey;
+    }
     this.configPath = path.join(rootDir, 'config/providers.json');
     this.examplePath = path.join(rootDir, 'config/providers.example.json');
     this.ollamaConfigPath = path.join(rootDir, 'config/ollama.json');
@@ -526,12 +574,31 @@ export class ProviderRegistry {
     this.migrateLegacyRouting();
   }
 
+  private getProviderKey(providerId: string): string {
+    return this.secretStore.getKey(providerId);
+  }
+
+  private getProviderCapabilities(p: ProviderConfig): ProviderCapability[] {
+    return Array.isArray(p.capabilities) && p.capabilities.length > 0
+      ? p.capabilities
+      : defaultCapabilitiesForTransport(p.transport);
+  }
+
+  private getProviderApiKeyInfo(p: ProviderConfig): ProviderApiKeyInfo {
+    const supported = p.transport !== 'cli';
+    const required = p.transport === 'gemini-http';
+    const envVar =
+      p.apiKeyEnv ||
+      (p.id === 'gemini-api' ? 'GEMINI_API_KEY' : p.id === 'ollama' ? 'OLLAMA_API_KEY' : undefined);
+    return this.secretStore.getMetadata(p.id, { supported, required, envVar });
+  }
+
   private loadInitialConfig(hasExistingSessions: boolean): ProvidersConfigFile {
     if (fs.existsSync(this.configPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(this.configPath, 'utf8')) as ProvidersConfigFile;
         if (Array.isArray(parsed.providers)) {
-          return this.hydrateOllamaUrl(this.dropRetiredProviders(foldLegacyModelPrefs(parsed)));
+          return this.ensureBuiltInDefaults(this.hydrateOllamaUrl(this.dropRetiredProviders(foldLegacyModelPrefs(parsed))));
         }
       } catch {
         // Fall through to example template
@@ -556,9 +623,36 @@ export class ProviderRegistry {
       base.onboardingCompletedAt = new Date().toISOString();
     }
 
-    const hydrated = this.hydrateOllamaUrl(foldLegacyModelPrefs(base));
+    const hydrated = this.ensureBuiltInDefaults(this.hydrateOllamaUrl(foldLegacyModelPrefs(base)), false);
     this.persist(hydrated);
     return hydrated;
+  }
+
+  private ensureBuiltInDefaults(cfg: ProvidersConfigFile, persistOnChange = true): ProvidersConfigFile {
+    let changed = false;
+    if (!cfg.providers.some((p) => p.id === 'gemini-api')) {
+      const enabled = Boolean(this.getProviderKey('gemini-api'));
+      cfg.providers.push(defaultGeminiApiProvider(enabled));
+      changed = true;
+    }
+    for (const p of cfg.providers) {
+      if (!Array.isArray(p.capabilities) || p.capabilities.length === 0) {
+        p.capabilities = defaultCapabilitiesForTransport(p.transport);
+        changed = true;
+      }
+      if (p.id === 'ollama' && !p.apiKeyEnv) {
+        p.apiKeyEnv = 'OLLAMA_API_KEY';
+        changed = true;
+      }
+      if (p.id === 'gemini-api' && !p.apiKeyEnv) {
+        p.apiKeyEnv = 'GEMINI_API_KEY';
+        changed = true;
+      }
+    }
+    if (changed && persistOnChange) {
+      this.persist(cfg);
+    }
+    return cfg;
   }
 
   /** The built-in `gemini` provider duplicated Antigravity (both drove `agy`) and was removed. */
@@ -687,6 +781,8 @@ export class ProviderRegistry {
     const supportsEffortReason = effortReason(p, this.effortDiscovery(p));
     return {
       ...p,
+      capabilities: this.getProviderCapabilities(p),
+      apiKey: this.getProviderApiKeyInfo(p),
       cachedModels: p.cachedModels.map((model) => this.withDiscoveredEfforts(p, model)),
       staleModels: p.staleModels?.map((model) => this.withDiscoveredEfforts(p, model)),
       supportsLatestOnly: supportsLatestOnlyReason === undefined,
@@ -811,6 +907,41 @@ export class ProviderRegistry {
           }
         }
 
+        // HTTP reachability check for gemini-http
+        if (prov.transport === 'gemini-http') {
+          const base = normalizeBaseUrl(prov.baseUrl || 'https://generativelanguage.googleapis.com');
+          const key = this.getProviderKey(prov.id);
+          if (!key) {
+            endpointReachable = false;
+            authOk = false;
+            error = 'API key required: configure GEMINI_API_KEY in Providers or .env';
+          } else if (base) {
+            const probeUrl = `${base}/v1beta/models?pageSize=1`;
+            try {
+              const res = await fetch(probeUrl, {
+                headers: { 'x-goog-api-key': key },
+                signal: AbortSignal.timeout(3_000),
+              });
+              if (res.ok) {
+                endpointReachable = true;
+                authOk = true;
+              } else if (res.status === 400 || res.status === 401 || res.status === 403) {
+                endpointReachable = false;
+                authOk = false;
+                error = redactSecrets(`API key rejected (HTTP ${res.status})`);
+              } else {
+                endpointReachable = false;
+                error = redactSecrets(`HTTP ${res.status} from ${probeUrl}`);
+              }
+            } catch (err) {
+              endpointReachable = false;
+              error = redactSecrets(err instanceof Error ? err.message : String(err));
+            }
+          } else {
+            endpointReachable = false;
+          }
+        }
+
         // HTTP reachability check for ollama-http / openai-http
         if (prov.transport === 'ollama-http' || prov.transport === 'openai-http') {
           const base = normalizeBaseUrl(prov.baseUrl);
@@ -818,17 +949,18 @@ export class ProviderRegistry {
             const probeUrl =
               prov.transport === 'ollama-http' ? `${base}/api/tags` : `${base}/v1/models`;
             try {
-              const key = prov.transport === 'ollama-http' ? this.ollamaKey : '';
+              const key = this.getProviderKey(prov.id);
               const res = await fetch(probeUrl, { headers: bearer(key), signal: AbortSignal.timeout(3_000) });
               endpointReachable = res.ok;
               if (!res.ok) {
-                error =
+                error = redactSecrets(
                   (prov.transport === 'ollama-http' && keyProblem(res.status, key)) ||
-                  `HTTP ${res.status} from ${probeUrl}`;
+                  `HTTP ${res.status} from ${probeUrl}`,
+                );
               }
             } catch (err) {
               endpointReachable = false;
-              error = err instanceof Error ? err.message : String(err);
+              error = redactSecrets(err instanceof Error ? err.message : String(err));
             }
           } else {
             endpointReachable = false;
@@ -836,9 +968,11 @@ export class ProviderRegistry {
         }
 
         const ready =
-          prov.transport === 'ollama-http' || prov.transport === 'openai-http'
-            ? endpointReachable === true || (installed && authOk !== false)
-            : installed && authOk !== false;
+          prov.transport === 'gemini-http'
+            ? endpointReachable === true && authOk === true
+            : prov.transport === 'ollama-http' || prov.transport === 'openai-http'
+              ? endpointReachable === true || (installed && authOk !== false)
+              : installed && authOk !== false;
 
         this.statusById.set(prov.id, {
           installed,
@@ -1071,7 +1205,9 @@ export class ProviderRegistry {
       return { ok: false, code: 409, error: `Provider "${id}" already exists.` };
     }
     const transport: ProviderTransport =
-      input.transport === 'ollama-http' || input.transport === 'openai-http' ? input.transport : 'cli';
+      input.transport === 'ollama-http' || input.transport === 'openai-http' || input.transport === 'gemini-http'
+        ? input.transport
+        : 'cli';
 
     if (transport === 'cli' && !(input.command || '').trim()) {
       return { ok: false, code: 400, error: 'CLI command is required for CLI providers.' };
@@ -1089,9 +1225,10 @@ export class ProviderRegistry {
       builtIn: false,
       enabled: true,
       transport,
+      capabilities: defaultCapabilitiesForTransport(transport),
       command: input.command?.trim() || undefined,
       args: Array.isArray(input.args) ? input.args.map(String) : [],
-      baseUrl: normalizeBaseUrl(input.baseUrl),
+      baseUrl: normalizeBaseUrl(input.baseUrl || (transport === 'gemini-http' ? 'https://generativelanguage.googleapis.com' : undefined)),
       modelsCmd: input.modelsCmd?.trim() || undefined,
       allowInWorkDomain: input.allowInWorkDomain !== false,
       defaultModel: input.defaultModel?.trim() || 'default',
@@ -1201,16 +1338,17 @@ export class ProviderRegistry {
         }
         let httpOk = false;
         let refused: string | null = null;
+        const ollamaKey = this.getProviderKey(prov.id);
         if (base) {
           try {
             const res = await fetch(`${base}/api/tags`, {
-              headers: bearer(this.ollamaKey),
+              headers: bearer(ollamaKey),
               signal: AbortSignal.timeout(5_000),
             });
             if (!res.ok) {
               // Listing the local daemon instead would hide that this endpoint refused us.
-              refused = keyProblem(res.status, this.ollamaKey);
-              fetchError = refused ?? `HTTP ${res.status} from ${base}/api/tags`;
+              refused = keyProblem(res.status, ollamaKey);
+              fetchError = redactSecrets(refused ?? `HTTP ${res.status} from ${base}/api/tags`);
             } else {
               httpOk = true;
               const data = (await res.json()) as { models?: Array<{ name?: string }> };
@@ -1222,7 +1360,7 @@ export class ProviderRegistry {
                 const signal = AbortSignal.timeout(5_000);
                 for (let i = 0; i < discovered.length && !signal.aborted; i += 8) {
                   await Promise.all(discovered.slice(i, i + 8).map(async (model) => {
-                    const thinking = await probeOllamaThinking(base, this.ollamaKey, model.value, signal);
+                    const thinking = await probeOllamaThinking(base, ollamaKey, model.value, signal);
                     model.efforts = thinking.efforts;
                     toggleOnly ||= thinking.toggleOnly === true;
                   }));
@@ -1232,7 +1370,7 @@ export class ProviderRegistry {
               }
             }
           } catch (err) {
-            fetchError = err instanceof Error ? err.message : String(err);
+            fetchError = redactSecrets(err instanceof Error ? err.message : String(err));
           }
         }
         // Fallback to local `ollama list` if HTTP probe failed
@@ -1245,13 +1383,63 @@ export class ProviderRegistry {
             }
             if (discovered.length > 0) fetchError = undefined;
           } catch (err) {
-            if (!fetchError) fetchError = err instanceof Error ? err.message : String(err);
+            if (!fetchError) fetchError = redactSecrets(err instanceof Error ? err.message : String(err));
           }
+        }
+      } else if (prov.transport === 'gemini-http') {
+        const base = normalizeBaseUrl(prov.baseUrl || 'https://generativelanguage.googleapis.com');
+        const key = this.getProviderKey(prov.id);
+        if (!key) {
+          throw new Error('API key required: configure GEMINI_API_KEY in Providers or .env');
+        }
+        if (base) {
+          type GeminiModelItem = {
+            name?: string;
+            displayName?: string;
+            description?: string;
+            supportedGenerationMethods?: string[];
+          };
+          type GeminiModelsPage = { models?: GeminiModelItem[]; nextPageToken?: string };
+          let pageToken: string | undefined;
+          let pages = 0;
+          do {
+            const url = new URL(`${base}/v1beta/models`);
+            url.searchParams.set('pageSize', '100');
+            if (pageToken) url.searchParams.set('pageToken', pageToken);
+            const res = await fetch(url.toString(), {
+              headers: { 'x-goog-api-key': key },
+              signal: AbortSignal.timeout(8_000),
+            });
+            if (!res.ok) {
+              throw new Error(`HTTP ${res.status} from ${base}/v1beta/models`);
+            }
+            const page = (await res.json()) as GeminiModelsPage;
+            for (const m of page.models || []) {
+              const rawName = (m.name || '').trim();
+              if (!rawName) continue;
+              const modelId = rawName.replace(/^models\//, '');
+              const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+              if (!methods.includes('generateContent')) continue;
+              if (/(?:embedding|aqa|imagen|veo|tts)/i.test(modelId)) continue;
+              discovered.push({
+                value: modelId,
+                label: m.displayName?.trim() || modelId,
+                kind: 'model',
+                description: m.description?.trim() || undefined,
+              });
+            }
+            pageToken = page.nextPageToken || undefined;
+            pages += 1;
+          } while (pageToken && pages < 10);
         }
       } else if (prov.transport === 'openai-http') {
         const base = normalizeBaseUrl(prov.baseUrl);
         if (base) {
-          const res = await fetch(`${base}/v1/models`, { signal: AbortSignal.timeout(5_000) });
+          const key = this.getProviderKey(prov.id);
+          const res = await fetch(`${base}/v1/models`, {
+            headers: bearer(key),
+            signal: AbortSignal.timeout(5_000),
+          });
           if (!res.ok) throw new Error(`HTTP ${res.status} from ${base}/v1/models`);
           const data = (await res.json()) as { data?: Array<{ id?: string; created?: number }> };
           for (const item of data.data || []) {
@@ -1279,7 +1467,7 @@ export class ProviderRegistry {
         }
       }
     } catch (err) {
-      fetchError = err instanceof Error ? err.message : String(err);
+      fetchError = redactSecrets(err instanceof Error ? err.message : String(err));
     }
 
     // A provider may have been deleted and registered again while the fetch was in flight.
@@ -1540,9 +1728,18 @@ export class ProviderRegistry {
     return (model === undefined ? entry.defaultEffort : undefined) ?? resolved.effort ?? getModelPref(entry, resolved.value)?.effort;
   }
 
-  validateRouteTarget(target: { provider: string; model: string; effort?: string }, domain?: DomainName): RouteTargetStatus {
+  validateRouteTarget(
+    target: { provider: string; model: string; effort?: string },
+    domain?: DomainName,
+    opts?: { capability?: ProviderCapability },
+  ): RouteTargetStatus {
     const provider = this.config.providers.find((p) => p.id === target.provider);
     if (!provider?.enabled || (domain === 'WORK' && !provider.allowInWorkDomain)) return 'provider-disabled';
+    if (opts?.capability === 'research') {
+      if (!this.getProviderCapabilities(provider).includes('research')) return 'research-unsupported';
+      const apiKey = this.getProviderApiKeyInfo(provider);
+      if (apiKey.required && !apiKey.configured) return 'api-key-missing';
+    }
     return this.validateModelTarget(provider, target).reason;
   }
 
@@ -1581,9 +1778,20 @@ export class ProviderRegistry {
     const problems: RoutingProblem[] = [];
     for (const [location, target] of routingTargets(routing)) {
       const provider = this.config.providers.find((p) => p.id === target.provider);
-      const result = provider?.enabled && (domain !== 'WORK' || provider.allowInWorkDomain)
-        ? this.validateModelTarget(provider, target)
-        : { reason: 'provider-disabled' as const };
+      const isResearch = location === 'researchDefault' || location === 'researchDefault.fallback';
+      let result: RouteValidation;
+      if (!provider?.enabled || (domain === 'WORK' && !provider.allowInWorkDomain)) {
+        result = { reason: 'provider-disabled' };
+      } else if (isResearch && !this.getProviderCapabilities(provider).includes('research')) {
+        result = { reason: 'research-unsupported' };
+      } else if (isResearch) {
+        const apiKey = this.getProviderApiKeyInfo(provider);
+        result = apiKey.required && !apiKey.configured
+          ? { reason: 'api-key-missing' }
+          : this.validateModelTarget(provider, target);
+      } else {
+        result = this.validateModelTarget(provider, target);
+      }
       if (result.reason !== 'ok') {
         problems.push({ path: location, provider: target.provider, model: target.model, ...result });
       }

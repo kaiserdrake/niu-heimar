@@ -7,6 +7,8 @@ import {
   ChevronUp,
   Copy,
   Download,
+  Info,
+  KeyRound,
   Loader2,
   LogIn,
   RefreshCw,
@@ -31,6 +33,8 @@ export interface ProviderCardProps {
   onUpdate: (patch: Partial<ProviderConfig>) => Promise<void>;
   onDelete?: () => Promise<void>;
   onFetchModels: () => Promise<void>;
+  onSaveApiKey?: (apiKey: string) => Promise<void>;
+  onClearApiKey?: () => Promise<void>;
   onInstallDep?: (depId: string) => Promise<void>;
   onSignIn?: () => void;
   t: ThemeTokens;
@@ -57,6 +61,8 @@ export function ProviderCard({
   onUpdate,
   onDelete,
   onFetchModels,
+  onSaveApiKey,
+  onClearApiKey,
   onInstallDep,
   onSignIn,
   t,
@@ -76,8 +82,14 @@ export function ProviderCard({
   const [savingLatestOnly, setSavingLatestOnly] = useState(false);
   const [latestOnlyError, setLatestOnlyError] = useState<string>();
   const [savingConfig, setSavingConfig] = useState(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [savingApiKey, setSavingApiKey] = useState(false);
+  const [clearingApiKey, setClearingApiKey] = useState(false);
+  const [apiKeyError, setApiKeyError] = useState<string | null>(null);
+  const [apiKeyNotice, setApiKeyNotice] = useState<string | null>(null);
   const defaultModelId = useId();
   const latestOnlyId = useId();
+  const apiKeyInputId = useId();
   const latestOnlyDisabled = !provider.supportsLatestOnly || savingLatestOnly || fetching;
 
   useEffect(() => {
@@ -105,7 +117,59 @@ export function ProviderCard({
       )
     : models;
 
-  const isHttp = provider.transport === 'ollama-http' || provider.transport === 'openai-http';
+  const isHttp =
+    provider.transport === 'ollama-http' ||
+    provider.transport === 'openai-http' ||
+    provider.transport === 'gemini-http';
+  const isPureHttp = provider.transport === 'gemini-http' || provider.transport === 'openai-http';
+  const supportsApiKey = Boolean(provider.apiKey?.supported || provider.transport !== 'cli');
+  const apiKeyInfo = provider.apiKey;
+  const apiKeySource = apiKeyInfo?.source ?? 'none';
+
+  const handleSaveApiKey = async () => {
+    const trimmed = apiKeyDraft.trim();
+    if (!trimmed || savingApiKey || clearingApiKey) return;
+    setSavingApiKey(true);
+    setApiKeyError(null);
+    setApiKeyNotice(null);
+    try {
+      if (onSaveApiKey) {
+        await onSaveApiKey(trimmed);
+      } else {
+        await hubFetch(`/api/providers/${encodeURIComponent(provider.id)}/secret`, {
+          method: 'PUT',
+          body: JSON.stringify({ apiKey: trimmed }),
+        });
+      }
+      setApiKeyDraft('');
+      setApiKeyNotice('API key saved in Hub.');
+    } catch (err) {
+      setApiKeyError(errorMessage(err));
+    } finally {
+      setSavingApiKey(false);
+    }
+  };
+
+  const handleClearApiKey = async () => {
+    if (savingApiKey || clearingApiKey) return;
+    setClearingApiKey(true);
+    setApiKeyError(null);
+    setApiKeyNotice(null);
+    try {
+      if (onClearApiKey) {
+        await onClearApiKey();
+      } else {
+        await hubFetch(`/api/providers/${encodeURIComponent(provider.id)}/secret`, {
+          method: 'DELETE',
+        });
+      }
+      setApiKeyNotice('Cleared saved API key.');
+    } catch (err) {
+      setApiKeyError(errorMessage(err));
+    } finally {
+      setClearingApiKey(false);
+    }
+  };
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -114,8 +178,8 @@ export function ProviderCard({
       const nextDefault = defaultModel.trim();
       await onUpdate({
         baseUrl: isHttp ? baseUrl.trim() : undefined,
-        command: command.trim() || undefined,
-        modelsCmd: modelsCmd.trim() || undefined,
+        ...(!isPureHttp ? { command: command.trim() || undefined } : {}),
+        ...(!isHttp ? { modelsCmd: modelsCmd.trim() || undefined } : {}),
         ...(canEditDefaultModel && nextDefault && nextDefault !== provider.defaultModel ? { defaultModel: nextDefault } : {}),
         allowInWorkDomain,
       });
@@ -227,12 +291,12 @@ export function ProviderCard({
                         border: `1px solid ${provider.enabled ? `${t.red}55` : t.borderSubtle}`,
                       }}
                     >
-                      {!isHttp ? 'Not installed' : status.error?.startsWith('API key') ? status.error.split(':')[0].replace(/ \(.*/, '') : 'Unreachable'}
+                      {!isHttp ? 'Not installed' : 'Unreachable'}
                     </span>
                   )}
 
                   {/* Auth status pill */}
-                  {status.installed && status.authOk === true && (
+                  {!isHttp && status.installed && status.authOk === true && (
                     <span
                       className="px-1.5 py-0.5 rounded text-[10px] font-mono"
                       style={{
@@ -244,7 +308,7 @@ export function ProviderCard({
                       Signed in
                     </span>
                   )}
-                  {status.installed && status.authOk === false && (
+                  {!isHttp && status.installed && status.authOk === false && (
                     <button
                       type="button"
                       onClick={() => setConfigOpen(true)}
@@ -261,6 +325,38 @@ export function ProviderCard({
                   )}
                 </>
               ) : null}
+
+              {/* HTTP API key status pill */}
+              {isHttp && apiKeyInfo?.configured && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono"
+                  style={{
+                    backgroundColor: apiKeySource === 'env' ? `${t.cyan}18` : `${t.green}20`,
+                    color: apiKeySource === 'env' ? t.cyan : t.green,
+                    border: `1px solid ${apiKeySource === 'env' ? `${t.cyan}44` : `${t.green}44`}`,
+                  }}
+                  title={apiKeyInfo.masked ? `Configured (${apiKeyInfo.masked})` : 'API key configured'}
+                >
+                  <KeyRound className="w-2.5 h-2.5" aria-hidden="true" />
+                  {apiKeySource === 'env' ? 'Key (.env)' : 'Key set'}
+                </span>
+              )}
+              {isHttp && apiKeyInfo?.required && !apiKeyInfo.configured && (
+                <button
+                  type="button"
+                  onClick={() => setConfigOpen(true)}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono cursor-pointer hover:opacity-90"
+                  style={{
+                    backgroundColor: provider.enabled ? `${t.red}18` : `${t.yellow}20`,
+                    color: provider.enabled ? t.red : t.yellow,
+                    border: `1px solid ${provider.enabled ? `${t.red}55` : `${t.yellow}44`}`,
+                  }}
+                  title="Configure API key in drawer"
+                >
+                  <KeyRound className="w-2.5 h-2.5" aria-hidden="true" />
+                  API key required
+                </button>
+              )}
             </div>
 
             {/* Metadata subtitle */}
@@ -538,6 +634,143 @@ export function ProviderCard({
             </div>
           )}
 
+          {/* Dedicated API Key panel for non-CLI providers */}
+          {supportsApiKey && (
+            <div
+              className="rounded-lg p-2.5 space-y-2"
+              style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}` }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor={apiKeyInputId}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-semibold"
+                  style={{ color: t.textPrimary }}
+                >
+                  <KeyRound className="w-3.5 h-3.5" style={{ color: t.cyan }} aria-hidden="true" />
+                  <span>API Key</span>
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                  {apiKeyInfo?.masked && (
+                    <span
+                      className="px-1.5 py-0.5 rounded"
+                      style={{ backgroundColor: t.bgElevated, color: t.textPrimary, border: `1px solid ${t.borderSubtle}` }}
+                    >
+                      {apiKeyInfo.masked}
+                    </span>
+                  )}
+                  <span
+                    className="px-1.5 py-0.5 rounded"
+                    style={{
+                      backgroundColor:
+                        apiKeySource === 'store'
+                          ? `${t.green}20`
+                          : apiKeySource === 'env'
+                            ? `${t.cyan}18`
+                            : apiKeyInfo?.required
+                              ? `${t.yellow}20`
+                              : t.bgElevated,
+                      color:
+                        apiKeySource === 'store'
+                          ? t.green
+                          : apiKeySource === 'env'
+                            ? t.cyan
+                            : apiKeyInfo?.required
+                              ? t.yellow
+                              : t.textMuted,
+                      border: `1px solid ${
+                        apiKeySource === 'store'
+                          ? `${t.green}44`
+                          : apiKeySource === 'env'
+                            ? `${t.cyan}44`
+                            : apiKeyInfo?.required
+                              ? `${t.yellow}44`
+                              : t.borderSubtle
+                      }`,
+                    }}
+                  >
+                    {apiKeySource === 'store' ? 'Saved in Hub' : apiKeySource === 'env' ? 'From .env' : 'Not configured'}
+                  </span>
+                </div>
+              </div>
+
+              {provider.id === 'gemini-api' && (
+                <div
+                  className="rounded-md px-2.5 py-1.5 flex items-start gap-1.5 text-[10.5px]"
+                  style={{ backgroundColor: `${t.cyan}12`, border: `1px solid ${t.cyan}33`, color: t.textSecondary }}
+                >
+                  <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: t.cyan }} aria-hidden="true" />
+                  <span>
+                    Uses Google Gemini API directly via <code className="font-mono">GEMINI_API_KEY</code>. Separate from Antigravity CLI quotas.
+                  </span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  id={apiKeyInputId}
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={apiKeyDraft}
+                  disabled={savingApiKey || clearingApiKey}
+                  onChange={(e) => {
+                    setApiKeyDraft(e.target.value);
+                    if (apiKeyError) setApiKeyError(null);
+                    if (apiKeyNotice) setApiKeyNotice(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleSaveApiKey();
+                    }
+                  }}
+                  placeholder={
+                    apiKeyInfo?.configured
+                      ? 'Enter a new API key to replace…'
+                      : provider.apiKeyEnv
+                        ? `Paste ${provider.apiKeyEnv}…`
+                        : 'Paste API key…'
+                  }
+                  className="flex-1 min-w-[180px] rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none disabled:opacity-50"
+                  style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}`, color: t.textPrimary }}
+                />
+                <button
+                  type="button"
+                  disabled={!apiKeyDraft.trim() || savingApiKey || clearingApiKey}
+                  onClick={() => void handleSaveApiKey()}
+                  className="px-2.5 py-1.5 rounded-lg font-semibold text-[11px] inline-flex items-center gap-1.5 disabled:opacity-50"
+                  style={{ backgroundColor: t.blue, color: '#fff' }}
+                >
+                  {savingApiKey && <Loader2 className="w-3 h-3 animate-spin" />}
+                  Save Key
+                </button>
+                {apiKeySource === 'store' && (
+                  <button
+                    type="button"
+                    disabled={savingApiKey || clearingApiKey}
+                    onClick={() => void handleClearApiKey()}
+                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 niu-hover-surface disabled:opacity-50"
+                    style={{ color: t.red, border: `1px solid ${t.red}44` }}
+                  >
+                    {clearingApiKey && <Loader2 className="w-3 h-3 animate-spin" />}
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              {apiKeyError && (
+                <p role="alert" className="text-[10.5px]" style={{ color: t.red }}>
+                  {apiKeyError}
+                </p>
+              )}
+              {apiKeyNotice && !apiKeyError && (
+                <p role="status" className="text-[10.5px]" style={{ color: t.green }}>
+                  {apiKeyNotice}
+                </p>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {isHttp && (
               <div className="space-y-1">
@@ -547,25 +780,33 @@ export function ProviderCard({
                 <input
                   value={baseUrl}
                   onChange={(e) => setBaseUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:11434"
+                  placeholder={
+                    provider.transport === 'gemini-http'
+                      ? 'https://generativelanguage.googleapis.com'
+                      : provider.transport === 'openai-http'
+                        ? 'https://api.openai.com'
+                        : 'http://127.0.0.1:11434'
+                  }
                   className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
                   style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                 />
               </div>
             )}
 
-            <div className="space-y-1">
-              <label className="block text-[10.5px] font-medium" style={{ color: t.textSecondary }}>
-                CLI Command
-              </label>
-              <input
-                value={command}
-                onChange={(e) => setCommand(e.target.value)}
-                placeholder={provider.id}
-                className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
-                style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
-              />
-            </div>
+            {!isPureHttp && (
+              <div className="space-y-1">
+                <label className="block text-[10.5px] font-medium" style={{ color: t.textSecondary }}>
+                  CLI Command
+                </label>
+                <input
+                  value={command}
+                  onChange={(e) => setCommand(e.target.value)}
+                  placeholder={provider.id}
+                  className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                  style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
+                />
+              </div>
+            )}
 
             <div className="space-y-1">
               <label htmlFor={defaultModelId} className="block text-[10.5px] font-medium" style={{ color: t.textSecondary }}>

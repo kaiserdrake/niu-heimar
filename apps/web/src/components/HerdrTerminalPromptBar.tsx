@@ -17,11 +17,13 @@ export interface PromptSlashCommand {
   id: string;
   label: string;
   desc: string;
+  /** Optional text to insert into the prompt bar instead of executing immediately (e.g. '/research '). */
+  insert?: string;
   run: () => void;
 }
 
 type SlashSuggestion =
-  | { kind: 'command'; id: string; label: string; desc: string; badge: string; run: () => void }
+  | { kind: 'command'; id: string; label: string; desc: string; badge: string; insert?: string; run: () => void }
   | { kind: 'route'; id: string; label: string; desc: string; badge: string; insert: string }
   | { kind: 'skill'; id: string; label: string; desc: string; badge: string; skill: SkillRecord }
   | { kind: 'model'; id: string; label: string; desc: string; badge: string; insert: string };
@@ -133,6 +135,14 @@ export function HerdrTerminalPromptBar({
     // Leading "/" on a single-line prompt -> full command + route + skill suggestions
     if (value.startsWith('/') && !value.includes('\n')) {
       if (isCompletedSlash(value, routing, skills)) return null;
+      const lower = value.toLowerCase();
+      // Once the user is typing free-form arguments to /research or /save (other than /research ls),
+      // let Enter submit the prompt instead of hijacking it with autocomplete.
+      if (lower.startsWith('/save ') && value.slice(6).trim().length > 0) return null;
+      if (lower.startsWith('/research ')) {
+        const arg = lower.slice(10).trim();
+        if (arg.length > 0 && !'ls'.startsWith(arg) && !'list'.startsWith(arg)) return null;
+      }
       const q = value.trim().toLowerCase();
       return {
         isStart: true,
@@ -189,6 +199,7 @@ export function HerdrTerminalPromptBar({
             label: cmd.label,
             desc: cmd.desc,
             badge: 'CMD',
+            insert: 'insert' in cmd ? cmd.insert : undefined,
             run: cmd.run,
           });
         }
@@ -238,6 +249,19 @@ export function HerdrTerminalPromptBar({
 
   const applySuggestion = (item: SlashSuggestion) => {
     if (item.kind === 'command') {
+      if (item.insert) {
+        onChange(item.insert);
+        setCaretPos(item.insert.length);
+        setSlashDismissed(true);
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(item.insert!.length, item.insert!.length);
+          }
+        });
+        return;
+      }
       onChange('');
       item.run();
       return;

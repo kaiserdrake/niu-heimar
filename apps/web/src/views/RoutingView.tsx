@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, ArrowLeftRight, CheckCircle2, Info, Layers, Loader2, Play, ShieldCheck, Wrench } from 'lucide-react';
+import { AlertCircle, AlertTriangle, ArrowLeftRight, CheckCircle2, Globe, Info, Layers, Loader2, Play, ShieldCheck, Sparkles, Wrench, X } from 'lucide-react';
 import { getRoutingProblems, hubFetch } from '../api';
 import { applyModelPreferences, displayModelName, getLeadProviderPreset, providerRoutingModels } from '../lib/providers';
 import {
@@ -12,7 +12,7 @@ import { RoutingPresetBar } from '../components/RoutingPresetBar';
 import { RoutingTableTools } from '../components/RoutingTableTools';
 import { getProviderColor, type ThemeTokens } from '../theme';
 import type {
-  ProviderEntry, ProviderId, ProviderPatch, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfig, RoutingInfo, RoutingProblem,
+  ProviderCapability, ProviderEntry, ProviderId, ProviderPatch, ResearchGroundingMode, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfig, RoutingInfo, RoutingProblem,
 } from '../types';
 
 export interface RoutingViewProps {
@@ -28,6 +28,42 @@ interface RoutingResponse {
   routing: RoutingConfig;
   problems: RoutingProblem[];
   info: RoutingInfo[];
+}
+
+function providerCapabilities(provider: ProviderEntry): ProviderCapability[] {
+  if (provider.capabilities && provider.capabilities.length > 0) return provider.capabilities;
+  if (provider.transport === 'gemini-http' || provider.transport === 'openai-http') return ['research'];
+  if (provider.transport === 'ollama-http') return ['agent', 'research'];
+  return ['agent'];
+}
+
+function hasCapability(provider: ProviderEntry, capability: ProviderCapability): boolean {
+  return providerCapabilities(provider).includes(capability);
+}
+
+function filterCatalogByCapability(
+  catalog: ModelCatalog,
+  providers: ProviderEntry[],
+  capability: ProviderCapability,
+): ModelCatalog {
+  const byId = new Map(providers.map((p) => [p.id, p]));
+  const filtered: ModelCatalog = {};
+  for (const [id, entry] of Object.entries(catalog)) {
+    const prov = byId.get(id);
+    const allowed = prov
+      ? hasCapability(prov, capability)
+      : capability === 'research'
+        ? id === 'gemini-api' || id === 'ollama'
+        : id !== 'gemini-api';
+    if (allowed) filtered[id] = entry;
+  }
+  return filtered;
+}
+
+function problemLabelFor(status: RouteTargetStatus, model: string, effort?: string): string | undefined {
+  if (status === 'api-key-missing') return 'API key required (configure in Providers)';
+  if (status === 'research-unsupported') return 'Provider does not support Research';
+  return routeProblemLabel(status, model, effort);
 }
 
 function sameTarget(a: RouteTarget | undefined, b: RouteTarget): boolean {
@@ -75,7 +111,11 @@ function TargetSelector({
 }) {
   const provider = Object.hasOwn(catalog, target.provider) ? catalog[target.provider] : undefined;
   const problem = validation.label;
-  const provColor = validation.reason === 'provider-disabled' ? t.red : getProviderColor(target.provider, t);
+  const provHasError =
+    validation.reason === 'provider-disabled' ||
+    validation.reason === 'api-key-missing' ||
+    validation.reason === 'research-unsupported';
+  const provColor = provHasError ? t.red : getProviderColor(target.provider, t);
   const options = selectableRoutingModels(target.provider, catalog).filter((item) => allowVariants || !item.variantId);
   const { model, variant, effort } = resolveCatalogTarget(provider?.models ?? [], target.model ?? '', target.effort);
   const modelId = model?.value ?? target.model;
@@ -158,12 +198,13 @@ function TargetSelector({
   );
 }
 
-function SwapButton({ label, onClick, t }: { label: string; onClick: () => void; t: ThemeTokens }) {
+function SwapButton({ label, disabled = false, onClick, t }: { label: string; disabled?: boolean; onClick: () => void; t: ThemeTokens }) {
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={onClick}
-      className="p-1.5 rounded-md niu-hover-surface shrink-0"
+      className="p-1.5 rounded-md niu-hover-surface shrink-0 disabled:opacity-40"
       style={{ color: t.textSecondary, border: `1px solid ${t.borderSubtle}` }}
       title="Swap primary and fallback"
       aria-label={`Swap ${label} primary and fallback`}
@@ -299,9 +340,18 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
   }, [onProvidersChange]);
 
   const catalog = buildModelCatalog(providers, liveModels);
+  const agentCatalog = filterCatalogByCapability(catalog, providers, 'agent');
+  const researchCatalog = filterCatalogByCapability(catalog, providers, 'research');
+  const providersById = useMemo(() => new Map(providers.map((p) => [p.id, p])), [providers]);
   const savedProblems = getRoutingProblems(saved);
   const serverTargets = new Map(serverRouting ? routingTargets(serverRouting.routing) : []);
+  if (serverRouting?.routing.researchDefault?.fallback) {
+    serverTargets.set('researchDefault.fallback', serverRouting.routing.researchDefault.fallback);
+  }
   const checkedTargets = savedProblems ? new Map(routingTargets(saved)) : serverTargets;
+  if (savedProblems && saved.researchDefault?.fallback) {
+    checkedTargets.set('researchDefault.fallback', saved.researchDefault.fallback);
+  }
   const serverProblems = new Map((savedProblems ?? serverRouting?.problems ?? []).map((problem) => [problem.path, problem]));
   const routingInfo = new Map(serverRouting?.info?.map((item) => [item.path, item]));
   const isNotLatest = (path: string, target?: RouteTarget) => {
@@ -322,16 +372,27 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
     const local = resolveCatalogTarget(catalog[target.provider]?.models ?? [], target.model, target.effort);
     let reason: RouteTargetStatus = problem?.reason ?? 'ok';
     if (!problem && hasCatalog) {
-      const status = validateRouteTarget(target, catalog);
-      // Some legacy aliases are resolved by the hub using pins absent from the web catalog.
-      if (dirty || status !== 'unknown-model' || !sameTarget(checked, target)) reason = status;
+      const isResearchPath = path === 'researchDefault' || path === 'researchDefault.fallback';
+      const provEntry = providersById.get(target.provider);
+      if (isResearchPath && provEntry && !hasCapability(provEntry, 'research')) {
+        reason = 'research-unsupported';
+      } else if (isResearchPath && provEntry?.enabled && provEntry.apiKey?.required && !provEntry.apiKey.configured) {
+        reason = 'api-key-missing';
+      } else {
+        const status = validateRouteTarget(target, catalog);
+        // Some legacy aliases are resolved by the hub using pins absent from the web catalog.
+        if (dirty || status !== 'unknown-model' || !sameTarget(checked, target)) reason = status;
+      }
     }
     return {
       reason,
-      label: routeProblemLabel(reason, local.model?.value ?? target.model, problem?.effort ?? local.effort ?? local.model?.effort),
+      label: problemLabelFor(reason, local.model?.value ?? target.model, problem?.effort ?? local.effort ?? local.model?.effort),
     };
   };
   const targets = new Map(routingTargets(draft));
+  if (draft.researchDefault?.fallback) {
+    targets.set('researchDefault.fallback', draft.researchDefault.fallback);
+  }
   const activePresetIndex = draft.presets?.findIndex((preset) => preset.id === draft.activePresetId) ?? -1;
   const activePrefix = `presets.${activePresetIndex}.`;
   const viewedPresetIndex = draft.presets?.findIndex((preset) => preset.id === viewId) ?? -1;
@@ -377,6 +438,26 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
     provider: 'gemini-neon',
     model: 'gemini-4-neon-high',
   };
+
+  const researchProviders = providers.filter((p) => hasCapability(p, 'research'));
+  const hasReadyResearchProvider = researchProviders.some(
+    (p) => p.enabled && (!p.apiKey?.required || p.apiKey.configured) && (p.status ? p.status.ready : true),
+  );
+  const researchPrimaryValidation = validationFor('researchDefault', routing.researchDefault);
+  const researchFallbackValidation = validationFor('researchDefault.fallback', routing.researchDefault.fallback);
+  const isLegacyAntigravityResearch =
+    routing.researchDefault.provider === 'gemini-neon' || routing.researchDefault.provider === 'gemini';
+  const fallbackResearchProviderId =
+    researchProviders.find((p) => p.enabled && p.id !== routing.researchDefault.provider)?.id ??
+    researchProviders.find((p) => p.enabled)?.id ??
+    researchProviders[0]?.id ??
+    'ollama';
+  const researchFallbackTarget: RouteTarget = routing.researchDefault.fallback ?? {
+    provider: fallbackResearchProviderId,
+    model: '',
+  };
+  const canSwapResearch = Boolean(routing.researchDefault.fallback?.model);
+  const researchGrounding: ResearchGroundingMode = routing.researchDefault.grounding ?? 'auto';
 
   const handleTestRoute = async () => {
     if (!testPrompt.trim()) return;
@@ -536,7 +617,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                 target={routing.defaultOrchestrator}
                 validation={validationFor('defaultOrchestrator', routing.defaultOrchestrator)}
                 notLatest={isNotLatest('defaultOrchestrator', routing.defaultOrchestrator)}
-                catalog={catalog}
+                catalog={agentCatalog}
                 providers={providers}
                 onChange={(next) => edit({ ...routing, defaultOrchestrator: next })}
                 t={t}
@@ -562,28 +643,186 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                 target={routing.defaultOrchestratorFallback ?? { ...leadFallback, model: '' }}
                 validation={validationFor('defaultOrchestratorFallback', routing.defaultOrchestratorFallback)}
                 notLatest={isNotLatest('defaultOrchestratorFallback', routing.defaultOrchestratorFallback)}
-                catalog={catalog}
+                catalog={agentCatalog}
                 providers={providers}
                 onChange={(next) => edit({ ...routing, defaultOrchestratorFallback: next })}
                 t={t}
               />
             </div>
           </div>
-          <div className="space-y-1 lg:w-1/2">
-            <div className="text-[10px] uppercase tracking-wider" style={{ color: t.textMuted }}>
-              Research default
+
+          {/* Research Routing Defaults */}
+          <div
+            className="pt-3 mt-1 space-y-2.5"
+            style={{ borderTop: `1px solid ${t.borderSubtle}` }}
+          >
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: t.textPrimary }}>
+                <Sparkles className="w-4 h-4" style={{ color: t.cyan }} />
+                <span>Research</span>
+              </div>
+              <label className="inline-flex items-center gap-2 text-[11px]" style={{ color: t.textSecondary }}>
+                <Globe className="w-3.5 h-3.5" style={{ color: t.cyan }} aria-hidden="true" />
+                <span>Web Search Grounding</span>
+                <select
+                  aria-label="Web Search Grounding"
+                  value={researchGrounding}
+                  onChange={(e) =>
+                    edit({
+                      ...routing,
+                      researchDefault: {
+                        ...routing.researchDefault,
+                        grounding: e.target.value as ResearchGroundingMode,
+                      },
+                    })
+                  }
+                  className="rounded-lg px-2 py-1 text-[11px] outline-none"
+                  style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
+                >
+                  <option value="auto" style={{ backgroundColor: t.bgChrome }}>Auto (when supported)</option>
+                  <option value="always" style={{ backgroundColor: t.bgChrome }}>Always</option>
+                  <option value="off" style={{ backgroundColor: t.bgChrome }}>Off</option>
+                </select>
+              </label>
             </div>
-            <TargetSelector
-              ariaPrefix="Research default"
-              allowVariants={false}
-              target={routing.researchDefault}
-              validation={validationFor('researchDefault', routing.researchDefault)}
-              notLatest={isNotLatest('researchDefault', routing.researchDefault)}
-              catalog={catalog}
-              providers={providers}
-              onChange={(next) => edit({ ...routing, researchDefault: { ...next, autoDeleteDays: routing.researchDefault.autoDeleteDays } })}
-              t={t}
-            />
+
+            {isLegacyAntigravityResearch ? (
+              <div
+                role="alert"
+                className="rounded-lg px-3 py-2 text-[11.5px] flex items-start gap-2"
+                style={{ backgroundColor: `${t.yellow}18`, border: `1px solid ${t.yellow}44`, color: t.yellow }}
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  Research now uses direct API-key providers (e.g. Google Gemini API or Ollama) instead of Antigravity CLI. Select a Research provider below or configure one in <strong>Providers</strong>.
+                </span>
+              </div>
+            ) : researchPrimaryValidation.reason === 'api-key-missing' ? (
+              <div
+                role="alert"
+                className="rounded-lg px-3 py-2 text-[11.5px] flex items-start gap-2"
+                style={{ backgroundColor: `${t.yellow}18`, border: `1px solid ${t.yellow}44`, color: t.yellow }}
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  The selected Research provider requires an API key. Configure its API key in <strong>Providers</strong>, or switch to another ready Research provider here in <strong>Agent Routing</strong>.
+                </span>
+              </div>
+            ) : researchPrimaryValidation.reason === 'research-unsupported' ? (
+              <div
+                role="alert"
+                className="rounded-lg px-3 py-2 text-[11.5px] flex items-start gap-2"
+                style={{ backgroundColor: `${t.red}18`, border: `1px solid ${t.red}55`, color: t.red }}
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  The selected Research provider does not support direct Research HTTP calls. Choose a Research-capable provider (such as Google Gemini API or Ollama) below.
+                </span>
+              </div>
+            ) : providers.length > 0 && !hasReadyResearchProvider ? (
+              <div
+                role="status"
+                className="rounded-lg px-3 py-2 text-[11.5px] flex items-start gap-2"
+                style={{ backgroundColor: `${t.yellow}18`, border: `1px solid ${t.yellow}44`, color: t.yellow }}
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  No Research-capable provider is enabled and ready yet. Enable <strong>Google Gemini API</strong> (with <code className="font-mono">GEMINI_API_KEY</code>), <strong>Ollama</strong>, or a custom HTTP provider in <strong>Providers</strong>, then select it here in <strong>Agent Routing</strong>.
+                </span>
+              </div>
+            ) : null}
+
+            <div className="grid grid-cols-1 lg:grid-cols-[1fr_auto_1fr] items-end gap-3">
+              <div className="space-y-1">
+                <div className="text-[10px] uppercase tracking-wider" style={{ color: t.textMuted }}>
+                  Research default
+                </div>
+                <TargetSelector
+                  ariaPrefix="Research default"
+                  allowVariants={false}
+                  target={routing.researchDefault}
+                  validation={researchPrimaryValidation}
+                  notLatest={isNotLatest('researchDefault', routing.researchDefault)}
+                  catalog={researchCatalog}
+                  providers={providers}
+                  onChange={(next) =>
+                    edit({
+                      ...routing,
+                      researchDefault: {
+                        ...routing.researchDefault,
+                        provider: next.provider,
+                        model: next.model,
+                      },
+                    })
+                  }
+                  t={t}
+                />
+              </div>
+              <SwapButton
+                label="Research"
+                disabled={!canSwapResearch}
+                onClick={() => {
+                  if (!routing.researchDefault.fallback?.model) return;
+                  edit({
+                    ...routing,
+                    researchDefault: {
+                      ...routing.researchDefault,
+                      provider: routing.researchDefault.fallback.provider,
+                      model: routing.researchDefault.fallback.model,
+                      fallback: {
+                        provider: routing.researchDefault.provider,
+                        model: routing.researchDefault.model,
+                      },
+                    },
+                  });
+                }}
+                t={t}
+              />
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] uppercase tracking-wider" style={{ color: t.textMuted }}>
+                    Research fallback (optional)
+                  </span>
+                  {routing.researchDefault.fallback && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const { fallback: _removed, ...rest } = routing.researchDefault;
+                        edit({ ...routing, researchDefault: rest });
+                      }}
+                      className="inline-flex items-center gap-0.5 text-[10px] hover:underline"
+                      style={{ color: t.textMuted }}
+                      title="Clear Research fallback"
+                    >
+                      <X className="w-3 h-3" aria-hidden="true" />
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <TargetSelector
+                  ariaPrefix="Research fallback"
+                  allowVariants={false}
+                  target={researchFallbackTarget}
+                  validation={researchFallbackValidation}
+                  notLatest={isNotLatest('researchDefault.fallback', routing.researchDefault.fallback)}
+                  catalog={researchCatalog}
+                  providers={providers}
+                  onChange={(next) =>
+                    edit({
+                      ...routing,
+                      researchDefault: {
+                        ...routing.researchDefault,
+                        fallback: {
+                          provider: next.provider,
+                          model: next.model,
+                        },
+                      },
+                    })
+                  }
+                  t={t}
+                />
+              </div>
+            </div>
           </div>
         </fieldset>
 
@@ -760,7 +999,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                           ariaPrefix={`${key} primary`}
                           target={rule.default}
                           validation={primaryValidation}
-                          catalog={catalog}
+                          catalog={agentCatalog}
                           providers={providers}
                           onChange={(next) => onUpdate(key, { ...rule, default: next })}
                           t={t}
@@ -778,7 +1017,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                           ariaPrefix={`${key} fallback`}
                           target={rule.fallback ?? { ...fallback, model: '' }}
                           validation={fallbackValidation}
-                          catalog={catalog}
+                          catalog={agentCatalog}
                           providers={providers}
                           onChange={(next) => onUpdate(key, { ...rule, fallback: next })}
                           t={t}

@@ -1,4 +1,5 @@
 export type ProviderId = 'claude' | 'gemini-neon' | 'codex' | 'opencode' | 'ollama';
+export type BuiltInProviderId = ProviderId | 'gemini-api';
 export type DomainName = 'WORK' | 'PERSONAL' | 'EXTRAS';
 export type VcsType = 'github' | 'gitlab' | 'other';
 export type MachineType = 'local' | 'ssh';
@@ -13,7 +14,14 @@ export interface RouteTarget {
   effort?: string;
 }
 
-export type RouteTargetStatus = 'ok' | 'disabled' | 'unknown-model' | 'provider-disabled' | 'unsupported-effort';
+export type RouteTargetStatus =
+  | 'ok'
+  | 'disabled'
+  | 'unknown-model'
+  | 'provider-disabled'
+  | 'unsupported-effort'
+  | 'research-unsupported'
+  | 'api-key-missing';
 
 export interface RoutingProblem {
   provider: string;
@@ -48,17 +56,27 @@ export interface RoleRoutingRule {
   byComplexity?: Partial<Record<TaskComplexity, RouteTarget>>;
 }
 
+export type ResearchGroundingMode = 'auto' | 'always' | 'off';
+
+export interface ResearchRouteTarget {
+  provider: string;
+  model: string;
+}
+
+export interface ResearchDefaultConfig extends ResearchRouteTarget {
+  fallback?: ResearchRouteTarget;
+  grounding?: ResearchGroundingMode;
+  /** @deprecated Saved topics no longer auto-expire; retained optional for backward-compatible parsing. */
+  autoDeleteDays?: number;
+}
+
 export interface RoutingConfigFile {
   version: number;
   allowAgentOverride: boolean;
   autoFallbackOnQuota?: boolean;
   defaultOrchestrator: RouteTarget;
   defaultOrchestratorFallback?: RouteTarget;
-  researchDefault: {
-    provider: ProviderId;
-    model: string;
-    autoDeleteDays: number;
-  };
+  researchDefault: ResearchDefaultConfig;
   roles: Record<string, RoleRoutingRule>;
   taskRoutes?: Record<string, RoleRoutingRule>;
   /** Saved copies of `roles` + `taskRoutes`; the active one mirrors the live tables above. */
@@ -129,7 +147,18 @@ export interface UiPluginConfig {
   description?: string;
 }
 
-export type ProviderTransport = 'cli' | 'ollama-http' | 'openai-http';
+export type ProviderTransport = 'cli' | 'ollama-http' | 'openai-http' | 'gemini-http';
+export type ProviderCapability = 'agent' | 'research';
+
+export interface ProviderApiKeyInfo {
+  supported: boolean;
+  required: boolean;
+  configured: boolean;
+  source: 'store' | 'env' | 'none';
+  masked?: string;
+  envVar?: string;
+  updatedAt?: string | null;
+}
 
 export interface ProviderModelOption {
   value: string;
@@ -193,10 +222,12 @@ export interface ProviderConfig {
   builtIn: boolean;
   enabled: boolean;
   transport: ProviderTransport;
+  capabilities?: ProviderCapability[];
   depId?: string;
   command?: string;
   args?: string[];
   baseUrl?: string;
+  apiKeyEnv?: string;
   modelsCmd?: string;
   allowInWorkDomain: boolean;
   latestOnly?: boolean;
@@ -234,6 +265,8 @@ export interface ProviderRuntimeStatus {
 }
 
 export interface ProviderEntry extends ProviderConfig {
+  capabilities: ProviderCapability[];
+  apiKey?: ProviderApiKeyInfo;
   supportsLatestOnly: boolean;
   supportsLatestOnlyReason?: string;
   supportsEffort: boolean;
@@ -365,6 +398,107 @@ export interface ResearchSessionRecord {
   expires_at: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface ResearchCitation {
+  title: string;
+  url: string;
+  domain?: string;
+  snippet?: string;
+  publishedAt?: string;
+}
+
+export interface ResearchSourceRecord {
+  url: string;
+  title: string;
+  domain: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  runId: string;
+}
+
+export interface ResearchAutomationMeta {
+  schedule?: string;
+  notifyOnUpdate?: boolean;
+  lastTrigger?: 'manual' | 'automation';
+  lastAutomationJobId?: string;
+}
+
+export interface ResearchTopicRecord {
+  id: string;
+  title: string;
+  query_prompt: string;
+  provider: string;
+  model: string;
+  grounding_enabled: number;
+  tracking_enabled: number;
+  pinned: number;
+  archived: number;
+  tags_json: string;
+  brief_markdown: string;
+  sources_json: string;
+  last_refreshed_at: string | null;
+  unread_updates: number;
+  automation_meta_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchTopicSummary {
+  id: string;
+  title: string;
+  query_prompt: string;
+  provider: string;
+  model: string;
+  grounding_enabled: number;
+  tracking_enabled: number;
+  pinned: number;
+  archived: number;
+  tags: string[];
+  source_count: number;
+  message_count: number;
+  last_refreshed_at: string | null;
+  unread_updates: number;
+  automation_meta: ResearchAutomationMeta;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchMessageRecord {
+  id: string;
+  topic_id: string;
+  run_id: string | null;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  attachments_json: string;
+  citations_json: string;
+  search_queries_json: string;
+  provider: string | null;
+  model: string | null;
+  tokens_in: number;
+  tokens_out: number;
+  created_at: string;
+}
+
+export interface ResearchRunRecord {
+  id: string;
+  topic_id: string;
+  trigger: 'manual' | 'refresh' | 'automation';
+  status: 'running' | 'done' | 'no_changes' | 'error';
+  provider: string;
+  model: string;
+  grounding_used: number;
+  since_at: string | null;
+  has_new_info: number;
+  delta_summary: string;
+  brief_snapshot: string;
+  new_sources_json: string;
+  tokens_in: number;
+  tokens_out: number;
+  duration_ms: number;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
 }
 
 export interface ChatAttachment {

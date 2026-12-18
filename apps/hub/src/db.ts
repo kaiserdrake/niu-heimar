@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +11,13 @@ import type {
   DomainName,
   ProposalStatus,
   ProviderId,
-  ResearchSessionRecord,
+  ResearchAutomationMeta,
+  ResearchCitation,
+  ResearchMessageRecord,
+  ResearchRunRecord,
+  ResearchSourceRecord,
+  ResearchTopicRecord,
+  ResearchTopicSummary,
   SessionRecord,
   SkillRecord,
   UsageEventRecord,
@@ -120,17 +127,65 @@ export class HubDatabase {
         last_used_at TEXT
       );
 
-      CREATE TABLE IF NOT EXISTS research_sessions (
+      CREATE TABLE IF NOT EXISTS research_topics (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
-        provider TEXT NOT NULL DEFAULT 'gemini-neon',
-        model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen-medium',
+        query_prompt TEXT NOT NULL DEFAULT '',
+        provider TEXT NOT NULL DEFAULT 'gemini-api',
+        model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+        grounding_enabled INTEGER NOT NULL DEFAULT 1,
+        tracking_enabled INTEGER NOT NULL DEFAULT 0,
+        pinned INTEGER NOT NULL DEFAULT 0,
         archived INTEGER NOT NULL DEFAULT 0,
-        messages_json TEXT NOT NULL DEFAULT '[]',
-        expires_at TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        brief_markdown TEXT NOT NULL DEFAULT '',
+        sources_json TEXT NOT NULL DEFAULT '[]',
+        last_refreshed_at TEXT,
+        unread_updates INTEGER NOT NULL DEFAULT 0,
+        automation_meta_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
+
+      CREATE TABLE IF NOT EXISTS research_runs (
+        id TEXT PRIMARY KEY,
+        topic_id TEXT NOT NULL REFERENCES research_topics(id) ON DELETE CASCADE,
+        trigger TEXT NOT NULL,
+        status TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        grounding_used INTEGER NOT NULL DEFAULT 0,
+        since_at TEXT,
+        has_new_info INTEGER NOT NULL DEFAULT 0,
+        delta_summary TEXT NOT NULL DEFAULT '',
+        brief_snapshot TEXT NOT NULL DEFAULT '',
+        new_sources_json TEXT NOT NULL DEFAULT '[]',
+        tokens_in INTEGER NOT NULL DEFAULT 0,
+        tokens_out INTEGER NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        started_at TEXT NOT NULL DEFAULT (datetime('now')),
+        finished_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS research_messages (
+        id TEXT PRIMARY KEY,
+        topic_id TEXT NOT NULL REFERENCES research_topics(id) ON DELETE CASCADE,
+        run_id TEXT REFERENCES research_runs(id) ON DELETE SET NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        citations_json TEXT NOT NULL DEFAULT '[]',
+        search_queries_json TEXT NOT NULL DEFAULT '[]',
+        provider TEXT,
+        model TEXT,
+        tokens_in INTEGER NOT NULL DEFAULT 0,
+        tokens_out INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_research_messages_topic ON research_messages(topic_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_research_runs_topic ON research_runs(topic_id, started_at DESC);
 
       CREATE TABLE IF NOT EXISTS usage_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,9 +202,10 @@ export class HubDatabase {
     // The `gemini` provider was folded into Antigravity (`gemini-neon`).
     this.db.exec(`
       UPDATE agent_runs SET provider = 'gemini-neon' WHERE provider = 'gemini';
-      UPDATE research_sessions SET provider = 'gemini-neon', model = 'gemini-4-hydrogen-medium'
-        WHERE provider = 'gemini';
     `);
+
+    // One-time idempotent migration from legacy `research_sessions` into normalized `research_topics` + `research_messages`.
+    this.migrateLegacyResearchSessions();
 
     const agentCols = this.db.prepare('PRAGMA table_info(agent_runs)').all();
     if (!agentCols.some(c => c.name === 'error_acked_at')) {
@@ -739,75 +795,482 @@ export class HubDatabase {
       .run(ok ? 1 : 0, slug);
   }
 
-  // ---- Projectless Research (7-Day Auto-Prune unless Archived) ----
-  pruneExpiredResearch(): number {
-    const info = this.db
-      .prepare(`DELETE FROM research_sessions WHERE archived = 0 AND expires_at <= datetime('now')`)
-      .run();
-    return Number(info.changes);
+  private migrateLegacyResearchSessions(): void {
+    const table = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'research_sessions'")
+      .get() as { name?: string } | undefined;
+    if (!table?.name) return;
+
+    const rows = this.db
+      .prepare('SELECT id, title, provider, model, archived, messages_json, created_at, updated_at FROM research_sessions')
+      .all() as unknown as Array<{
+        id: string;
+        title: string;
+        provider: string;
+        model: string;
+        archived: number;
+        messages_json: string;
+        created_at: string;
+        updated_at: string;
+      }>;
+    if (rows.length === 0) return;
+
+    const deleteLegacy = this.db.prepare('DELETE FROM research_sessions WHERE id = ?');
+    const existsStmt = this.db.prepare('SELECT 1 FROM research_topics WHERE id = ?');
+    const insertTopic = this.db.prepare(
+      `INSERT INTO research_topics (
+         id, title, query_prompt, provider, model, grounding_enabled, tracking_enabled,
+         pinned, archived, tags_json, brief_markdown, sources_json, last_refreshed_at,
+         unread_updates, automation_meta_json, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 1, 0, 0, ?, '[]', '', '[]', NULL, 0, '{}', ?, ?)`,
+    );
+    const insertMsg = this.db.prepare(
+      `INSERT INTO research_messages (
+         id, topic_id, run_id, role, content, attachments_json, citations_json,
+         search_queries_json, provider, model, tokens_in, tokens_out, created_at
+       ) VALUES (?, ?, NULL, ?, ?, ?, '[]', '[]', ?, ?, 0, 0, ?)`,
+    );
+
+    this.db.exec('BEGIN');
+    try {
+      for (const row of rows) {
+        if (existsStmt.get(row.id)) {
+          // Older migrations left the original session behind.
+          deleteLegacy.run(row.id);
+          continue;
+        }
+        const mappedProvider = row.provider === 'gemini-neon' || row.provider === 'gemini' ? 'gemini-api' : row.provider;
+        const mappedModel = row.provider === 'gemini-neon' || row.provider === 'gemini' ? 'gemini-2.5-flash' : row.model;
+        let parsedMessages: Array<{ role?: string; text?: string; content?: string; attachments?: ChatAttachment[] }> = [];
+        try {
+          const parsed = JSON.parse(row.messages_json || '[]');
+          if (Array.isArray(parsed)) parsedMessages = parsed;
+        } catch {
+          parsedMessages = [];
+        }
+        const firstUser = parsedMessages.find((m) => m?.role === 'user');
+        const queryPrompt = String(firstUser?.text ?? firstUser?.content ?? row.title ?? '').trim();
+
+        insertTopic.run(
+          row.id,
+          row.title || 'Migrated Research',
+          queryPrompt,
+          mappedProvider,
+          mappedModel,
+          row.archived ? 1 : 0,
+          row.created_at,
+          row.updated_at,
+        );
+
+        for (let i = 0; i < parsedMessages.length; i += 1) {
+          const m = parsedMessages[i];
+          if (!m) continue;
+          const role = m.role === 'assistant' || m.role === 'system' ? m.role : 'user';
+          const content = String(m.text ?? m.content ?? '');
+          const attachments = Array.isArray(m.attachments) ? m.attachments : [];
+          insertMsg.run(
+            `rmsg-mig-${row.id}-${i}`,
+            row.id,
+            role,
+            content,
+            JSON.stringify(attachments),
+            role === 'assistant' ? row.provider : null,
+            role === 'assistant' ? row.model : null,
+            row.created_at,
+          );
+        }
+        deleteLegacy.run(row.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
-  listResearchSessions(): ResearchSessionRecord[] {
-    this.pruneExpiredResearch();
-    return this.db
-      .prepare('SELECT * FROM research_sessions ORDER BY updated_at DESC')
-      .all() as unknown as ResearchSessionRecord[];
+  // ---- Research Topics, Messages & Runs ----
+  listResearchTopics(opts?: { q?: string; archived?: boolean; tracked?: boolean }): ResearchTopicSummary[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (typeof opts?.archived === 'boolean') {
+      clauses.push('t.archived = ?');
+      params.push(opts.archived ? 1 : 0);
+    }
+    if (typeof opts?.tracked === 'boolean') {
+      clauses.push('t.tracking_enabled = ?');
+      params.push(opts.tracked ? 1 : 0);
+    }
+    const q = opts?.q?.trim().toLowerCase();
+    if (q) {
+      const like = `%${q}%`;
+      clauses.push('(LOWER(t.id) LIKE ? OR LOWER(t.title) LIKE ? OR LOWER(t.query_prompt) LIKE ? OR LOWER(t.tags_json) LIKE ?)');
+      params.push(like, like, like, like);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT t.id, t.title, t.query_prompt, t.provider, t.model,
+                t.grounding_enabled, t.tracking_enabled, t.pinned, t.archived,
+                t.tags_json, t.sources_json, t.last_refreshed_at, t.unread_updates,
+                t.automation_meta_json, t.created_at, t.updated_at,
+                (SELECT COUNT(*) FROM research_messages m WHERE m.topic_id = t.id) AS message_count
+         FROM research_topics t
+         ${where}
+         ORDER BY t.pinned DESC, t.updated_at DESC`,
+      )
+      .all(...params) as unknown as Array<
+        Omit<ResearchTopicRecord, 'brief_markdown'> & { message_count: number }
+      >;
+
+    return rows.map((r) => {
+      let tags: string[] = [];
+      let sourceCount = 0;
+      let automationMeta: ResearchAutomationMeta = {};
+      try {
+        const parsed = JSON.parse(r.tags_json || '[]');
+        if (Array.isArray(parsed)) tags = parsed.filter((x): x is string => typeof x === 'string');
+      } catch {
+        tags = [];
+      }
+      try {
+        const parsed = JSON.parse(r.sources_json || '[]');
+        if (Array.isArray(parsed)) sourceCount = parsed.length;
+      } catch {
+        sourceCount = 0;
+      }
+      try {
+        const parsed = JSON.parse(r.automation_meta_json || '{}');
+        if (parsed && typeof parsed === 'object') automationMeta = parsed as ResearchAutomationMeta;
+      } catch {
+        automationMeta = {};
+      }
+      return {
+        id: r.id,
+        title: r.title,
+        query_prompt: r.query_prompt,
+        provider: r.provider,
+        model: r.model,
+        grounding_enabled: r.grounding_enabled,
+        tracking_enabled: r.tracking_enabled,
+        pinned: r.pinned,
+        archived: r.archived,
+        tags,
+        source_count: sourceCount,
+        message_count: Number(r.message_count) || 0,
+        last_refreshed_at: r.last_refreshed_at,
+        unread_updates: r.unread_updates,
+        automation_meta: automationMeta,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      };
+    });
   }
 
-  createResearchSession(input: {
+  getResearchTopic(id: string): ResearchTopicRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM research_topics WHERE id = ?')
+      .get(id) as unknown as ResearchTopicRecord | undefined;
+    return row ?? null;
+  }
+
+  createResearchTopic(input: {
     id: string;
     title: string;
-    provider: ProviderId;
+    queryPrompt?: string;
+    provider: string;
     model: string;
-    ttlDays: number;
-  }): ResearchSessionRecord {
+    groundingEnabled?: boolean;
+    trackingEnabled?: boolean;
+    pinned?: boolean;
+    tags?: string[];
+    briefMarkdown?: string;
+    sources?: ResearchSourceRecord[];
+    automationMeta?: ResearchAutomationMeta;
+  }): ResearchTopicRecord {
     this.db
       .prepare(
-        `INSERT INTO research_sessions (id, title, provider, model, expires_at)
-         VALUES (?, ?, ?, ?, datetime('now', ?))`
+        `INSERT INTO research_topics (
+           id, title, query_prompt, provider, model, grounding_enabled, tracking_enabled,
+           pinned, archived, tags_json, brief_markdown, sources_json, automation_meta_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
       )
-      .run(input.id, input.title, input.provider, input.model, `+${Math.max(1, input.ttlDays)} days`);
-    return this.db
-      .prepare('SELECT * FROM research_sessions WHERE id = ?')
-      .get(input.id) as unknown as ResearchSessionRecord;
+      .run(
+        input.id,
+        input.title,
+        input.queryPrompt ?? '',
+        input.provider,
+        input.model,
+        input.groundingEnabled === false ? 0 : 1,
+        input.trackingEnabled ? 1 : 0,
+        input.pinned ? 1 : 0,
+        JSON.stringify(input.tags ?? []),
+        input.briefMarkdown ?? '',
+        JSON.stringify(input.sources ?? []),
+        JSON.stringify(input.automationMeta ?? {}),
+      );
+    return this.getResearchTopic(input.id)!;
   }
 
-  toggleResearchArchive(id: string, archived: boolean): ResearchSessionRecord | undefined {
-    this.db
-      .prepare(`UPDATE research_sessions SET archived = ?, updated_at = datetime('now') WHERE id = ?`)
-      .run(archived ? 1 : 0, id);
-    return this.db
-      .prepare('SELECT * FROM research_sessions WHERE id = ?')
-      .get(id) as unknown as ResearchSessionRecord | undefined;
+  updateResearchTopic(
+    id: string,
+    patch: {
+      title?: string;
+      queryPrompt?: string;
+      provider?: string;
+      model?: string;
+      groundingEnabled?: boolean;
+      trackingEnabled?: boolean;
+      pinned?: boolean;
+      archived?: boolean;
+      tags?: string[];
+      briefMarkdown?: string;
+      sources?: ResearchSourceRecord[];
+      lastRefreshedAt?: string | null;
+      unreadUpdates?: boolean;
+      automationMeta?: ResearchAutomationMeta;
+      touchUpdatedAt?: boolean;
+    },
+  ): ResearchTopicRecord | null {
+    const existing = this.getResearchTopic(id);
+    if (!existing) return null;
+
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+
+    if (patch.title !== undefined) {
+      sets.push('title = ?');
+      params.push(patch.title);
+    }
+    if (patch.queryPrompt !== undefined) {
+      sets.push('query_prompt = ?');
+      params.push(patch.queryPrompt);
+    }
+    if (patch.provider !== undefined) {
+      sets.push('provider = ?');
+      params.push(patch.provider);
+    }
+    if (patch.model !== undefined) {
+      sets.push('model = ?');
+      params.push(patch.model);
+    }
+    if (patch.groundingEnabled !== undefined) {
+      sets.push('grounding_enabled = ?');
+      params.push(patch.groundingEnabled ? 1 : 0);
+    }
+    if (patch.trackingEnabled !== undefined) {
+      sets.push('tracking_enabled = ?');
+      params.push(patch.trackingEnabled ? 1 : 0);
+    }
+    if (patch.pinned !== undefined) {
+      sets.push('pinned = ?');
+      params.push(patch.pinned ? 1 : 0);
+    }
+    if (patch.archived !== undefined) {
+      sets.push('archived = ?');
+      params.push(patch.archived ? 1 : 0);
+    }
+    if (patch.tags !== undefined) {
+      sets.push('tags_json = ?');
+      params.push(JSON.stringify(patch.tags));
+    }
+    if (patch.briefMarkdown !== undefined) {
+      sets.push('brief_markdown = ?');
+      params.push(patch.briefMarkdown);
+    }
+    if (patch.sources !== undefined) {
+      sets.push('sources_json = ?');
+      params.push(JSON.stringify(patch.sources));
+    }
+    if (patch.lastRefreshedAt !== undefined) {
+      sets.push('last_refreshed_at = ?');
+      params.push(patch.lastRefreshedAt);
+    }
+    if (patch.unreadUpdates !== undefined) {
+      sets.push('unread_updates = ?');
+      params.push(patch.unreadUpdates ? 1 : 0);
+    }
+    if (patch.automationMeta !== undefined) {
+      sets.push('automation_meta_json = ?');
+      params.push(JSON.stringify(patch.automationMeta));
+    }
+
+    if (sets.length === 0 && !patch.touchUpdatedAt) return existing;
+    if (patch.touchUpdatedAt !== false) {
+      sets.push("updated_at = datetime('now')");
+    }
+    params.push(id);
+
+    this.db.prepare(`UPDATE research_topics SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    return this.getResearchTopic(id);
   }
 
-  deleteResearchSession(id: string): boolean {
-    const info = this.db.prepare('DELETE FROM research_sessions WHERE id = ?').run(id);
+  deleteResearchTopic(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM research_topics WHERE id = ?').run(id);
     return Number(info.changes) > 0;
   }
 
-  appendResearchMessage(
-    id: string,
-    role: 'user' | 'assistant',
-    text: string,
-    attachments?: ChatAttachment[]
-  ): ResearchSessionRecord | undefined {
-    const row = this.db
-      .prepare('SELECT * FROM research_sessions WHERE id = ?')
-      .get(id) as unknown as ResearchSessionRecord | undefined;
-    if (!row) return undefined;
-    const msgs = JSON.parse(row.messages_json) as Array<{
-      role: string;
-      text: string;
-      attachments?: ChatAttachment[];
-    }>;
-    msgs.push(attachments && attachments.length > 0 ? { role, text, attachments } : { role, text });
-    this.db
-      .prepare(`UPDATE research_sessions SET messages_json = ?, updated_at = datetime('now') WHERE id = ?`)
-      .run(JSON.stringify(msgs), id);
+  listResearchMessages(topicId: string): ResearchMessageRecord[] {
     return this.db
-      .prepare('SELECT * FROM research_sessions WHERE id = ?')
-      .get(id) as unknown as ResearchSessionRecord | undefined;
+      .prepare('SELECT * FROM research_messages WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC')
+      .all(topicId) as unknown as ResearchMessageRecord[];
+  }
+
+  appendResearchMessage(msg: {
+    id?: string;
+    topicId: string;
+    runId?: string | null;
+    role: 'user' | 'assistant' | 'system';
+    content: string;
+    attachments?: ChatAttachment[];
+    citations?: ResearchCitation[];
+    searchQueries?: string[];
+    provider?: string | null;
+    model?: string | null;
+    tokensIn?: number;
+    tokensOut?: number;
+  }): ResearchMessageRecord {
+    const id = msg.id || `rmsg-${crypto.randomUUID().slice(0, 10)}`;
+    this.db
+      .prepare(
+        `INSERT INTO research_messages (
+           id, topic_id, run_id, role, content, attachments_json, citations_json,
+           search_queries_json, provider, model, tokens_in, tokens_out
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        msg.topicId,
+        msg.runId ?? null,
+        msg.role,
+        msg.content,
+        JSON.stringify(msg.attachments ?? []),
+        JSON.stringify(msg.citations ?? []),
+        JSON.stringify(msg.searchQueries ?? []),
+        msg.provider ?? null,
+        msg.model ?? null,
+        Math.max(0, Math.round(msg.tokensIn ?? 0)),
+        Math.max(0, Math.round(msg.tokensOut ?? 0)),
+      );
+    this.db.prepare("UPDATE research_topics SET updated_at = datetime('now') WHERE id = ?").run(msg.topicId);
+    return this.db
+      .prepare('SELECT * FROM research_messages WHERE id = ?')
+      .get(id) as unknown as ResearchMessageRecord;
+  }
+
+  listResearchRuns(topicId: string): ResearchRunRecord[] {
+    return this.db
+      .prepare('SELECT * FROM research_runs WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC')
+      .all(topicId) as unknown as ResearchRunRecord[];
+  }
+
+  createResearchRun(run: {
+    id?: string;
+    topicId: string;
+    trigger: 'manual' | 'refresh' | 'automation';
+    status?: 'running' | 'done' | 'no_changes' | 'error';
+    provider: string;
+    model: string;
+    groundingUsed?: boolean;
+    sinceAt?: string | null;
+  }): ResearchRunRecord {
+    const id = run.id || `rrun-${crypto.randomUUID().slice(0, 10)}`;
+    this.db
+      .prepare(
+        `INSERT INTO research_runs (
+           id, topic_id, trigger, status, provider, model, grounding_used, since_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        run.topicId,
+        run.trigger,
+        run.status ?? 'running',
+        run.provider,
+        run.model,
+        run.groundingUsed ? 1 : 0,
+        run.sinceAt ?? null,
+      );
+    return this.db
+      .prepare('SELECT * FROM research_runs WHERE id = ?')
+      .get(id) as unknown as ResearchRunRecord;
+  }
+
+  updateResearchRun(
+    runId: string,
+    patch: {
+      status?: 'running' | 'done' | 'no_changes' | 'error';
+      groundingUsed?: boolean;
+      hasNewInfo?: boolean;
+      deltaSummary?: string;
+      briefSnapshot?: string;
+      newSources?: ResearchSourceRecord[];
+      tokensIn?: number;
+      tokensOut?: number;
+      durationMs?: number;
+      error?: string | null;
+      finishedAt?: string | null;
+    },
+  ): ResearchRunRecord | null {
+    const existing = this.db
+      .prepare('SELECT * FROM research_runs WHERE id = ?')
+      .get(runId) as unknown as ResearchRunRecord | undefined;
+    if (!existing) return null;
+
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+
+    if (patch.status !== undefined) {
+      sets.push('status = ?');
+      params.push(patch.status);
+    }
+    if (patch.groundingUsed !== undefined) {
+      sets.push('grounding_used = ?');
+      params.push(patch.groundingUsed ? 1 : 0);
+    }
+    if (patch.hasNewInfo !== undefined) {
+      sets.push('has_new_info = ?');
+      params.push(patch.hasNewInfo ? 1 : 0);
+    }
+    if (patch.deltaSummary !== undefined) {
+      sets.push('delta_summary = ?');
+      params.push(patch.deltaSummary);
+    }
+    if (patch.briefSnapshot !== undefined) {
+      sets.push('brief_snapshot = ?');
+      params.push(patch.briefSnapshot);
+    }
+    if (patch.newSources !== undefined) {
+      sets.push('new_sources_json = ?');
+      params.push(JSON.stringify(patch.newSources));
+    }
+    if (patch.tokensIn !== undefined) {
+      sets.push('tokens_in = ?');
+      params.push(Math.max(0, Math.round(patch.tokensIn)));
+    }
+    if (patch.tokensOut !== undefined) {
+      sets.push('tokens_out = ?');
+      params.push(Math.max(0, Math.round(patch.tokensOut)));
+    }
+    if (patch.durationMs !== undefined) {
+      sets.push('duration_ms = ?');
+      params.push(Math.max(0, Math.round(patch.durationMs)));
+    }
+    if (patch.error !== undefined) {
+      sets.push('error = ?');
+      params.push(patch.error);
+    }
+    if (patch.finishedAt !== undefined) {
+      sets.push('finished_at = ?');
+      params.push(patch.finishedAt);
+    }
+
+    if (sets.length === 0) return existing;
+    params.push(runId);
+
+    this.db.prepare(`UPDATE research_runs SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    return (this.db.prepare('SELECT * FROM research_runs WHERE id = ?').get(runId) as unknown as ResearchRunRecord) ?? null;
   }
 
   // ---- Usage & Billing Telemetry ----
@@ -864,7 +1327,7 @@ export class HubDatabase {
     sessionId?: string | null;
     herdrId?: string | null;
     role?: string | null;
-    provider: ProviderId;
+    provider: string;
     model: string;
     domain: DomainName;
     inputTokens: number;
