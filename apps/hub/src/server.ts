@@ -328,6 +328,13 @@ const leadPtyStreamPoller = setInterval(() => {
             // ignore
           }
           const parsed = parseBlockedTerminalPrompt(raw, summary);
+          if (ag.provider === 'claude' && term?.state === 'live'
+            && (!term.labels?.session || term.labels.session === ag.session_id)
+            && term.argv?.includes('--dangerously-skip-permissions')
+            && /Bypass Permissions mode/i.test(raw)) {
+            // Keep manual choices available if the shared confirmation fails.
+            if (await herdr.acceptClaudeBypassPromptIfPresent(ag.herdr_id).catch(() => false)) continue;
+          }
           const sig = `${parsed.title}|${parsed.options.map((o) => o.label).join('|')}|${parsed.preview.slice(-120)}`;
           if (activeBlockedPrompts.get(bKey) !== sig) {
             activeBlockedPrompts.set(bKey, sig);
