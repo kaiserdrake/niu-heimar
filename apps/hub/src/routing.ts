@@ -2,8 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ProviderRegistry } from './providers.js';
 import type {
-  DomainName, ProviderId, ResolvedRoute, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfigFile, TaskComplexity,
+  DomainName, ProviderId, ResearchGroundingMode, ResearchRouteTarget, ResolvedRoute, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfigFile, TaskComplexity,
 } from './types.js';
+
+export interface ResolvedResearchRoute extends ResearchRouteTarget {
+  grounding: ResearchGroundingMode;
+  fallback?: ResearchRouteTarget;
+  usedFallback?: boolean;
+  fallbackReason?: string;
+  source: 'override' | 'default' | 'fallback';
+}
 
 type AgentRoute = ResolvedRoute & { warnings: string[]; fromModel?: string };
 
@@ -11,9 +19,11 @@ function formatTarget(target: RouteTarget): string {
   return `${target.provider}/${target.model}${target.effort === undefined ? '' : ` @${target.effort}`}`;
 }
 
-function targetProblem(target: RouteTarget, reason: Exclude<RouteTargetStatus, 'ok'>): string {
+function targetProblem(target: { provider: string; model: string; effort?: string }, reason: Exclude<RouteTargetStatus, 'ok'>): string {
   if (reason === 'unsupported-effort') return `the model does not support effort "${target.effort}"`;
   if (reason === 'provider-disabled') return 'the provider is disabled or unavailable in this domain';
+  if (reason === 'research-unsupported') return 'the provider does not support Research';
+  if (reason === 'api-key-missing') return 'an API key is required for this provider';
   return reason === 'unknown-model' ? 'the model is unknown' : 'the model is disabled';
 }
 
@@ -428,6 +438,65 @@ export class AgentRouter {
       },
       params,
     );
+  }
+
+  resolveResearchRoute(
+    override?: { provider?: string; model?: string; grounding?: ResearchGroundingMode },
+    domain?: DomainName,
+  ): ResolvedResearchRoute {
+    const cfg = this.config.researchDefault;
+    const grounding: ResearchGroundingMode = override?.grounding ?? cfg?.grounding ?? 'auto';
+
+    const validateResearch = (target: ResearchRouteTarget): RouteTargetStatus => {
+      if (!target.provider || target.provider === 'gemini-neon') return 'research-unsupported';
+      return this.providers?.validateRouteTarget(target, domain, { capability: 'research' }) ?? 'ok';
+    };
+
+    const resolveModelValue = (provider: string, model: string): string => {
+      if (!this.providers) return model;
+      return this.providers.resolveModel(provider, model).value;
+    };
+
+    const provider = override?.provider?.trim();
+    const primary = provider
+      ? { provider, model: (override?.model || this.providers?.getProvider(provider)?.defaultModel || '').trim() }
+      : cfg?.provider ? { provider: cfg.provider, model: cfg.model } : undefined;
+    const fallback = cfg?.fallback && validateResearch(cfg.fallback) === 'ok'
+      ? { provider: cfg.fallback.provider, model: resolveModelValue(cfg.fallback.provider, cfg.fallback.model) }
+      : undefined;
+
+    if (primary) {
+      const status = validateResearch(primary);
+      if (status === 'ok') {
+        const model = resolveModelValue(primary.provider, primary.model);
+        return {
+          provider: primary.provider,
+          model,
+          grounding,
+          fallback: fallback?.provider === primary.provider && fallback.model === model ? undefined : fallback,
+          source: provider ? 'override' : 'default',
+        };
+      }
+      if (fallback) {
+        return {
+          ...fallback,
+          grounding,
+          usedFallback: true,
+          fallbackReason: `${primary.provider}/${primary.model} unavailable (${targetProblem(primary, status)})`,
+          source: 'fallback',
+        };
+      }
+      if (provider) {
+        throw new Error(
+          `Cannot route research to ${provider}/${primary.model || '(none)'} because ${targetProblem(primary, status)}. Choose an enabled Research provider and model.`,
+        );
+      }
+      throw new Error(
+        `Research default ${primary.provider}/${primary.model} is unavailable because ${targetProblem(primary, status)}. Configure a Research provider (e.g. Google Gemini API or Ollama) in Providers and Agent Routing.`,
+      );
+    }
+
+    throw new Error('No Research default provider is configured. Select a Research provider in Agent Routing.');
   }
 
   renderDelegationPolicy(sessionId: string, hubUrl: string, domain?: DomainName): string {

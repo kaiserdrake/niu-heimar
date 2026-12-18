@@ -8,11 +8,13 @@ export interface GuardResult {
 
 const ENV_FILE_REGEX = /(^|\/)\.env(\.|$)/i;
 const ALLOWED_ENV_TEMPLATES = /\.(example|sample|template)$/i;
+const SECRET_STORE_REGEX = /(^|\/)provider-secrets\.json$/i;
 
 const BLOCKED_COMMAND_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\b(printenv|env)\b(\s|$|\|)/, reason: 'Dumping process environment variables is blocked by Hub guard.' },
   { pattern: /\bdocker\s+compose\s+config\b/i, reason: '`docker compose config` can reveal resolved secrets.' },
   { pattern: /(^|[\s"'=])\.env(\.[a-zA-Z0-9_-]+)?($|[\s"'])/, reason: 'Accessing .env files in shell commands is blocked.' },
+  { pattern: /provider-secrets\.json\b/i, reason: 'Accessing provider-secrets.json is blocked by Hub guard.' },
   { pattern: /\/proc\/(self|\d+)\/environ/, reason: 'Reading /proc/*/environ is blocked by Hub guard.' },
 ];
 
@@ -20,7 +22,9 @@ const SECRET_REDACT_PATTERNS: RegExp[] = [
   /(ghp_[A-Za-z0-9]{20,})/g,
   /(glpat-[A-Za-z0-9_-]{20,})/g,
   /(sk-ant-[A-Za-z0-9_-]{20,})/g,
+  /(sk-[A-Za-z0-9_-]{20,})/g,
   /(AIza[0-9A-Za-z_-]{35})/g,
+  /(Bearer\s+[A-Za-z0-9._-]{16,})/gi,
   /(https:\/\/discord\.com\/api\/webhooks\/[^\s]+)/g,
   /([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY)\s*=\s*)([^\s'"]+)/g,
 ];
@@ -40,6 +44,9 @@ export function checkFilePathGuard(relPath: string, protectedGlobs: string[] = [
   }
   if (ENV_FILE_REGEX.test(normalized) && !ALLOWED_ENV_TEMPLATES.test(normalized)) {
     return { allowed: false, reason: `Blocked by .env guard: ${normalized}` };
+  }
+  if (SECRET_STORE_REGEX.test(normalized)) {
+    return { allowed: false, reason: `Blocked by secret store guard: ${normalized}` };
   }
   for (const raw of protectedGlobs) {
     const line = raw.trim().replace(/\/+$/, '');

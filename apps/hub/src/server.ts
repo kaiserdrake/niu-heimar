@@ -56,6 +56,8 @@ import {
   resolveOpencodeBin,
 } from './herdr.js';
 import { bearer, ProviderRegistry, type RegisterProviderInput } from './providers.js';
+import { captureAndStripProviderEnvKeys, ProviderSecretStore } from './providerSecrets.js';
+import { ResearchConflictError, ResearchNotFoundError, ResearchService, serializeMessage, serializeRun, serializeTopic, type ResearchSseEvent } from './research.js';
 import { AgentRouter, RouteTargetError, WIKI_CURATOR_ROLE } from './routing.js';
 import { exportRoutingMarkdown, routingExportModels } from './routingExport.js';
 import { TerminalManager } from './terminal.js';
@@ -67,6 +69,9 @@ import type {
   PermissionMode,
   ProjectConfig,
   ProposalStatus,
+  ResearchAutomationMeta,
+  ResearchCitation,
+  ResearchGroundingMode,
   ProviderId,
   ProviderPatch,
   RouteTarget,
@@ -81,8 +86,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '../../..');
 dotenv.config({ path: path.join(ROOT_DIR, '.env') });
 // Held by the hub only: every agent terminal and command inherits process.env.
-const OLLAMA_API_KEY = process.env.OLLAMA_API_KEY || '';
-delete process.env.OLLAMA_API_KEY;
+const envProviderKeys = captureAndStripProviderEnvKeys(process.env);
+const providerSecrets = new ProviderSecretStore(
+  expandHome(process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide'),
+  envProviderKeys,
+);
 
 const HUB_HOST = process.env.HUB_HOST || '127.0.0.1';
 const HUB_PORT = Number(process.env.HUB_PORT || 8765);
@@ -186,7 +194,7 @@ const saveImage = (id: string, domain: string) => (data: string) => traceImages.
 const usageLimits = new UsageLimitsMonitor();
 const discord = createDiscord(expandHome(process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide'));
 const depsManager = new DependencyManager(ROOT_DIR);
-const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSessions().length > 0, OLLAMA_API_KEY, () => {
+const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSessions().length > 0, providerSecrets, () => {
   router = createRouter();
 });
 const createRouter = () => new AgentRouter(ROOT_DIR, provider => discord.limit(provider, true), providerRegistry);
@@ -497,6 +505,16 @@ function vaultSessionInfo(sessionId: string): SessionInfo | undefined {
 
 const vault = new VaultService(db, { sessionInfo: vaultSessionInfo, project: id => projectsById.get(id) });
 forwardVaultEvents(vault, emitEvent);
+
+const researchService = new ResearchService({
+  db,
+  providerRegistry,
+  providerSecrets,
+  getRouter: () => router,
+  attachments,
+  broadcastEvent: emitEvent,
+  vaultDir: vault.store.getVaultDir(),
+});
 
 function sessionVaultDirs(sessionId: string): string[] {
   const info = vaultSessionInfo(sessionId);
@@ -1552,6 +1570,9 @@ app.post<{ Body: RegisterProviderInput }>('/api/providers', async (req, reply) =
 app.patch<{ Params: { id: string }; Body: ProviderPatch }>(
   '/api/providers/:id',
   async (req, reply) => {
+    if (req.body && Object.hasOwn(req.body, 'apiKey')) {
+      return reply.code(400).send({ error: 'Use PUT /api/providers/:id/secret to configure API keys.' });
+    }
     const updated = providerRegistry.updateProvider(req.params.id, req.body || {});
     if (!updated) return reply.code(404).send({ error: 'Provider not found' });
     if (!updated.ok) {
@@ -1565,6 +1586,49 @@ app.patch<{ Params: { id: string }; Body: ProviderPatch }>(
     const state = providerRegistry.getState();
     const provider = state.providers.find((p) => p.id === updated.provider.id) || updated.provider;
     return { provider, providers: state.providers };
+  }
+);
+
+app.put<{ Params: { id: string }; Body: { apiKey?: unknown } }>(
+  '/api/providers/:id/secret',
+  async (req, reply) => {
+    const provider = providerRegistry.getProvider(req.params.id);
+    if (!provider) return reply.code(404).send({ error: 'Provider not found' });
+    if (provider.transport === 'cli') {
+      return reply.code(400).send({ error: 'CLI providers do not support API keys.' });
+    }
+    const raw = req.body?.apiKey;
+    if (typeof raw !== 'string') {
+      return reply.code(400).send({ error: 'apiKey must be a non-empty string.' });
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return reply.code(400).send({ error: 'apiKey must not be empty.' });
+    }
+    if (trimmed.length > 4096) {
+      return reply.code(400).send({ error: 'apiKey exceeds maximum length of 4096 characters.' });
+    }
+    if (/[\r\n\x00-\x1f\x7f]/.test(trimmed)) {
+      return reply.code(400).send({ error: 'apiKey must not contain control characters or newlines.' });
+    }
+    providerSecrets.setKey(provider.id, trimmed);
+    await providerRegistry.checkAll([provider.id]);
+    const state = providerRegistry.getState();
+    const updated = state.providers.find((p) => p.id === provider.id) || providerRegistry.getProvider(provider.id);
+    return { provider: updated, providers: state.providers };
+  }
+);
+
+app.delete<{ Params: { id: string } }>(
+  '/api/providers/:id/secret',
+  async (req, reply) => {
+    const provider = providerRegistry.getProvider(req.params.id);
+    if (!provider) return reply.code(404).send({ error: 'Provider not found' });
+    providerSecrets.deleteKey(provider.id);
+    await providerRegistry.checkAll([provider.id]);
+    const state = providerRegistry.getState();
+    const updated = state.providers.find((p) => p.id === provider.id) || providerRegistry.getProvider(provider.id);
+    return { provider: updated, providers: state.providers };
   }
 );
 
@@ -1591,7 +1655,7 @@ app.post<{ Params: { id: string } }>('/api/providers/:id/login', async (req, rep
     loginTerminals.set(provider.id, herdrId);
     return { herdrId, command: loginCmd };
   } catch (err) {
-    return reply.code(500).send({ error: (err as Error).message });
+    return reply.code(500).send({ error: redactSecrets((err as Error).message) });
   }
 });
 
@@ -1603,6 +1667,7 @@ app.delete<{ Params: { id: string } }>('/api/providers/:id/login', async (req) =
 app.delete<{ Params: { id: string } }>('/api/providers/:id', async (req, reply) => {
   const res = providerRegistry.deleteProvider(req.params.id);
   if (!res.ok) return reply.code(res.code).send({ error: res.error });
+  providerSecrets.deleteKey(req.params.id);
   return { ok: true, providers: providerRegistry.getState().providers };
 });
 
@@ -3312,7 +3377,7 @@ async function runOneShotAgentPrompt(
     // Unverified against a real installation here. Use the same endpoint and model as /api/show.
     const res = await fetch(`${effortLaunch.ollamaBaseUrl}/api/chat`, {
       method: 'POST',
-      headers: { ...bearer(OLLAMA_API_KEY), 'Content-Type': 'application/json' },
+      headers: { ...bearer(providerSecrets.getKey('ollama')), 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: trimmed, messages: [{ role: 'user', content: prompt }], stream: false, think: effort }),
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -3700,49 +3765,267 @@ app.post<{ Body: { slug: string } }>('/api/skills/run', async (req) => {
   return { ok: true };
 });
 
-app.get('/api/research', async () => ({ sessions: db.listResearchSessions() }));
+// ---- Research API (Ephemeral Streaming, Saved Topics, Delta Refresh) ----
+app.post<{
+  Body: {
+    provider?: string;
+    model?: string;
+    grounding?: ResearchGroundingMode;
+    messages?: Array<{ role: 'user' | 'assistant'; content: string; attachments?: ChatAttachment[] }>;
+  };
+}>('/api/research/ephemeral/stream', async (req, reply) => {
+  const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+  if (messages.length === 0) {
+    return reply.code(400).send({ error: 'At least one message is required.' });
+  }
 
-app.post<{ Body: { title?: string; model?: string } }>('/api/research', async (req) => {
-  const def = router.getConfig().researchDefault;
-  const session = db.createResearchSession({
-    id: `res-${crypto.randomUUID().slice(0, 6)}`,
-    title: req.body.title || 'New Research',
-    provider: def.provider,
-    model: req.body.model || def.model,
-    ttlDays: def.autoDeleteDays || 7,
+  reply.hijack();
+  const res = reply.raw;
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
   });
-  return { session };
+
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  const writeEvent = (ev: ResearchSseEvent) => {
+    if (res.writableEnded || res.destroyed) return;
+    res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+  };
+
+  try {
+    await researchService.streamEphemeralTurn(
+      {
+        provider: req.body?.provider,
+        model: req.body?.model,
+        grounding: req.body?.grounding,
+        messages,
+      },
+      writeEvent,
+      controller.signal,
+    );
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
 });
 
-app.patch<{ Params: { id: string }; Body: { archived: boolean } }>('/api/research/:id/archive', async (req, reply) => {
-  const updated = db.toggleResearchArchive(req.params.id, Boolean(req.body.archived));
-  if (!updated) return reply.code(404).send({ error: 'Research session not found' });
-  return { session: updated };
+app.get<{
+  Querystring: { q?: string; archived?: string; tracked?: string };
+}>('/api/research/topics', async (req) => {
+  const q = typeof req.query?.q === 'string' ? req.query.q : undefined;
+  const archived =
+    req.query?.archived === '1' || req.query?.archived === 'true'
+      ? true
+      : req.query?.archived === '0' || req.query?.archived === 'false'
+        ? false
+        : undefined;
+  const tracked =
+    req.query?.tracked === '1' || req.query?.tracked === 'true'
+      ? true
+      : req.query?.tracked === '0' || req.query?.tracked === 'false'
+        ? false
+        : undefined;
+  return { topics: db.listResearchTopics({ q, archived, tracked }) };
 });
 
-app.delete<{ Params: { id: string } }>('/api/research/:id', async (req, reply) => {
-  const deleted = db.deleteResearchSession(req.params.id);
-  if (!deleted) return reply.code(404).send({ error: 'Research session not found' });
+app.post<{
+  Body: {
+    title?: string;
+    queryPrompt?: string;
+    provider?: string;
+    model?: string;
+    groundingEnabled?: boolean;
+    trackingEnabled?: boolean;
+    pinned?: boolean;
+    tags?: string[];
+    messages?: Array<{
+      role: 'user' | 'assistant' | 'system';
+      content: string;
+      attachments?: ChatAttachment[];
+      citations?: ResearchCitation[];
+      searchQueries?: string[];
+      provider?: string | null;
+      model?: string | null;
+      tokensIn?: number;
+      tokensOut?: number;
+    }>;
+  };
+}>('/api/research/topics', async (req) => {
+  const { topic, messages, runs } = researchService.promoteToTopic(req.body || {});
+  return {
+    topic: serializeTopic(topic),
+    messages: messages.map(serializeMessage),
+    runs: runs.map(serializeRun),
+  };
+});
+
+app.get<{
+  Params: { id: string };
+  Querystring: { markRead?: string };
+}>('/api/research/topics/:id', async (req, reply) => {
+  let topic = db.getResearchTopic(req.params.id);
+  if (!topic) return reply.code(404).send({ error: 'Research topic not found' });
+
+  if ((req.query?.markRead === '1' || req.query?.markRead === 'true') && topic.unread_updates) {
+    topic = db.updateResearchTopic(topic.id, { unreadUpdates: false, touchUpdatedAt: false }) || topic;
+    emitEvent('research:topic:updated', { topicId: topic.id, action: 'read' });
+  }
+
+  return {
+    topic: serializeTopic(topic),
+    messages: db.listResearchMessages(topic.id).map(serializeMessage),
+    runs: db.listResearchRuns(topic.id).map(serializeRun),
+  };
+});
+
+app.patch<{
+  Params: { id: string };
+  Body: {
+    title?: string;
+    queryPrompt?: string;
+    trackingEnabled?: boolean;
+    pinned?: boolean;
+    archived?: boolean;
+    provider?: string;
+    model?: string;
+    groundingEnabled?: boolean;
+    tags?: string[];
+    briefMarkdown?: string;
+    automationMeta?: ResearchAutomationMeta;
+  };
+}>('/api/research/topics/:id', async (req, reply) => {
+  const body = req.body || {};
+  const updated = db.updateResearchTopic(req.params.id, {
+    title: typeof body.title === 'string' ? body.title.trim() : undefined,
+    queryPrompt: typeof body.queryPrompt === 'string' ? body.queryPrompt : undefined,
+    trackingEnabled: typeof body.trackingEnabled === 'boolean' ? body.trackingEnabled : undefined,
+    pinned: typeof body.pinned === 'boolean' ? body.pinned : undefined,
+    archived: typeof body.archived === 'boolean' ? body.archived : undefined,
+    provider: typeof body.provider === 'string' ? body.provider : undefined,
+    model: typeof body.model === 'string' ? body.model : undefined,
+    groundingEnabled: typeof body.groundingEnabled === 'boolean' ? body.groundingEnabled : undefined,
+    tags: Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === 'string') : undefined,
+    briefMarkdown: typeof body.briefMarkdown === 'string' ? body.briefMarkdown : undefined,
+    automationMeta: body.automationMeta && typeof body.automationMeta === 'object' ? body.automationMeta : undefined,
+  });
+  if (!updated) return reply.code(404).send({ error: 'Research topic not found' });
+  emitEvent('research:topic:updated', { topicId: updated.id, action: 'updated' });
+  return { topic: serializeTopic(updated) };
+});
+
+app.delete<{ Params: { id: string } }>('/api/research/topics/:id', async (req, reply) => {
+  const deleted = db.deleteResearchTopic(req.params.id);
+  if (!deleted) return reply.code(404).send({ error: 'Research topic not found' });
+  emitEvent('research:topic:updated', { topicId: req.params.id, action: 'deleted' });
   return { ok: true, id: req.params.id };
 });
 
-app.post<{ Params: { id: string }; Body: { prompt?: string; attachments?: ChatAttachment[] } }>(
-  '/api/research/:id/messages',
-  async (req, reply) => {
-    const attached = Array.isArray(req.body.attachments) ? req.body.attachments : [];
-    const rawPrompt = (req.body.prompt || '').trim();
-    db.appendResearchMessage(req.params.id, 'user', rawPrompt, attached);
-    const attachmentSummary =
-      attached.length > 0 ? ` with ${attached.length} attachment(s): ${attached.map((a) => a.name).join(', ')}` : '';
-    const updated = db.appendResearchMessage(
+app.post<{
+  Params: { id: string };
+  Body: {
+    content?: string;
+    prompt?: string;
+    attachments?: ChatAttachment[];
+    provider?: string;
+    model?: string;
+    grounding?: ResearchGroundingMode;
+  };
+}>('/api/research/topics/:id/messages/stream', async (req, reply) => {
+  const topic = db.getResearchTopic(req.params.id);
+  if (!topic) return reply.code(404).send({ error: 'Research topic not found' });
+
+  reply.hijack();
+  const res = reply.raw;
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  const writeEvent = (ev: ResearchSseEvent) => {
+    if (res.writableEnded || res.destroyed) return;
+    res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+  };
+
+  try {
+    await researchService.streamTopicTurn(
       req.params.id,
-      'assistant',
-      `[Research · Antigravity] Recorded prompt: "${rawPrompt || '(attachments only)'}"${attachmentSummary}. (Wire Antigravity CLI adapter here for live responses.)`
+      {
+        prompt: (req.body?.content ?? req.body?.prompt ?? '').trim(),
+        attachments: req.body?.attachments,
+        provider: req.body?.provider,
+        model: req.body?.model,
+        grounding: req.body?.grounding,
+      },
+      writeEvent,
+      controller.signal,
     );
-    if (!updated) return reply.code(404).send({ error: 'Research session not found' });
-    return { session: updated };
+  } finally {
+    if (!res.writableEnded) res.end();
   }
-);
+});
+
+app.post<{
+  Params: { id: string };
+  Body: {
+    trigger?: 'manual' | 'automation';
+    queryOverride?: string;
+    provider?: string;
+    model?: string;
+  };
+}>('/api/research/topics/:id/refresh', async (req, reply) => {
+  try {
+    const result = await researchService.refreshTopic(req.params.id, req.body || {});
+    return {
+      topic: serializeTopic(result.topic),
+      run: serializeRun(result.run),
+      message: result.message && serializeMessage(result.message),
+    };
+  } catch (err) {
+    if (err instanceof ResearchNotFoundError) {
+      return reply.code(404).send({ error: err.message });
+    }
+    if (err instanceof ResearchConflictError) {
+      return reply.code(409).send({ error: err.message });
+    }
+    return reply.code(500).send({ error: redactSecrets(err instanceof Error ? err.message : String(err)) });
+  }
+});
+
+app.post<{
+  Params: { id: string; runId: string };
+}>('/api/research/topics/:id/runs/:runId/cancel', async (req, reply) => {
+  const cancelled = researchService.cancelRun(req.params.id, req.params.runId);
+  if (!cancelled) {
+    return reply.code(404).send({ error: 'Active refresh run not found' });
+  }
+  return { ok: true, topicId: req.params.id, runId: req.params.runId };
+});
+
+app.post<{
+  Params: { id: string };
+}>('/api/research/topics/:id/export-note', async (req, reply) => {
+  try {
+    const exported = researchService.exportTopicToVault(req.params.id);
+    return exported;
+  } catch (err) {
+    if (err instanceof ResearchNotFoundError) {
+      return reply.code(404).send({ error: err.message });
+    }
+    return reply.code(500).send({ error: redactSecrets(err instanceof Error ? err.message : String(err)) });
+  }
+});
 
 app.get('/ws/events', { websocket: true }, (socket) => {
   eventClients.add(socket);

@@ -68,7 +68,10 @@ import {
   syncViewScale,
 } from './theme';
 import { classifyBlockedOptionResolution, type BlockedResolutionRecord, type NiuTranscriptBlock } from './HerdrChat';
-import type { AgentEdge, AgentNode, ChatAttachment, DomainName, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchSessionRecord, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
+import type { AgentEdge, AgentNode, ChatAttachment, DomainName, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchTopicRecord, ResearchTopicSummary, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
+import { ResearchTopicsSidebar } from './components/ResearchTopicsSidebar';
+import type { EphemeralResearchDraft } from './views/ResearchView';
+import { useConfirm } from './lib/useConfirm';
 import { ArcSpinner } from './components/ArcSpinner';
 import { CommandPalette, filterPaletteCommands, type PaletteCommand, type PaletteMode } from './components/CommandPalette';
 import { LeadModelSelector } from './components/LeadModelSelector';
@@ -485,7 +488,23 @@ export default function App() {
   const [vaultNotes, setVaultNotes] = useState<VaultNoteRecord[]>([]);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [promptValue, setPromptValue] = useState('');
-  const [researchSessions, setResearchSessions] = useState<ResearchSessionRecord[]>([]);
+  const [researchTopics, setResearchTopics] = useState<ResearchTopicSummary[]>([]);
+  const [selectedResearchTopicId, setSelectedResearchTopicId] = useState<string | null>(null);
+  // In-memory only ephemeral draft (never localStorage, never DB).
+  const [ephemeralResearchDraft, setEphemeralResearchDraft] = useState<EphemeralResearchDraft>({
+    draftTitle: '',
+    provider: 'gemini-api',
+    model: 'gemini-2.5-flash',
+    grounding: 'auto',
+    messages: [],
+  });
+  const [researchRefreshingIds, setResearchRefreshingIds] = useState<Record<string, string>>({});
+  const [researchTopicRefreshSeq, setResearchTopicRefreshSeq] = useState(0);
+  const pendingResearchSeqRef = useRef(0);
+  const [pendingResearchPrompt, setPendingResearchPrompt] = useState<{ text: string; seq: number } | null>(null);
+  const selectedResearchTopicIdRef = useRef<string | null>(null);
+  selectedResearchTopicIdRef.current = selectedResearchTopicId;
+  const { ask: askConfirm, dialog: confirmDialog } = useConfirm(t);
 
   const [transcriptsByKey, setTranscriptsByKey] = useState<Record<string, TranscriptBlock[]>>(loadPersistedTranscripts);
   const [activeRunsByKey, setActiveRunsByKey] = useState<ActiveRuns>({});
@@ -880,10 +899,10 @@ export default function App() {
     setSkills(res.skills);
   };
 
-  const loadResearch = async () => {
-    const res = await hubFetch<{ sessions: ResearchSessionRecord[] }>('/api/research');
-    setResearchSessions(res.sessions);
-  };
+  const loadResearchTopics = useCallback(async () => {
+    const res = await hubFetch<{ topics: ResearchTopicSummary[] }>('/api/research/topics');
+    setResearchTopics(res.topics || []);
+  }, []);
 
   /**
    * Load everything the shell needs. Each endpoint is independent: one failing endpoint only loses its own
@@ -899,7 +918,7 @@ export default function App() {
       hubFetch<{ worktreeByDefault: boolean }>('/api/settings/worktree'),
       hubFetch<{ notes: VaultNoteRecord[] }>('/api/vault/notes'),
       hubFetch<{ skills: SkillRecord[] }>('/api/skills'),
-      hubFetch<{ sessions: ResearchSessionRecord[] }>('/api/research'),
+      hubFetch<{ topics: ResearchTopicSummary[] }>('/api/research/topics'),
       hubFetch<ProvidersStatePayload>('/api/providers'),
     ]);
     if (ws.status === 'fulfilled') {
@@ -907,7 +926,22 @@ export default function App() {
       setProjects(ws.value.projects);
     }
     if (sess.status === 'fulfilled') setSessions(sess.value.sessions);
-    if (rt.status === 'fulfilled') setRouting(rt.value.routing);
+    if (rt.status === 'fulfilled') {
+      setRouting(rt.value.routing);
+      const rd = rt.value.routing.researchDefault;
+      if (rd) {
+        setEphemeralResearchDraft((prev) =>
+          prev.messages.length === 0
+            ? {
+                ...prev,
+                provider: rd.provider || prev.provider,
+                model: rd.model || prev.model,
+                grounding: rd.grounding || prev.grounding,
+              }
+            : prev
+        );
+      }
+    }
     if (mcps.status === 'fulfilled') setMcpServers(mcps.value.servers);
     if (wt.status === 'fulfilled') setWorktreeByDefault(wt.value.worktreeByDefault);
     if (notes.status === 'fulfilled') {
@@ -915,7 +949,7 @@ export default function App() {
       knownNoteIdsRef.current = new Set(notes.value.notes.map((n) => n.id));
     }
     if (sk.status === 'fulfilled') setSkills(sk.value.skills);
-    if (res.status === 'fulfilled') setResearchSessions(res.value.sessions);
+    if (res.status === 'fulfilled') setResearchTopics(res.value.topics || []);
     if (prov.status === 'fulfilled') {
       setProviders(prov.value.providers);
       if (!prov.value.onboardingCompleted) {
@@ -1435,6 +1469,33 @@ export default function App() {
             return next;
           });
         }
+      } else if (event === 'research:topic:updated') {
+        const topicId = String(p.topicId || p.id || '');
+        void loadResearchTopics();
+        if (topicId && topicId === selectedResearchTopicIdRef.current) {
+          setResearchTopicRefreshSeq((n) => n + 1);
+        }
+      } else if (event === 'research:run:start') {
+        const topicId = String(p.topicId || '');
+        const runId = typeof p.runId === 'string' ? p.runId : '';
+        if (topicId) {
+          setResearchRefreshingIds((prev) => ({ ...prev, [topicId]: runId }));
+        }
+      } else if (event === 'research:run:done') {
+        const topicId = String(p.topicId || '');
+        if (topicId) {
+          setResearchRefreshingIds((prev) => {
+            if (!(topicId in prev)) return prev;
+            if (p.runId && prev[topicId] && prev[topicId] !== p.runId) return prev;
+            const next = { ...prev };
+            delete next[topicId];
+            return next;
+          });
+          void loadResearchTopics();
+          if (topicId === selectedResearchTopicIdRef.current) {
+            setResearchTopicRefreshSeq((n) => n + 1);
+          }
+        }
       }
     },
     () => {
@@ -1442,6 +1503,8 @@ export default function App() {
       // A run whose "done" was missed (or whose hub restarted) would stay active for good; the hub's
       // attention snapshot marks the ones still working.
       setActiveRunsByKey({});
+      setResearchRefreshingIds({});
+      void loadResearchTopics();
       setFilesDirtySeq((n) => n + 1);
       publishNoteEvent({ type: 'resync' });
       publishWikiJobsChanged();
@@ -2374,6 +2437,234 @@ export default function App() {
     }
   };
 
+  const handleClearEphemeralResearch = useCallback(() => {
+    setEphemeralResearchDraft((prev) => ({
+      ...prev,
+      draftTitle: '',
+      messages: [],
+    }));
+  }, []);
+
+  const handleNewEphemeralResearch = useCallback(() => {
+    setSelectedResearchTopicId(null);
+    setActiveNav('research');
+    setEphemeralResearchDraft((prev) => ({
+      ...prev,
+      draftTitle: '',
+      messages: [],
+    }));
+  }, []);
+
+  const handleSaveEphemeralResearch = useCallback(
+    async (customTitle?: string): Promise<ResearchTopicRecord | null> => {
+      const firstUserMsg = ephemeralResearchDraft.messages.find((m) => m.role === 'user')?.content || '';
+      const resolvedTitle = (customTitle || ephemeralResearchDraft.draftTitle || firstUserMsg || 'Research Topic')
+        .trim()
+        .slice(0, 80);
+      try {
+        const res = await hubFetch<{ topic: ResearchTopicRecord }>('/api/research/topics', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: resolvedTitle,
+            queryPrompt: firstUserMsg.slice(0, 400),
+            provider: ephemeralResearchDraft.provider,
+            model: ephemeralResearchDraft.model,
+            groundingEnabled: ephemeralResearchDraft.grounding !== 'off',
+            messages: ephemeralResearchDraft.messages.map((m) => ({
+              role: m.role,
+              content: m.content,
+              attachments: m.attachments,
+              citations: m.citations,
+              searchQueries: m.searchQueries,
+              provider: m.provider,
+              model: m.model,
+            })),
+          }),
+        });
+        setEphemeralResearchDraft((prev) => ({ ...prev, draftTitle: '', messages: [] }));
+        await loadResearchTopics();
+        setSelectedResearchTopicId(res.topic.id);
+        setActiveNav('research');
+        flashPill(`Saved Research Topic ${res.topic.id}`);
+        return res.topic;
+      } catch (err) {
+        notifyError(`Failed to save topic: ${errorMessage(err)}`);
+        return null;
+      }
+    },
+    [ephemeralResearchDraft, loadResearchTopics]
+  );
+
+  const handleTogglePinResearchTopic = useCallback(
+    async (topic: ResearchTopicSummary) => {
+      try {
+        await hubFetch(`/api/research/topics/${encodeURIComponent(topic.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ pinned: !topic.pinned }),
+        });
+        await loadResearchTopics();
+      } catch (err) {
+        notifyError(`Failed to update pin: ${errorMessage(err)}`);
+      }
+    },
+    [loadResearchTopics]
+  );
+
+  const handleRenameResearchTopic = useCallback(
+    async (topicId: string, nextTitle: string) => {
+      try {
+        await hubFetch(`/api/research/topics/${encodeURIComponent(topicId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ title: nextTitle }),
+        });
+        await loadResearchTopics();
+        if (topicId === selectedResearchTopicIdRef.current) {
+          setResearchTopicRefreshSeq((n) => n + 1);
+        }
+      } catch (err) {
+        notifyError(`Failed to rename topic: ${errorMessage(err)}`);
+      }
+    },
+    [loadResearchTopics]
+  );
+
+  const handleToggleArchiveResearchTopic = useCallback(
+    async (topic: ResearchTopicSummary) => {
+      try {
+        await hubFetch(`/api/research/topics/${encodeURIComponent(topic.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ archived: !topic.archived }),
+        });
+        await loadResearchTopics();
+        if (topic.id === selectedResearchTopicIdRef.current) {
+          setResearchTopicRefreshSeq((n) => n + 1);
+        }
+        flashPill(topic.archived ? `Restored ${topic.id}` : `Archived ${topic.id}`);
+      } catch (err) {
+        notifyError(`Failed to update archive: ${errorMessage(err)}`);
+      }
+    },
+    [loadResearchTopics]
+  );
+
+  const handleDeleteResearchTopic = useCallback(
+    async (topic: ResearchTopicSummary) => {
+      const ok = await askConfirm({
+        title: `Delete research topic "${topic.title}"?`,
+        facts: [{ label: 'Topic ID', value: topic.id }],
+        detail: 'This permanently deletes the topic, its messages, and its refresh history.',
+        confirmLabel: 'Delete Topic',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        await hubFetch(`/api/research/topics/${encodeURIComponent(topic.id)}`, { method: 'DELETE' });
+        if (selectedResearchTopicIdRef.current === topic.id) {
+          setSelectedResearchTopicId(null);
+        }
+        await loadResearchTopics();
+        flashPill(`Deleted ${topic.id}`);
+      } catch (err) {
+        notifyError(`Failed to delete topic: ${errorMessage(err)}`);
+      }
+    },
+    [askConfirm, loadResearchTopics]
+  );
+
+  const handleRefreshResearchTopic = useCallback(
+    async (topicId: string) => {
+      setResearchRefreshingIds((prev) => ({ ...prev, [topicId]: prev[topicId] ?? '' }));
+      try {
+        await hubFetch(`/api/research/topics/${encodeURIComponent(topicId)}/refresh`, {
+          method: 'POST',
+          body: JSON.stringify({ trigger: 'manual' }),
+        });
+        await loadResearchTopics();
+        if (topicId === selectedResearchTopicIdRef.current) {
+          setResearchTopicRefreshSeq((n) => n + 1);
+        }
+        flashPill(`Refreshed ${topicId}`);
+      } catch (err) {
+        notifyError(`Refresh failed: ${errorMessage(err)}`);
+      } finally {
+        setResearchRefreshingIds((prev) => {
+          // Only clear the optimistic placeholder. Run events own the spinner after start.
+          if (prev[topicId] !== '') return prev;
+          const next = { ...prev };
+          delete next[topicId];
+          return next;
+        });
+      }
+    },
+    [loadResearchTopics]
+  );
+
+  const handleCancelResearchRefresh = useCallback(
+    async (topicId: string, runId: string) => {
+      try {
+        await hubFetch(
+          `/api/research/topics/${encodeURIComponent(topicId)}/runs/${encodeURIComponent(runId)}/cancel`,
+          { method: 'POST', body: JSON.stringify({}) }
+        );
+        flashPill(`Cancelled refresh for ${topicId}`);
+      } catch (err) {
+        notifyError(`Cancel refresh failed: ${errorMessage(err)}`);
+      }
+    },
+    []
+  );
+
+  const dispatchResearchCommand = useCallback(
+    (rawArg: string, _opts?: { fromResearchView?: boolean }) => {
+      const arg = rawArg.trim();
+      setSettingsOpen(false);
+      setMcpMenuOpen(false);
+      if (!arg) {
+        setSelectedResearchTopicId(null);
+        setActiveNav('research');
+        return;
+      }
+      const lower = arg.toLowerCase();
+      if (lower === 'ls' || lower === 'list') {
+        setPaletteOpen(true);
+        setPaletteMode('research');
+        setPaletteQuery('');
+        return;
+      }
+      const exactMatch = researchTopics.find((tp) => tp.id.toLowerCase() === lower);
+      if (exactMatch) {
+        setSelectedResearchTopicId(exactMatch.id);
+        setActiveNav('research');
+        return;
+      }
+      if (/^res-[a-z0-9-]+$/i.test(arg)) {
+        const prefixMatches = researchTopics.filter((tp) => tp.id.toLowerCase().startsWith(lower));
+        if (prefixMatches.length === 1) {
+          setSelectedResearchTopicId(prefixMatches[0].id);
+          setActiveNav('research');
+          return;
+        }
+        if (prefixMatches.length > 1) {
+          notifyError(`Ambiguous research topic ID "${arg}" (${prefixMatches.length} matches). Run /research ls to pick one.`);
+          return;
+        }
+        notifyError(`No saved research topic "${arg}". Run /research ls to list topics.`);
+        return;
+      }
+      // Fresh ephemeral scratchpad with immediate prompt submission
+      setEphemeralResearchDraft((prev) => ({
+        ...prev,
+        draftTitle: arg.slice(0, 60),
+        messages: [],
+      }));
+      setSelectedResearchTopicId(null);
+      setActiveNav('research');
+      pendingResearchSeqRef.current += 1;
+      setPendingResearchPrompt({ text: arg, seq: pendingResearchSeqRef.current });
+    },
+    [researchTopics]
+  );
+
   const handleSteerAgent = async (
     herdrId: string,
     message: string,
@@ -2383,6 +2674,12 @@ export default function App() {
   ): Promise<boolean> => {
     if (!pluginInput && !isRetryApproval && message.trim().toLowerCase() === WIKI_UPDATE_COMMAND) {
       void runWikiUpdate();
+      return true;
+    }
+    const researchCmdMatch =
+      !pluginInput && !isRetryApproval ? /^\/research(?:\s+([\s\S]+))?$/i.exec(message.trim()) : null;
+    if (researchCmdMatch) {
+      dispatchResearchCommand(researchCmdMatch[1] || '');
       return true;
     }
     if (!activeSessionId) return false;
@@ -2858,7 +3155,24 @@ export default function App() {
     { id: 'n-new', label: '/note new', desc: 'New note', run: () => openNotesView({ draft: { isProposal: false } }) },
     { id: 'v-plugins', label: '/plugins', desc: 'Plugins', run: () => setActiveNav('plugins') },
     { id: 'v-skills', label: '/skills', desc: 'Skills, Wizard & Stats', run: () => setActiveNav('skills') },
-    { id: 'v-research', label: '/research', desc: 'Projectless Research (Gemini Flash)', run: () => setActiveNav('research') },
+    {
+      id: 'v-research',
+      label: '/research',
+      desc: 'Open Research scratchpad (/research <topic|id|ls>)',
+      insert: '/research ',
+      run: () => dispatchResearchCommand(''),
+    },
+    {
+      id: 'v-research-ls',
+      label: '/research ls',
+      desc: 'Browse saved Research Topics',
+      keepOpen: true,
+      run: () => {
+        setPaletteOpen(true);
+        setPaletteMode('research');
+        setPaletteQuery('');
+      },
+    },
     {
       id: 's-btw',
       label: '/btw',
@@ -2887,7 +3201,107 @@ export default function App() {
       },
     },
   ];
-  const paletteCommands = filterPaletteCommands([...runtime.commands, ...allPaletteCommands], paletteQuery);
+  const paletteCommands = useMemo(() => {
+    const base = filterPaletteCommands([...runtime.commands, ...allPaletteCommands], paletteQuery);
+    const trimmed = paletteQuery.trim();
+    const resMatch = /^\/?research(?:\s+([\s\S]*))?$/i.exec(trimmed);
+    if (!resMatch) return base;
+
+    const arg = (resMatch[1] || '').trim();
+    const argLower = arg.toLowerCase();
+    const dynamic: PaletteCommand[] = [];
+
+    if (!arg) {
+      dynamic.push(
+        {
+          id: 'dyn-research-open',
+          label: '/research',
+          desc: 'Open Research scratchpad (/research <topic|id|ls>)',
+          run: () => dispatchResearchCommand(''),
+        },
+        {
+          id: 'dyn-research-ls',
+          label: '/research ls',
+          desc: `Browse saved Research Topics (${researchTopics.length})`,
+          keepOpen: true,
+          run: () => {
+            setPaletteMode('research');
+            setPaletteQuery('');
+          },
+        }
+      );
+      const recent = [...researchTopics]
+        .filter((tp) => !tp.archived)
+        .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
+        .slice(0, 5);
+      for (const tp of recent) {
+        dynamic.push({
+          id: `dyn-res-topic-${tp.id}`,
+          label: `/research ${tp.id}`,
+          desc: `${tp.title}${tp.tracking_enabled ? ' · Tracked' : ''}`,
+          run: () => dispatchResearchCommand(tp.id),
+        });
+      }
+      return dynamic;
+    }
+
+    if (argLower === 'ls' || argLower === 'list') {
+      return [
+        {
+          id: 'dyn-research-ls',
+          label: '/research ls',
+          desc: `Browse all ${researchTopics.length} saved Research Topics`,
+          keepOpen: true,
+          run: () => {
+            setPaletteMode('research');
+            setPaletteQuery('');
+          },
+        },
+      ];
+    }
+
+    const exactTopic = researchTopics.find((tp) => tp.id.toLowerCase() === argLower);
+    const prefixMatches = /^res-[a-z0-9-]+$/i.test(arg)
+      ? researchTopics.filter((tp) => tp.id.toLowerCase().startsWith(argLower))
+      : [];
+    const primaryTopic = exactTopic || (prefixMatches.length === 1 ? prefixMatches[0] : undefined);
+
+    if (primaryTopic) {
+      dynamic.push({
+        id: `dyn-res-open-${primaryTopic.id}`,
+        label: `Open topic ${primaryTopic.id}`,
+        desc: primaryTopic.title,
+        run: () => dispatchResearchCommand(primaryTopic.id),
+      });
+    }
+
+    if (!exactTopic) {
+      dynamic.push({
+        id: 'dyn-res-query',
+        label: `Research: "${arg}"`,
+        desc: 'Start ephemeral research query',
+        run: () => dispatchResearchCommand(arg),
+      });
+    }
+
+    const fuzzyTokens = argLower.split(/\s+/).filter(Boolean);
+    const matchingTopics = researchTopics
+      .filter((tp) => {
+        if (primaryTopic && tp.id === primaryTopic.id) return false;
+        const hay = [tp.id, tp.title, ...(tp.tags || [])].join(' ').toLowerCase();
+        return fuzzyTokens.every((tok) => hay.includes(tok));
+      })
+      .slice(0, 6);
+    for (const tp of matchingTopics) {
+      dynamic.push({
+        id: `dyn-res-match-${tp.id}`,
+        label: `/research ${tp.id}`,
+        desc: `${tp.title}${tp.archived ? ' · Archived' : ''}`,
+        run: () => dispatchResearchCommand(tp.id),
+      });
+    }
+    return dynamic;
+  }, [runtime.commands, allPaletteCommands, paletteQuery, researchTopics, dispatchResearchCommand]);
 
   return (
     <PluginProvider runtime={runtime}>
@@ -2908,7 +3322,7 @@ export default function App() {
             { id: 'tmux' as const, icon: LayoutGrid, label: 'Global tmux terminal' },
             { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
             { id: 'skills' as const, icon: Sparkles, label: 'Skills' },
-            { id: 'research' as const, icon: FlaskConical, label: 'Research (Projectless · Antigravity)' },
+            { id: 'research' as const, icon: FlaskConical, label: 'Research' },
             { id: 'providers' as const, icon: Cpu, label: 'Providers' },
             { id: 'routing' as const, icon: Route, label: 'Agent Routing' },
           ].map((item) => {
@@ -3227,15 +3641,6 @@ export default function App() {
         />
       )}
 
-      {activeNav === 'research' && (
-        <ResearchView
-          sessions={researchSessions}
-          defaultModel={routing?.researchDefault.model || 'gemini-4-hydrogen-medium'}
-          onReload={loadResearch}
-          t={t}
-        />
-      )}
-
       {activeNav === 'routing' && routing && (
         <RoutingView
           routing={routing}
@@ -3278,8 +3683,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Primary Workspace View */}
-      {activeNav === 'workspace' && (
+      {/* Primary Workspace & Research Views (Shared Left Sidebar) */}
+      {(activeNav === 'workspace' || activeNav === 'research') && (
         <div className="flex-1 flex min-w-0 overflow-hidden">
           {leftOpen && (
             <aside
@@ -3322,6 +3727,121 @@ export default function App() {
               </div>
 
               <div className="flex-1 overflow-y-auto px-2.5 py-2 space-y-5">
+                {activeNav === 'research' ? (
+                  <>
+                    {(needsYouItems.length > 0 || titleAlert) && (
+                      <div>
+                        <div className="px-1.5 mb-2 flex items-center justify-between">
+                          <span
+                            className="text-[10.5px] font-semibold uppercase tracking-wider flex items-center gap-1.5"
+                            style={{ color: t.textMuted }}
+                          >
+                            ATTENTION NEEDED
+                            <span
+                              className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold"
+                              style={{ backgroundColor: `${t.yellow}26`, color: t.yellow }}
+                            >
+                              {needsYouItems.length + (titleAlert ? 1 : 0)}
+                            </span>
+                          </span>
+                        </div>
+                        <div className="space-y-1">
+                          {titleAlert && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveNav('workspace');
+                                setActiveView('chat');
+                                if (leadAgent?.herdr_id) {
+                                  setActiveHerdrId(leadAgent.herdr_id);
+                                  setSelectedNodeId(leadAgent.herdr_id);
+                                  setPtyFocusRequest((prev) => ({
+                                    herdrId: leadAgent.herdr_id,
+                                    seq: (prev?.seq ?? 0) + 1,
+                                  }));
+                                }
+                                setTitleAlert(null);
+                              }}
+                              className="w-full p-2 rounded-lg text-left space-y-0.5 transition-colors hover:opacity-90"
+                              style={{
+                                backgroundColor: `${t.yellow}18`,
+                                border: `1px solid ${t.yellow}44`,
+                              }}
+                            >
+                              <div className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: t.yellow }}>
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{titleAlert}</span>
+                              </div>
+                            </button>
+                          )}
+                          {needsYouItems.map((item) => (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => {
+                                setActiveNav('workspace');
+                                if (item.sessionId && item.sessionId !== activeSessionId) {
+                                  selectSession(item.sessionId);
+                                }
+                                if (item.herdrId) {
+                                  setActiveHerdrId(item.herdrId);
+                                  setSelectedNodeId(item.herdrId);
+                                  setPtyFocusRequest((prev) => ({
+                                    herdrId: item.herdrId,
+                                    seq: (prev?.seq ?? 0) + 1,
+                                  }));
+                                }
+                                setActiveView('chat');
+                              }}
+                              className="w-full p-2 rounded-lg text-left space-y-1 transition-colors niu-hover-surface"
+                              style={{
+                                backgroundColor: `${t.yellow}14`,
+                                border: `1px solid ${t.yellow}44`,
+                              }}
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <AlertTriangle className="w-3 h-3 shrink-0" style={{ color: t.yellow }} />
+                                <span className="text-[11.5px] font-medium truncate" style={{ color: t.textPrimary }}>
+                                  {item.label}
+                                </span>
+                                <span className="text-[10px] ml-auto shrink-0" style={{ color: t.textMuted }}>
+                                  {item.herdrId}
+                                </span>
+                              </div>
+                              <div className="text-[10.5px] truncate" style={{ color: t.yellow }}>
+                                {item.detail}
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <ResearchTopicsSidebar
+                      topics={researchTopics}
+                      selectedTopicId={selectedResearchTopicId}
+                      ephemeralMessageCount={ephemeralResearchDraft.messages.length}
+                      ephemeralTitle={ephemeralResearchDraft.draftTitle}
+                      ephemeralProvider={ephemeralResearchDraft.provider}
+                      ephemeralModel={ephemeralResearchDraft.model}
+                      refreshingTopicIds={researchRefreshingIds}
+                      nowTick={nowTick}
+                      onSelectEphemeral={() => setSelectedResearchTopicId(null)}
+                      onNewEphemeral={handleNewEphemeralResearch}
+                      onSaveEphemeral={() => void handleSaveEphemeralResearch()}
+                      onClearEphemeral={handleClearEphemeralResearch}
+                      onSelectTopic={(id) => setSelectedResearchTopicId(id)}
+                      onRefreshTopic={(id) => void handleRefreshResearchTopic(id)}
+                      onTogglePin={(tp) => void handleTogglePinResearchTopic(tp)}
+                      onRenameTopic={handleRenameResearchTopic}
+                      onToggleArchive={(tp) => void handleToggleArchiveResearchTopic(tp)}
+                      onDeleteTopic={(tp) => void handleDeleteResearchTopic(tp)}
+                      onNotify={flashPill}
+                      t={t}
+                    />
+                  </>
+                ) : (
+                  <>
                 {/* Spaces section */}
                 <div>
                   <div className="px-1.5 mb-2 flex items-center justify-between">
@@ -3805,11 +4325,53 @@ export default function App() {
                     </div>
                   )}
                 </div>
+                  </>
+                )}
               </div>
             </aside>
           )}
 
+          {activeNav === 'research' && (
+            <Suspense fallback={<ViewLoading t={t} />}>
+              <ResearchView
+                topics={researchTopics}
+                selectedTopicId={selectedResearchTopicId}
+                ephemeralDraft={ephemeralResearchDraft}
+                onEphemeralDraftChange={setEphemeralResearchDraft}
+                onClearEphemeral={handleClearEphemeralResearch}
+                onSaveEphemeral={handleSaveEphemeralResearch}
+                onSelectTopic={(id) => setSelectedResearchTopicId(id)}
+                onSelectEphemeral={() => setSelectedResearchTopicId(null)}
+                onReloadTopics={loadResearchTopics}
+                onDeleteTopic={(tp) => void handleDeleteResearchTopic(tp)}
+                onToggleArchiveTopic={handleToggleArchiveResearchTopic}
+                onRefreshTopic={handleRefreshResearchTopic}
+                onCancelRefresh={handleCancelResearchRefresh}
+                refreshingTopicIds={researchRefreshingIds}
+                topicRefreshSeq={researchTopicRefreshSeq}
+                pendingPrompt={pendingResearchPrompt}
+                onPendingPromptHandled={(seq) =>
+                  setPendingResearchPrompt((cur) => (cur && cur.seq === seq ? null : cur))
+                }
+                onDispatchResearchCommand={dispatchResearchCommand}
+                providers={providers}
+                routing={routing}
+                leftOpen={leftOpen}
+                onOpenLeft={() => setLeftOpen(true)}
+                onOpenProviders={() => setActiveNav('providers')}
+                onOpenRouting={() => setActiveNav('routing')}
+                onOpenVaultNote={(noteId) => openNotesView({ noteId })}
+                onNotify={flashPill}
+                nowTick={nowTick}
+                fontSize={fontSize}
+                t={t}
+              />
+            </Suspense>
+          )}
+
           {/* Center Pane */}
+          {activeNav === 'workspace' && (
+          <>
           <main data-app-main className="relative flex-1 flex flex-col min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
             {workspaceProject && (
               <div
@@ -4303,6 +4865,8 @@ export default function App() {
               </aside>
             );
           })()}
+          </>
+          )}
         </div>
       )}
 
@@ -4379,6 +4943,10 @@ export default function App() {
             setPaletteQuery(query);
           }}
           commands={paletteCommands}
+          researchTopics={researchTopics}
+          onSelectResearchTopic={(id) => dispatchResearchCommand(id)}
+          onStartResearchQuery={(q) => dispatchResearchCommand(q)}
+          nowTick={nowTick}
           onOpenNote={(noteId, line) => openNotesView({ noteId, line })}
           onEditNote={(noteId) => openNoteEditor(noteId)}
           onClose={() => {
@@ -4389,6 +4957,7 @@ export default function App() {
           t={t}
         />
       )}
+      {confirmDialog}
 
       {onboardingOpen && (
         <OnboardingModal

@@ -11,9 +11,9 @@
     "model": "gemini-4-neon-medium"
   },
   "researchDefault": {
-    "provider": "gemini-neon",
-    "model": "gemini-4-hydrogen-medium",
-    "autoDeleteDays": 7
+    "provider": "gemini-api",
+    "model": "gemini-2.5-flash",
+    "grounding": "auto"
   },
   "roles": {
     "wiki-curator": {
