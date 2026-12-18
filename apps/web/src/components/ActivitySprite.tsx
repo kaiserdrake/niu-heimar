@@ -3,12 +3,14 @@ import duel from '../assets/processing-sprite.png';
 import capture from '../assets/processing-sprite-capture.png';
 import fighter from '../assets/processing-sprite-fighter.png';
 import coins from '../assets/processing-sprite-coins.png';
+import shooting from '../assets/processing-sprite-shooting.png';
 
 const animations = [
   { sprite: duel, frames: 30 },
   { sprite: capture, frames: 30 },
   { sprite: fighter, frames: 30 },
   { sprite: coins, frames: 40 },
+  { sprite: shooting, frames: 30 },
 ];
 
 export function ActivitySprite({ color, label }: { color: string; label: string }) {
