@@ -1,14 +1,20 @@
 import { createContext, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { DomainName, PluginHost, PluginImage } from '@9hub/plugin-sdk';
+import type { DomainName, PluginHost, PluginImage, PromptAttachmentInput } from '@9hub/plugin-sdk';
 import { hubFetch } from '../api';
 import { createHost, type HostState } from './hostApi';
+import { clearPluginCardsForPlugin } from './pluginCards';
+import { clearPluginWindowsForPlugin } from './pluginWindows';
 import { matchesShortcut, mergePlugins, slashCommands } from './registry';
 import { guardPlugin, PluginBoundary, PluginFailure } from './PluginBoundary';
 import type { AddPlugin, PluginConfig, PluginRow, PluginState, RegisteredPanel } from './types';
 
 type Dialog = { id: string; owner: symbol; render: () => ReactNode };
 
-export function usePluginRuntime(state: HostState, preferred?: string) {
+export function usePluginRuntime(
+  state: HostState,
+  preferred?: string,
+  onAttachToPrompt?: (input: PromptAttachmentInput) => void,
+) {
   const [config, setConfig] = useState<PluginConfig | null>(null);
   const [slot, setSlot] = useState<Dialog | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
@@ -16,8 +22,9 @@ export function usePluginRuntime(state: HostState, preferred?: string) {
   const domain = state.session?.domain ?? null;
   const rows = useMemo(() => config ? mergePlugins(config, domain) : [], [config, domain]);
   const active = rows.filter(r => r.active);
-  const live = useRef({ state, active });
-  live.current = { state, active };
+  const prevActiveIdsRef = useRef<Set<string>>(new Set());
+  const live = useRef({ state, active, rows, onAttachToPrompt });
+  live.current = { state, active, rows, onAttachToPrompt };
 
   async function refresh() {
     const request = ++generation.current;
@@ -39,11 +46,21 @@ export function usePluginRuntime(state: HostState, preferred?: string) {
     setConfig(updated);
   }
   const patch = (id: string, value: PluginState) => mutate('PATCH', id, value);
-  const setEnabled = (id: string, enabled: boolean) => patch(id, { enabled });
+  const setEnabled = (id: string, enabled: boolean) => {
+    if (!enabled) {
+      clearPluginCardsForPlugin(id);
+      clearPluginWindowsForPlugin(id);
+    }
+    return patch(id, { enabled });
+  };
   const setDomains = (id: string, domains: DomainName[]) => patch(id, { domains, allowedInWork: domains.includes('WORK') });
   const setSiteStorage = (id: string, allowSiteStorage: boolean) => patch(id, { allowSiteStorage });
   const add = (form: AddPlugin) => mutate('POST', undefined, form);
-  const remove = (id: string) => mutate('DELETE', id);
+  const remove = (id: string) => {
+    clearPluginCardsForPlugin(id);
+    clearPluginWindowsForPlugin(id);
+    return mutate('DELETE', id);
+  };
   const disable = (id: string) => void setEnabled(id, false).catch(() => state.notify('Could not disable plugin.', 'error'));
 
   const dialog = active.some(r => r.manifest.id === slot?.id) ? slot : null;
@@ -53,12 +70,41 @@ export function usePluginRuntime(state: HostState, preferred?: string) {
     if (!failed && failure) setFailure(null);
   }, [dialog, slot, failed, failure]);
 
+  useEffect(() => {
+    const nextActiveIds = new Set(active.map(r => r.manifest.id));
+    for (const id of prevActiveIdsRef.current) {
+      if (!nextActiveIds.has(id)) {
+        clearPluginCardsForPlugin(id, domain ?? undefined);
+        clearPluginWindowsForPlugin(id, domain ?? undefined);
+      }
+    }
+    prevActiveIdsRef.current = nextActiveIds;
+  }, [active, domain]);
+
+  useEffect(() => {
+    return () => {
+      for (const row of live.current.rows) {
+        clearPluginCardsForPlugin(row.manifest.id);
+        clearPluginWindowsForPlugin(row.manifest.id);
+      }
+    };
+  }, []);
+
   function hostFor(row: PluginRow, target?: string, removed?: (id: string) => void): PluginHost {
     const { id } = row.manifest;
     const owner = Symbol(id);
     const host = createHost(row.manifest, () => {
-      const { state, active } = live.current;
-      return active.some(r => r.manifest.id === id) ? state : { ...state, session: null };
+      const { state: s, active: currentActive, onAttachToPrompt: attach } = live.current;
+      const withCallbacks: HostState = {
+        ...s,
+        theme: {
+          ...s.theme,
+          fontFamily: s.theme.fontFamily,
+          tokens: { ...s.theme.tokens },
+        },
+        attachToPrompt: attach ?? s.attachToPrompt,
+      };
+      return currentActive.some(r => r.manifest.id === id) ? withCallbacks : { ...withCallbacks, session: null };
     }, {
       openDialog: render => { if (host.session()) setSlot({ id, owner, render }); },
       closeDialog: () => setSlot(prev => prev?.owner === owner ? null : prev),

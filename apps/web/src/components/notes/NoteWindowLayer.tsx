@@ -1,6 +1,18 @@
 import type { DomainName } from '../../types';
 import { isLocal } from './noteRows';
-import { clampGeom, dragGeom, initialGeom, type Geom, type Size } from '../../lib/noteGeometry';
+import { LAST_NOTE_GEOM_KEY, NOTE_GEOM_BOUNDS, noteGeomKey, type Size } from '../../lib/noteGeometry';
+import { getViewportSize } from '../../lib/windowGeometry';
+import {
+  ensureFocusTracking,
+  getFloatingWindowStack,
+  inFloatingWindow,
+  noteWindowKey,
+  raiseFloatingWindow,
+  registerDockElement,
+  registerMinimizeAllHandler,
+  restoreOutsideFocus,
+} from '../../lib/floatingWindows';
+import { FloatingWindowFrame } from '../FloatingWindowFrame';
 import {
   acknowledgeSave, applyServer, canCloseAfterSave, editText, freshDoc, isDirty,
   keepMine, loadDraft, restoreDraft, storedDraft, type Doc,
@@ -13,18 +25,17 @@ import {
   useEffect,
   useRef,
   useState,
-  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Eye, Maximize2, Minimize2, Minus, SquarePen, X } from 'lucide-react';
+import { Eye, SquarePen } from 'lucide-react';
 import { errorMessage } from '../../api';
 import {
   closeNoteWindow,
   openNoteEditor,
   publishLiveDraft,
+  requestMinimizeVisibleNotes,
   subscribeNoteEvents,
   updateNoteWindow,
   useNoteWindows,
@@ -52,10 +63,6 @@ import { DiffPanel } from './NoteCompare';
 const AUTOSAVE_KEY = 'niu:noteAutosave';
 const OPEN_KEY = 'niu:noteWindows';
 const draftKey = (id: string) => `niu:noteDraft:${id}`;
-const geomKey = (id: string) => `niu:noteGeom:${id}`;
-
-const LAST_GEOM_KEY = 'niu:lastNoteGeom';
-const FULLSCREEN_BELOW = 700;
 
 function readStored<T>(key: string): T | null {
   try {
@@ -76,56 +83,6 @@ function writeStored(key: string, value: unknown): boolean {
     return false;
   }
 }
-
-// ---------------------------------------------------------------------------
-// Focus: remember where the user was outside the note windows.
-// ---------------------------------------------------------------------------
-
-const outsideFocus: HTMLElement[] = [];
-
-function rememberFocus(el: EventTarget | null): void {
-  if (!(el instanceof HTMLElement) || el === document.body || el.closest('[data-note-window]')) return;
-  const at = outsideFocus.indexOf(el);
-  if (at >= 0) outsideFocus.splice(at, 1);
-  outsideFocus.push(el);
-  if (outsideFocus.length > 8) outsideFocus.shift();
-}
-
-function restoreFocus(): void {
-  for (let i = outsideFocus.length - 1; i >= 0; i--) {
-    const el = outsideFocus[i];
-    if (el.isConnected && el.getClientRects().length > 0) {
-      el.focus({ preventScroll: true });
-      if (document.activeElement === el) return;
-    }
-  }
-  (document.activeElement as HTMLElement | null)?.blur();
-}
-
-const inNoteWindow = (el: Element | null) => Boolean(el?.closest('[data-note-window]'));
-
-// ---------------------------------------------------------------------------
-// Geometry
-// ---------------------------------------------------------------------------
-
-/** The root is scaled with CSS zoom, so pointer and window sizes must be divided by it. */
-function getZoom(): number {
-  const z = Number(getComputedStyle(document.documentElement).zoom);
-  return Number.isFinite(z) && z > 0 ? z : 1;
-}
-
-const viewportSize = (): Size => ({ w: window.innerWidth / getZoom(), h: window.innerHeight / getZoom() });
-
-const HANDLES: Array<[string, CSSProperties]> = [
-  ['n', { top: -3, left: 8, right: 8, height: 6, cursor: 'ns-resize' }],
-  ['s', { bottom: -3, left: 8, right: 8, height: 6, cursor: 'ns-resize' }],
-  ['w', { left: -3, top: 8, bottom: 8, width: 6, cursor: 'ew-resize' }],
-  ['e', { right: -3, top: 8, bottom: 8, width: 6, cursor: 'ew-resize' }],
-  ['nw', { left: -4, top: -4, width: 12, height: 12, cursor: 'nwse-resize' }],
-  ['ne', { right: -4, top: -4, width: 12, height: 12, cursor: 'nesw-resize' }],
-  ['sw', { left: -4, bottom: -4, width: 12, height: 12, cursor: 'nesw-resize' }],
-  ['se', { right: -4, bottom: -4, width: 14, height: 14, cursor: 'nwse-resize' }],
-];
 
 // ---------------------------------------------------------------------------
 // Document state
@@ -209,16 +166,14 @@ interface WindowProps {
   fontSize: number;
   fontFamily: string;
   vp: Size;
-  z: number;
   cascade: number;
   /** Reopened after a page reload: must not steal focus. */
   restored: boolean;
-  dock: HTMLElement | null;
-  onRaise: (id: string) => void;
 }
 
-function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fontFamily, vp, z, cascade, restored: restoredProp, dock, onRaise }: WindowProps) {
+function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fontFamily, vp, cascade, restored: restoredProp }: WindowProps) {
   const { id } = win;
+  const windowKey = noteWindowKey(id);
   const [restored] = useState(restoredProp);
   const [doc, setDocState] = useState<Doc | null>(null);
   const docRef = useRef<Doc | null>(null);
@@ -233,12 +188,6 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
   const [tablePickerOpen, setTablePickerOpen] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const [pendingRestore, setPendingRestore] = useState<string | null>(null);
-  // A freshly opened first window goes where the user last put the editor, whichever note that was.
-  // Restored and additional windows keep their own place so they don't stack on each other.
-  const [geom, setGeom] = useState<Geom>(() => {
-    const last = !restoredProp && cascade === 0 ? readStored<Geom>(LAST_GEOM_KEY) : null;
-    return initialGeom(last ?? readStored<Geom>(geomKey(id)), cascade, vp);
-  });
   const sendingRef = useRef<string | null>(null);
   const closedRef = useRef(false);
   const focusedSeqRef = useRef(restored ? win.focusSeq : 0);
@@ -248,7 +197,6 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
   const uploads = useRef(new Set<string>());
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollTopRef = useRef(0);
-  const dragCleanupRef = useRef<(() => void) | null>(null);
   const liveDraftTimerRef = useRef<number | null>(null);
   const lastLivePublishRef = useRef(0);
 
@@ -371,13 +319,8 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
         liveDraftTimerRef.current = null;
       }
       writeDraft();
-      dragCleanupRef.current?.();
     };
   }, [writeDraft]);
-
-  useEffect(() => {
-    writeStored(geomKey(id), geom);
-  }, [id, geom]);
 
   // A clean reload replaces the value; keep the reader where they were.
   useEffect(() => {
@@ -385,8 +328,8 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
   }, [doc?.base.version]);
 
   useEffect(() => {
-    onRaise(id);
-  }, [id, win.focusSeq, onRaise]);
+    raiseFloatingWindow(windowKey);
+  }, [windowKey, win.focusSeq]);
 
   const focusEditor = useCallback(() => {
     window.requestAnimationFrame(() => {
@@ -476,8 +419,8 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
   }, [canAutosave, dirty, saving, saveError, confirmClose, doc?.text, save]);
 
   const leaveWindow = () => {
-    if (inNoteWindow(document.activeElement) || document.activeElement === document.body) {
-      window.requestAnimationFrame(restoreFocus);
+    if (inFloatingWindow(document.activeElement) || document.activeElement === document.body) {
+      window.requestAnimationFrame(restoreOutsideFocus);
     }
   };
 
@@ -496,7 +439,7 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
     writeStored(draftKey(id), null);
     publishLiveDraft(id, null);
     closeNoteWindow(id);
-    window.requestAnimationFrame(restoreFocus);
+    window.requestAnimationFrame(restoreOutsideFocus);
   };
 
   const requestClose = async () => {
@@ -511,7 +454,7 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
     else {
       // Never loaded: leave any stored draft alone.
       closeNoteWindow(id);
-      window.requestAnimationFrame(restoreFocus);
+      window.requestAnimationFrame(restoreOutsideFocus);
     }
   };
 
@@ -643,7 +586,7 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
     } else if (!mod && !e.altKey && !e.shiftKey && e.code === 'Escape') {
       if (tablePickerOpen) closeTablePicker('escape');
       else if (compare) closeCompare();
-      else restoreFocus();
+      else restoreOutsideFocus();
     } else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyP') togglePreview();
     else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyM') minimize();
     else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyW') requestClose();
@@ -659,41 +602,6 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
       e.preventDefault();
       e.stopPropagation();
     }
-  };
-
-  const fullscreen = vp.w < FULLSCREEN_BELOW;
-  const filled = fullscreen || geom.max;
-  const shown = filled ? { ...geom, x: 0, y: 0, w: vp.w, h: vp.h } : clampGeom(geom, vp);
-
-  const toggleMax = () => {
-    const next = { ...geom, max: !geom.max };
-    writeStored(LAST_GEOM_KEY, next);
-    setGeom(next);
-  };
-
-  const startDrag = (dir: string) => (e: ReactPointerEvent) => {
-    if (e.button !== 0 || filled || (e.target as HTMLElement).closest('button')) return;
-    e.preventDefault();
-    const origin = { x: e.clientX, y: e.clientY };
-    const start = shown;
-    const zoom = getZoom();
-    let moved: Geom | undefined;
-    const move = (ev: PointerEvent) => {
-      moved = dragGeom(start, dir, (ev.clientX - origin.x) / zoom, (ev.clientY - origin.y) / zoom, vp);
-      setGeom(moved);
-    };
-    const stop = () => {
-      if (moved) writeStored(LAST_GEOM_KEY, moved);
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', stop);
-      window.removeEventListener('pointercancel', stop);
-      dragCleanupRef.current = null;
-    };
-    dragCleanupRef.current?.();
-    dragCleanupRef.current = stop;
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', stop);
-    window.addEventListener('pointercancel', stop);
   };
 
   const title = doc?.note.title ?? id;
@@ -754,47 +662,29 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
 
   return (
     <>
-      <div
-        ref={rootRef}
-        onDragStartCapture={(e) => { if (!isLocal(doc?.note.domain, activeDomain)) e.preventDefault(); }}
-        data-note-window={id}
-        role="dialog"
-        aria-label={`Editing ${title}`}
-        tabIndex={-1}
-        onKeyDown={onKeyDown}
-        onPointerDownCapture={() => onRaise(id)}
-        onFocusCapture={() => onRaise(id)}
-        className={`absolute flex-col pointer-events-auto shadow-2xl outline-none font-mono ${filled ? '' : 'rounded-lg'} ${
-          win.minimized ? 'hidden' : 'flex'
-        }`}
-        style={{
-          left: shown.x,
-          top: shown.y,
-          width: shown.w,
-          height: shown.h,
-          zIndex: z,
-          backgroundColor: t.bgChrome,
-          border: `1px solid ${t.border}`,
-        }}
-      >
-        <div
-          className={`flex items-center gap-2 px-2 h-8 shrink-0 select-none ${filled ? '' : 'cursor-move'}`}
-          style={{ borderBottom: `1px solid ${t.border}`, touchAction: 'none' }}
-          onPointerDown={startDrag('move')}
-          onDoubleClick={(e) => {
-            if (!fullscreen && !(e.target as HTMLElement).closest('button')) toggleMax();
-          }}
-        >
-          <SquarePen className="w-3.5 h-3.5 shrink-0" style={{ color: t.textSecondary }} />
-          <span className="truncate text-[12px]" style={{ color: t.textPrimary }} title={doc?.note.relPath}>
-            {title}
-            {/* The "Saved vN" state already names the version. */}
-            {doc && (saving || saveError || dirty) && <span style={{ color: t.textMuted }}> · v{revisionKey(doc.base)}</span>}
-          </span>
-          <span className="text-[11px] whitespace-nowrap" style={{ color: state.color }}>
-            {state.label}
-          </span>
-          <span className="flex-1" />
+      <FloatingWindowFrame
+        windowKey={windowKey}
+        dataNoteWindowId={id}
+        storageKey={noteGeomKey(id)}
+        lastGeomStorageKey={LAST_NOTE_GEOM_KEY}
+        bounds={NOTE_GEOM_BOUNDS}
+        vp={vp}
+        cascade={cascade}
+        restored={restored}
+        minimized={win.minimized}
+        t={t}
+        ariaLabel={`Editing ${title}`}
+        icon={<SquarePen className="w-3.5 h-3.5 shrink-0" style={{ color: t.textSecondary }} />}
+        title={title}
+        titleTooltip={doc?.note.relPath}
+        titleSuffix={
+          doc && (saving || saveError || dirty) ? (
+            <span style={{ color: t.textMuted }}> · v{revisionKey(doc.base)}</span>
+          ) : undefined
+        }
+        badge={state.label}
+        badgeColor={state.color}
+        headerActions={
           <button
             type="button"
             className={iconButton}
@@ -806,39 +696,26 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
           >
             <Eye className="w-3.5 h-3.5" />
           </button>
-          <button
-            type="button"
-            className={iconButton}
-            style={{ color: t.textSecondary }}
-            aria-label="Minimize"
-            title="Minimize (Alt+Shift+M)"
-            onClick={minimize}
-          >
-            <Minus className="w-3.5 h-3.5" />
-          </button>
-          {!fullscreen && (
-            <button
-              type="button"
-              className={iconButton}
-              style={{ color: t.textSecondary }}
-              aria-label={geom.max ? 'Restore size' : 'Maximize'}
-              title={geom.max ? 'Restore size' : 'Maximize'}
-              onClick={toggleMax}
-            >
-              {geom.max ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-            </button>
-          )}
-          <button
-            type="button"
-            className={iconButton}
-            style={{ color: t.textSecondary }}
-            aria-label="Close"
-            title="Close (Alt+Shift+W)"
-            onClick={requestClose}
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        }
+        dockIcon={<SquarePen className="w-3 h-3 shrink-0" style={{ color: t.textSecondary }} />}
+        dockTitle={dirty ? `${title} (unsaved)` : title}
+        dockExtra={
+          <>
+            {dirty && <span style={{ color: t.yellow }}>●</span>}
+            {doc?.incoming && <span style={{ color: t.yellow }}>!</span>}
+          </>
+        }
+        minimizeTitle="Minimize (Alt+Shift+M)"
+        closeTitle="Close (Alt+Shift+W)"
+        rootRef={rootRef}
+        onKeyDown={onKeyDown}
+        onDragStartCapture={(e) => {
+          if (!isLocal(doc?.note.domain, activeDomain)) e.preventDefault();
+        }}
+        onMinimize={minimize}
+        onRestore={() => openNoteEditor(id)}
+        onClose={requestClose}
+      >
 
         {canFormat && !comparing && (
           <>
@@ -1039,35 +916,7 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
           )}
         </div>
 
-        {!filled &&
-          HANDLES.map(([dir, style]) => (
-            <div key={dir} className="absolute" style={{ ...style, touchAction: 'none' }} onPointerDown={startDrag(dir)} />
-          ))}
-        {!filled && (
-          <span className="absolute right-0.5 bottom-0 text-[9px] pointer-events-none" style={{ color: t.textMuted }}>
-            ◢
-          </span>
-        )}
-      </div>
-
-      {win.minimized &&
-        dock &&
-        createPortal(
-          <button
-            type="button"
-            data-note-window={id}
-            className="pointer-events-auto flex items-center gap-1.5 max-w-[14rem] px-2.5 py-1 rounded-lg shadow-xl font-mono text-[11px]"
-            style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}`, color: t.textPrimary }}
-            title={dirty ? `${title} (unsaved)` : title}
-            onClick={() => openNoteEditor(id)}
-          >
-            <SquarePen className="w-3 h-3 shrink-0" style={{ color: t.textSecondary }} />
-            <span className="truncate">{title}</span>
-            {dirty && <span style={{ color: t.yellow }}>●</span>}
-            {doc?.incoming && <span style={{ color: t.yellow }}>!</span>}
-          </button>,
-          dock
-        )}
+      </FloatingWindowFrame>
 
       {confirmClose &&
         dialog(
@@ -1128,20 +977,12 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
 /** Floating note editors. Mounted at the App root so they survive view, session and nav switches. */
 export function NoteWindowLayer({ activeDomain, sessionId, notifyError, t, fontSize, fontFamily }: { activeDomain: DomainName; sessionId?: string; notifyError: WindowProps['notifyError']; t: ThemeTokens; fontSize: number; fontFamily: string }) {
   const windows = useNoteWindows();
-  const [vp, setVp] = useState<Size>(viewportSize);
-  const [stack, setStack] = useState<string[]>([]);
-  const [dock, setDock] = useState<HTMLElement | null>(null);
+  const [vp, setVp] = useState<Size>(getViewportSize);
   const [ready, setReady] = useState(false);
   const restoredRef = useRef(new Set<string>());
   const didRestore = useRef(false);
   const windowsRef = useRef(windows);
   windowsRef.current = windows;
-  const stackRef = useRef(stack);
-  stackRef.current = stack;
-
-  const raise = useCallback((id: string) => {
-    setStack((s) => (s[s.length - 1] === id ? s : [...s.filter((x) => x !== id), id]));
-  }, []);
 
   // Reopen the windows of the last page load, then start recording changes.
   useEffect(() => {
@@ -1170,14 +1011,14 @@ export function NoteWindowLayer({ activeDomain, sessionId, notifyError, t, fontS
   }, [windows, ready]);
 
   useEffect(() => {
-    const onResize = () => setVp(viewportSize());
+    const onResize = () => setVp(getViewportSize());
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
   useEffect(() => {
-    rememberFocus(document.activeElement);
-    const onFocusIn = (e: FocusEvent) => rememberFocus(e.target);
+    const stopFocusTracking = ensureFocusTracking();
+    const unregisterMinimize = registerMinimizeAllHandler('notes', requestMinimizeVisibleNotes);
 
     // Alt+Shift+E: jump between the top editor and wherever the user was.
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1186,19 +1027,20 @@ export function NoteWindowLayer({ activeDomain, sessionId, notifyError, t, fontS
       e.preventDefault();
       e.stopPropagation();
       if (e.repeat) return;
-      if (inNoteWindow(document.activeElement)) {
-        restoreFocus();
+      if (inFloatingWindow(document.activeElement)) {
+        restoreOutsideFocus();
         return;
       }
       const open = windowsRef.current;
-      const rank = (w: NoteWindowState) => stackRef.current.indexOf(w.id) + (w.minimized ? -1000 : 0);
+      const stack = getFloatingWindowStack();
+      const rank = (w: NoteWindowState) => stack.indexOf(noteWindowKey(w.id)) + (w.minimized ? -1000 : 0);
       openNoteEditor([...open].sort((a, b) => rank(b) - rank(a))[0].id);
     };
 
-    document.addEventListener('focusin', onFocusIn);
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
-      document.removeEventListener('focusin', onFocusIn);
+      stopFocusTracking();
+      unregisterMinimize();
       window.removeEventListener('keydown', onKeyDown, true);
     };
   }, []);
@@ -1206,7 +1048,7 @@ export function NoteWindowLayer({ activeDomain, sessionId, notifyError, t, fontS
   // Above the Quake terminal (34-35), below Settings (40), modals and menus (50+).
   return (
     <>
-      <div className="fixed inset-0 pointer-events-none" style={{ zIndex: 38 }}>
+      <div className="fixed inset-0 pointer-events-none">
         {windows.map((w, i) => (
           <NoteWindow
             key={w.id}
@@ -1218,16 +1060,14 @@ export function NoteWindowLayer({ activeDomain, sessionId, notifyError, t, fontS
             notifyError={notifyError}
             fontFamily={fontFamily}
             vp={vp}
-            z={stack.indexOf(w.id) + 1}
             cascade={i}
             restored={restoredRef.current.has(w.id)}
-            dock={dock}
-            onRaise={raise}
           />
         ))}
       </div>
       <div
-        ref={setDock}
+        id="niu-floating-dock"
+        ref={registerDockElement}
         className="fixed right-2 bottom-10 flex flex-col items-end gap-1.5 max-w-[calc(100%-1rem)] pointer-events-none"
         style={{ zIndex: 39 }}
       />

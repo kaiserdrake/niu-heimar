@@ -3697,11 +3697,12 @@ app.post<{ Params: { id: string }; Body: { title?: string; body?: string } }>(
   }
 );
 
-const approvalDeps = (_note: { id: string }): ApprovalDeps => ({
+const approvalDeps = (_note: { id: string }, targetSessionId?: string): ApprovalDeps => ({
       vaultDir: vault.store.getVaultDir(),
       proposalEditPath: id => vault.proposalEditPath(id),
-      sessions: (noteId) =>
-        vault.activeSessions(noteId).map((id) => ({ id, title: db.getSession(id)?.title || id })),
+      sessions: (noteId) => targetSessionId
+        ? [{ id: targetSessionId, title: db.getSession(targetSessionId)?.title || targetSessionId }]
+        : vault.activeSessions(noteId).map((id) => ({ id, title: db.getSession(id)?.title || id })),
       lead: async (sessionId) => {
         const lead = getSessionLead(sessionId);
         const term = lead ? await herdr.getTerminal(lead.herdr_id) : null;
@@ -3717,7 +3718,7 @@ registerVaultRoutes(app, {
   vault,
   sessionInfo: vaultSessionInfo,
   wiki: { jobs: wikiJobs, past: pastWikiSessions },
-  onApproved: (note) => notifyApproval(note, approvalDeps(note)),
+  onApproved: (note, targetSessionId) => notifyApproval(note, approvalDeps(note, targetSessionId)),
   onFeedback: (note, verdict, feedback) => notifyFeedback(note, verdict, feedback, approvalDeps(note)),
 });
 

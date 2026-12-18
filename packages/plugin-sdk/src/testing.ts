@@ -1,5 +1,20 @@
-import { wrapHost, type AgentMessage, type AgentTarget, type Capability, type ChatAttachment,
-  type DomainName, type PluginHost, type SkillRecord } from './index.js';
+import {
+  wrapHost,
+  type AdeCardHandle,
+  type AdeCardInput,
+  type AdeCardPatch,
+  type AgentMessage,
+  type AgentTarget,
+  type Capability,
+  type ChatAttachment,
+  type DomainName,
+  type PluginHost,
+  type PluginWindowHandle,
+  type PluginWindowHeaderPatch,
+  type PluginWindowOptions,
+  type PromptAttachmentInput,
+  type SkillRecord,
+} from './index.js';
 
 type Session = ReturnType<PluginHost['session']>;
 export interface FakeHostOptions {
@@ -15,12 +30,21 @@ export interface FakeHostOptions {
   capabilities?: readonly Capability[];
 }
 
+export interface FakeWindowRecord {
+  options: PluginWindowOptions;
+  minimized: boolean;
+  focused: boolean;
+}
+
 export interface FakeHost extends PluginHost {
   uploads: Array<{ file: File; attachment: ChatAttachment; session: NonNullable<Session> }>;
   sends: Array<AgentMessage & { herdrId: string }>;
   deletes: string[];
   notifications: Array<Parameters<PluginHost['notify']>>;
   dialog: Parameters<PluginHost['openDialog']>[0] | null;
+  cards: Map<string, AdeCardInput>;
+  windows: Map<string, FakeWindowRecord>;
+  promptAttachments: PromptAttachmentInput[];
   sendError?: Error;
   switchSession(session: Session): void;
 }
@@ -71,17 +95,93 @@ export function createFakeHost(options: FakeHostOptions = {}): FakeHost {
       set(name, value) { preferences.set(key(name), structuredClone(value)); },
     },
     theme: options.theme ?? {
-      fontSize: 14, viewScale: 1,
+      fontSize: 14,
+      viewScale: 1,
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
       tokens: {
-        bgMain: '#282c34', bgChrome: '#21252b', bgElevated: '#2c313a', border: '#3b4048',
+        bgMain: '#282c34', bgChrome: '#21252b', bgElevated: '#2c313a', bgPty: '#1e222a',
+        border: '#3b4048', borderSubtle: '#2f343d',
         textPrimary: '#abb2bf', textSecondary: '#868d9a', textMuted: '#636b78',
-        blue: '#61afef', yellow: '#e5c07b', red: '#e06c75',
+        blue: '#61afef', cyan: '#56b6c2', green: '#98c379', purple: '#c678dd',
+        yellow: '#e5c07b', red: '#e06c75', isLight: false,
       },
+    },
+    publishCard(card): AdeCardHandle {
+      lockedSession();
+      fake.cards.set(card.id, { ...card });
+      return {
+        id: card.id,
+        update(patch: AdeCardPatch) { host.updateCard(card.id, patch); },
+        remove() { host.removeCard(card.id); },
+      };
+    },
+    updateCard(id, patch) {
+      lockedSession();
+      const existing = fake.cards.get(id);
+      if (!existing) return;
+      fake.cards.set(id, { ...existing, ...patch, id });
+    },
+    removeCard(id) {
+      lockedSession();
+      fake.cards.delete(id);
+    },
+    clearCards() {
+      lockedSession();
+      fake.cards.clear();
+    },
+    openWindow(winOptions): PluginWindowHandle {
+      lockedSession();
+      const minimized = Boolean(winOptions.minimized);
+      const focused = !minimized;
+      const record: FakeWindowRecord = { options: { ...winOptions }, minimized, focused };
+      fake.windows.set(winOptions.id, record);
+      winOptions.onStateChange?.({ open: true, minimized, focused });
+      return {
+        id: winOptions.id,
+        minimize() { host.minimizeWindow(winOptions.id); },
+        restore() { host.focusWindow(winOptions.id); },
+        focus() { host.focusWindow(winOptions.id); },
+        close() { host.closeWindow(winOptions.id); },
+        setHeader(patch: PluginWindowHeaderPatch) {
+          lockedSession();
+          const currentWin = fake.windows.get(winOptions.id);
+          if (!currentWin) return;
+          currentWin.options = { ...currentWin.options, ...patch, id: winOptions.id };
+        },
+      };
+    },
+    focusWindow(id) {
+      lockedSession();
+      const currentWin = fake.windows.get(id);
+      if (!currentWin) return;
+      currentWin.minimized = false;
+      currentWin.focused = true;
+      currentWin.options.onStateChange?.({ open: true, minimized: false, focused: true });
+    },
+    minimizeWindow(id) {
+      lockedSession();
+      const currentWin = fake.windows.get(id);
+      if (!currentWin) return;
+      currentWin.minimized = true;
+      currentWin.focused = false;
+      currentWin.options.onStateChange?.({ open: true, minimized: true, focused: false });
+    },
+    closeWindow(id) {
+      lockedSession();
+      const currentWin = fake.windows.get(id);
+      if (!currentWin) return;
+      fake.windows.delete(id);
+      currentWin.options.onStateChange?.({ open: false, minimized: false, focused: false });
+    },
+    attachToPrompt(input) {
+      lockedSession();
+      fake.promptAttachments.push(structuredClone(input));
     },
   };
   const fake: FakeHost = {
     ...(options.enforceCapabilities ? wrapHost(host, options.capabilities ?? []) : host),
     uploads: [], sends: [], deletes: [], notifications: [], dialog: null,
+    cards: new Map(), windows: new Map(), promptAttachments: [],
     sendError: options.sendError,
     switchSession(session) { current = session && { ...session }; },
   };

@@ -40,7 +40,7 @@ export function registerVaultRoutes(
       past: Parameters<WikiJobs['queueProject']>[2];
     };
     /** Called after a proposal becomes approved; returns what to tell the user. */
-    onApproved?: (note: NoteDetail) => Promise<string>;
+    onApproved?: (note: NoteDetail, targetSessionId?: string) => Promise<string>;
     /** Called when the user rejects or asks for changes, with their typed details (may be empty). */
     onFeedback?: (note: NoteDetail, verdict: 'rejected' | 'changes_requested', feedback: string) => Promise<string>;
   }
@@ -275,10 +275,12 @@ export function registerVaultRoutes(
 
   app.post<{ Params: { id: string }; Body: {
     sessionId?: unknown; decision?: unknown; baseVersion?: number; baseHash?: string; status?: ProposalStatus; feedback?: unknown;
+    targetSessionId?: unknown;
   } | undefined }>(
     '/api/vault/notes/:id/decision',
     async (req, reply) => {
       let approved: NoteDetail | undefined;
+      let validatedTargetSessionId: string | undefined;
       let verdict: { note: NoteDetail; status: 'rejected' | 'changes_requested' } | undefined;
       const result = await run(reply, () => {
         const current = vault.detail(req.params.id);
@@ -295,8 +297,17 @@ export function registerVaultRoutes(
         }
         if (!current.isProposal) throw new VaultError(409, 'Not a proposal');
         const approving = req.body?.status === 'approved' && current.status !== 'approved';
-        // The list a client is looking at may predate its session being archived.
-        if (approving && !current.hasSession) throw new VaultError(409, 'No active session to approve for');
+        if (approving) {
+          const targetSid = req.body?.targetSessionId;
+          if (typeof targetSid === 'string' && targetSid) {
+            const session = deps.sessionInfo?.(targetSid);
+            if (!session) throw new VaultError(404, 'Session not found');
+            if (db.getSession(targetSid)?.status === 'archived') throw new VaultError(409, 'Session is archived');
+            if (!domainsCompatible(current.domain, session.domain)) throw new VaultError(403, 'Domain mismatch');
+            validatedTargetSessionId = targetSid;
+          }
+          if (!current.hasSession && !validatedTargetSessionId) throw new VaultError(409, 'No active session to approve for');
+        }
         const note = vault.setStatus(req.params.id, req.body?.status as ProposalStatus, baseVersion, baseHash);
         if (approving) approved = note;
         const status = req.body?.status;
@@ -313,8 +324,9 @@ export function registerVaultRoutes(
       }
       if (!approved || !deps.onApproved) return result;
       // The approval is already saved, so a failed notice must not turn into a failed request.
-      const notice = await deps.onApproved(approved).catch(() => 'The session could not be told. Tell it to continue.');
-      return { note: approved, notice };
+      const notice = await deps.onApproved(approved, validatedTargetSessionId)
+        .catch(() => 'The session could not be told. Tell it to continue.');
+      return { note: approved, notice, targetSessionId: validatedTargetSessionId };
     }
   );
 

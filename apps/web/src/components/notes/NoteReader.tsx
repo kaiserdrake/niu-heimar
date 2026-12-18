@@ -3,7 +3,7 @@ import { noteImages, resolveWikilink } from '../../lib/noteImages';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Check, ChevronDown, ChevronRight, Loader2, Pencil } from 'lucide-react';
 import type { ThemeTokens } from '../../theme';
-import type { DomainName, ProposalStatus } from '../../types';
+import type { DomainName, ProposalStatus, SessionRecord } from '../../types';
 import type { ResolvedNote } from '../../lib/noteGraph';
 import { openNoteEditor, subscribeNoteEvents, useLiveDraft } from '../../lib/noteWindows';
 import { resolveReaderDraft } from '../../lib/liveDraft';
@@ -28,6 +28,7 @@ export function NoteReader({
   noteId,
   domain: activeDomain,
   sessionId,
+  sessions = [],
   notes: allNotes,
   graphLinks,
   linksStatus,
@@ -46,6 +47,7 @@ export function NoteReader({
   domain: DomainName;
   /** The active session, linked on restore when the note's own sessions are gone. */
   sessionId?: string;
+  sessions?: SessionRecord[];
   /** Every note in the tree, archived ones last, for resolving links. */
   notes: NoteSummary[];
   graphLinks?: ResolvedNote;
@@ -182,6 +184,11 @@ export function NoteReader({
   }, [noteId, readSid]);
 
   const current = note?.id === noteId ? note : null;
+  const [targetOverride, setTargetOverride] = useState('');
+  useEffect(() => {
+    setTargetOverride('');
+  }, [current?.id]);
+
   const draftState = current ? resolveReaderDraft(current, liveDraft, showSaved) : null;
   const hasDraft = Boolean(draftState?.hasDraft);
 
@@ -251,19 +258,53 @@ export function NoteReader({
         : deleted
           ? 'This file was deleted'
           : undefined;
-  const noSessionHint = current.hasSession ? undefined : 'No active session to approve for';
+  const proposalDomain = noteDomain ?? current.domain;
+  const targetDomain = proposalDomain === 'UNASSIGNED' ? activeDomain : proposalDomain;
+  const eligibleSessions = sessions.filter(
+    (s) => s.status !== 'archived' && 'domain' in s && s.domain === targetDomain
+  );
+  const boundSessionId = current.sessionIds[0];
+  const boundSession = sessions.find((s) => s.id === boundSessionId);
+  const boundLabel = boundSession?.title || boundSessionId;
+  const boundTooltip = boundSessionId
+    ? [
+        boundLabel && boundLabel !== boundSessionId ? `${boundLabel} (${boundSessionId})` : boundSessionId,
+        boundSession?.description?.trim(),
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : undefined;
+  const selectedTargetSessionId = [targetOverride, boundSessionId, sessionId].find(
+    (id) => id && eligibleSessions.some((s) => s.id === id)
+  ) ?? eligibleSessions[0]?.id ?? '';
+  const selectedTargetSession = eligibleSessions.find((s) => s.id === selectedTargetSessionId);
+  const selectedTargetTooltip = selectedTargetSession
+    ? [
+        `${selectedTargetSession.title || selectedTargetSession.id} (${selectedTargetSession.id})`,
+        selectedTargetSession.description?.trim(),
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : undefined;
+  const hasTarget = Boolean(selectedTargetSessionId) || current.hasSession;
+  const canApprove = !blocked && current.status !== 'approved' && hasTarget;
+  const noSessionHint = hasTarget || current.status === 'approved' ? undefined : 'No active session to approve for';
 
   const act = async (status: ProposalStatus, details?: string) => {
     setBusy(true);
     try {
-      const next = await setNoteStatus(current, status, details);
+      const next = await setNoteStatus(
+        current, status, details, status === 'approved' ? (selectedTargetSessionId || undefined) : undefined
+      );
       setVerdict(null);
       setFeedback('');
       noteRef.current = next;
       setNote(next);
       markNoteSeen(next.id, next.version);
       notify(next.notice ?? `${next.title}: ${status.replace('_', ' ')}`, 'success');
-      if (status === 'approved') onProposalApproved?.(next.sessionIds[0] ?? current.sessionIds[0] ?? sessionId);
+      if (status === 'approved') {
+        onProposalApproved?.(selectedTargetSessionId || next.sessionIds[0] || current.sessionIds[0] || sessionId);
+      }
     } catch (err) {
       if (err instanceof NoteConflictError) setPending(err.current);
       else notify(`Proposal update failed: ${errorText(err)}`, 'error');
@@ -416,15 +457,39 @@ export function NoteReader({
           )}
           {current.isProposal && (
             <div className="ml-auto flex items-center gap-2 flex-wrap" title={blockedHint}>
+              <span
+                className="max-w-48 truncate rounded px-2 py-1 text-xs"
+                style={{ backgroundColor: t.bgElevated, color: t.textSecondary }}
+                title={boundTooltip}
+              >
+                {boundSessionId ? `Bound: ${boundLabel}` : 'Unbound'}
+              </span>
               {(blockedHint ?? noSessionHint) && (
                 <span className="text-[10.5px] font-mono" style={{ color: t.textMuted }}>
                   {blockedHint ?? noSessionHint}
                 </span>
               )}
+              {current.status !== 'approved' && eligibleSessions.length > 0 && (
+                <select
+                  aria-label="Target session for approval"
+                  title={selectedTargetTooltip}
+                  className="max-w-48 rounded px-1.5 py-1 text-xs"
+                  style={{ backgroundColor: t.bgElevated, color: t.textPrimary, border: `1px solid ${t.border}` }}
+                  disabled={blocked}
+                  value={selectedTargetSessionId}
+                  onChange={(event) => setTargetOverride(event.target.value)}
+                >
+                  {eligibleSessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.title || s.id}{s.id === boundSessionId ? ' (bound)' : ''}
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="button"
                 onClick={() => void act('approved')}
-                disabled={blocked || !current.hasSession || current.status === 'approved'}
+                disabled={!canApprove}
                 className={`${button} font-semibold`}
                 style={{ backgroundColor: t.green, color: '#1e2227' }}
               >

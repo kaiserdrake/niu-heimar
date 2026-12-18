@@ -25,7 +25,9 @@ import {
   type NiuTranscriptBlock,
 } from './HerdrChat';
 import { HerdrTerminalPromptBar, type PromptSlashCommand } from './components/HerdrTerminalPromptBar';
+import { PluginAdeCard } from './components/PluginAdeCard';
 import { StreamPromptCard, type ActiveBlockedPrompt } from './components/StreamPromptCard';
+import type { PluginCardRecord } from './plugins/pluginCards';
 import { getXtermTheme, type ThemeTokens } from './theme';
 import type { ChatAttachment, RoutingConfig, SkillRecord } from './types';
 import { XtermPane, type XtermPaneActions } from './XtermPane';
@@ -47,6 +49,7 @@ interface HerdrPtyGridProps {
   onFocusAgent: (herdrId: string) => void;
   onSpawnClick: () => void;
   onRestartAgent: (herdrId: string) => void;
+  sendStatusText?: string | null;
   onInterruptAgent?: (herdrId: string) => void;
   onCloseAgent: (herdrId: string) => void;
   diffOpen: boolean;
@@ -97,6 +100,11 @@ interface HerdrPtyGridProps {
   ) => Promise<void>;
   /** Compact status/controls row merged into the bottom of the Main Lead pane. */
   leadFooter?: React.ReactNode;
+  pluginCards?: PluginCardRecord[];
+  onPinPluginCard?: (card: PluginCardRecord, placement: 'bottom' | 'sticky') => void;
+  onDismissPluginCard?: (card: PluginCardRecord) => void;
+  queuedAttachments?: { seq: number; attachments: ChatAttachment[] } | null;
+  onQueuedAttachmentsConsumed?: (seq: number) => void;
   t: ThemeTokens;
 }
 
@@ -173,6 +181,7 @@ interface NiuPaneProps {
   onFocus: () => void;
   onToggleMaximize: () => void;
   onRestart: () => void;
+  sendStatusText?: string | null;
   onInterrupt?: () => void;
   onClose?: () => void;
   onSpawnClick?: () => void;
@@ -200,6 +209,11 @@ interface NiuPaneProps {
     text?: string
   ) => Promise<void>;
   footerSlot?: React.ReactNode;
+  pluginCards?: PluginCardRecord[];
+  onPinPluginCard?: (card: PluginCardRecord, placement: 'bottom' | 'sticky') => void;
+  onDismissPluginCard?: (card: PluginCardRecord) => void;
+  queuedAttachments?: { seq: number; attachments: ChatAttachment[] } | null;
+  onQueuedAttachmentsConsumed?: (seq: number) => void;
   t: ThemeTokens;
 }
 
@@ -229,6 +243,7 @@ function NiuAgentPane({
   onFocus,
   onToggleMaximize,
   onRestart,
+  sendStatusText,
   onInterrupt,
   onClose,
   onSpawnClick,
@@ -250,11 +265,23 @@ function NiuAgentPane({
   blockedResolutionsByHerdrId,
   onSelectBlockedOption,
   footerSlot,
+  pluginCards,
+  onPinPluginCard,
+  onDismissPluginCard,
+  queuedAttachments,
+  onQueuedAttachmentsConsumed,
   t,
 }: NiuPaneProps) {
   const paneMode: 'pty' | 'stream' = isLead ? controlledMode || 'pty' : 'pty';
   const actionsRef = useRef<XtermPaneActions | null>(null);
   const transcriptRef = useRef<NiuTranscriptActions | null>(null);
+
+  const panePluginCards = (pluginCards || []).filter((c) => {
+    if (c.card.targetHerdrId) return c.card.targetHerdrId === agent.herdr_id;
+    return isLead;
+  });
+  const streamPluginCards = panePluginCards.filter((c) => c.placement !== 'sticky');
+  const stickyPluginCards = panePluginCards.filter((c) => c.placement === 'sticky');
 
   const meta = getProviderMeta(agent.provider, t, agent.model, agent.role);
   const isFinished = agent.hc_state === 'finished';
@@ -505,9 +532,29 @@ function NiuAgentPane({
                 nowTick={nowTick}
                 onJumpToAgent={isMobile ? undefined : onJumpToAgent}
                 onApproveBlock={onApproveBlock}
+                pluginCards={streamPluginCards}
+                onPinPluginCard={onPinPluginCard}
+                onDismissPluginCard={onDismissPluginCard}
                 t={t}
               />
             </ImageContext.Provider>
+            {stickyPluginCards.length > 0 && (
+              <div
+                data-plugin-cards-sticky
+                className="shrink-0 max-h-[30vh] overflow-y-auto px-3 md:px-5 pb-2 space-y-2"
+              >
+                {stickyPluginCards.map((card, idx) => (
+                  <PluginAdeCard
+                    key={card.key}
+                    record={card}
+                    t={t}
+                    forceCollapsedByDefault={stickyPluginCards.length > 1 && idx > 0}
+                    onPinChange={onPinPluginCard}
+                    onDismiss={onDismissPluginCard}
+                  />
+                ))}
+              </div>
+            )}
             {isLead && blockedPrompts && blockedPrompts.length > 0 && onSelectBlockedOption && (
               <div className={isMobile
                 ? 'min-w-0 max-h-[35dvh] overflow-y-auto [overflow-wrap:anywhere] [&>div]:px-2 [&_button]:min-h-10 [&_button]:max-w-full [&_button_.truncate]:whitespace-normal [&_input]:min-h-10'
@@ -573,8 +620,11 @@ function NiuAgentPane({
               leadAgent={isLead}
               workingProvider={agent.provider}
               workingModel={agent.model}
+              sendStatusText={sendStatusText}
               onStop={onInterrupt}
               fontSize={fontSize}
+              queuedAttachments={queuedAttachments}
+              onQueuedAttachmentsConsumed={onQueuedAttachmentsConsumed}
               t={t}
             />
           </>
@@ -613,6 +663,7 @@ export function HerdrPtyGrid({
   onFocusAgent,
   onSpawnClick,
   onRestartAgent,
+  sendStatusText,
   onInterruptAgent,
   onCloseAgent,
   diffOpen,
@@ -648,6 +699,11 @@ export function HerdrPtyGrid({
   blockedResolutionsByHerdrId,
   onSelectBlockedOption,
   leadFooter,
+  pluginCards,
+  onPinPluginCard,
+  onDismissPluginCard,
+  queuedAttachments,
+  onQueuedAttachmentsConsumed,
   t,
 }: HerdrPtyGridProps) {
   const [maximizedHerdrId, setMaximizedHerdrId] = useState<string | null>(null);
@@ -719,6 +775,7 @@ export function HerdrPtyGrid({
           sessionId={sessionId}
           agent={zoomedAgent}
           isLead={isLead}
+          sendStatusText={isLead ? sendStatusText : undefined}
           isFocused={activeHerdrId === zoomedAgent.herdr_id}
           isMaximized={true}
           forcePtySeq={forcePtySeqFor(zoomedAgent.herdr_id)}
@@ -776,6 +833,11 @@ export function HerdrPtyGrid({
           blockedResolutionsByHerdrId={isLead ? blockedResolutionsByHerdrId : undefined}
           onSelectBlockedOption={isLead ? onSelectBlockedOption : undefined}
           footerSlot={isLead ? leadFooter : undefined}
+          pluginCards={pluginCards}
+          onPinPluginCard={onPinPluginCard}
+          onDismissPluginCard={onDismissPluginCard}
+          queuedAttachments={isLead ? queuedAttachments : undefined}
+          onQueuedAttachmentsConsumed={isLead ? onQueuedAttachmentsConsumed : undefined}
           t={t}
         />
         </div>
@@ -797,6 +859,7 @@ export function HerdrPtyGrid({
           sessionId={sessionId}
           agent={lead}
           isLead={true}
+          sendStatusText={sendStatusText}
           isFocused={activeHerdrId === lead.herdr_id}
           isMaximized={false}
           forcePtySeq={forcePtySeqFor(lead.herdr_id)}
@@ -845,6 +908,11 @@ export function HerdrPtyGrid({
           blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
           onSelectBlockedOption={onSelectBlockedOption}
           footerSlot={leadFooter}
+          pluginCards={pluginCards}
+          onPinPluginCard={onPinPluginCard}
+          onDismissPluginCard={onDismissPluginCard}
+          queuedAttachments={queuedAttachments}
+          onQueuedAttachmentsConsumed={onQueuedAttachmentsConsumed}
           t={t}
         />
         </div>
@@ -868,6 +936,7 @@ export function HerdrPtyGrid({
           sessionId={sessionId}
           agent={lead}
           isLead={true}
+          sendStatusText={sendStatusText}
           isFocused={activeHerdrId === lead.herdr_id}
           isMaximized={false}
           forcePtySeq={forcePtySeqFor(lead.herdr_id)}
@@ -915,6 +984,11 @@ export function HerdrPtyGrid({
           blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
           onSelectBlockedOption={onSelectBlockedOption}
           footerSlot={leadFooter}
+          pluginCards={pluginCards}
+          onPinPluginCard={onPinPluginCard}
+          onDismissPluginCard={onDismissPluginCard}
+          queuedAttachments={queuedAttachments}
+          onQueuedAttachmentsConsumed={onQueuedAttachmentsConsumed}
           t={t}
         />
       </div>

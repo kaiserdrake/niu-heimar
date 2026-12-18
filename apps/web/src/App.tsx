@@ -77,6 +77,15 @@ import { CommandPalette, filterPaletteCommands, type PaletteCommand, type Palett
 import { LeadModelSelector } from './components/LeadModelSelector';
 import { shortcutBlocked } from './plugins/registry';
 import { PluginProvider, usePluginRuntime } from './plugins/PluginProvider';
+import { PluginWindowLayer } from './plugins/PluginWindowLayer';
+import {
+  clearSessionPluginCards,
+  removePluginCard,
+  setPluginCardPlacement,
+  usePluginCards,
+} from './plugins/pluginCards';
+import { clearSessionPluginWindows } from './plugins/pluginWindows';
+import { inFloatingWindow, requestMinimizeVisibleWindows } from './lib/floatingWindows';
 import { Modal } from './components/Modal';
 import { ModernTooltip } from './components/ModernTooltip';
 import { NewSessionModal, type NewSessionPayload } from './components/NewSessionModal';
@@ -87,7 +96,7 @@ import { QuakeTerminalDrawer, type QuakeConnState } from './components/QuakeTerm
 import { SpawnModal } from './components/SpawnModal';
 import { ToastStack, type ToastItem } from './components/Toast';
 import { NoteWindowLayer } from './components/notes/NoteWindowLayer';
-import { openNoteEditor, publishNoteEvent, requestMinimizeVisibleNotes, useNoteWindows } from './lib/noteWindows';
+import { openNoteEditor, publishNoteEvent, useNoteWindows } from './lib/noteWindows';
 import { getPrimaryBookmarkedNote } from './lib/noteBookmark';
 import { doubleEscapeDetector } from './lib/doubleEscape';
 import { fetchNote, publishWikiJobsChanged, queueWikiUpdate, readSession } from './lib/vaultApi';
@@ -387,6 +396,19 @@ export default function App() {
   const [checkingMachines, setCheckingMachines] = useState(false);
   const [projects, setProjects] = useState<ProjectConfig[]>([]);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const sessionsWithDomain = useMemo(() => {
+    const domainByProjectId = new Map(projects.map((project) => [project.id, project.domain]));
+    return sessions.map((session) => ({
+      ...session,
+      domain: domainByProjectId.get(session.project_id),
+    }));
+  }, [sessions, projects]);
+  const [promptSendStatus, setPromptSendStatus] = useState<{ sessionId: string; text: string } | null>(null);
+  useEffect(() => {
+    if (!promptSendStatus) return;
+    const timeout = window.setTimeout(() => setPromptSendStatus(null), 3000);
+    return () => window.clearTimeout(timeout);
+  }, [promptSendStatus]);
   const [vcsBadgesBySession, setVcsBadgesBySession] = useState<
     Record<
       string,
@@ -1057,6 +1079,13 @@ export default function App() {
     void loadHealthcheck();
   }, []);
 
+  const [pendingPluginAttachments, setPendingPluginAttachments] = useState<{
+    sessionId: string;
+    seq: number;
+    attachments: ChatAttachment[];
+  } | null>(null);
+  const pluginAttachmentSeqRef = useRef(0);
+
   const pluginSession = sessions.find(s => s.id === activeSessionId);
   const pluginDomain = projects.find(p => p.id === pluginSession?.project_id)?.domain;
   const runtime = usePluginRuntime({
@@ -1069,7 +1098,20 @@ export default function App() {
         throw new Error('Could not send. Check the agent and retry.');
       }
     },
-  }, agents.find(a => a.session_id === activeSessionId && isLeadNode(a))?.herdr_id);
+  }, agents.find(a => a.session_id === activeSessionId && isLeadNode(a))?.herdr_id, (input) => {
+    const targetSessionId = pluginSession?.id;
+    if (!targetSessionId || targetSessionId !== activeSessionId) return;
+    if (input.text) {
+      setPromptValue((prev) => (prev ? `${prev}\n${input.text}` : input.text!));
+    }
+    if (input.attachments && input.attachments.length > 0) {
+      const seq = ++pluginAttachmentSeqRef.current;
+      setPendingPluginAttachments({ sessionId: targetSessionId, seq, attachments: [...input.attachments] });
+    }
+    setActiveNav('workspace');
+    void switchView('chat');
+    if (input.focusPrompt !== false) setFocusAdePrompt(true);
+  });
   const pluginDialog = runtime.dialog;
   const pluginDispatch = useRef(runtime.dispatch);
   pluginDispatch.current = runtime.dispatch;
@@ -1134,8 +1176,8 @@ export default function App() {
       const target = e.target instanceof Element ? e.target : null;
       if (pluginDispatch.current(e, () => shortcutBlocked({
         modal: quakeModalBlockedRef.current || Boolean(document.querySelector(
-          'dialog[open], [role="dialog"]:not([data-note-window]), [role="alertdialog"]')),
-        terminalOrNote: Boolean(target?.closest('.xterm, [data-note-window]')),
+          'dialog[open], [role="dialog"]:not([data-floating-window]):not([data-note-window]), [role="alertdialog"]')),
+        terminalOrNote: Boolean(target?.closest('.xterm') || inFloatingWindow(target)),
         editable: isEditableEventTarget(e.target),
         prompt: Boolean(target?.matches('[data-hc-prompt="true"]')),
       }))) return;
@@ -1211,8 +1253,8 @@ export default function App() {
         return;
       }
       if (doubleEscape) {
-        const notesMinimized = requestMinimizeVisibleNotes();
-        if (notesMinimized || quakeOpenRef.current) {
+        const windowsMinimized = requestMinimizeVisibleWindows();
+        if (windowsMinimized || quakeOpenRef.current) {
           // Swallowed, so it does not also reach the terminal behind the window just dismissed.
           e.preventDefault();
           e.stopPropagation();
@@ -1221,8 +1263,8 @@ export default function App() {
         }
       }
       if (e.key === 'Escape') {
-        // Note editors handle their own Escape; it must not also close the Quake terminal.
-        if (e.target instanceof Element && e.target.closest('[data-note-window]')) return;
+        // Floating windows handle their own Escape; it must not also close the Quake terminal.
+        if (e.target instanceof Element && inFloatingWindow(e.target)) return;
         if (quakeModalBlockedRef.current || mcpMenuOpen || sessionMenu) {
           setPaletteOpen(false);
           setSpawnModalOpen(false);
@@ -1633,6 +1675,7 @@ export default function App() {
   const panelSessionId = workspaceProject ? `project:${workspaceProject.id}` : activeSessionId;
   const activeDomain = activeProject?.domain || 'PERSONAL';
   activeDomainRef.current = activeDomain;
+  const sessionPluginCards = usePluginCards({ sessionId: activeSessionId, domain: activeDomain });
   const sessionProject = projects.find((p) => p.id === selectedSession?.project_id);
   const activityProject = sessionProject?.domain === activeDomain ? sessionProject : undefined;
   const sessionWikiJobs = useWikiJobs(activeDomain, activityProject?.id, selectedSession?.id);
@@ -2027,6 +2070,8 @@ export default function App() {
       const updated = res.session;
       setSessions((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
       if (archived) {
+        clearSessionPluginCards(sess.id);
+        clearSessionPluginWindows(sess.id);
         setActiveRunsByKey((prev) => {
           const next = { ...prev };
           for (const k of Object.keys(next)) {
@@ -2076,6 +2121,8 @@ export default function App() {
         }
       );
       const remaining = sessions.filter((x) => x.id !== target.id);
+      clearSessionPluginCards(target.id);
+      clearSessionPluginWindows(target.id);
       setSessions(remaining);
       setTranscriptsByKey((prev) => {
         const next = { ...prev };
@@ -2840,7 +2887,10 @@ export default function App() {
         }
       );
       if (res.pending || res.deliveredVia === 'hc-pty') {
-        flashPill(isRetryApproval ? `Approved once (${herdrId})` : `Sent to ${herdrId} · running…`);
+        setPromptSendStatus({
+          sessionId: activeSessionId,
+          text: isRetryApproval ? `Approved once (${herdrId})` : `Sent to ${herdrId} · running…`,
+        });
         return true;
       }
       const finishedAt = Date.now();
@@ -2875,7 +2925,10 @@ export default function App() {
         }
         return { ...prev, [key]: next };
       });
-      flashPill(isRetryApproval ? `Approved once (${herdrId})` : `Sent to ${herdrId}`);
+      setPromptSendStatus({
+        sessionId: activeSessionId,
+        text: isRetryApproval ? `Approved once (${herdrId})` : `Sent to ${herdrId}`,
+      });
       return true;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -3582,6 +3635,7 @@ export default function App() {
             <TerminalSendContext.Provider value={(code) => void handleSendToTerminal(code)}>
               <div className="flex-1 min-h-0 flex flex-col" style={{ backgroundColor: t.bgChrome }}>
                 <HerdrPtyGrid
+                  sendStatusText={promptSendStatus?.sessionId === activeSessionId ? promptSendStatus.text : null}
                   isMobile={true}
                   hidePanelToggles
                   onApproveBlock={handleApproveBlock}
@@ -3614,6 +3668,19 @@ export default function App() {
                     return acc;
                   }, {})}
                   onSelectBlockedOption={handleSelectBlockedOption}
+                  pluginCards={sessionPluginCards}
+                  onPinPluginCard={(card, placement) =>
+                    setPluginCardPlacement({ pluginId: card.pluginId, sessionId: card.sessionId }, card.card.id, placement)
+                  }
+                  onDismissPluginCard={(card) =>
+                    removePluginCard({ pluginId: card.pluginId, sessionId: card.sessionId }, card.card.id)
+                  }
+                  queuedAttachments={
+                    pendingPluginAttachments?.sessionId === activeSessionId ? pendingPluginAttachments : null
+                  }
+                  onQueuedAttachmentsConsumed={(seq) =>
+                    setPendingPluginAttachments((prev) => (prev?.seq === seq ? null : prev))
+                  }
                   leadFooter={
                     <div
                       className="relative px-3 py-0.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 select-none text-[11px] font-mono"
@@ -4221,6 +4288,7 @@ export default function App() {
       <Suspense fallback={<ViewLoading t={t} />}>
       {activeNav === 'notes' && (
         <NotesVaultView
+          sessions={sessionsWithDomain}
           activeDomain={activeDomain}
           sessionId={activeSessionId}
           projectId={activeProject?.id}
@@ -5125,6 +5193,7 @@ export default function App() {
               <TerminalSendContext.Provider value={(code) => void handleSendToTerminal(code)}>
               <div className="flex-1 min-h-0 flex flex-col" style={{ backgroundColor: t.bgChrome }}>
                 <HerdrPtyGrid
+                  sendStatusText={promptSendStatus?.sessionId === activeSessionId ? promptSendStatus.text : null}
                   hidePanelToggles
                   onApproveBlock={handleApproveBlock}
                   agents={agents}
@@ -5171,6 +5240,19 @@ export default function App() {
                     return acc;
                   }, {})}
                   onSelectBlockedOption={handleSelectBlockedOption}
+                  pluginCards={sessionPluginCards}
+                  onPinPluginCard={(card, placement) =>
+                    setPluginCardPlacement({ pluginId: card.pluginId, sessionId: card.sessionId }, card.card.id, placement)
+                  }
+                  onDismissPluginCard={(card) =>
+                    removePluginCard({ pluginId: card.pluginId, sessionId: card.sessionId }, card.card.id)
+                  }
+                  queuedAttachments={
+                    pendingPluginAttachments?.sessionId === activeSessionId ? pendingPluginAttachments : null
+                  }
+                  onQueuedAttachmentsConsumed={(seq) =>
+                    setPendingPluginAttachments((prev) => (prev?.seq === seq ? null : prev))
+                  }
                   leadFooter={
                     <div
                       className="px-4 py-0.5 flex items-center justify-between gap-2 select-none text-[11px] font-mono"
@@ -5438,6 +5520,7 @@ export default function App() {
             return (
               <aside className="w-[360px] shrink-0 overflow-hidden">
                 <SubAgentsContextPanel
+                  sessions={sessionsWithDomain}
                   leadWaiting={sessionAttention[activeSessionId]?.waiting}
                   ptySlots={ptySlots}
                   resolvedSlotIds={resolvedSlotIds}
@@ -5496,6 +5579,7 @@ export default function App() {
       )}
 
       <NoteWindowLayer activeDomain={activeDomain} sessionId={activeSessionId || undefined} notifyError={notifyError} t={t} fontSize={fontSize} fontFamily={activeFontStack} />
+      <PluginWindowLayer domain={activeDomain} sessionId={activeSessionId || undefined} t={t} />
       {proposalToast && (
         <div
           role="status"
