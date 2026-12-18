@@ -4,9 +4,10 @@ import path from 'node:path';
 import { redactSecrets } from './guard.js';
 import type { ProviderUsageLimitSnapshot } from './types.js';
 
-const channels = ['needs_you', 'limits', 'alerts'] as const;
+const channels = ['needs_you', 'limits', 'alerts', 'briefs'] as const;
 type Channel = typeof channels[number];
 type Window = { start: number; end: number; label: string };
+export type DiscordEmbed = { title?: string; description?: string; color?: number; fields?: Array<{ name: string; value: string; inline?: boolean }>; footer?: { text: string }; timestamp?: string; author?: { name: string } };
 
 export function quietWindow(label = ''): Window | undefined {
   if (!label) return;
@@ -43,6 +44,15 @@ const clip = (value: unknown, max: number) => {
   return text.length > max ? text.slice(0, max - 1) + '…' : text;
 };
 
+export function clipMarkdown(value: unknown, max: number) {
+  const text = String(value ?? '').trim();
+  if (text.length <= max) return text;
+  let out = text.slice(0, Math.max(0, max - 2)).replace(/\s+$/, '') + '…';
+  const fences = out.match(/^```/gm)?.length ?? 0;
+  if (fences % 2) out += '\n```';
+  return out;
+}
+
 function duration(ms: number) {
   const m = Math.max(0, Math.round(ms / 60000));
   return m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ''}` : `${m}m`;
@@ -63,6 +73,16 @@ export type BlockedAgent = {
   session?: string; project?: string; agent?: string; role?: string; provider?: string; prompt?: string;
 };
 
+export type BriefAnnouncement = {
+  kind: 'topic_created' | 'topic_refreshed';
+  topicId: string;
+  title: string;
+  summary?: string;
+  newSourcesCount?: number;
+  provider?: string;
+  model?: string;
+};
+
 export function createDiscord(dir: string, env = process.env, post = fetch, now = Date.now) {
   const window = quietWindow(env.DISCORD_QUIET_HOURS);
   const workDetails = env.DISCORD_WORK_DETAILS === '1';
@@ -73,14 +93,23 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
     if (value && validWebhook(value)) hooks.set(channel, value);
   }
 
-  async function send(channel: Channel, content: string) {
+  async function send(channel: Channel, payload: string | { content?: string; embeds?: DiscordEmbed[] }) {
     const url = hooks.get(channel);
     if (!url) return { ok: false, status: 0 };
     try {
       const response = await post(url, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: redactSecrets(content), allowed_mentions: { parse: [] } }),
+        body: JSON.stringify({ ...(typeof payload === 'string' ? { content: redactSecrets(payload) } : {
+          ...(payload.content !== undefined ? { content: redactSecrets(payload.content) } : {}),
+          ...(payload.embeds ? { embeds: payload.embeds.slice(0, 10).map(e => ({
+            ...e, ...(e.title !== undefined ? { title: clip(redactSecrets(e.title), 256) } : {}),
+            ...(e.description !== undefined ? { description: clipMarkdown(redactSecrets(e.description), 4000) } : {}),
+            ...(e.author ? { author: { name: clip(redactSecrets(e.author.name), 256) } } : {}),
+            ...(e.footer ? { footer: { text: clip(redactSecrets(e.footer.text), 2048) } } : {}),
+            ...(e.fields ? { fields: e.fields.slice(0, 25).map(f => ({ ...f, name: clip(redactSecrets(f.name), 256), value: clipMarkdown(redactSecrets(f.value), 1024) })) } : {}),
+          })) } : {}),
+        }), allowed_mentions: { parse: [] } }),
       });
       return { ok: response.ok, status: response.status };
     } catch {
@@ -90,7 +119,7 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
 
   // Only opaque episode keys and fixed status codes survive a restart.
   const file = path.join(dir, 'discord-held.json');
-  const held = { needs_you: new Set<string>(), limits: new Set<string>(), alerts: new Set<string>() };
+  const held = { needs_you: new Set<string>(), limits: new Set<string>(), alerts: new Set<string>(), briefs: new Set<string>() };
   const cap = 100;
   const notified = new Set<string>();
   try {
@@ -181,7 +210,7 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
       if ((retry.get(c) ?? 0) > now()) return;
       retry.set(c, now() + 60_000);
       const batch = [...keys];
-      const status = { needs_you: 'agents still need input', limits: 'provider quota errors', alerts: 'Hub health errors' };
+      const status = { needs_you: 'agents still need input', limits: 'provider quota errors', alerts: 'Hub health errors', briefs: 'research announcements' };
       const result = await send(c, `Quiet hours summary — ${status[c]}: ${batch.length}`);
       if (result.ok) {
         for (const key of batch) keys.delete(key);
@@ -195,8 +224,36 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
   let healthStatus: unknown;
   return {
     quietHours: window?.label ?? '',
+    configured: Object.fromEntries(channels.map(c => [c, hooks.has(c)])) as Record<Channel, boolean>,
     watchAgents: hooks.has('needs_you'),
     blocked, flush,
+    async postBrief(input: { title?: string; summary: string; topicId?: string; source?: string; domain?: string; channel?: 'briefs' | 'alerts' }) {
+      const targetChannel: Channel = input.channel === 'alerts' ? 'alerts' : 'briefs';
+      if (!hooks.has(targetChannel)) return { ok: false, status: 0, configured: false };
+      const header = [input.title && `**${clip(input.title, 160)}**`, input.topicId && `Topic: ${clip(input.topicId, 100)}`, input.source && `Source: ${clip(input.source, 100)}`, input.domain && `Domain: ${clip(input.domain, 40)}`].filter(Boolean).join(' · ');
+      const body = clip(input.summary, 1600);
+      const result = await send(targetChannel, [header, body].filter(Boolean).join('\n'));
+      return { ...result, configured: true };
+    },
+    brief(input: BriefAnnouncement) {
+      if (!hooks.has('briefs')) return;
+      const label = input.kind === 'topic_created' ? 'Research topic saved' : 'Research brief updated';
+      const count = input.newSourcesCount ?? 0;
+      const details = [
+        code(redactSecrets(input.topicId), 64),
+        count > 0 && `+${count} new source${count === 1 ? '' : 's'}`,
+        input.provider && code(redactSecrets(input.provider), 40),
+        input.model && code(redactSecrets(input.model), 80),
+      ].filter(Boolean).join(' · ');
+      const excerpt = redactSecrets(input.summary ?? '').trim();
+      const message = [
+        `🔬 **${label}** — ${code(redactSecrets(input.title), 160)}`,
+        details,
+        excerpt && `> ${code(excerpt, 400)}`,
+      ].filter(Boolean).join('\n');
+      const key = createHash('sha256').update(input.kind + ':' + input.topicId).digest('hex');
+      notify('briefs', key, message);
+    },
     /** Only an actual quota hit (work rerouted) is an error; "near the limit" is a warning and is not sent. */
     limit(provider: string, fallback = false, detail = '') {
       if (!fallback) return;

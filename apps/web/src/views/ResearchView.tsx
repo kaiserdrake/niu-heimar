@@ -26,6 +26,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Workflow,
   X,
 } from 'lucide-react';
 import { errorMessage, hubFetch } from '../api';
@@ -37,6 +38,11 @@ import { Markdown } from '../components/notes/Markdown';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { formatRelativeShort } from '../lib/format';
 import { ResearchModelSelector } from '../components/ResearchModelSelector';
+import {
+  getTopicIdsReferencedByAutomation,
+  summarizeTrigger,
+  type NormalizedAutomation,
+} from '../components/automation/helpers';
 import type { ThemeTokens } from '../theme';
 import type {
   ChatAttachment,
@@ -100,6 +106,8 @@ export interface ResearchViewProps {
   onOpenProviders: () => void;
   onOpenRouting: () => void;
   onOpenVaultNote?: (noteId: string) => void;
+  automations?: NormalizedAutomation[];
+  onOpenAutomation?: (automationId: string) => void;
   onNotify?: (msg: string) => void;
   nowTick: number;
   fontSize?: number;
@@ -338,6 +346,8 @@ export function ResearchView({
   onOpenProviders,
   onOpenRouting,
   onOpenVaultNote,
+  automations = [],
+  onOpenAutomation,
   onNotify,
   nowTick,
   fontSize,
@@ -633,6 +643,23 @@ export function ResearchView({
 
       // Intercept in-view slash commands before streaming
       if (!editId && attached.length === 0 && text.startsWith('/')) {
+        const briefMatch = /^\/brief(?:\s+([\s\S]*))?$/i.exec(text);
+        if (briefMatch) {
+          setPromptInput('');
+          const history = selectedTopicId ? topicMessages : ephemeralDraft.messages;
+          const summary = (briefMatch[1] || '').trim() || topicDetail?.brief_markdown?.trim() || [...history].reverse().find((m) => m.role === 'assistant')?.content?.trim() || '';
+          if (!summary) {
+            onNotify?.('Nothing to send yet — run a research query or pass `/brief <summary>`.');
+            return;
+          }
+          try {
+            const response = await fetch('/api/notifications/brief', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: topicDetail?.title || ephemeralDraft.draftTitle || 'Research Brief', summary, topicId: selectedTopicId || undefined, source: 'research', domain }) });
+            const payload = await response.json();
+            if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
+            onNotify?.('Sent brief to Discord');
+          } catch (error) { onNotify?.(error instanceof Error ? error.message : String(error)); }
+          return;
+        }
         const resMatch = /^\/research(?:\s+([\s\S]+))?$/i.exec(text);
         if (resMatch) {
           const arg = (resMatch[1] || '').trim();
@@ -952,6 +979,9 @@ export function ResearchView({
       replyTo,
       topicMessages,
       topicDetail?.id,
+      topicDetail?.title,
+      topicDetail?.brief_markdown,
+      domain,
       loadingTopic,
       isTopicRefreshing,
       activeGroundingOn,
@@ -999,6 +1029,13 @@ export function ResearchView({
           setActiveTab('thread');
         },
       },
+      {
+        id: 'res-brief',
+        label: '/brief',
+        desc: 'Send this brief (or custom summary) to Discord (DISCORD_WEBHOOK_BRIEFS)',
+        insert: '/brief ',
+        run: () => void submitPromptText('/brief'),
+      },
     ];
     if (!selectedTopicId) {
       cmds.push(
@@ -1028,7 +1065,7 @@ export function ResearchView({
       });
     }
     return cmds;
-  }, [selectedTopicId, onSelectEphemeral, onClearEphemeral, onNotify, onRefreshTopic]);
+  }, [selectedTopicId, onSelectEphemeral, onClearEphemeral, onNotify, onRefreshTopic, submitPromptText]);
 
   const runsById = useMemo(() => {
     const map = new Map<string, ResearchRunRecord>();
@@ -1042,6 +1079,22 @@ export function ResearchView({
   }, [selectedRunId, runsById]);
 
   const briefMarkdownToShow = displayedRun ? displayedRun.brief_snapshot : topicDetail?.brief_markdown || '';
+
+  const linkedAutomations = useMemo(() => {
+    if (!topicDetail || automations.length === 0) return [];
+    const topicTags = new Set((topicDetail.tags || []).map((tg) => tg.toLowerCase()));
+    return automations.filter((auto) => {
+      if (!auto.enabled) return false;
+      if (topicDetail.automation_meta?.lastAutomationJobId === auto.id) return true;
+      const refs = getTopicIdsReferencedByAutomation(auto);
+      if (refs.topicIds.has(topicDetail.id)) return true;
+      if (refs.allTracked && Boolean(topicDetail.tracking_enabled)) return true;
+      for (const tg of refs.tags) {
+        if (topicTags.has(tg)) return true;
+      }
+      return false;
+    });
+  }, [topicDetail, automations]);
 
   const handleCopyTopicId = async () => {
     if (!topicDetail) return;
@@ -1278,6 +1331,34 @@ export function ResearchView({
                   <Sparkles className="w-3 h-3" />
                   {topicDetail.tracking_enabled ? 'Tracked' : 'Track'}
                 </button>
+              )}
+
+              {topicDetail && linkedAutomations.length > 0 && (
+                <a
+                  href={`#/automation/${encodeURIComponent(linkedAutomations[0].id)}`}
+                  onClick={(e) => {
+                    if (onOpenAutomation) {
+                      e.preventDefault();
+                      onOpenAutomation(linkedAutomations[0].id);
+                    }
+                  }}
+                  className="h-6 px-2 rounded-md text-[10.5px] font-medium inline-flex items-center gap-1 shrink-0 transition-opacity hover:opacity-85"
+                  style={{
+                    backgroundColor: `${t.blue}1a`,
+                    border: `1px solid ${t.blue}44`,
+                    color: t.blue,
+                  }}
+                  title={linkedAutomations
+                    .map((a) => `${a.name} (${summarizeTrigger(a.trigger)})`)
+                    .join('\n')}
+                >
+                  <Workflow className="w-3 h-3 shrink-0" />
+                  <span className="truncate max-w-[140px]">
+                    {linkedAutomations.length === 1
+                      ? summarizeTrigger(linkedAutomations[0].trigger)
+                      : `${linkedAutomations.length} automations`}
+                  </span>
+                </a>
               )}
             </>
           )}

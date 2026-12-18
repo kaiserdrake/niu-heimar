@@ -24,6 +24,28 @@ import type {
   VaultNoteRecord,
 } from './types.js';
 
+import type { AutomationRecord, AutomationRunRecord, AutomationStepRunRecord } from './automation/types.js';
+import { redactSecrets } from './guard.js';
+
+const automationColumns = {
+  automations: [
+    'name', 'description', 'domain', 'project_id', 'enabled', 'trigger_json', 'steps_json', 'limiter_json',
+    'concurrency_policy', 'on_lock_policy', 'notify_policy', 'next_run_at', 'last_run_at', 'last_run_status',
+    'last_run_id', 'unread_failures', 'created_at', 'updated_at',
+  ],
+  automation_runs: [
+    'automation_id', 'trigger_kind', 'trigger_meta_json', 'status', 'dry_run', 'has_changes', 'summary',
+    'error', 'total_tokens_in', 'total_tokens_out', 'token_source', 'token_limit_preset',
+    'token_limit_scope', 'token_limit_max', 'token_limit_prior_used', 'limit_reached',
+    'limit_reached_step_id', 'duration_ms', 'started_at', 'finished_at',
+  ],
+  automation_step_runs: [
+    'run_id', 'step_id', 'step_index', 'step_name', 'step_type', 'status', 'input_json', 'output_json',
+    'logs_text', 'provider', 'model', 'tokens_in', 'tokens_out', 'token_source', 'duration_ms', 'error',
+    'started_at', 'finished_at',
+  ],
+};
+
 export function expandHome(p: string): string {
   return p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p;
 }
@@ -105,8 +127,243 @@ export class HubDatabase {
     this.migrate();
   }
 
+  // Use a fixed column allowlist for both partial updates and inserts with SQLite defaults.
+  private writeAutomationRow(table: keyof typeof automationColumns, id: string, fields: object, insert: boolean) {
+    const columns: string[] = [];
+    const values: (string | number | null)[] = [];
+    for (const column of automationColumns[table]) {
+      if (!Object.hasOwn(fields, column)) continue;
+      let value = Reflect.get(fields, column);
+      if (value === undefined) continue;
+      if (!insert && ['automation_id', 'run_id', 'created_at'].includes(column)) continue;
+      if (typeof value === 'string' && ['logs_text', 'error', 'summary'].includes(column)) {
+        value = redactSecrets(value);
+        if (column === 'logs_text' && Buffer.byteLength(value) > 65536) {
+          value = Buffer.from(value).subarray(0, 65536).toString('utf8').replace(/\uFFFD$/, '');
+        }
+      }
+      columns.push(column);
+      values.push(value);
+    }
+    if (!columns.length) return;
+    if (insert) {
+      this.db.prepare(`INSERT INTO ${table} (id, ${columns.join(', ')})
+        VALUES (?, ${columns.map(() => '?').join(', ')})`).run(id, ...values);
+    } else {
+      const sets = columns.map(column => `${column} = ?`);
+      this.db.prepare(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
+    }
+  }
+
+  listAutomations(): AutomationRecord[] {
+    return this.db.prepare(`SELECT * FROM automations
+      ORDER BY name COLLATE NOCASE, id`).all() as unknown as AutomationRecord[];
+  }
+
+  getAutomation(id: string): AutomationRecord | null {
+    return (this.db.prepare('SELECT * FROM automations WHERE id = ?').get(id) as unknown as AutomationRecord) ?? null;
+  }
+
+  createAutomation(input: Partial<AutomationRecord> & Pick<AutomationRecord, 'name' | 'trigger_json'>) {
+    const id = input.id ?? `auto-${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+    this.writeAutomationRow('automations', id, { created_at: now, updated_at: now, ...input }, true);
+    return this.getAutomation(id)!;
+  }
+
+  updateAutomation(id: string, patch: Partial<Omit<AutomationRecord, 'id' | 'created_at'>>) {
+    this.writeAutomationRow('automations', id, { ...patch, updated_at: new Date().toISOString() }, false);
+    return this.getAutomation(id);
+  }
+
+  deleteAutomation(id: string) {
+    return this.db.prepare('DELETE FROM automations WHERE id = ?').run(id).changes > 0;
+  }
+
+  listDueAutomations(now = new Date().toISOString()): AutomationRecord[] {
+    return this.db.prepare(`SELECT * FROM automations WHERE enabled = 1 AND next_run_at <= ?
+      ORDER BY next_run_at, id`).all(now) as unknown as AutomationRecord[];
+  }
+
+  advanceNextRunAt(id: string, expected: string, next: string | null): boolean {
+    if (next !== null && !(Date.parse(next) > Date.parse(expected))) throw new Error('Schedule must advance');
+    return this.db.prepare(`UPDATE automations SET next_run_at = ?
+      WHERE id = ? AND enabled = 1 AND next_run_at = ?`).run(next, id, expected).changes > 0;
+  }
+
+  createAutomationRun(input: Partial<AutomationRunRecord> & Pick<AutomationRunRecord, 'automation_id' | 'trigger_kind'>) {
+    const id = input.id ?? `arun-${crypto.randomUUID()}`;
+    this.writeAutomationRow('automation_runs', id, {
+      status: 'queued', started_at: new Date().toISOString(), ...input,
+    }, true);
+    return this.getAutomationRun(id)!;
+  }
+
+  updateAutomationRun(id: string, patch: Partial<Omit<AutomationRunRecord, 'id' | 'automation_id'>>) {
+    this.writeAutomationRow('automation_runs', id, patch, false);
+    return this.getAutomationRun(id);
+  }
+
+  getAutomationRun(id: string): AutomationRunRecord | null {
+    return (this.db.prepare('SELECT * FROM automation_runs WHERE id = ?').get(id) as unknown as AutomationRunRecord) ?? null;
+  }
+
+  listAutomationRuns(options: {
+    automationId?: string; status?: AutomationRunRecord['status']; limit?: number;
+  } = {}): AutomationRunRecord[] {
+    const { automationId, status, limit = 50 } = options;
+    return this.db.prepare(`SELECT r.* FROM automation_runs r
+      WHERE (? IS NULL OR r.automation_id = ?) AND (? IS NULL OR r.status = ?)
+      ORDER BY r.started_at DESC, r.rowid DESC LIMIT ?`).all(
+      automationId ?? null, automationId ?? null,
+      status ?? null, status ?? null, Math.max(0, limit),
+    ) as unknown as AutomationRunRecord[];
+  }
+
+  createAutomationStepRun(input: Partial<AutomationStepRunRecord> &
+    Pick<AutomationStepRunRecord, 'run_id' | 'step_id' | 'step_index' | 'step_name' | 'step_type'>) {
+    const id = input.id ?? `astep-${crypto.randomUUID()}`;
+    this.writeAutomationRow('automation_step_runs', id, { status: 'pending', ...input }, true);
+    return this.getAutomationStepRun(id)!;
+  }
+
+  updateAutomationStepRun(id: string, patch: Partial<Omit<AutomationStepRunRecord, 'id' | 'run_id'>>) {
+    this.writeAutomationRow('automation_step_runs', id, patch, false);
+    return this.getAutomationStepRun(id);
+  }
+
+  getAutomationStepRun(id: string): AutomationStepRunRecord | null {
+    return (this.db.prepare('SELECT * FROM automation_step_runs WHERE id = ?').get(id) as unknown as AutomationStepRunRecord) ?? null;
+  }
+
+  listAutomationStepRuns(runId: string): AutomationStepRunRecord[] {
+    return this.db.prepare('SELECT * FROM automation_step_runs WHERE run_id = ? ORDER BY step_index, rowid')
+      .all(runId) as unknown as AutomationStepRunRecord[];
+  }
+
+  sumAutomationTokensSince(automationId: string, since: string, excludeRunId?: string): number {
+    const row = this.db.prepare(`SELECT coalesce(sum(total_tokens_in + total_tokens_out), 0) AS used
+      FROM automation_runs WHERE automation_id = ? AND started_at >= ? AND dry_run = 0
+      AND (? IS NULL OR id <> ?)`).get(automationId, since, excludeRunId ?? null, excludeRunId ?? null);
+    return Number(row!.used);
+  }
+
+  markInFlightRunsFailedOnBoot(): number {
+    const error = 'Hub restarted while automation run was in progress';
+    const now = new Date().toISOString();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`UPDATE automation_step_runs SET status = 'failed', error = ?, finished_at = ?
+        WHERE status IN ('pending', 'running') AND run_id IN (
+          SELECT id FROM automation_runs WHERE status IN ('queued', 'running')
+        )`).run(error, now);
+      this.db.prepare(`UPDATE automations SET last_run_status = 'failed', unread_failures = unread_failures + 1
+        WHERE last_run_id IN (SELECT id FROM automation_runs WHERE status IN ('queued', 'running') AND dry_run = 0)`).run();
+      const result = this.db.prepare(`UPDATE automation_runs SET status = 'failed', error = ?, finished_at = ?
+        WHERE status IN ('queued', 'running')`).run(error, now);
+      this.db.exec('COMMIT');
+      return Number(result.changes);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  pruneOldAutomationRuns(retentionDays: number, now = new Date()): number {
+    if (!Number.isSafeInteger(retentionDays) || retentionDays < 1) throw new Error('Invalid retention period');
+    const cutoff = (days: number) => new Date(now.getTime() - days * 86400000).toISOString();
+    const result = this.db.prepare(`WITH ranked AS (
+      SELECT r.id, r.started_at, r.status, r.token_limit_scope,
+        CASE WHEN json_valid(a.limiter_json) THEN json_extract(a.limiter_json, '$.scope') END AS scope,
+        row_number() OVER (PARTITION BY automation_id ORDER BY started_at DESC, r.rowid DESC) AS position
+      FROM automation_runs r JOIN automations a ON a.id = r.automation_id
+    )
+    DELETE FROM automation_runs WHERE id IN (
+      SELECT id FROM ranked WHERE position > 5 AND status NOT IN ('queued', 'running')
+        AND started_at < CASE WHEN scope = 'weekly' OR token_limit_scope = 'weekly' THEN ? ELSE ? END
+    )`).run(cutoff(Math.max(7, retentionDays)), cutoff(retentionDays));
+    return Number(result.changes);
+  }
+
   private migrate(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS automations (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        domain TEXT NOT NULL DEFAULT 'PERSONAL',
+        project_id TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        trigger_json TEXT NOT NULL,
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        limiter_json TEXT NOT NULL DEFAULT '{}',
+        concurrency_policy TEXT NOT NULL DEFAULT 'skip',
+        on_lock_policy TEXT NOT NULL DEFAULT 'run_non_agent',
+        notify_policy TEXT NOT NULL DEFAULT 'on_error',
+        next_run_at TEXT,
+        last_run_at TEXT,
+        last_run_status TEXT,
+        last_run_id TEXT,
+        unread_failures INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS automation_runs (
+        id TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+        trigger_kind TEXT NOT NULL,
+        trigger_meta_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL,
+        dry_run INTEGER NOT NULL DEFAULT 0,
+        has_changes INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL DEFAULT '',
+        error TEXT,
+        total_tokens_in INTEGER NOT NULL DEFAULT 0,
+        total_tokens_out INTEGER NOT NULL DEFAULT 0,
+        token_source TEXT NOT NULL DEFAULT 'exact',
+        token_limit_preset TEXT,
+        token_limit_scope TEXT,
+        token_limit_max INTEGER,
+        token_limit_prior_used INTEGER NOT NULL DEFAULT 0,
+        limit_reached INTEGER NOT NULL DEFAULT 0,
+        limit_reached_step_id TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT NOT NULL DEFAULT (datetime('now')),
+        finished_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS automation_step_runs (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES automation_runs(id) ON DELETE CASCADE,
+        step_id TEXT NOT NULL,
+        step_index INTEGER NOT NULL,
+        step_name TEXT NOT NULL,
+        step_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        input_json TEXT NOT NULL DEFAULT '{}',
+        output_json TEXT NOT NULL DEFAULT '{}',
+        logs_text TEXT NOT NULL DEFAULT '',
+        provider TEXT,
+        model TEXT,
+        tokens_in INTEGER NOT NULL DEFAULT 0,
+        tokens_out INTEGER NOT NULL DEFAULT 0,
+        token_source TEXT NOT NULL DEFAULT 'exact',
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        started_at TEXT,
+        finished_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_automations_due
+        ON automations(enabled, next_run_at) WHERE enabled = 1 AND next_run_at IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_automation_runs_auto
+        ON automation_runs(automation_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_automation_runs_window
+        ON automation_runs(automation_id, started_at, dry_run);
+      CREATE INDEX IF NOT EXISTS idx_automation_step_runs_run
+        ON automation_step_runs(run_id, step_index ASC);
+
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,

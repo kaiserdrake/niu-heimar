@@ -37,7 +37,7 @@ function setup(t: test.TestContext) {
   let time = date(12).getTime();
   const messages: string[] = [];
   const restart = () => createDiscord(dir, {
-    DISCORD_WEBHOOK_NEEDS_YOU: fake, DISCORD_WEBHOOK_LIMITS: fake, DISCORD_WEBHOOK_ALERTS: fake,
+    DISCORD_WEBHOOK_NEEDS_YOU: fake, DISCORD_WEBHOOK_LIMITS: fake, DISCORD_WEBHOOK_ALERTS: fake, DISCORD_WEBHOOK_BRIEFS: fake,
     DISCORD_QUIET_HOURS: '22:00-07:00',
   }, async (_, init) => {
     const data = JSON.parse(String(init?.body));
@@ -86,33 +86,74 @@ test('quiet queue survives restart, drops resolved agents and sends one summary 
   d.limit('codex', true);
   d.limit('claude', true);
   d.health({ status: 'unhealthy' });
+  const brief = { kind: 'topic_refreshed', topicId: 'res-1', title: 'Findings' } as const;
+  d.brief(brief);
+  d.brief(brief);
   await d.flush();
   assert.equal(messages.length, 0);
   const result = await d.test();
-  assert.deepEqual(Object.values(result), Array(3).fill({ ok: true, status: 204 }));
-  assert.equal(messages.splice(0).length, 3);
+  assert.deepEqual(Object.values(result), Array(4).fill({ ok: true, status: 204 }));
+  assert.deepEqual(messages.splice(0), ['9hub test — needs_you', '9hub test — limits', '9hub test — alerts', '9hub test — briefs']);
   const next = restart();
   next.limit('codex', true);
   advance(9 * 3600000);
   next.blocked([work]);
   await next.flush();
   await next.flush();
-  assert.equal(messages.length, 3);
+  assert.equal(messages.length, 4);
   assert.match(messages[0], /need input: 1$/);
   assert.match(messages[1], /quota errors: 2$/);
   assert.match(messages[2], /errors: 1$/);
+  assert.match(messages[3], /research announcements: 1$/);
   const again = restart();
   again.blocked([work]);
   advance(60000);
   again.blocked([work]);
   again.blocked([]);
   await again.flush();
-  assert.equal(messages.length, 3);
+  assert.equal(messages.length, 4);
+});
+
+test('briefs use the dedicated webhook and redact before clipping', async () => {
+  const messages: string[] = [];
+  const d = createDiscord('', { DISCORD_WEBHOOK_BRIEFS: fake }, async (url, init) => {
+    assert.equal(url, fake);
+    messages.push(JSON.parse(String(init?.body)).content);
+    return new Response(null, { status: 204 });
+  });
+  assert.deepEqual(d.configured, { needs_you: false, limits: false, alerts: false, briefs: true });
+  const topic = { topicId: 'res-1', title: 'A `topic`' };
+  d.brief({ ...topic, kind: 'topic_created' });
+  d.brief({
+    ...topic, kind: 'topic_refreshed', provider: 'gemini-api', model: 'flash', newSourcesCount: 2,
+    summary: 'glpat-abcdefghijklmnopqrst\n' + 'x'.repeat(500),
+  });
+  assert.match(messages[0], /Research topic saved.*`A 'topic'`\n`res-1`$/);
+  assert.match(messages[1], /Research brief updated.*\n`res-1` · \+2 new sources · `gemini-api` · `flash`/);
+  const excerpt = messages[1].split('\n')[2];
+  assert.match(excerpt, /^> `\[REDACTED\] x+…`$/);
+  assert.equal(excerpt.length, 404);
+  assert.deepEqual((await d.test()).briefs, { ok: true, status: 204 });
+  assert.equal(messages[2], '9hub test — briefs');
+});
+
+test('postBrief sends immediately, redacts secrets, and reports missing configuration', async () => {
+  const messages: string[] = [];
+  const d = createDiscord('', { DISCORD_WEBHOOK_BRIEFS: fake, DISCORD_QUIET_HOURS: '00:00-23:59' }, async (_, init) => {
+    messages.push(JSON.parse(String(init?.body)).content);
+    return new Response(null, { status: 204 });
+  });
+  assert.deepEqual(await d.postBrief({ title: 'Findings', topicId: 'topic-1', source: 'Research', summary: 'token glpat-abcdefghijklmnopqrst' }), { ok: true, status: 204, configured: true });
+  assert.match(messages[0], /Findings.*topic-1.*Research/);
+  assert.match(messages[0], /\[REDACTED\]/);
+  const missing = createDiscord('', {}, async () => new Response(null, { status: 204 }));
+  assert.deepEqual(await missing.postBrief({ summary: 'summary' }), { ok: false, status: 0, configured: false });
 });
 
 test('failed tests expose only status and continue across channels', async () => {
-  const d = createDiscord('', { DISCORD_WEBHOOK_ALERTS: fake }, async () => { throw Error('private'); });
-  assert.deepEqual(Object.values(await d.test()), Array(3).fill({ ok: false, status: 0 }));
+  const d = createDiscord('', { DISCORD_WEBHOOK_ALERTS: fake, DISCORD_WEBHOOK_BRIEFS: fake }, async () => { throw Error('private'); });
+  d.brief({ kind: 'topic_created', topicId: 'res-1', title: 'Findings' });
+  assert.deepEqual(Object.values(await d.test()), Array(4).fill({ ok: false, status: 0 }));
 });
 
 test('quota and fallback share a provider throttle, health resets after recovery', t => {
