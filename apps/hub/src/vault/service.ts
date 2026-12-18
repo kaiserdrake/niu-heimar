@@ -30,7 +30,7 @@ import { FileSettle } from './settle.js';
 import { VaultWatcher } from './watcher.js';
 import { WIKI_CURATOR_ROLE } from '../routing.js';
 import { refreshWikiProposals, wikiSections, type WikiPageLink } from './wikiPage.js';
-import { WIKI_FOLDER, isWikiRelPath, isProjectProposalFolder, isProposalFolder, isProtectedWikiFolder, isWikiFolder, wikiAdrNumber, wikiIdentity, wikiPageGeneration, wikiPageId,
+import { WIKI_FOLDER, isProjectProposalFolder, isProposalFolder, isProtectedWikiFolder, isWikiFolder, wikiAdrNumber, wikiIdentity, wikiPageGeneration, wikiPageId,
   isWikiSpec, validWikiSpecPath, wikiMigrationMove, wikiPaths, wikiProjectFolder, type WikiPath } from './wikiLayout.js';
 
 export type WikiProject = { id: string; domain: DomainName; name: string; machineId: string };
@@ -1465,15 +1465,9 @@ export class VaultService {
     return this.db.listVaultNotes().filter((n) => domainsCompatible(n.domain, domain));
   }
 
-  /** A WORK session reads other domains' Wiki only; nothing else crosses over. */
-  private foreignWiki(domain: DomainName, sessionId?: string): boolean {
-    return Boolean(sessionId) && this.options.sessionInfo?.(sessionId!)?.domain === 'WORK' && domain !== 'WORK';
-  }
-
-  public graph(domain: DomainName, sessionId?: string) {
-    const foreign = this.foreignWiki(domain, sessionId);
+  public graph(domain: DomainName) {
     return {
-      notes: this.visible(domain).filter(note => !foreign || isWikiRelPath(note.rel_path)).map((note) => {
+      notes: this.visible(domain).map((note) => {
         const fingerprint = note.disk_sha ?? sha256(note.markdown);
         let cached = this.graphLinks.get(note.id);
         if (cached?.fingerprint !== fingerprint) {
@@ -1487,8 +1481,7 @@ export class VaultService {
 
   public tree(domain: DomainName, sessionId?: string) {
     const session = sessionId ? this.options.sessionInfo?.(sessionId) : undefined;
-    const foreign = this.foreignWiki(domain, sessionId);
-    if (sessionId && session?.domain !== domain && !foreign) throw new VaultError(403, 'Session domain mismatch');
+    if (sessionId && session?.domain !== domain) throw new VaultError(403, 'Session domain mismatch');
     const linked = new Set(
       sessionId
         ? (
@@ -1498,7 +1491,7 @@ export class VaultService {
           ).map((r) => r.note_id)
         : []
     );
-    const visible = this.visible(domain).filter(n => !foreign || isWikiRelPath(n.rel_path));
+    const visible = this.visible(domain);
     const pending = new Set(visible.filter(n => n.delete_pending && n.domain === domain).map(n => n.id));
     const scoped = visible.map((note) => {
       const inSession = linked.has(note.id) && (!session || session.domain === domain);
@@ -1506,11 +1499,11 @@ export class VaultService {
       return { ...this.summary(note), inSession, inProject };
     });
     this.folderPath(domain);
-    const folders = this.listFolders(domain, this.store.walk(domain).dirs).filter(f => !foreign || /^wiki(?:\/|$)/i.test(f));
+    const folders = this.listFolders(domain, this.store.walk(domain).dirs);
     return {
       syncRunning: this.running(domain),
-      pendingDeletes: foreign ? [] : scoped.filter(n => pending.has(n.id) && !n.conflict),
-      deleted: foreign ? [] : (this.db.db.prepare(
+      pendingDeletes: scoped.filter(n => pending.has(n.id) && !n.conflict),
+      deleted: (this.db.db.prepare(
         'SELECT * FROM vault_notes WHERE domain = ? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC'
       ).all(domain) as unknown as VaultNoteRecord[]).map(n => {
         // Same membership rules as live notes, so Trash can follow the scope and type filters.

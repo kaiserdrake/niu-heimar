@@ -201,16 +201,9 @@ test('WORK-bound requests get 403 for other domains; PERSONAL sessions are unaff
   t.after(() => app.close());
   const get = async (url: string) => (await app.inject({ method: 'GET', url: '/api/vault' + url })).statusCode;
   for (const other of ['PERSONAL', 'EXTRAS']) {
+    assert.equal(await get(`/tree?domain=${other}&sessionId=w1`), 403);
     assert.equal(await get(`/search?domain=${other}&q=x&sessionId=w1`), 403);
   }
-  // Other domains' Wiki is readable from WORK; nothing else of theirs is.
-  const tree = async (domain: string) => (await app.inject({ method: 'GET', url: `/api/vault/tree?domain=${domain}&sessionId=w1` })).json();
-  assert.deepEqual((await tree('PERSONAL')).notes, []);
-  assert.deepEqual((await tree('PERSONAL')).deleted, []);
-  const wikiNote = e.vault.create({ title: 'Wiki page', folder: 'Wiki/Learnings', isProposal: false, domain: 'PERSONAL' });
-  assert.deepEqual((await tree('PERSONAL')).notes.map((n: { id: string }) => n.id), [wikiNote.id]);
-  assert.equal(await get(`/notes/${wikiNote.id}?sessionId=w1`), 200);
-  assert.equal((await app.inject({ method: 'PUT', url: `/api/vault/notes/${wikiNote.id}`, payload: { sessionId: 'w1', domain: 'PERSONAL' } })).statusCode, 403);
   assert.equal(await get(`/notes/${personal.id}?sessionId=w1`), 403);
   assert.equal(await get(`/notes/loose?sessionId=w1`), 403); // UNASSIGNED is never WORK's
   assert.equal(await get(`/tree?domain=WORK&sessionId=w1`), 200);
@@ -255,6 +248,6 @@ test('tree().deleted carries scope, type and status, and keeps the session guard
   assert.ok(bare.every((r) => !r.inSession && !r.inProject));
   assert.ok(!bare.some((r) => r.title === 'Work'));
   assert.deepEqual(byTitle(e.vault.tree('WORK', 'w1').deleted), ['Work']);
-  assert.deepEqual(e.vault.tree('PERSONAL', 'w1').notes.filter(n => !/\/Wiki\//.test(n.relPath)), []); // WORK sees other domains' Wiki only
+  assert.throws(() => e.vault.tree('PERSONAL', 'w1'), /Session domain mismatch/);
   assert.throws(() => e.vault.tree('WORK', 's1'), /Session domain mismatch/);
 });

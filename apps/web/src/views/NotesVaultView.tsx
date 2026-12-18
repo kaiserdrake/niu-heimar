@@ -61,7 +61,6 @@ export function NotesVaultView({
   const data = useNoteTree(activeDomain, sessionId, 'full');
   const notes = allTreeNotes(data.tree);
   const [mode, setMode] = useState<'Note' | 'Graph'>('Note');
-  const [localOpen, setLocalOpen] = useState(true);
   const [wikiQueueRequests, setWikiQueueRequests] = useState(() => new Set<string>());
   const [depth, setDepth] = useState(1);
   const [graphSettings, changeGraphSettings] = useGraphSettings(activeDomain);
@@ -97,7 +96,8 @@ export function NotesVaultView({
   if (okRef.current.key !== contextKey) okRef.current = { key: contextKey, ids: new Set() };
   if (data.tree && isAllowedNote(selectedId, data.tree.notes, data.tree.archived)) okRef.current.ids.add(selectedId);
   const allowed = okRef.current.ids.has(selectedId);
-  const readSid = readSession(activeDomain, sessionId);
+  const selectedDomain = notes.find(n => n.id === selectedId)?.domain;
+  const readSid = readSession(selectedDomain && selectedDomain !== 'UNASSIGNED' ? selectedDomain : activeDomain, sessionId, activeDomain);
   const graphKey = JSON.stringify([contextKey, data.domains]);
   const reading = mode === 'Note' && Boolean(selectedId && allowed && !compare);
   const graphResult = useGraphEntries(mode === 'Graph' || reading, activeDomain, sessionId, data.domains.join(','));
@@ -262,7 +262,7 @@ export function NotesVaultView({
               graphLinks={selectedLinks}
               linksStatus={linksStatus}
               renderLocalGraph={reading ? openNote => (
-                <FloatingGraphPanel title="Local Graph" enabled={localOpen} onToggleEnabled={() => setLocalOpen(open => !open)} t={t}>
+                <FloatingGraphPanel title="Local Graph" t={t}>
                   <NoteGraph
                     key={JSON.stringify([graphKey, selectedId])}
                     active

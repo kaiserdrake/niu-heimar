@@ -61,8 +61,9 @@ export function NoteReader({
   notify: (message: string, kind?: ToastItem['kind']) => void;
   t: ThemeTokens;
 }) {
-  /** Sent on every read so the hub itself refuses notes outside a WORK session's domain. */
-  const readSid = readSession(activeDomain, sessionId);
+  /** Sent for the session's own WORK notes so the hub enforces them; other domains are read by the dashboard, unscoped. */
+  const noteDomain = allNotes.find(n => n.id === noteId)?.domain;
+  const readSid = readSession(noteDomain && noteDomain !== 'UNASSIGNED' ? noteDomain : activeDomain, sessionId, activeDomain);
   const { ask, dialog: confirmDialog } = useConfirm(t);
   const [note, setNote] = useState<NoteDetail | null>(null);
   /** A newer body that arrived while reading a proposal; it must be viewed before it can be approved. */

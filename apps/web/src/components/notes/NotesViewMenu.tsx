@@ -75,7 +75,7 @@ export function NotesViewMenu({
           );
         })}
       </Group>
-      <Group t={t} label="Domain" note="At least one domain stays selected. Unsorted notes come with PERSONAL and EXTRAS. In WORK sessions, PERSONAL and EXTRAS show only their Wiki.">
+      <Group t={t} label="Domain" note="At least one domain stays selected. Unsorted notes come with PERSONAL and EXTRAS.">
         {domainOptions.map((d) => (
           <button
             key={d.id} type="button" aria-pressed={d.selected} disabled={!!d.disabled} title={d.disabled ?? undefined}

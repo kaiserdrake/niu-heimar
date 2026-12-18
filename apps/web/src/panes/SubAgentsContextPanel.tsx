@@ -148,8 +148,9 @@ export function SubAgentsContextPanel({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const panDrag = useRef<{ id: number; x: number; y: number; from: { x: number; y: number }; moved: boolean } | null>(null);
   const [panning, setPanning] = useState(false);
-  // Finished agents are open by default: these hold the "N finished" groups and finished cards the user collapsed.
-  const [closedGroups, setClosedGroups] = useState<Set<string>>(() => new Set());
+  // "N finished" groups are collapsed until the user expands them; this holds the ones they opened.
+  // closedFinished holds finished cards the user collapsed once shown.
+  const [openGroups, setOpenGroups] = useState<Set<string>>(() => new Set());
   const [closedFinished, setClosedFinished] = useState<Set<string>>(() => new Set());
   const toggleIn = (set: Set<string>, id: string) => {
     const next = new Set(set);
@@ -158,7 +159,7 @@ export function SubAgentsContextPanel({
   };
   useEffect(() => {
     setPan({ x: 0, y: 0 });
-    setClosedGroups(new Set());
+    setOpenGroups(new Set());
     setClosedFinished(new Set());
     setAgentMenu(null);
   }, [sessionId]);
@@ -266,7 +267,7 @@ export function SubAgentsContextPanel({
     const children = node.children.filter(child => !child.folded);
     const foldedKids = node.children.filter(child => child.folded);
     const finishedCount = compact ? 0 : foldedKids.reduce((n, c) => n + countFolded(c), 0);
-    const groupOpen = !compact && !closedGroups.has(ag.id);
+    const groupOpen = !compact && openGroups.has(ag.id);
     const completed = groupOpen ? foldedKids : [];
     const dot = agentDot(displayedStatus(ag), lead ? leadWaiting : undefined);
     const color = dot.color === 'gray' ? t.textSecondary : t[dot.color];
@@ -363,7 +364,7 @@ export function SubAgentsContextPanel({
           <div className="relative pl-5 pt-1.5">
             {completed.length > 0 && <span className="absolute top-0 left-2 h-full w-px" style={{ background: t.textMuted }} />}
             <span className="absolute top-0 left-2 h-5 w-3 border-l border-b" style={{ borderColor: t.textMuted }} />
-            <button type="button" aria-expanded={groupOpen} onClick={() => setClosedGroups(v => toggleIn(v, ag.id))}
+            <button type="button" aria-expanded={groupOpen} onClick={() => setOpenGroups(v => toggleIn(v, ag.id))}
               className="w-full text-left rounded-lg h-7 px-2 text-xs"
               style={{ backgroundColor: t.bgChrome, color: t.textSecondary, border: `1px solid ${t.border}` }}>
               {groupOpen ? '▾' : '▸'} {finishedCount} finished

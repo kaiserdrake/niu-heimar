@@ -7,7 +7,6 @@ import { cleanFeedback } from './approval.js';
 import { buildVaultBrief } from './brief.js';
 import { domainsCompatible, VaultConflictError, VaultError, type SessionInfo, type VaultService, type NoteDetail } from './service.js';
 import type { WikiJobs } from './wikiJobs.js';
-import { isWikiRelPath } from './wikiLayout.js';
 
 /** Forward vault changes without broadcasting note bodies. */
 export function forwardVaultEvents(vault: VaultService, emit: (event: string, payload: unknown) => void): void {
@@ -86,14 +85,10 @@ export function registerVaultRoutes(
     const session = typeof sid === 'string' && deps.sessionInfo(sid);
     if (!session || (body?.sessionId !== undefined && body.sessionId !== sid))
       return reply.code(404).send({ error: 'Session not found' });
-    // A WORK session may read other domains' Wiki (tree, graph, single note); the service and the note check below limit it to Wiki paths.
-    const wikiRead = session.domain === 'WORK' && req.method === 'GET' &&
-      ['/api/vault/tree', '/api/vault/graph', '/api/vault/notes/:id'].includes(req.routeOptions.url ?? '');
-    if (!wikiRead && [query.domain, body?.domain, params.domain].some(d => d !== undefined && d !== session.domain))
+    if ([query.domain, body?.domain, params.domain].some(d => d !== undefined && d !== session.domain))
       return reply.code(session.domain === 'WORK' ? 403 : 400).send({ error: 'Session domain mismatch' });
     const id = params.id ?? (typeof body?.id === 'string' ? body.id : undefined);
     const note = id && (db.getVaultNote(id) ?? (req.method === 'GET' ? vault.noteAtPath(id) : undefined));
-    if (wikiRead && note && isWikiRelPath(note.rel_path)) return;
     // WORK sessions get an explicit 403 for cross-domain reads; other denials stay 404.
     if (note && !domainsCompatible(note.domain, session.domain) && session.domain === 'WORK' && req.method === 'GET')
       return reply.code(403).send({ error: 'Note belongs to another domain' });
@@ -128,7 +123,7 @@ export function registerVaultRoutes(
 
   app.get<{ Querystring: { domain?: string; sessionId?: string } }>('/api/vault/graph', async ({ query }, reply) => {
     reply.header('Cache-Control', 'no-store');
-    return run(reply, () => vault.graph(domainOf(query.domain), query.sessionId));
+    return run(reply, () => vault.graph(domainOf(query.domain)));
   });
 
   const wiki = deps.wiki;

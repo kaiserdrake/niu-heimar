@@ -272,7 +272,7 @@ export function useNoteTree(domain: DomainName, sessionId?: string, surface: Not
     if (currentKey.current !== key) return;
     const seq = ++seqRef.current;
     const sources = domainsKey.split(',') as DomainName[];
-    void Promise.allSettled(sources.map((d) => fetchNoteTree(d, d === domain || domain === 'WORK' ? sessionId || undefined : undefined)))
+    void Promise.allSettled(sources.map((d) => fetchNoteTree(d, d === domain ? sessionId || undefined : undefined)))
       .then((results) => {
         if (seq !== seqRef.current) return;
         const trees = new Map<DomainName, NoteTree>();
@@ -626,7 +626,7 @@ export function NotesTree({
       // The session id goes only with a WORK note deleted from a WORK session; never from PERSONAL/EXTRAS.
       await deleteNoteToTrash(note, readSession(note.domain === 'UNASSIGNED' ? domain : note.domain, sessionId, domain));
       if (!hasUnsavedDraft(note.id)) closeNoteWindow(note.id);
-      if (getBookmarkedNote(domain) === note.id) setBookmarkedNote(domain, null);
+      if (getBookmarkedNote(domain) === note.id) setBookmarkedNote(null);
       notify(`Moved ${note.title} to Trash`, 'success');
     });
   };
@@ -719,11 +719,11 @@ export function NotesTree({
           },
           { id: 'read', label: 'Open in Notes view', onSelect: () => onOpenInNotes(note.id) },
           {
-            id: 'bookmark', disabled: !local,
+            id: 'bookmark',
             label: note.id === bookmarkedId ? 'Remove bookmark' : 'Bookmark',
             onSelect: () => {
               const remove = note.id === bookmarkedId;
-              setBookmarkedNote(domain, remove ? null : note.id);
+              setBookmarkedNote(remove ? null : note.id);
               notify(remove ? 'Bookmark removed' : `Bookmarked ${note.title}. Ctrl+Space, ? opens it.`);
             },
           },
@@ -1122,7 +1122,7 @@ export function NotesTree({
               {scope !== 'session' && n.inSession && (
                 <span title="Current session" className="text-[10px] shrink-0" style={{ color: t.cyan }}>S</span>
               )}
-              {isLocal(n.domain, domain) && n.id === bookmarkedId && (
+              {n.id === bookmarkedId && (
                 <Bookmark className="w-3 h-3 shrink-0" style={{ color: t.cyan }} aria-label="Bookmarked" />
               )}
               {(n.conflict || n.domain === 'UNASSIGNED') && (

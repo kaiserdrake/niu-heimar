@@ -42,7 +42,7 @@ import {
   toggleTaskList,
   type TextEdit,
 } from '../../lib/editorTransforms';
-import { fetchNoteTree, fetchNote, readSession, NoteConflictError, saveNote, uploadImage, type NoteDetail } from '../../lib/vaultApi';
+import { fetchNoteTree, fetchNote, NoteConflictError, saveNote, uploadImage, type NoteDetail } from '../../lib/vaultApi';
 import type { ThemeTokens } from '../../theme';
 import { Modal } from '../Modal';
 import { EditorToolbar } from './EditorToolbar';
@@ -263,7 +263,7 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
     const draft = readStored<Draft>(draftKey(id));
     let next: Doc;
     try {
-      const note = await fetchNote(id, readSession(activeDomain, sessionId));
+      const note = await fetchNote(id); // any domain: the editor opens notes regardless of the session's domain
       // An earlier load can finish after the editor has already accepted edits or a refresh.
       if (docRef.current) {
         update((d) => applyServer(d, note, sendingRef.current));
@@ -284,17 +284,17 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
     }
     docRef.current = next;
     setDocState(next);
-  }, [id, restored, update, activeDomain, sessionId]);
+  }, [id, restored, update]);
 
   const refresh = useCallback(async () => {
     if (!docRef.current) return;
     try {
-      const note = await fetchNote(id, readSession(activeDomain, sessionId));
+      const note = await fetchNote(id); // any domain: the editor opens notes regardless of the session's domain
       update((d) => applyServer(d, note, sendingRef.current));
     } catch (err) {
       if (isNotFound(err)) update((d) => ({ ...d, deleted: true }));
     }
-  }, [id, update, activeDomain, sessionId]);
+  }, [id, update]);
 
   useEffect(() => {
     void load();

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
-import { Eye, Maximize2, Minimize2, Minus, Network } from 'lucide-react';
+import { Maximize2, Minimize2, Minus, Network } from 'lucide-react';
 import type { ThemeTokens } from '../../theme';
 import { defaultPanel, dragPanel, shownPanel, validPanel, type PanelBox, type PanelGeom } from '../../lib/graphPanel';
 
@@ -39,10 +39,8 @@ function getZoom(): number {
  * A draggable, resizable, collapsible panel floating over its (relatively positioned) parent, like the
  * note editor windows. The title bar holds the on/off switch and the collapse button.
  */
-export function FloatingGraphPanel({ title, enabled, onToggleEnabled, children, t }: {
+export function FloatingGraphPanel({ title, children, t }: {
   title: string;
-  enabled: boolean;
-  onToggleEnabled: () => void;
   children: ReactNode;
   t: ThemeTokens;
 }) {
@@ -134,19 +132,7 @@ export function FloatingGraphPanel({ title, enabled, onToggleEnabled, children, 
           >
             <Network className="w-3.5 h-3.5 shrink-0" style={{ color: t.textSecondary }} />
             <span className="truncate text-[12px]" style={{ color: t.textPrimary }}>{title}</span>
-            {!enabled && <span className="text-[11px] whitespace-nowrap" style={{ color: t.textMuted }}>Off</span>}
             <span className="flex-1" />
-            <button
-              type="button"
-              className={iconButton}
-              style={{ color: enabled ? t.blue : t.textSecondary }}
-              aria-pressed={enabled}
-              aria-label="Graph"
-              title={enabled ? 'Hide graph' : 'Show graph'}
-              onClick={onToggleEnabled}
-            >
-              <Eye className="w-3.5 h-3.5" />
-            </button>
             <button
               type="button"
               className={iconButton}
@@ -168,15 +154,7 @@ export function FloatingGraphPanel({ title, enabled, onToggleEnabled, children, 
               {maximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             </button>
           </div>
-          {(
-            <div className="flex min-h-0 flex-1 flex-col">
-              {enabled ? children : (
-                <div className="flex flex-1 items-center justify-center px-3 text-center font-mono text-[11px]" style={{ color: t.textMuted }}>
-                  Local graph is off
-                </div>
-              )}
-            </div>
-          )}
+          <div className="flex min-h-0 flex-1 flex-col">{children}</div>
           {!filled && HANDLES.map(([dir, style]) => (
             <div key={dir} className="absolute" style={{ ...style, touchAction: 'none' }} onPointerDown={startDrag(dir)} />
           ))}

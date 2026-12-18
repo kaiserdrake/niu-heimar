@@ -127,7 +127,7 @@ test('reads carry the session so the hub enforces WORK, without breaking PERSONA
   assert.equal(readSession('WORK', 's1', 'WORK'), 's1');
   assert.equal(readSession('WORK', 's1', 'PERSONAL'), undefined); // WORK item viewed from a PERSONAL session
   assert.equal(readSession('WORK', 's1', 'EXTRAS'), undefined);
-  assert.equal(readSession('PERSONAL', 's1', 'WORK'), 's1'); // another domain's Wiki read from a WORK session
+  assert.equal(readSession('PERSONAL', 's1', 'WORK'), undefined);
   assert.equal(readSession('WORK', undefined, 'WORK'), undefined);
   assert.equal(readSession('WORK', undefined), undefined);
   assert.equal(readSession('PERSONAL', 's1'), undefined);
