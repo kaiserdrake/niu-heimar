@@ -6,7 +6,7 @@ import { clearPluginCardsForPlugin } from './pluginCards';
 import { clearPluginWindowsForPlugin } from './pluginWindows';
 import { matchesShortcut, mergePlugins, slashCommands } from './registry';
 import { guardPlugin, PluginBoundary, PluginFailure } from './PluginBoundary';
-import type { AddPlugin, PluginConfig, PluginRow, PluginState, RegisteredPanel } from './types';
+import type { PluginConfig, PluginRow, PluginState, RegisteredPanel } from './types';
 
 type Dialog = { id: string; owner: symbol; render: () => ReactNode };
 
@@ -37,15 +37,14 @@ export function usePluginRuntime(
     window.addEventListener('focus', load);
     return () => window.removeEventListener('focus', load);
   }, []);
-  async function mutate(method: string, id?: string, body?: PluginState | AddPlugin) {
-    const updated = await hubFetch<PluginConfig>('/api/plugins' + (id ? '/' + encodeURIComponent(id) : ''), {
-      method, body: JSON.stringify(body ?? {}),
+  async function patch(id: string, body: PluginState) {
+    const updated = await hubFetch<PluginConfig>('/api/plugins/' + encodeURIComponent(id), {
+      method: 'PATCH', body: JSON.stringify(body),
     });
-    // All mutation routes return the full registry. Discard older in-flight reads.
+    // Discard older in-flight reads.
     ++generation.current;
     setConfig(updated);
   }
-  const patch = (id: string, value: PluginState) => mutate('PATCH', id, value);
   const setEnabled = (id: string, enabled: boolean) => {
     if (!enabled) {
       clearPluginCardsForPlugin(id);
@@ -54,13 +53,6 @@ export function usePluginRuntime(
     return patch(id, { enabled });
   };
   const setDomains = (id: string, domains: DomainName[]) => patch(id, { domains, allowedInWork: domains.includes('WORK') });
-  const setSiteStorage = (id: string, allowSiteStorage: boolean) => patch(id, { allowSiteStorage });
-  const add = (form: AddPlugin) => mutate('POST', undefined, form);
-  const remove = (id: string) => {
-    clearPluginCardsForPlugin(id);
-    clearPluginWindowsForPlugin(id);
-    return mutate('DELETE', id);
-  };
   const disable = (id: string) => void setEnabled(id, false).catch(() => state.notify('Could not disable plugin.', 'error'));
 
   const dialog = active.some(r => r.manifest.id === slot?.id) ? slot : null;
@@ -137,10 +129,17 @@ export function usePluginRuntime(
     run: (image: PluginImage, target?: string, removed?: (id: string) => void) =>
       invoke(row, () => action.run({ host: hostFor(row, target, removed), image })),
   })));
-  const panels: RegisteredPanel[] = active.flatMap(row => (row.manifest.panels ?? []).map(panel => ({
-    id: row.manifest.id + ':' + panel.id, title: panel.title, row, panel,
-  })));
-  return { rows, refresh, add, remove, patch, setEnabled, setDomains, setSiteStorage, disable, hostFor,
+  const panels: RegisteredPanel[] = [];
+  for (const row of active) {
+    for (const panel of row.manifest.panels ?? []) {
+      if (panel.type !== 'component') continue;
+      panels.push({
+        id: row.manifest.id + ':' + panel.id, title: panel.title, row,
+        panel: { type: 'react', render: panel.render },
+      });
+    }
+  }
+  return { rows, refresh, patch, setEnabled, setDomains, disable, hostFor,
     commands, shortcuts, imageActions, panels, dialog, dispatch, failed, reset: () => setFailure(null) };
 }
 

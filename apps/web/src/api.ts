@@ -28,10 +28,11 @@ export class HubHttpError extends Error {
 }
 
 export async function hubFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-  });
+  const headers = new Headers(init?.headers);
+  if (init?.body != null && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await fetch(url, { ...init, headers });
   if (!res.ok) {
     const body = (await res.text()).trim();
     if (body) {

@@ -18,7 +18,3 @@ export function settingsHash(tab: SettingsTabId) {
 export function toggleDomain(domains: DomainName[], domain: DomainName) {
   return domains.includes(domain) ? domains.filter(d => d !== domain) : [...domains, domain];
 }
-
-export function urlPluginForm(name: string, url: string, domains: DomainName[], allowSiteStorage: boolean) {
-  return { name: name.trim(), url: url.trim(), domains, allowedInWork: domains.includes('WORK'), allowSiteStorage };
-}

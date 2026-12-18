@@ -341,7 +341,10 @@ const OPEN_KEY = 'niu:notes:treeOpen';
 
 function loadOpenMap(): Record<string, boolean> {
   try {
-    return JSON.parse(localStorage.getItem(OPEN_KEY) || '{}') as Record<string, boolean>;
+    const parsed = JSON.parse(localStorage.getItem(OPEN_KEY) || '{}') as Record<string, boolean>;
+    // Archived notes always start collapsed on entry rather than restoring a previously expanded state.
+    delete parsed.archived;
+    return parsed;
   } catch {
     return {};
   }

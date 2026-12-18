@@ -37,6 +37,50 @@ export interface UsageBreakdownRow {
   outputTokens: number;
 }
 
+export interface SkillUsageStateRow {
+  slug: string;
+  remote_runs: number;
+  remote_successes: number;
+  remote_last_used_at: string | null;
+  local_pending_runs: number;
+  local_pending_successes: number;
+  local_last_used_at: string | null;
+  oldest_pending_at: string | null;
+}
+
+export interface SkillsSyncMetaRow {
+  singleton: number;
+  state: string;
+  head_sha: string | null;
+  ahead_count: number;
+  behind_count: number;
+  last_synced_at: string | null;
+  last_metrics_flush_at: string | null;
+  last_metrics_flush_date: string | null;
+  last_error: string | null;
+  conflict_json: string | null;
+}
+
+export interface SkillCacheInput {
+  id: string;
+  slug: string;
+  name: string;
+  description?: string;
+  version: string;
+  source?: string;
+  role: string;
+  domains: DomainName[];
+  requiredMcps: string[];
+  promptTemplate: string;
+  enabled?: boolean;
+  verified: boolean;
+  reviewScore: string;
+  reviewNotes: string;
+  updatedAt?: string | null;
+  gitSha?: string | null;
+  sourceSha?: string | null;
+}
+
 export class HubDatabase {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
@@ -59,7 +103,6 @@ export class HubDatabase {
       return;
     }
     this.migrate();
-    this.seedDefaults();
   }
 
   private migrate(): void {
@@ -112,8 +155,9 @@ export class HubDatabase {
         id TEXT PRIMARY KEY,
         slug TEXT UNIQUE NOT NULL,
         name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
         version TEXT NOT NULL DEFAULT '1.0.0',
-        source TEXT NOT NULL DEFAULT 'hub/core',
+        source TEXT NOT NULL DEFAULT 'git',
         role TEXT NOT NULL DEFAULT 'implementer',
         domains_json TEXT NOT NULL DEFAULT '["WORK","PERSONAL","EXTRAS"]',
         required_mcps_json TEXT NOT NULL DEFAULT '["herdr-core"]',
@@ -124,7 +168,34 @@ export class HubDatabase {
         review_notes TEXT NOT NULL DEFAULT '',
         runs_count INTEGER NOT NULL DEFAULT 0,
         success_count INTEGER NOT NULL DEFAULT 0,
-        last_used_at TEXT
+        last_used_at TEXT,
+        updated_at TEXT,
+        git_sha TEXT,
+        source_sha TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS skill_usage_state (
+        slug TEXT PRIMARY KEY,
+        remote_runs INTEGER NOT NULL DEFAULT 0,
+        remote_successes INTEGER NOT NULL DEFAULT 0,
+        remote_last_used_at TEXT,
+        local_pending_runs INTEGER NOT NULL DEFAULT 0,
+        local_pending_successes INTEGER NOT NULL DEFAULT 0,
+        local_last_used_at TEXT,
+        oldest_pending_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS skills_sync_meta (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        state TEXT NOT NULL DEFAULT 'idle',
+        head_sha TEXT,
+        ahead_count INTEGER NOT NULL DEFAULT 0,
+        behind_count INTEGER NOT NULL DEFAULT 0,
+        last_synced_at TEXT,
+        last_metrics_flush_at TEXT,
+        last_metrics_flush_date TEXT,
+        last_error TEXT,
+        conflict_json TEXT
       );
 
       CREATE TABLE IF NOT EXISTS research_topics (
@@ -258,6 +329,23 @@ export class HubDatabase {
     }
     if (!usageColNames.has('source')) {
       this.db.exec("ALTER TABLE usage_events ADD COLUMN source TEXT NOT NULL DEFAULT 'estimated';");
+    }
+
+    const skillCols = this.db
+      .prepare('PRAGMA table_info(skills)')
+      .all() as unknown as Array<{ name: string }>;
+    const skillColNames = new Set(skillCols.map((c) => c.name));
+    if (!skillColNames.has('description')) {
+      this.db.exec("ALTER TABLE skills ADD COLUMN description TEXT NOT NULL DEFAULT '';");
+    }
+    if (!skillColNames.has('updated_at')) {
+      this.db.exec('ALTER TABLE skills ADD COLUMN updated_at TEXT;');
+    }
+    if (!skillColNames.has('git_sha')) {
+      this.db.exec('ALTER TABLE skills ADD COLUMN git_sha TEXT;');
+    }
+    if (!skillColNames.has('source_sha')) {
+      this.db.exec('ALTER TABLE skills ADD COLUMN source_sha TEXT;');
     }
   }
 
@@ -395,85 +483,6 @@ export class HubDatabase {
 
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('vault_note_revisions') WHERE name = 'autosave_stamp'").get()) {
       this.db.exec('ALTER TABLE vault_note_revisions ADD COLUMN autosave_stamp TEXT');
-    }
-  }
-
-  private seedDefaults(): void {
-    // Skills seeded before the vault was split by domain point agents at the wrong folder.
-    this.db.exec(`
-      UPDATE skills SET prompt_template = REPLACE(prompt_template, 'Vault/Proposals/{{slug}}.md',
-        'Proposals/{{slug}}.md under the vault path given in the <niu-vault> brief')
-      WHERE prompt_template LIKE '%Vault/Proposals/{{slug}}.md%';
-    `);
-    const uiAuditName = 'Screenshot UI Audit';
-    const uiAuditPrompt = 'Address each numbered mark in the attached annotated screenshot.';
-    // Only upgrade the original built-in skill. Preserve user edits on subsequent starts.
-    this.db.prepare(`
-      UPDATE skills SET name = ?, prompt_template = ?
-      WHERE id = 'skill-ui-audit' AND slug = '/ui-audit' AND name = 'Live Preview UI Audit'
-        AND prompt_template = 'Inspect annotated DOM pins from Live Browser Preview and propose One Dark Pro refinements.'
-    `).run(uiAuditName, uiAuditPrompt);
-
-    const skillCount = (
-      this.db.prepare('SELECT COUNT(*) AS c FROM skills').get() as unknown as { c: number }
-    ).c;
-    if (skillCount === 0) {
-      const insert = this.db.prepare(
-        `INSERT INTO skills (id, slug, name, version, source, role, domains_json, required_mcps_json, prompt_template, review_score, review_notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      insert.run(
-        'skill-develop',
-        '/develop',
-        'Design-First Development',
-        '1.4.0',
-        'hub/core',
-        'system-design',
-        JSON.stringify(['WORK', 'PERSONAL', 'EXTRAS']),
-        JSON.stringify(['herdr-core', 'obsidian-vault-mcp']),
-        'Spawn system-design (Claude Opus) to write a proposal note in Proposals/{{slug}}.md under the vault path given in the <niu-vault> brief and await explicit approval before implementing.',
-        '98/100',
-        'Passed .env guard and WORK isolation checks.'
-      );
-      insert.run(
-        'skill-dual-review',
-        '/dual-review',
-        'Release Dual Review',
-        '1.2.1',
-        'hub/core',
-        'reviewer',
-        JSON.stringify(['WORK', 'PERSONAL']),
-        JSON.stringify(['herdr-core', 'remote-ssh']),
-        'Run reviewer and tester (OpenCode) in parallel on {{base}}...HEAD before release.',
-        '96/100',
-        'Verified OpenCode dual-review routing.'
-      );
-      insert.run(
-        'skill-ui-audit',
-        '/ui-audit',
-        uiAuditName,
-        '0.9.0',
-        'hub/core',
-        'ui-design',
-        JSON.stringify(['PERSONAL', 'EXTRAS']),
-        JSON.stringify(['herdr-core']),
-        uiAuditPrompt,
-        '95/100',
-        'Scoped to Gemini Pro UI design.'
-      );
-      insert.run(
-        'skill-git-stage',
-        '/git-stage',
-        'Safe Git Stage & Security Audit',
-        '1.0.0',
-        'hub/core',
-        'git-ops',
-        JSON.stringify(['WORK', 'PERSONAL', 'EXTRAS']),
-        JSON.stringify(['herdr-core']),
-        'Review all modified and untracked files for security issues and secret leaks, then stage only the safe files using routed subagents: (1) Inspect `git status --short` and diffs. (2) Delegate a read-only audit with `role: "security-audit"` to scan diffs and untracked files for API keys, tokens, credentials, private keys, dotenv/local config overrides (`config/workspaces.json`, `config/mcps.json`), stray dirs, or WORK/PERSONAL leaks. (3) Wait for the audit report and exclude any flagged files. (4) Delegate staging with `role: "git-ops"` to `git add` only the approved files. (5) Summarize staged files, skipped/flagged files, and audit verdict.',
-        '98/100',
-        'Passed secret guard and WORK isolation checks; routes through security-audit and git-ops.'
-      );
     }
   }
 
@@ -729,70 +738,402 @@ export class HubDatabase {
       .get(id) as unknown as VaultNoteRecord | undefined;
   }
 
-  // ---- Installable Skills ----
-  listSkills(): SkillRecord[] {
+  // ---- Git-Backed Skills Cache & Usage State ----
+  listSkills(): Array<SkillRecord & { description?: string; updated_at?: string | null; git_sha?: string | null; source_sha?: string | null }> {
     return this.db
-      .prepare('SELECT * FROM skills ORDER BY runs_count DESC, slug ASC')
-      .all() as unknown as SkillRecord[];
+      .prepare(
+        `SELECT s.id, s.slug, s.name, s.description, s.version, s.source, s.role,
+                s.domains_json, s.required_mcps_json, s.prompt_template, s.enabled,
+                s.verified, s.review_score, s.review_notes,
+                s.updated_at, s.git_sha, s.source_sha,
+                CASE
+                  WHEN u.slug IS NOT NULL THEN u.remote_runs + u.local_pending_runs
+                  ELSE s.runs_count
+                END AS runs_count,
+                CASE
+                  WHEN u.slug IS NOT NULL THEN u.remote_successes + u.local_pending_successes
+                  ELSE s.success_count
+                END AS success_count,
+                CASE
+                  WHEN u.slug IS NOT NULL THEN
+                    CASE
+                      WHEN u.remote_last_used_at IS NULL THEN u.local_last_used_at
+                      WHEN u.local_last_used_at IS NULL THEN u.remote_last_used_at
+                      WHEN u.local_last_used_at >= u.remote_last_used_at THEN u.local_last_used_at
+                      ELSE u.remote_last_used_at
+                    END
+                  ELSE s.last_used_at
+                END AS last_used_at
+         FROM skills s
+         LEFT JOIN skill_usage_state u ON u.slug = s.slug
+         ORDER BY runs_count DESC, s.slug ASC`
+      )
+      .all() as unknown as Array<
+        SkillRecord & { description?: string; updated_at?: string | null; git_sha?: string | null; source_sha?: string | null }
+      >;
   }
 
-  upsertSkill(input: {
-    id: string;
-    slug: string;
-    name: string;
-    version: string;
-    source: string;
-    role: string;
-    domains: DomainName[];
-    requiredMcps: string[];
-    promptTemplate: string;
-    verified: boolean;
-    reviewScore: string;
-    reviewNotes: string;
-  }): SkillRecord {
+  getSkillBySlug(
+    slug: string
+  ): (SkillRecord & { description?: string; updated_at?: string | null; git_sha?: string | null; source_sha?: string | null }) | undefined {
+    return this.db
+      .prepare(
+        `SELECT s.id, s.slug, s.name, s.description, s.version, s.source, s.role,
+                s.domains_json, s.required_mcps_json, s.prompt_template, s.enabled,
+                s.verified, s.review_score, s.review_notes,
+                s.updated_at, s.git_sha, s.source_sha,
+                CASE
+                  WHEN u.slug IS NOT NULL THEN u.remote_runs + u.local_pending_runs
+                  ELSE s.runs_count
+                END AS runs_count,
+                CASE
+                  WHEN u.slug IS NOT NULL THEN u.remote_successes + u.local_pending_successes
+                  ELSE s.success_count
+                END AS success_count,
+                CASE
+                  WHEN u.slug IS NOT NULL THEN
+                    CASE
+                      WHEN u.remote_last_used_at IS NULL THEN u.local_last_used_at
+                      WHEN u.local_last_used_at IS NULL THEN u.remote_last_used_at
+                      WHEN u.local_last_used_at >= u.remote_last_used_at THEN u.local_last_used_at
+                      ELSE u.remote_last_used_at
+                    END
+                  ELSE s.last_used_at
+                END AS last_used_at
+         FROM skills s
+         LEFT JOIN skill_usage_state u ON u.slug = s.slug
+         WHERE s.slug = ?`
+      )
+      .get(slug) as unknown as
+      | (SkillRecord & { description?: string; updated_at?: string | null; git_sha?: string | null; source_sha?: string | null })
+      | undefined;
+  }
+
+  listRawLegacySkills(): Array<SkillRecord & { description?: string; updated_at?: string | null }> {
+    return this.db
+      .prepare('SELECT * FROM skills ORDER BY slug ASC')
+      .all() as unknown as Array<SkillRecord & { description?: string; updated_at?: string | null }>;
+  }
+
+  replaceSkillsCache(skills: SkillCacheInput[]): void {
+    this.db.exec('BEGIN;');
+    try {
+      this.db.exec('DELETE FROM skills;');
+      const insert = this.db.prepare(
+        `INSERT INTO skills (
+           id, slug, name, description, version, source, role,
+           domains_json, required_mcps_json, prompt_template,
+           enabled, verified, review_score, review_notes,
+           updated_at, git_sha, source_sha
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const s of skills) {
+        insert.run(
+          s.id,
+          s.slug,
+          s.name,
+          s.description ?? '',
+          s.version,
+          s.source ?? 'git',
+          s.role,
+          JSON.stringify(s.domains),
+          JSON.stringify(s.requiredMcps),
+          s.promptTemplate,
+          s.enabled === false ? 0 : 1,
+          s.verified ? 1 : 0,
+          s.reviewScore,
+          s.reviewNotes,
+          s.updatedAt ?? null,
+          s.gitSha ?? null,
+          s.sourceSha ?? s.gitSha ?? null
+        );
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  deleteSkillCache(slug: string): boolean {
+    const info = this.db.prepare('DELETE FROM skills WHERE slug = ?').run(slug);
+    return Number(info.changes) > 0;
+  }
+
+  upsertSkill(input: SkillCacheInput): SkillRecord & {
+    description?: string;
+    updated_at?: string | null;
+    git_sha?: string | null;
+    source_sha?: string | null;
+  } {
     this.db
       .prepare(
-        `INSERT INTO skills (id, slug, name, version, source, role, domains_json, required_mcps_json, prompt_template, verified, review_score, review_notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO skills (
+           id, slug, name, description, version, source, role,
+           domains_json, required_mcps_json, prompt_template,
+           enabled, verified, review_score, review_notes,
+           updated_at, git_sha, source_sha
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(slug) DO UPDATE SET
            name = excluded.name,
+           description = excluded.description,
+           version = excluded.version,
+           source = excluded.source,
            role = excluded.role,
            domains_json = excluded.domains_json,
            required_mcps_json = excluded.required_mcps_json,
            prompt_template = excluded.prompt_template,
+           enabled = excluded.enabled,
            verified = excluded.verified,
            review_score = excluded.review_score,
-           review_notes = excluded.review_notes`
+           review_notes = excluded.review_notes,
+           updated_at = excluded.updated_at,
+           git_sha = excluded.git_sha,
+           source_sha = excluded.source_sha`
       )
       .run(
         input.id,
         input.slug,
         input.name,
+        input.description ?? '',
         input.version,
-        input.source,
+        input.source ?? 'git',
         input.role,
         JSON.stringify(input.domains),
         JSON.stringify(input.requiredMcps),
         input.promptTemplate,
+        input.enabled === false ? 0 : 1,
         input.verified ? 1 : 0,
         input.reviewScore,
-        input.reviewNotes
+        input.reviewNotes,
+        input.updatedAt ?? null,
+        input.gitSha ?? null,
+        input.sourceSha ?? input.gitSha ?? null
       );
-    return this.db
-      .prepare('SELECT * FROM skills WHERE slug = ?')
-      .get(input.slug) as unknown as SkillRecord;
+    return this.getSkillBySlug(input.slug)!;
   }
 
   recordSkillRun(slug: string, ok = true): void {
+    const nowIso = new Date().toISOString();
     this.db
       .prepare(
-        `UPDATE skills
-         SET runs_count = runs_count + 1,
-             success_count = success_count + ?,
-             last_used_at = datetime('now')
-         WHERE slug = ?`
+        `INSERT INTO skill_usage_state (
+           slug, remote_runs, remote_successes, remote_last_used_at,
+           local_pending_runs, local_pending_successes, local_last_used_at, oldest_pending_at
+         )
+         VALUES (?, 0, 0, NULL, 1, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET
+           local_pending_runs = skill_usage_state.local_pending_runs + 1,
+           local_pending_successes = skill_usage_state.local_pending_successes + ?,
+           local_last_used_at = ?,
+           oldest_pending_at = COALESCE(skill_usage_state.oldest_pending_at, ?)`
       )
-      .run(ok ? 1 : 0, slug);
+      .run(slug, ok ? 1 : 0, nowIso, nowIso, ok ? 1 : 0, nowIso, nowIso);
+  }
+
+  getPendingSkillUsage(): SkillUsageStateRow[] {
+    return this.db
+      .prepare('SELECT * FROM skill_usage_state WHERE local_pending_runs > 0 ORDER BY slug ASC')
+      .all() as unknown as SkillUsageStateRow[];
+  }
+
+  getPendingSkillUsageSummary(): {
+    totalPendingRuns: number;
+    totalPendingSuccesses: number;
+    oldestPendingAt: string | null;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(local_pending_runs), 0) AS totalPendingRuns,
+                COALESCE(SUM(local_pending_successes), 0) AS totalPendingSuccesses,
+                MIN(oldest_pending_at) AS oldestPendingAt
+         FROM skill_usage_state
+         WHERE local_pending_runs > 0`
+      )
+      .get() as unknown as {
+      totalPendingRuns: number;
+      totalPendingSuccesses: number;
+      oldestPendingAt: string | null;
+    };
+    return {
+      totalPendingRuns: Number(row?.totalPendingRuns ?? 0),
+      totalPendingSuccesses: Number(row?.totalPendingSuccesses ?? 0),
+      oldestPendingAt: row?.oldestPendingAt ?? null,
+    };
+  }
+
+  commitPendingSkillUsage(
+    deltas: Array<{
+      slug: string;
+      pendingRuns: number;
+      pendingSuccesses: number;
+      localLastUsedAt: string | null;
+    }>
+  ): void {
+    if (deltas.length === 0) return;
+    this.db.exec('BEGIN;');
+    try {
+      const stmt = this.db.prepare(
+        `UPDATE skill_usage_state
+         SET local_pending_runs = MAX(0, local_pending_runs - ?),
+             local_pending_successes = MAX(0, local_pending_successes - ?),
+             remote_runs = remote_runs + ?,
+             remote_successes = remote_successes + ?,
+             remote_last_used_at = CASE
+               WHEN remote_last_used_at IS NULL THEN ?
+               WHEN ? IS NULL THEN remote_last_used_at
+               WHEN ? >= remote_last_used_at THEN ?
+               ELSE remote_last_used_at
+             END,
+             oldest_pending_at = CASE
+               WHEN MAX(0, local_pending_runs - ?) = 0 THEN NULL
+               ELSE oldest_pending_at
+             END
+         WHERE slug = ?`
+      );
+      for (const d of deltas) {
+        stmt.run(
+          d.pendingRuns,
+          d.pendingSuccesses,
+          d.pendingRuns,
+          d.pendingSuccesses,
+          d.localLastUsedAt,
+          d.localLastUsedAt,
+          d.localLastUsedAt,
+          d.localLastUsedAt,
+          d.pendingRuns,
+          d.slug
+        );
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  syncRemoteSkillUsage(
+    remoteUsage: Record<string, { runs: number; successes: number; lastUsedAt: string | null }>
+  ): void {
+    this.db.exec('BEGIN;');
+    try {
+      const upsert = this.db.prepare(
+        `INSERT INTO skill_usage_state (
+           slug, remote_runs, remote_successes, remote_last_used_at,
+           local_pending_runs, local_pending_successes, local_last_used_at, oldest_pending_at
+         )
+         VALUES (?, ?, ?, ?, 0, 0, NULL, NULL)
+         ON CONFLICT(slug) DO UPDATE SET
+           remote_runs = excluded.remote_runs,
+           remote_successes = excluded.remote_successes,
+           remote_last_used_at = excluded.remote_last_used_at`
+      );
+      for (const [slug, stats] of Object.entries(remoteUsage)) {
+        upsert.run(slug, stats.runs, stats.successes, stats.lastUsedAt);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  seedLegacyPendingUsage(slug: string, runs: number, successes: number, lastUsedAt: string | null): void {
+    if (runs <= 0) return;
+    const existing = this.db
+      .prepare('SELECT * FROM skill_usage_state WHERE slug = ?')
+      .get(slug) as unknown as SkillUsageStateRow | undefined;
+    const remoteRuns = existing?.remote_runs ?? 0;
+    const remoteSuccesses = existing?.remote_successes ?? 0;
+    const deltaRuns = Math.max(0, runs - remoteRuns);
+    const deltaSuccesses = Math.max(0, successes - remoteSuccesses);
+    if (deltaRuns === 0 && deltaSuccesses === 0) return;
+    const nowIso = lastUsedAt || new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO skill_usage_state (
+           slug, remote_runs, remote_successes, remote_last_used_at,
+           local_pending_runs, local_pending_successes, local_last_used_at, oldest_pending_at
+         )
+         VALUES (?, 0, 0, NULL, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET
+           local_pending_runs = MAX(skill_usage_state.local_pending_runs, ?),
+           local_pending_successes = MAX(skill_usage_state.local_pending_successes, ?),
+           local_last_used_at = COALESCE(skill_usage_state.local_last_used_at, ?),
+           oldest_pending_at = COALESCE(skill_usage_state.oldest_pending_at, ?)`
+      )
+      .run(slug, deltaRuns, deltaSuccesses, nowIso, nowIso, deltaRuns, deltaSuccesses, nowIso, nowIso);
+  }
+
+  getSkillsSyncMeta(): SkillsSyncMetaRow {
+    const row = this.db
+      .prepare('SELECT * FROM skills_sync_meta WHERE singleton = 1')
+      .get() as unknown as SkillsSyncMetaRow | undefined;
+    if (row) return row;
+    return {
+      singleton: 1,
+      state: 'idle',
+      head_sha: null,
+      ahead_count: 0,
+      behind_count: 0,
+      last_synced_at: null,
+      last_metrics_flush_at: null,
+      last_metrics_flush_date: null,
+      last_error: null,
+      conflict_json: null,
+    };
+  }
+
+  saveSkillsSyncMeta(patch: Partial<Omit<SkillsSyncMetaRow, 'singleton'>>): SkillsSyncMetaRow {
+    const current = this.getSkillsSyncMeta();
+    const next: SkillsSyncMetaRow = {
+      singleton: 1,
+      state: patch.state !== undefined ? patch.state : current.state,
+      head_sha: patch.head_sha !== undefined ? patch.head_sha : current.head_sha,
+      ahead_count: patch.ahead_count !== undefined ? patch.ahead_count : current.ahead_count,
+      behind_count: patch.behind_count !== undefined ? patch.behind_count : current.behind_count,
+      last_synced_at: patch.last_synced_at !== undefined ? patch.last_synced_at : current.last_synced_at,
+      last_metrics_flush_at:
+        patch.last_metrics_flush_at !== undefined ? patch.last_metrics_flush_at : current.last_metrics_flush_at,
+      last_metrics_flush_date:
+        patch.last_metrics_flush_date !== undefined
+          ? patch.last_metrics_flush_date
+          : current.last_metrics_flush_date,
+      last_error: patch.last_error !== undefined ? patch.last_error : current.last_error,
+      conflict_json: patch.conflict_json !== undefined ? patch.conflict_json : current.conflict_json,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO skills_sync_meta (
+           singleton, state, head_sha, ahead_count, behind_count,
+           last_synced_at, last_metrics_flush_at, last_metrics_flush_date,
+           last_error, conflict_json
+         )
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(singleton) DO UPDATE SET
+           state = excluded.state,
+           head_sha = excluded.head_sha,
+           ahead_count = excluded.ahead_count,
+           behind_count = excluded.behind_count,
+           last_synced_at = excluded.last_synced_at,
+           last_metrics_flush_at = excluded.last_metrics_flush_at,
+           last_metrics_flush_date = excluded.last_metrics_flush_date,
+           last_error = excluded.last_error,
+           conflict_json = excluded.conflict_json`
+      )
+      .run(
+        next.state,
+        next.head_sha,
+        next.ahead_count,
+        next.behind_count,
+        next.last_synced_at,
+        next.last_metrics_flush_at,
+        next.last_metrics_flush_date,
+        next.last_error,
+        next.conflict_json
+      );
+    return next;
   }
 
   private migrateLegacyResearchSessions(): void {

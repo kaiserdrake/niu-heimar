@@ -5,7 +5,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Markdown } from '../src/components/notes/Markdown';
 import { ONE_DARK_PRO_THEMES } from '../src/theme';
-import { parseSettingsHash, settingsHash, toggleDomain, urlPluginForm, VALID_SETTINGS_TABS } from '../src/components/pluginSettingsModel';
+import { parseSettingsHash, settingsHash, toggleDomain, VALID_SETTINGS_TABS } from '../src/components/pluginSettingsModel';
 
 test('settings tabs round trip and unknown tabs fall back', () => {
   for (const tab of VALID_SETTINGS_TABS) assert.deepEqual(parseSettingsHash(settingsHash(tab)), { tab });
@@ -17,14 +17,12 @@ test('settings tabs round trip and unknown tabs fall back', () => {
   assert.equal(parseSettingsHash('#/workspace/chat'), null);
 });
 
-test('URL form and row domain edits require explicit WORK selection and preserve other domains', () => {
-  const initial = urlPluginForm(' Board ', ' https://example.org ', ['PERSONAL', 'EXTRAS'], false);
-  assert.deepEqual(initial, { name: 'Board', url: 'https://example.org', domains: ['PERSONAL', 'EXTRAS'],
-    allowedInWork: false, allowSiteStorage: false });
-  const work = toggleDomain(initial.domains, 'WORK');
-  assert.equal(urlPluginForm(initial.name, initial.url, work, true).allowedInWork, true);
+test('row domain edits require explicit WORK selection and preserve other domains', () => {
+  const initial = ['PERSONAL', 'EXTRAS'] as const;
+  const work = toggleDomain([...initial], 'WORK');
+  assert.deepEqual(work, ['PERSONAL', 'EXTRAS', 'WORK']);
   assert.deepEqual(toggleDomain(work, 'PERSONAL'), ['EXTRAS', 'WORK']);
-  assert.deepEqual(toggleDomain(work, 'WORK'), initial.domains);
+  assert.deepEqual(toggleDomain(work, 'WORK'), initial);
 });
 
 test('the guide renders headings, a capability table and escaped fenced examples', () => {

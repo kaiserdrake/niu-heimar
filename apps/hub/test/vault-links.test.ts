@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { HubDatabase } from '../src/db.js';
+import { STARTER_SKILLS } from '../src/skills/starterSkills.js';
 import { buildVaultBrief } from '../src/vault/brief.js';
 import { TranscriptLinker } from '../src/vault/transcriptLinks.js';
 import { PROJECTS, doc, setup } from './vaultHelpers.js';
@@ -155,17 +156,8 @@ test('a transcript resumed into a session links only what is written after it st
   assert.deepEqual(e.vault.sessionIds('PERSONAL/Notes/after'), ['s1']);
 });
 
-test('the seeded and the already stored skill text use the vault from the brief', (t) => {
-  const e = env(t);
-  const prompt = (db: HubDatabase) => db.listSkills().find((s) => s.slug === '/develop')!.prompt_template;
-  assert.match(prompt(e.db), /in Proposals\/\{\{slug\}\}\.md under the vault path/);
-  e.db.db
-    .prepare("UPDATE skills SET prompt_template = 'note in Vault/Proposals/{{slug}}.md and wait' WHERE slug = '/develop'")
-    .run();
-  const reopened = new HubDatabase(path.join(e.tmp, 'state'));
-  assert.equal(
-    prompt(reopened),
-    'note in Proposals/{{slug}}.md under the vault path given in the <niu-vault> brief and wait'
-  );
-  reopened.db.close();
+test('the starter /develop skill text uses the vault from the brief', () => {
+  const develop = STARTER_SKILLS.find((s) => s.slug === '/develop');
+  assert.ok(develop, 'expected /develop in STARTER_SKILLS');
+  assert.match(develop.promptTemplate, /in Proposals\/\{\{slug\}\}\.md under the vault path/);
 });

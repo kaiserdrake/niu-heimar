@@ -7,7 +7,6 @@ const capabilities = [
   'attachments',
   'skills:read',
   'storage',
-  'panels:alert',
   'ade:cards',
   'windows',
   'prompt:attach',
@@ -250,10 +249,13 @@ export interface ImageAction {
   run(ctx: ImageActionContext): void | Promise<void>;
 }
 
-export type PluginPanel = { id: string; title: string } & (
-  | { type: 'iframe'; url: string; render?: never }
-  | { type: 'component'; render(ctx: PluginContext): ReactNode; url?: never }
-);
+export type PluginPanel = {
+  id: string;
+  title: string;
+  type: 'component';
+  render(ctx: PluginContext): ReactNode;
+  url?: never;
+};
 
 export interface PluginManifest {
   id: string;
@@ -301,6 +303,10 @@ export function validateManifest(manifest: unknown): string[] {
     errors.push('Invalid domains');
   if (!Array.isArray(m.capabilities) || m.capabilities.some(c => !capabilities.includes(c)))
     errors.push('Invalid capabilities');
+
+  if (m.panels !== undefined && (!Array.isArray(m.panels) ||
+      m.panels.some(panel => panel?.type !== 'component' || typeof panel.render !== 'function' || panel.url !== undefined)))
+    errors.push('Invalid panels');
 
   const seen = new Set<string>();
   function claim(kind: string, value: unknown) {

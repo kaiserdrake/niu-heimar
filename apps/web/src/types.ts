@@ -192,17 +192,6 @@ export interface McpServerConfig {
   description: string;
 }
 
-export interface UiPluginConfig {
-  id: string;
-  title: string;
-  kind: 'iframe' | 'react';
-  url: string;
-  allowInWorkDomain?: boolean;
-  observeTitleAlerts?: boolean;
-  sandbox?: string;
-  description?: string;
-}
-
 export type ProviderTransport = 'cli' | 'ollama-http' | 'openai-http' | 'gemini-http';
 export type ProviderCapability = 'agent' | 'research';
 
@@ -366,6 +355,7 @@ export interface SkillRecord {
   id: string;
   slug: string;
   name: string;
+  description?: string;
   version: string;
   source: string;
   role: string;
@@ -379,6 +369,68 @@ export interface SkillRecord {
   runs_count: number;
   success_count: number;
   last_used_at: string | null;
+  updated_at?: string;
+  source_sha?: string | null;
+}
+
+export type SkillsSyncState =
+  | 'idle'
+  | 'synced'
+  | 'syncing'
+  | 'pending_push'
+  | 'offline'
+  | 'conflict'
+  | 'error';
+
+export interface SkillsSyncConflict {
+  files: string[];
+  backupBranch: string;
+  localSha?: string | null;
+  remoteSha?: string | null;
+}
+
+export interface SkillsSyncStatus {
+  state: SkillsSyncState;
+  repoUrl: string;
+  branch: string;
+  headSha: string | null;
+  aheadCount: number;
+  behindCount: number;
+  lastSyncedAt: string | null;
+  lastMetricsFlushAt: string | null;
+  lastMetricsFlushDate: string | null;
+  pendingMetricsRuns: number;
+  eodLocalTime: string;
+  metricsSyncEnabled: boolean;
+  lastError: string | null;
+  conflict: SkillsSyncConflict | null;
+}
+
+export interface SkillCommitEntry {
+  sha: string;
+  shortSha: string;
+  date: string;
+  author: string;
+  subject: string;
+  version?: string | null;
+}
+
+export interface SkillsConfigFile {
+  schemaVersion: number;
+  repoUrl: string;
+  branch: string;
+  localPath: string;
+  autoSyncOnStartup: boolean;
+  autoPushOnEdit: boolean;
+  metricsSync: {
+    enabled: boolean;
+    eodLocalTime: string;
+    catchUpOnStartup: boolean;
+  };
+  gitAuthor: {
+    name: string;
+    email: string;
+  };
 }
 
 export interface ResearchSessionRecord {

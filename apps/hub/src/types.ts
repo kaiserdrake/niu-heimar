@@ -139,7 +139,7 @@ export interface McpServerConfig {
 export interface UiPluginConfig {
   id: string;
   title: string;
-  kind: 'iframe' | 'react';
+  kind: 'react';
   url: string;
   allowInWorkDomain?: boolean;
   observeTitleAlerts?: boolean;

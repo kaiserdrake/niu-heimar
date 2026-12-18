@@ -53,7 +53,7 @@ import { UsageLimitBar, type BackgroundActivity } from './components/UsageLimitB
 import type { ActiveBlockedPrompt } from './components/StreamPromptCard';
 import { errorMessage, hubFetch, HubHttpError } from './api';
 import { useHubEvents } from './hooks/useHubEvents';
-import { formatRelativeShort } from './lib/format';
+import { formatRelativeShort, parseJsonArray } from './lib/format';
 import { formatCompactTokens, getLeadProviderPreset, getModelContextWindow, resolveLeadTargets } from './lib/providers';
 import {
   DEFAULT_FONT_ID,
@@ -68,7 +68,7 @@ import {
   syncViewScale,
 } from './theme';
 import { classifyBlockedOptionResolution, type BlockedResolutionRecord, type NiuTranscriptBlock } from './HerdrChat';
-import type { AgentEdge, AgentNode, ChatAttachment, DomainName, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchTopicRecord, ResearchTopicSummary, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
+import type { AgentEdge, AgentNode, ChatAttachment, DomainName, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchTopicRecord, ResearchTopicSummary, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, SkillsSyncStatus, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
 import { ResearchTopicsSidebar } from './components/ResearchTopicsSidebar';
 import type { EphemeralResearchDraft } from './views/ResearchView';
 import { useConfirm } from './lib/useConfirm';
@@ -462,6 +462,8 @@ export default function App() {
   useEffect(() => {
     if (activeSessionId) {
       localStorage.setItem('niu:activeSessionId', activeSessionId);
+    } else {
+      localStorage.removeItem('niu:activeSessionId');
     }
   }, [activeSessionId]);
   const [agents, setAgents] = useState<AgentNode[]>([]);
@@ -514,6 +516,7 @@ export default function App() {
   const [worktreeByDefault, setWorktreeByDefault] = useState(true);
   const [vaultNotes, setVaultNotes] = useState<VaultNoteRecord[]>([]);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
+  const [skillsSync, setSkillsSync] = useState<SkillsSyncStatus | null>(null);
   const [promptValue, setPromptValue] = useState('');
   const [researchTopics, setResearchTopics] = useState<ResearchTopicSummary[]>([]);
   const [selectedResearchTopicId, setSelectedResearchTopicId] = useState<string | null>(null);
@@ -942,8 +945,9 @@ export default function App() {
   };
 
   const loadSkills = async () => {
-    const res = await hubFetch<{ skills: SkillRecord[] }>('/api/skills');
+    const res = await hubFetch<{ skills: SkillRecord[]; sync?: SkillsSyncStatus }>('/api/skills');
     setSkills(res.skills);
+    if (res.sync) setSkillsSync(res.sync);
   };
 
   const loadResearchTopics = useCallback(async () => {
@@ -964,7 +968,7 @@ export default function App() {
       hubFetch<{ servers: McpServerConfig[] }>('/api/mcps'),
       hubFetch<{ worktreeByDefault: boolean }>('/api/settings/worktree'),
       hubFetch<{ notes: VaultNoteRecord[] }>('/api/vault/notes'),
-      hubFetch<{ skills: SkillRecord[] }>('/api/skills'),
+      loadSkills(),
       hubFetch<{ topics: ResearchTopicSummary[] }>('/api/research/topics'),
       hubFetch<ProvidersStatePayload>('/api/providers'),
     ]);
@@ -995,7 +999,6 @@ export default function App() {
       setVaultNotes(notes.value.notes);
       knownNoteIdsRef.current = new Set(notes.value.notes.map((n) => n.id));
     }
-    if (sk.status === 'fulfilled') setSkills(sk.value.skills);
     if (res.status === 'fulfilled') setResearchTopics(res.value.topics || []);
     if (prov.status === 'fulfilled') {
       setProviders(prov.value.providers);
@@ -1298,7 +1301,11 @@ export default function App() {
       ) {
         setFilesDirtySeq((n) => n + 1);
       }
-      if (event === 'sessions:attention') {
+      if (event === 'skills:updated') {
+        void loadSkills();
+      } else if (event === 'skills:sync') {
+        setSkillsSync(p as unknown as SkillsSyncStatus);
+      } else if (event === 'sessions:attention') {
         setSessionAttention(p.attention as SessionAttention);
         // Repairs a status whose own update was missed or overtaken by a slower agent list request.
         const statuses = p.statuses as StatusSnapshot['statuses'] | undefined;
@@ -1528,16 +1535,14 @@ export default function App() {
           setSessions((prev) => {
             const next = prev.filter((s) => s.id !== deletedId);
             if (deletedId === activeSessionIdRef.current) {
-              const fallback = next.find((s) => s.status !== 'archived') || next[0];
-              if (fallback) {
-                window.setTimeout(() => selectSession(fallback.id), 0);
-              } else {
-                activeSessionIdRef.current = '';
-                setActiveSessionId('');
-                setAgents([]);
-                setEdges([]);
-                setDiffText('');
-              }
+              activeSessionIdRef.current = '';
+              setActiveSessionId('');
+              setAgents([]);
+              setEdges([]);
+              setSelectedNodeId('');
+              setActiveHerdrId('');
+              localStorage.removeItem('niu:activeSessionId');
+              setDiffText('');
             }
             return next;
           });
@@ -1675,6 +1680,24 @@ export default function App() {
   const panelSessionId = workspaceProject ? `project:${workspaceProject.id}` : activeSessionId;
   const activeDomain = activeProject?.domain || 'PERSONAL';
   activeDomainRef.current = activeDomain;
+  const skillsForActiveDomain = useMemo(() => {
+    // Mirror the hub's isMcpAllowedInDomain guard, including personal-only servers.
+    const personalOnly = new Set(['github', 'notebooklm-mcp']);
+    const workMcps = new Set(
+      mcpServers
+        .filter((m) => m.enabled && m.workAllowed && !personalOnly.has(m.id) && !personalOnly.has(m.name))
+        .map((m) => m.id)
+    );
+    return skills.filter((sk) => {
+      if (!sk.enabled || !parseJsonArray<DomainName>(sk.domains_json).includes(activeDomain)) return false;
+      if (activeDomain !== 'WORK') return true;
+      if (!sk.verified) return false;
+      // Malformed requirements must fail closed, unlike an explicit empty list.
+      return parseJsonArray<unknown>(sk.required_mcps_json, [null]).every(
+        (id) => typeof id === 'string' && workMcps.has(id)
+      );
+    });
+  }, [skills, activeDomain, mcpServers]);
   const sessionPluginCards = usePluginCards({ sessionId: activeSessionId, domain: activeDomain });
   const sessionProject = projects.find((p) => p.id === selectedSession?.project_id);
   const activityProject = sessionProject?.domain === activeDomain ? sessionProject : undefined;
@@ -2080,13 +2103,13 @@ export default function App() {
           return next;
         });
         if (sess.id === activeSessionIdRef.current) {
-          const nextActive = sessions.find((x) => x.id !== sess.id && x.status !== 'archived');
-          if (nextActive) {
-            selectSession(nextActive.id);
-          } else {
-            setAgents([]);
-            setEdges([]);
-          }
+          activeSessionIdRef.current = '';
+          setActiveSessionId('');
+          setAgents([]);
+          setEdges([]);
+          setSelectedNodeId('');
+          setActiveHerdrId('');
+          localStorage.removeItem('niu:activeSessionId');
         }
         flashPill(`Archived "${sess.title}"`);
       } else {
@@ -2139,16 +2162,14 @@ export default function App() {
         return next;
       });
       if (target.id === activeSessionIdRef.current) {
-        const fallback = remaining.find((x) => x.status !== 'archived') || remaining[0];
-        if (fallback) {
-          selectSession(fallback.id);
-        } else {
-          activeSessionIdRef.current = '';
-          setActiveSessionId('');
-          setAgents([]);
-          setEdges([]);
-          setDiffText('');
-        }
+        activeSessionIdRef.current = '';
+        setActiveSessionId('');
+        setAgents([]);
+        setEdges([]);
+        setSelectedNodeId('');
+        setActiveHerdrId('');
+        localStorage.removeItem('niu:activeSessionId');
+        setDiffText('');
       }
       setDeleteSessionTarget(null);
       if (deleteRemoveWorktree && res.worktreeError) {
@@ -2810,35 +2831,15 @@ export default function App() {
 
     const runId = `run-${startedAt}-${Math.random().toString(36).slice(2, 7)}`;
 
-    // Expand registered /skill slugs (at start OR inline mid-sentence) into their full
-    // prompt_template for the agent while keeping the user's clean bubble in Stream view.
-    let outboundMessage = message;
+    // The hub validates, expands and records one skill per send.
+    let matchedSkill: SkillRecord | undefined;
     if (!isRetryApproval && !pluginInput) {
-      const enabledSkills = skills.filter((sk) => sk.enabled !== 0);
       const slugRegex = /(?:^|[\s(])(\/[a-z0-9-]+)(?=$|[\s),.;:!?])/gi;
-      const matchedSkills: SkillRecord[] = [];
-      const seenSlugs = new Set<string>();
-      let m: RegExpExecArray | null;
-      while ((m = slugRegex.exec(message)) !== null) {
-        const token = m[1].toLowerCase();
-        if (seenSlugs.has(token)) continue;
-        const found = enabledSkills.find((sk) => sk.slug.toLowerCase() === token);
-        if (found) {
-          seenSlugs.add(token);
-          matchedSkills.push(found);
-        }
-      }
-      if (matchedSkills.length > 0) {
-        const blocks = matchedSkills.map(
-          (sk) => `[Skill ${sk.slug} — ${sk.name}]\n${sk.prompt_template}`
-        );
-        outboundMessage = `${message}\n\n---\n${blocks.join('\n\n')}`;
-        for (const sk of matchedSkills) {
-          void hubFetch('/api/skills/run', {
-            method: 'POST',
-            body: JSON.stringify({ slug: sk.slug }),
-          }).catch(() => {});
-        }
+      let match: RegExpExecArray | null;
+      while ((match = slugRegex.exec(message)) !== null) {
+        const token = match[1].toLowerCase();
+        matchedSkill = skillsForActiveDomain.find((sk) => sk.slug.toLowerCase() === token);
+        if (matchedSkill) break;
       }
     }
 
@@ -2878,8 +2879,8 @@ export default function App() {
         {
           method: 'POST',
           body: JSON.stringify({
-            message: outboundMessage,
-            skillSlug: pluginInput?.skillSlug,
+            message,
+            skillSlug: pluginInput?.skillSlug ?? matchedSkill?.slug,
             approveOnce: allowPermissions,
             attachments: attached.length > 0 ? attached : undefined,
             runId,
@@ -3649,7 +3650,7 @@ export default function App() {
                   onLeadPromptChange={setPromptValue}
                   onSendToAgent={(hid, text, atts) => handleSteerAgent(hid, text, false, atts)}
                   onInterruptAgent={handleInterruptAgent}
-                  skills={skills}
+                  skills={skillsForActiveDomain}
                   routing={routing}
                   slashCommands={allPaletteCommands}
                   fontSize={fontSize}
@@ -4321,11 +4322,17 @@ export default function App() {
           skills={skills}
           mcpServers={mcpServers}
           roleKeys={routing ? Object.keys(routing.roles) : ['planner', 'ui-design', 'implementer-complex', 'implementer-medium', 'implementer-low', 'reviewer', 'tester', 'doc-writer']}
+          syncStatus={skillsSync}
+          onSyncStatusChange={setSkillsSync}
           onReloadSkills={loadSkills}
           onRunSkillInChat={(sk) => {
             setActiveNav('workspace');
             setActiveView('chat');
             setPromptValue(`${sk.slug} `);
+          }}
+          onOpenGitSettings={() => {
+            setSettingsTab('worktrees');
+            setSettingsOpen(true);
           }}
           onNotify={flashPill}
           t={t}
@@ -4860,6 +4867,7 @@ export default function App() {
                           const statusLabel = dot.label;
                           const vcsBadge = vcsBadgesBySession[s.id];
                           const relTime = formatRelativeShort(s.last_active_at || s.updated_at, nowTick);
+                          const isMenuTarget = sessionMenu?.sessionId === s.id;
                           return (
                             <div
                               key={s.id}
@@ -4881,6 +4889,8 @@ export default function App() {
                               style={{
                                 backgroundColor: isAct ? t.bgElevated : 'transparent',
                                 color: isAct ? t.textPrimary : t.textSecondary,
+                                outline: isMenuTarget ? `1.5px dotted ${t.blue}` : undefined,
+                                outlineOffset: isMenuTarget ? -1 : undefined,
                               }}
                             >
                               <ProviderIcon
@@ -4966,6 +4976,7 @@ export default function App() {
                           {archivedSessions.map((s) => {
                             const proj = projects.find((p) => p.id === s.project_id);
                             const isAct = s.id === activeSessionId;
+                            const isMenuTarget = sessionMenu?.sessionId === s.id;
                             const busy = sessionActionBusyId === s.id;
                             return (
                               <div
@@ -4974,6 +4985,8 @@ export default function App() {
                                 className="group rounded-lg flex items-center gap-1 px-2 py-1 opacity-75 hover:opacity-100 transition-opacity"
                                 style={{
                                   backgroundColor: isAct ? t.bgElevated : 'transparent',
+                                  outline: isMenuTarget ? `1.5px dotted ${t.blue}` : undefined,
+                                  outlineOffset: isMenuTarget ? -1 : undefined,
                                 }}
                               >
                                 <button
@@ -5211,7 +5224,7 @@ export default function App() {
                     setPaletteMode('commands');
                     setPaletteQuery('');
                   }}
-                  skills={skills}
+                  skills={skillsForActiveDomain}
                   routing={routing}
                   slashCommands={allPaletteCommands}
                   leftOpen={leftOpen}

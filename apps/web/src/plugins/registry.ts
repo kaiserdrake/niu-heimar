@@ -13,14 +13,12 @@ export function mergePlugins(config: PluginConfig, domain: DomainName | null, bu
   const rows: PluginRow[] = [];
   const ids = new Set<string>();
   const claimed = new Set<string>();
-  function register(manifest: PluginManifest, source: PluginRow['source']) {
+  for (const manifest of builtins) {
     const { id, version, capabilities } = manifest;
-    if (ids.has(id)) return;
+    if (ids.has(id)) continue;
     ids.add(id);
     const state = config.state[id] ?? {};
-    const domains = source === 'builtin'
-      ? manifest.domains.filter(d => !state.domains || state.domains.includes(d))
-      : (state.domains ?? manifest.domains).filter(d => d !== 'WORK' || state.allowedInWork === true);
+    const domains = manifest.domains.filter(d => !state.domains || state.domains.includes(d));
     const enabled = state.enabled !== false;
     const errors = validateManifest(manifest);
     let incompatible = isCompatible(manifest) ? errors[0] : 'Unsupported apiVersion ' + manifest.apiVersion;
@@ -33,16 +31,8 @@ export function mergePlugins(config: PluginConfig, domain: DomainName | null, bu
       if (duplicate) incompatible = 'Duplicate ' + duplicate;
       else keys.forEach(key => claimed.add(key));
     }
-    rows.push({ manifest, source, state, enabled, incompatible, version, capabilities, domains,
+    rows.push({ manifest, state, enabled, incompatible, version, capabilities, domains,
       active: enabled && !incompatible && domain !== null && domains.includes(domain) });
-  }
-  builtins.forEach(p => register(p, 'builtin'));
-  for (const entry of config.plugins) {
-    // Never spread runtime data into an executable contribution.
-    const { id, name, version, apiVersion, domains, capabilities, panels } = entry;
-    if (!Array.isArray(panels) || !panels.length || panels.some(p => p?.type !== 'iframe')) continue;
-    register({ id, name, version, apiVersion, domains, capabilities,
-      panels: panels.map(p => ({ type: 'iframe', id: p.id, title: p.title || name, url: p.url })) }, 'user');
   }
   return rows;
 }

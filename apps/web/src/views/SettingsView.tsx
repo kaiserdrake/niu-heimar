@@ -2,11 +2,13 @@ import { useState, useEffect } from 'react';
 import {
   AlertCircle,
   Bell,
+  ChevronDown,
+  ChevronRight,
   Check,
   Activity,
   BookOpen,
   ExternalLink,
-  HardDrive,
+  GitBranch,
   Lock,
   Minus,
   Monitor,
@@ -34,6 +36,8 @@ import {
 import type {
   DomainName,
   ProjectConfig,
+  SkillsConfigFile,
+  SkillsSyncStatus,
   WorkspaceMachine, IdeLayout } from '../types';
 
 export interface HealthcheckFixOptions {
@@ -84,7 +88,7 @@ const HELP_URL = `${import.meta.env.BASE_URL}help/`;
 const SETTINGS_NAV: Array<{ id: SettingsTabId; label: string; icon: typeof Palette }> = [
   { id: 'look', label: 'Look', icon: Palette },
   { id: 'machines', label: 'Machines', icon: Server },
-  { id: 'worktrees', label: 'Worktrees', icon: HardDrive },
+  { id: 'worktrees', label: 'Git Integration', icon: GitBranch },
   { id: 'alerts', label: 'Alerts', icon: Bell },
   { id: 'health', label: 'Health Check', icon: Activity },
   { id: 'updates', label: 'Updates', icon: RefreshCw },
@@ -210,10 +214,10 @@ export function SettingsView({
     >
       {/* Left Settings Navigation (matches reference image) */}
       <aside
-        className="w-52 shrink-0 flex flex-col p-4 select-none"
+        className="w-60 shrink-0 flex flex-col p-3 select-none"
         style={{ backgroundColor: t.bgChrome, borderRight: `1px solid ${t.borderSubtle}` }}
       >
-        <h1 className="text-base font-semibold px-2 mb-4" style={{ color: t.textPrimary }}>
+        <h1 className="text-base font-semibold px-2.5 pt-1 mb-4" style={{ color: t.textPrimary }}>
           Settings
         </h1>
         <nav aria-label="Settings sections" className="space-y-1">
@@ -226,7 +230,7 @@ export function SettingsView({
                 type="button"
                 onClick={() => setActiveTab(id)}
                 aria-current={active ? 'page' : undefined}
-                className="w-full px-3 py-2 rounded-xl flex items-center gap-3 text-[13px] transition-colors niu-hover-surface"
+                className="w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-[13px] transition-colors niu-hover-surface"
                 style={{
                   backgroundColor: active ? t.bgElevated : 'transparent',
                   color: active ? t.textPrimary : t.textSecondary,
@@ -698,7 +702,7 @@ export function SettingsView({
                           required
                           value={newMachineName}
                           onChange={(e) => setNewMachineName(e.target.value)}
-                          placeholder="e.g. Vanaheim"
+                          placeholder="e.g. SSH Remote"
                           className="w-full px-2.5 py-1.5 rounded-lg text-xs outline-none"
                           style={{
                             backgroundColor: t.bgMain,
@@ -1057,7 +1061,26 @@ export function SettingsView({
           />
           <UpdatesSettings active={activeTab === 'updates'} t={t} onNotify={onNotify} />
 
-          {activeTab === 'worktrees' && <WorktreeUsage t={t} />}
+          {activeTab === 'worktrees' && (
+            <div className="space-y-6">
+              <WorktreeUsage t={t} />
+              <section className="space-y-3 max-w-2xl">
+                <h2 className="text-[15px] font-semibold" style={{ color: t.textPrimary }}>Commit Message Formats</h2>
+                <p className="text-xs leading-relaxed" style={{ color: t.textSecondary }}>
+                  If a repository contains a <code>.gitmessage</code> file, it takes precedence. Otherwise, the domain
+                  format below is used (leave blank for Conventional Commits 1.0.0).
+                </p>
+                <CommitFormatEditors t={t} />
+              </section>
+              <section className="space-y-3 max-w-2xl">
+                <h2 className="text-[15px] font-semibold" style={{ color: t.textPrimary }}>Skills Repository</h2>
+                <p className="text-xs leading-relaxed" style={{ color: t.textSecondary }}>
+                  Configure the Git repository used to sync shared skills and daily usage metrics.
+                </p>
+                <SkillsRepositorySettings t={t} onNotify={onNotify} />
+              </section>
+            </div>
+          )}
           {activeTab === 'security' && <SecuritySettings t={t} />}
 
           {/* ======================== PRIVACY TAB ======================== */}
@@ -1100,6 +1123,531 @@ export function SettingsView({
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+type CommitFormat = { label: string; template: string };
+type CommitFormats = Record<DomainName, CommitFormat>;
+const formatsUrl = '/api/config/commit-formats';
+const formatDomains: DomainName[] = ['WORK', 'PERSONAL', 'EXTRAS'];
+
+async function requestFormats(init?: RequestInit): Promise<CommitFormats> {
+  const res = await hubFetch<CommitFormats | { formats: CommitFormats }>(formatsUrl, init);
+  return 'formats' in res ? res.formats : res;
+}
+
+export function CommitFormatEditors({ t, domain, onSaved }: {
+  t: ThemeTokens;
+  domain?: DomainName;
+  onSaved?: () => void;
+}) {
+  const [formats, setFormats] = useState<CommitFormats | null>(null);
+  const [saving, setSaving] = useState<DomainName | null>(null);
+  const [saved, setSaved] = useState<Partial<Record<DomainName, boolean>>>({});
+  const [expanded, setExpanded] = useState<Partial<Record<DomainName, boolean>>>({});
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    requestFormats().then(
+      data => { if (active) setFormats(data); },
+      err => { if (active) setError(String(err)); },
+    );
+    return () => { active = false; };
+  }, [retry]);
+
+  function edit(name: DomainName, patch: Partial<CommitFormat>) {
+    setFormats(prev => prev && { ...prev, [name]: { ...prev[name], ...patch } });
+    setSaved(prev => ({ ...prev, [name]: false }));
+  }
+
+  async function save(name: DomainName) {
+    if (!formats || saving) return;
+    setSaving(name);
+    setSaved(prev => ({ ...prev, [name]: false }));
+    setError('');
+    try {
+      // PUT replaces all domains. Keep other drafts local and preserve their latest server values.
+      const latest = await requestFormats();
+      const result = await requestFormats({
+        method: 'PUT',
+        body: JSON.stringify({ ...latest, [name]: formats[name] }),
+      });
+      setFormats(prev => prev && { ...prev, [name]: result[name] });
+      setSaved(prev => ({ ...prev, [name]: true }));
+      onSaved?.();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(null);
+    }
+  }
+
+  const fieldStyle = { backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary };
+  return (
+    <div className="space-y-2 text-xs" style={{ color: t.textSecondary }}>
+      {!formats && !error && <div role="status">Loading commit formats…</div>}
+      {formats && (domain ? [domain] : formatDomains).map(name => {
+        const isOpen = Boolean(domain) || Boolean(expanded[name]);
+        const currentLabel = formats[name].label.trim() || 'Conventional Commits';
+        const hasCustom = Boolean(formats[name].template.trim());
+        return (
+          <fieldset key={name} disabled={saving === name} className="min-w-0 rounded-lg overflow-hidden"
+            style={{ border: `1px solid ${t.borderSubtle}`, backgroundColor: t.bgChrome }}>
+            {domain ? (
+              <legend className="px-3 pt-2 font-semibold" style={{ color: t.textPrimary }}>{name}</legend>
+            ) : (
+              <button
+                type="button"
+                aria-expanded={isOpen}
+                onClick={() => setExpanded(prev => ({ ...prev, [name]: !prev[name] }))}
+                className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left niu-hover-surface transition-colors"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  {isOpen ? (
+                    <ChevronDown className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />
+                  )}
+                  <span className="font-semibold shrink-0" style={{ color: t.textPrimary }}>{name}</span>
+                  <span className="truncate font-mono text-[11px]" style={{ color: t.textMuted }}>
+                    · {currentLabel}
+                  </span>
+                </span>
+                <span className="flex items-center gap-2 shrink-0">
+                  {hasCustom && (
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-mono"
+                      style={{ backgroundColor: `${t.cyan}18`, color: t.cyan }}>
+                      Custom
+                    </span>
+                  )}
+                  {saved[name] && <span role="status" style={{ color: t.green }}>Saved</span>}
+                </span>
+              </button>
+            )}
+            {isOpen && (
+              <div className={domain ? 'p-3 pt-2 space-y-2' : 'px-3 pb-3 pt-2 space-y-2'}
+                style={domain ? undefined : { borderTop: `1px solid ${t.borderSubtle}` }}>
+                <label className="block">
+                  Label
+                  <input className="block w-full mt-1 rounded-md px-2 py-1.5" style={fieldStyle}
+                    placeholder="Conventional Commits" value={formats[name].label}
+                    onChange={e => edit(name, { label: e.target.value })} />
+                </label>
+                <label className="block">
+                  Template / Instructions
+                  <textarea rows={domain ? 3 : 5} className="block w-full mt-1 rounded-md p-2 resize-y font-mono"
+                    style={fieldStyle} placeholder="Leave blank for Conventional Commits 1.0.0"
+                    value={formats[name].template} onChange={e => edit(name, { template: e.target.value })} />
+                </label>
+                <div className="flex items-center gap-2">
+                  <button type="button" disabled={!!saving} onClick={() => void save(name)}
+                    className="rounded-md px-3 py-1.5 font-semibold disabled:opacity-50 niu-hover-surface"
+                    style={{ color: t.cyan, backgroundColor: `${t.cyan}1f` }}>
+                    {saving === name ? 'Saving…' : 'Save'}
+                  </button>
+                  {saved[name] && <span role="status" style={{ color: t.green }}>Saved</span>}
+                </div>
+              </div>
+            )}
+          </fieldset>
+        );
+      })}
+      {error && (
+        <div role="alert" style={{ color: t.red }}>
+          {error}
+          {!formats && <button type="button" className="ml-2 underline" onClick={() => {
+            setError('');
+            setRetry(n => n + 1);
+          }}>Retry</button>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SkillsRepositorySettings({
+  t,
+  onNotify,
+}: {
+  t: ThemeTokens;
+  onNotify: (message: string) => void;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [loadedOnce, setLoadedOnce] = useState(false);
+  const [saving, setSaving] = useState<null | 'save' | 'save_sync'>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
+
+  const [repoUrl, setRepoUrl] = useState('');
+  const [branch, setBranch] = useState('main');
+  const [autoSyncOnStartup, setAutoSyncOnStartup] = useState(true);
+  const [autoPushOnEdit, setAutoPushOnEdit] = useState(true);
+  const [metricsEnabled, setMetricsEnabled] = useState(true);
+  const [eodLocalTime, setEodLocalTime] = useState('23:55');
+  const [catchUpOnStartup, setCatchUpOnStartup] = useState(true);
+  const [authorName, setAuthorName] = useState('9hub');
+  const [authorEmail, setAuthorEmail] = useState('9hub@local');
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError(null);
+    hubFetch<SkillsConfigFile>('/api/skills/config')
+      .then((cfg) => {
+        if (!active) return;
+        setRepoUrl(cfg.repoUrl ?? '');
+        setBranch(cfg.branch || 'main');
+        setAutoSyncOnStartup(Boolean(cfg.autoSyncOnStartup));
+        setAutoPushOnEdit(Boolean(cfg.autoPushOnEdit));
+        setMetricsEnabled(Boolean(cfg.metricsSync?.enabled ?? true));
+        setEodLocalTime(cfg.metricsSync?.eodLocalTime || '23:55');
+        setCatchUpOnStartup(Boolean(cfg.metricsSync?.catchUpOnStartup ?? true));
+        setAuthorName(cfg.gitAuthor?.name ?? '9hub');
+        setAuthorEmail(cfg.gitAuthor?.email ?? '9hub@local');
+        setLoadedOnce(true);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setError(
+          `Failed to load repository settings: ${err instanceof Error ? err.message : String(err)}`
+        );
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [retry]);
+
+  const handleSave = async (syncAfterSave: boolean) => {
+    if (loading || saving) return;
+    setError(null);
+    setStatusMessage(null);
+    setSaving(syncAfterSave ? 'save_sync' : 'save');
+    try {
+      const payload: Partial<SkillsConfigFile> = {
+        repoUrl: repoUrl.trim(),
+        branch: branch.trim() || 'main',
+        autoSyncOnStartup,
+        autoPushOnEdit,
+        metricsSync: {
+          enabled: metricsEnabled,
+          eodLocalTime: eodLocalTime.trim(),
+          catchUpOnStartup,
+        },
+        gitAuthor: {
+          name: authorName.trim(),
+          email: authorEmail.trim(),
+        },
+      };
+      await hubFetch<{ config: SkillsConfigFile; sync: SkillsSyncStatus }>('/api/skills/config', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+
+      if (syncAfterSave) {
+        const syncRes = await hubFetch<{ sync?: SkillsSyncStatus }>('/api/skills/sync', {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        if (
+          syncRes.sync?.state === 'error' ||
+          syncRes.sync?.state === 'offline' ||
+          syncRes.sync?.state === 'conflict'
+        ) {
+          setError(
+            syncRes.sync.lastError || `Settings saved, but sync failed (${syncRes.sync.state})`
+          );
+          return;
+        }
+        setStatusMessage('Saved & synced');
+        onNotify('Skills repository settings saved & synced');
+      } else {
+        setStatusMessage('Saved');
+        onNotify('Skills repository settings saved');
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(null);
+    }
+  };
+
+  const fieldStyle = {
+    backgroundColor: t.bgMain,
+    border: `1px solid ${t.border}`,
+    color: t.textPrimary,
+  };
+
+  return (
+    <div
+      className="rounded-xl p-4 space-y-4 text-xs"
+      style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.borderSubtle}` }}
+    >
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg px-3 py-2 text-[11px] flex items-center justify-between gap-2 break-all"
+          style={{ backgroundColor: `${t.red}18`, border: `1px solid ${t.red}55`, color: t.red }}
+        >
+          <span>{error}</span>
+          {!loadedOnce && (
+            <button
+              type="button"
+              onClick={() => setRetry((n) => n + 1)}
+              className="underline shrink-0"
+              style={{ color: t.red }}
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
+      {loading ? (
+        <div role="status" className="py-3" style={{ color: t.textMuted }}>
+          Loading repository settings…
+        </div>
+      ) : (
+        <>
+          {/* Repository URL & Branch */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-2 space-y-1">
+              <label htmlFor="skills-cfg-repo-url" className="block text-[11px]" style={{ color: t.textSecondary }}>
+                Repository URL
+              </label>
+              <input
+                id="skills-cfg-repo-url"
+                type="text"
+                value={repoUrl}
+                onChange={(e) => {
+                  setRepoUrl(e.target.value);
+                  setStatusMessage(null);
+                }}
+                placeholder="git@github.com:user/niu-skills.git"
+                className="w-full rounded-md px-2.5 py-1.5 outline-none font-mono"
+                style={fieldStyle}
+              />
+              <p className="text-[10.5px] leading-snug" style={{ color: t.textMuted }}>
+                Use an SSH URL (git@github.com:...) or a configured git credential helper for non-interactive push.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="skills-cfg-branch" className="block text-[11px]" style={{ color: t.textSecondary }}>
+                Branch
+              </label>
+              <input
+                id="skills-cfg-branch"
+                type="text"
+                value={branch}
+                onChange={(e) => {
+                  setBranch(e.target.value);
+                  setStatusMessage(null);
+                }}
+                placeholder="main"
+                className="w-full rounded-md px-2.5 py-1.5 outline-none font-mono"
+                style={fieldStyle}
+              />
+            </div>
+          </div>
+
+          {/* Sync Behavior */}
+          <div className="pt-3 space-y-2.5" style={{ borderTop: `1px solid ${t.borderSubtle}` }}>
+            <div className="text-[11px] font-semibold" style={{ color: t.textPrimary }}>
+              Sync Behavior
+            </div>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span style={{ color: t.textSecondary }}>Auto-sync on startup</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoSyncOnStartup}
+                onClick={() => {
+                  setAutoSyncOnStartup((v) => !v);
+                  setStatusMessage(null);
+                }}
+                className="w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center"
+                style={{
+                  backgroundColor: autoSyncOnStartup ? t.blue : t.bgElevated,
+                  justifyContent: autoSyncOnStartup ? 'flex-end' : 'flex-start',
+                }}
+              >
+                <span className="w-4 h-4 rounded-full bg-white shadow-sm block" />
+              </button>
+            </label>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span style={{ color: t.textSecondary }}>Auto-push on create/edit/delete</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoPushOnEdit}
+                onClick={() => {
+                  setAutoPushOnEdit((v) => !v);
+                  setStatusMessage(null);
+                }}
+                className="w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center"
+                style={{
+                  backgroundColor: autoPushOnEdit ? t.blue : t.bgElevated,
+                  justifyContent: autoPushOnEdit ? 'flex-end' : 'flex-start',
+                }}
+              >
+                <span className="w-4 h-4 rounded-full bg-white shadow-sm block" />
+              </button>
+            </label>
+          </div>
+
+          {/* Daily Usage Metrics Sync */}
+          <div className="pt-3 space-y-2.5" style={{ borderTop: `1px solid ${t.borderSubtle}` }}>
+            <div className="text-[11px] font-semibold" style={{ color: t.textPrimary }}>
+              Daily Usage Metrics Sync
+            </div>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span style={{ color: t.textSecondary }}>Enable daily usage metrics sync</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={metricsEnabled}
+                onClick={() => {
+                  setMetricsEnabled((v) => !v);
+                  setStatusMessage(null);
+                }}
+                className="w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center"
+                style={{
+                  backgroundColor: metricsEnabled ? t.blue : t.bgElevated,
+                  justifyContent: metricsEnabled ? 'flex-end' : 'flex-start',
+                }}
+              >
+                <span className="w-4 h-4 rounded-full bg-white shadow-sm block" />
+              </button>
+            </label>
+            <div className="flex items-center justify-between gap-3">
+              <label htmlFor="skills-cfg-eod-time" style={{ color: t.textSecondary }}>
+                EOD local flush time (HH:MM)
+              </label>
+              <input
+                id="skills-cfg-eod-time"
+                type="text"
+                value={eodLocalTime}
+                onChange={(e) => {
+                  setEodLocalTime(e.target.value);
+                  setStatusMessage(null);
+                }}
+                placeholder="23:55"
+                disabled={!metricsEnabled}
+                className="w-24 rounded-md px-2 py-1 outline-none font-mono text-center disabled:opacity-50"
+                style={fieldStyle}
+              />
+            </div>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span style={{ color: t.textSecondary }}>Catch up missed flush on startup</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={catchUpOnStartup}
+                disabled={!metricsEnabled}
+                onClick={() => {
+                  setCatchUpOnStartup((v) => !v);
+                  setStatusMessage(null);
+                }}
+                className="w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center disabled:opacity-50"
+                style={{
+                  backgroundColor: catchUpOnStartup ? t.blue : t.bgElevated,
+                  justifyContent: catchUpOnStartup ? 'flex-end' : 'flex-start',
+                }}
+              >
+                <span className="w-4 h-4 rounded-full bg-white shadow-sm block" />
+              </button>
+            </label>
+          </div>
+
+          {/* Git Author */}
+          <div className="pt-3 space-y-2.5" style={{ borderTop: `1px solid ${t.borderSubtle}` }}>
+            <div className="text-[11px] font-semibold" style={{ color: t.textPrimary }}>
+              Git Author
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label htmlFor="skills-cfg-author-name" className="block text-[11px]" style={{ color: t.textSecondary }}>
+                  Name
+                </label>
+                <input
+                  id="skills-cfg-author-name"
+                  type="text"
+                  value={authorName}
+                  onChange={(e) => {
+                    setAuthorName(e.target.value);
+                    setStatusMessage(null);
+                  }}
+                  placeholder="9hub"
+                  className="w-full rounded-md px-2.5 py-1.5 outline-none"
+                  style={fieldStyle}
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="skills-cfg-author-email" className="block text-[11px]" style={{ color: t.textSecondary }}>
+                  Email
+                </label>
+                <input
+                  id="skills-cfg-author-email"
+                  type="text"
+                  value={authorEmail}
+                  onChange={(e) => {
+                    setAuthorEmail(e.target.value);
+                    setStatusMessage(null);
+                  }}
+                  placeholder="9hub@local"
+                  className="w-full rounded-md px-2.5 py-1.5 outline-none"
+                  style={fieldStyle}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Actions */}
+          <div
+            className="pt-3 flex items-center justify-between gap-2 flex-wrap"
+            style={{ borderTop: `1px solid ${t.borderSubtle}` }}
+          >
+            <div className="min-h-[1rem]">
+              {statusMessage && (
+                <span role="status" className="text-[11px] font-medium" style={{ color: t.green }}>
+                  {statusMessage}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={loading || Boolean(saving) || !repoUrl.trim()}
+                onClick={() => void handleSave(false)}
+                className="px-3 py-1.5 rounded-lg font-semibold disabled:opacity-50 niu-hover-surface"
+                style={{
+                  backgroundColor: t.bgMain,
+                  color: t.textPrimary,
+                  border: `1px solid ${t.border}`,
+                }}
+              >
+                {saving === 'save' ? 'Saving…' : 'Save'}
+              </button>
+              <button
+                type="button"
+                disabled={loading || Boolean(saving) || !repoUrl.trim()}
+                onClick={() => void handleSave(true)}
+                className="px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                style={{ backgroundColor: t.blue, color: '#fff' }}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${saving === 'save_sync' ? 'animate-spin' : ''}`} />
+                {saving === 'save_sync' ? 'Saving & Syncing…' : 'Save & Sync'}
+              </button>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

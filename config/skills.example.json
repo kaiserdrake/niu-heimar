@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "repoUrl": "https://github.com/kaiserdrake/niu-skills.git",
+  "branch": "main",
+  "localPath": "~/.local/state/niu-heimar-ide/skills-repo",
+  "autoSyncOnStartup": true,
+  "autoPushOnEdit": true,
+  "metricsSync": {
+    "enabled": true,
+    "eodLocalTime": "23:55",
+    "catchUpOnStartup": true
+  },
+  "gitAuthor": {
+    "name": "9hub",
+    "email": "9hub@local"
+  }
+}

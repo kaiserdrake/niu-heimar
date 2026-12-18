@@ -142,6 +142,7 @@ export function ResearchTopicsSidebar({
 
   const renderTopicRow = (topic: ResearchTopicSummary, isArchived: boolean) => {
     const isSelected = selectedTopicId === topic.id;
+    const isMenuTarget = topicMenuId === topic.id;
     const isRefreshing = topic.id in refreshingTopicIds;
     const isRenaming = renamingId === topic.id;
     const relTime = formatRelativeShort(topic.updated_at, nowTick);
@@ -163,6 +164,8 @@ export function ResearchTopicsSidebar({
         style={{
           backgroundColor: isSelected ? t.bgElevated : 'transparent',
           border: `1px solid ${isSelected ? t.border : 'transparent'}`,
+          outline: isMenuTarget ? `1.5px dotted ${t.blue}` : undefined,
+          outlineOffset: isMenuTarget ? -1 : undefined,
         }}
       >
         <div className="flex items-start gap-1.5 min-w-0">
@@ -377,6 +380,8 @@ export function ResearchTopicsSidebar({
           style={{
             backgroundColor: selectedTopicId === null ? t.bgElevated : 'transparent',
             border: `1px solid ${selectedTopicId === null ? t.border : 'transparent'}`,
+            outline: draftMenuOpen ? `1.5px dotted ${t.blue}` : undefined,
+            outlineOffset: draftMenuOpen ? -1 : undefined,
           }}
         >
           <div className="flex items-center gap-1.5 min-w-0">
