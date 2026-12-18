@@ -56,8 +56,11 @@ export function HerdrTerminalPromptBar({
   workingLabel,
   workingProvider,
   workingModel,
+  sendStatusText,
   onStop,
   fontSize,
+  queuedAttachments,
+  onQueuedAttachmentsConsumed,
   t,
 }: {
   sessionId?: string;
@@ -83,14 +86,32 @@ export function HerdrTerminalPromptBar({
   workingLabel?: string;
   workingProvider?: string;
   workingModel?: string;
+  sendStatusText?: string | null;
   onStop?: () => void;
   fontSize?: number;
+  queuedAttachments?: { seq: number; attachments: ChatAttachment[] } | null;
+  onQueuedAttachmentsConsumed?: (seq: number) => void;
   t: ThemeTokens;
 }) {
   const pluginCommands = useSlashCommands();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [attachments, setAttachments] = useState<{ attachment: ChatAttachment; file: File }[]>([]);
+  const [attachments, setAttachments] = useState<{ attachment: ChatAttachment; file?: File }[]>([]);
+  const lastQueuedSeqRef = useRef(0);
+  useEffect(() => {
+    if (!queuedAttachments || queuedAttachments.seq === lastQueuedSeqRef.current) return;
+    lastQueuedSeqRef.current = queuedAttachments.seq;
+    if (queuedAttachments.attachments.length > 0) {
+      setAttachments((prev) => {
+        const existingIds = new Set(prev.map((item) => item.attachment.id));
+        const additions = queuedAttachments.attachments
+          .filter((att) => !existingIds.has(att.id))
+          .map((attachment) => ({ attachment }));
+        return additions.length > 0 ? [...prev, ...additions] : prev;
+      });
+    }
+    onQueuedAttachmentsConsumed?.(queuedAttachments.seq);
+  }, [queuedAttachments, onQueuedAttachmentsConsumed]);
   const [uploading, setUploading] = useState(false);
   const [promptError, setPromptError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -509,68 +530,83 @@ export function HerdrTerminalPromptBar({
       />
 
       <form onSubmit={triggerSubmit} className="space-y-1.5">
-        {working && (
-          <div
-            role="status"
-            className="flex items-center justify-between gap-2 px-1 text-[11px]"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              {leadAgent ? (
-                <ActivitySprite
-                  color={accentColor || t.blue}
-                  label={`Processing with ${workingProvider || 'the lead'}${workingModel ? ` (${workingModel})` : ''}`}
-                />
-              ) : workingProvider ? (
-                <span
-                  className="relative inline-flex items-center justify-center w-5 h-5 shrink-0"
-                  title={`Processing with ${workingProvider}${workingModel ? ` (${workingModel})` : ''}`}
-                >
-                  <svg
-                    className="absolute inset-0 w-5 h-5 animate-spin"
-                    viewBox="0 0 20 20"
-                    fill="none"
-                    aria-hidden="true"
+        {(working || Boolean(sendStatusText)) && (
+          <div className="flex items-center justify-between gap-2 px-1 text-[11px]">
+            {working ? (
+              <div role="status" className="flex items-center gap-2 min-w-0">
+                {leadAgent ? (
+                  <ActivitySprite
+                    color={accentColor || t.blue}
+                    label={`Processing with ${workingProvider || 'the lead'}${workingModel ? ` (${workingModel})` : ''}`}
+                  />
+                ) : workingProvider ? (
+                  <span
+                    className="relative inline-flex items-center justify-center w-5 h-5 shrink-0"
+                    title={`Processing with ${workingProvider}${workingModel ? ` (${workingModel})` : ''}`}
                   >
-                    <circle
-                      cx="10"
-                      cy="10"
-                      r="8.5"
-                      stroke={`${accentColor || t.blue}33`}
-                      strokeWidth="1.5"
-                    />
-                    <path
-                      d="M10 1.5A8.5 8.5 0 0 1 18.5 10"
-                      stroke={accentColor || t.blue}
-                      strokeWidth="1.75"
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                  <span className="animate-pulse inline-flex items-center justify-center">
-                    <ProviderIcon provider={workingProvider} model={workingModel} size={11} t={t} />
+                    <svg
+                      className="absolute inset-0 w-5 h-5 animate-spin"
+                      viewBox="0 0 20 20"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <circle
+                        cx="10"
+                        cy="10"
+                        r="8.5"
+                        stroke={`${accentColor || t.blue}33`}
+                        strokeWidth="1.5"
+                      />
+                      <path
+                        d="M10 1.5A8.5 8.5 0 0 1 18.5 10"
+                        stroke={accentColor || t.blue}
+                        strokeWidth="1.75"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                    <span className="animate-pulse inline-flex items-center justify-center">
+                      <ProviderIcon provider={workingProvider} model={workingModel} size={11} t={t} />
+                    </span>
                   </span>
+                ) : (
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" style={{ color: accentColor || t.yellow }} />
+                )}
+                <span className="text-[10.5px] font-mono truncate" style={{ color: t.textMuted }}>
+                  /btw to add context
                 </span>
-              ) : (
-                <Loader2 className="w-3 h-3 animate-spin shrink-0" style={{ color: accentColor || t.yellow }} />
+              </div>
+            ) : <div />}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {sendStatusText && (
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className="px-2 py-0.5 rounded-md text-[10.5px] font-mono truncate max-w-[220px]"
+                  style={{
+                    backgroundColor: t.bgElevated,
+                    color: t.textSecondary,
+                    border: `1px solid ${t.borderSubtle}`,
+                  }}
+                >
+                  {sendStatusText}
+                </span>
               )}
-              <span className="text-[10.5px] font-mono truncate" style={{ color: t.textMuted }}>
-                /btw to add context
-              </span>
+              {working && onStop && (
+                <button
+                  type="button"
+                  onClick={onStop}
+                  title="Stop current processing (Ctrl+C)"
+                  aria-label="Stop processing"
+                  className={`${isMobile ? 'min-h-[36px] min-w-[36px]' : 'w-6 h-6'} rounded-md inline-flex items-center justify-center cursor-pointer transition-colors hover:opacity-90 shrink-0`}
+                  style={{
+                    backgroundColor: `${t.red}22`,
+                    color: t.red,
+                  }}
+                >
+                  <Square className="w-2.5 h-2.5 fill-current shrink-0" />
+                </button>
+              )}
             </div>
-            {onStop && (
-              <button
-                type="button"
-                onClick={onStop}
-                title="Stop current processing (Ctrl+C)"
-                aria-label="Stop processing"
-                className={`${isMobile ? 'min-h-[36px] min-w-[36px]' : 'w-6 h-6'} rounded-md inline-flex items-center justify-center cursor-pointer transition-colors hover:opacity-90 shrink-0`}
-                style={{
-                  backgroundColor: `${t.red}22`,
-                  color: t.red,
-                }}
-              >
-                <Square className="w-2.5 h-2.5 fill-current shrink-0" />
-              </button>
-            )}
           </div>
         )}
         <div

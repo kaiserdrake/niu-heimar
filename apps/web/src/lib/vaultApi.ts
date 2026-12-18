@@ -34,6 +34,7 @@ export interface NoteDetail extends NoteSummary {
   sessionIds: string[];
   /** Set on the reply to an approval: whether a session was told to continue. */
   notice?: string;
+  targetSessionId?: string;
 }
 
 export interface TreeNote extends NoteSummary {
@@ -127,10 +128,14 @@ async function writeNote(url: string, method: 'POST' | 'PUT' | 'PATCH', body: un
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const data = (await res.json().catch(() => ({}))) as { note?: NoteDetail; current?: NoteDetail; error?: string; notice?: string };
+  const data = (await res.json().catch(() => ({}))) as { note?: NoteDetail; current?: NoteDetail; error?: string; notice?: string; targetSessionId?: string };
   if (res.status === 409 && data.current) throw new NoteConflictError(data.current);
   if (!res.ok || !data.note) throw new Error(data.error || `HTTP ${res.status}`);
-  return data.notice ? { ...data.note, notice: data.notice } : data.note;
+  return {
+    ...data.note,
+    ...(data.notice !== undefined && { notice: data.notice }),
+    ...(data.targetSessionId !== undefined && { targetSessionId: data.targetSessionId }),
+  };
 }
 
 export const fetchNoteTree = (domain: DomainName, sessionId?: string) =>
@@ -228,10 +233,10 @@ export const saveNote = (
   baseVersion: base.version, baseText: base.markdown, baseHash: base.textHash, markdown, autosave,
 });
 
-export const setNoteStatus = (note: NoteSummary, status: ProposalStatus, feedback?: string) => {
+export const setNoteStatus = (note: NoteSummary, status: ProposalStatus, feedback?: string, targetSessionId?: string) => {
   const body = { baseVersion: note.version, status, baseHash: note.textHash, feedback };
   return note.isProposal
-    ? writeNote(`${notePath(note.id)}/decision`, 'POST', body)
+    ? writeNote(`${notePath(note.id)}/decision`, 'POST', { ...body, targetSessionId })
     : writeNote(`${notePath(note.id)}/status`, 'PATCH', body);
 };
 

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { BookOpen } from 'lucide-react';
 import type { ThemeTokens } from '../theme';
-import type { DomainName } from '../types';
+import type { DomainName, SessionRecord } from '../types';
 import type { ToastItem } from '../components/Toast';
 import { NoteCompare } from '../components/notes/NoteCompare';
 import { NoteGraph } from '../components/notes/NoteGraph';
@@ -40,6 +40,7 @@ const clampWidth = (w: number) => Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, w));
 export function NotesVaultView({
   activeDomain,
   sessionId,
+  sessions,
   projectId,
   target,
   onTargetHandled,
@@ -51,6 +52,7 @@ export function NotesVaultView({
 }: {
   activeDomain: DomainName;
   sessionId: string;
+  sessions?: SessionRecord[];
   projectId?: string;
   target: NotesTarget | null;
   onTargetHandled: () => void;
@@ -260,6 +262,7 @@ export function NotesVaultView({
               noteId={selectedId}
               domain={activeDomain}
               sessionId={sessionId}
+              sessions={sessions}
               notes={[...notes, ...(data.tree?.archived ?? [])]}
               graphLinks={selectedLinks}
               linksStatus={linksStatus}

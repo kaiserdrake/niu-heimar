@@ -87,3 +87,78 @@ test('capability checks guard synchronous and asynchronous calls', async () => {
   assert.throws(() => restricted.agents(), /agents:send/);
   await assert.rejects(restricted.sendToAgent('a', message), /agents:send/);
 });
+
+test('v1.1 capabilities, expanded theme tokens, and card/window/prompt:attach enforcement', () => {
+  const v11Manifest = definePlugin({
+    ...manifest,
+    capabilities: ['ade:cards', 'windows', 'prompt:attach'],
+  });
+  assert.deepEqual(validateManifest(v11Manifest), []);
+
+  const restricted = createFakeHost({ enforceCapabilities: true, capabilities: [] });
+  assert.throws(() => restricted.publishCard({ id: 'c1', title: 'Card' }), /ade:cards/);
+  assert.throws(() => restricted.updateCard('c1', { title: 'Updated' }), /ade:cards/);
+  assert.throws(() => restricted.removeCard('c1'), /ade:cards/);
+  assert.throws(() => restricted.clearCards(), /ade:cards/);
+  assert.throws(() => restricted.openWindow({ id: 'w1', title: 'Win', render: () => null }), /windows/);
+  assert.throws(() => restricted.focusWindow('w1'), /windows/);
+  assert.throws(() => restricted.minimizeWindow('w1'), /windows/);
+  assert.throws(() => restricted.closeWindow('w1'), /windows/);
+  assert.throws(() => restricted.attachToPrompt?.({ text: 'hello' }), /prompt:attach/);
+
+  const host = createFakeHost({
+    enforceCapabilities: true,
+    capabilities: ['ade:cards', 'windows', 'prompt:attach'],
+  });
+
+  // Expanded theme tokens & fontFamily
+  assert.equal(typeof host.theme.fontFamily, 'string');
+  assert.equal(typeof host.theme.tokens.bgPty, 'string');
+  assert.equal(typeof host.theme.tokens.borderSubtle, 'string');
+  assert.equal(typeof host.theme.tokens.cyan, 'string');
+  assert.equal(typeof host.theme.tokens.green, 'string');
+  assert.equal(typeof host.theme.tokens.purple, 'string');
+  assert.equal(typeof host.theme.tokens.isLight, 'boolean');
+
+  // ADE cards lifecycle
+  const cardHandle = host.publishCard({ id: 'draft', title: 'AnnotateImg', placement: 'bottom', status: 'working' });
+  assert.equal(host.cards.get('draft')?.title, 'AnnotateImg');
+  cardHandle.update({ badge: '2 marks', placement: 'sticky' });
+  assert.equal(host.cards.get('draft')?.badge, '2 marks');
+  assert.equal(host.cards.get('draft')?.placement, 'sticky');
+  cardHandle.remove();
+  assert.equal(host.cards.size, 0);
+  host.publishCard({ id: 'a', title: 'A' });
+  host.publishCard({ id: 'b', title: 'B' });
+  host.clearCards();
+  assert.equal(host.cards.size, 0);
+
+  // Floating windows lifecycle
+  const states: Array<{ open: boolean; minimized: boolean; focused: boolean }> = [];
+  const winHandle = host.openWindow({
+    id: 'editor',
+    title: 'Editor',
+    render: () => null,
+    onStateChange: state => states.push(state),
+  });
+  assert.equal(host.windows.get('editor')?.focused, true);
+  winHandle.setHeader({ badge: '3 marks' });
+  assert.equal(host.windows.get('editor')?.options.badge, '3 marks');
+  winHandle.minimize();
+  assert.equal(host.windows.get('editor')?.minimized, true);
+  winHandle.restore();
+  assert.equal(host.windows.get('editor')?.minimized, false);
+  assert.equal(host.windows.get('editor')?.focused, true);
+  winHandle.close();
+  assert.equal(host.windows.size, 0);
+  assert.deepEqual(states, [
+    { open: true, minimized: false, focused: true },
+    { open: true, minimized: true, focused: false },
+    { open: true, minimized: false, focused: true },
+    { open: false, minimized: false, focused: false },
+  ]);
+
+  // Prompt attachment
+  host.attachToPrompt?.({ text: 'See screenshot', focusPrompt: true });
+  assert.deepEqual(host.promptAttachments, [{ text: 'See screenshot', focusPrompt: true }]);
+});

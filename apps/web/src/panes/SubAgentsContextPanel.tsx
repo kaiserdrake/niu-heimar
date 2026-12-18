@@ -21,7 +21,7 @@ import { CustomPluginPane } from '../panes/CustomPluginPane';
 import { FileManagerPane } from './FileManagerPane';
 import type { ToastItem } from '../components/Toast';
 import { NotesTree, useNoteTree } from '../components/notes/NotesTree';
-import type { DomainName } from '../types';
+import type { DomainName, SessionRecord } from '../types';
 
 // ============================================================================
 // Right Sidepanel: Sub-Agents | Graph | Files | Notes | Custom UI Plugins
@@ -121,6 +121,7 @@ export function SubAgentsContextPanel({
   onClearTitleAlert: () => void;
   onClose: () => void;
   sessionId: string;
+  sessions?: SessionRecord[];
   leadWaiting?: string;
   notify: (message: string, kind?: ToastItem['kind']) => void;
   filesDirtySeq: number;

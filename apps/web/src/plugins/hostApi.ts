@@ -1,6 +1,33 @@
-import { wrapHost, type AgentMessage, type DomainName, type PluginHost, type PluginManifest } from '@9hub/plugin-sdk';
+import {
+  wrapHost,
+  type AdeCardHandle,
+  type AdeCardInput,
+  type AdeCardPatch,
+  type AgentMessage,
+  type DomainName,
+  type PluginHost,
+  type PluginManifest,
+  type PluginWindowHandle,
+  type PluginWindowHeaderPatch,
+  type PluginWindowOptions,
+  type PromptAttachmentInput,
+} from '@9hub/plugin-sdk';
 import type { AgentNode, ChatAttachment, SkillRecord } from '../types';
 import { hubFetch, readFileAsBase64 } from '../api';
+import {
+  clearPluginCards,
+  publishPluginCard,
+  removePluginCard,
+  updatePluginCard,
+} from './pluginCards';
+import {
+  closePluginWindow,
+  focusPluginWindow,
+  minimizePluginWindow,
+  openPluginWindow,
+  restorePluginWindow,
+  updatePluginWindow,
+} from './pluginWindows';
 
 export interface HostState {
   session: ReturnType<PluginHost['session']>;
@@ -9,6 +36,7 @@ export interface HostState {
   theme: PluginHost['theme'];
   notify: PluginHost['notify'];
   send(id: string, input: AgentMessage): Promise<void>;
+  attachToPrompt?: (input: PromptAttachmentInput) => void;
 }
 
 export function preferences(id: string, domain: DomainName, storage: Pick<Storage, 'getItem' | 'setItem'>) {
@@ -31,10 +59,13 @@ export function createHost(manifest: PluginManifest, current: () => HostState,
     const now = current().session;
     return owner && now?.id === owner.id && now.domain === owner.domain ? { ...owner } : null;
   }
-  function requireSession() {
+  function requireSessionScope() {
     const value = session();
     if (!value) throw new Error('Active session changed.');
-    return value.id;
+    return value;
+  }
+  function requireSession() {
+    return requireSessionScope().id;
   }
   function agents() {
     const scope = session();
@@ -82,6 +113,102 @@ export function createHost(manifest: PluginManifest, current: () => HostState,
     },
     notify: (...args) => current().notify(...args),
     storage: preferences(manifest.id, owner.domain, storage),
-    get theme() { return current().theme; },
+    get theme() {
+      const theme = current().theme;
+      const t = theme.tokens;
+      return {
+        fontSize: theme.fontSize,
+        viewScale: theme.viewScale,
+        fontFamily: theme.fontFamily,
+        tokens: {
+          bgMain: t.bgMain,
+          bgChrome: t.bgChrome,
+          bgElevated: t.bgElevated,
+          bgPty: t.bgPty,
+          border: t.border,
+          borderSubtle: t.borderSubtle,
+          textPrimary: t.textPrimary,
+          textSecondary: t.textSecondary,
+          textMuted: t.textMuted,
+          blue: t.blue,
+          cyan: t.cyan,
+          green: t.green,
+          purple: t.purple,
+          yellow: t.yellow,
+          red: t.red,
+          isLight: t.isLight,
+        },
+      };
+    },
+    publishCard(card: AdeCardInput): AdeCardHandle {
+      const scope = requireSessionScope();
+      publishPluginCard({ pluginId: manifest.id, sessionId: scope.id, domain: scope.domain }, card);
+      return {
+        id: card.id,
+        update(patch: AdeCardPatch) {
+          const currentScope = requireSessionScope();
+          updatePluginCard({ pluginId: manifest.id, sessionId: currentScope.id }, card.id, patch);
+        },
+        remove() {
+          const currentScope = requireSessionScope();
+          removePluginCard({ pluginId: manifest.id, sessionId: currentScope.id }, card.id);
+        },
+      };
+    },
+    updateCard(id: string, patch: AdeCardPatch) {
+      const scope = requireSessionScope();
+      updatePluginCard({ pluginId: manifest.id, sessionId: scope.id }, id, patch);
+    },
+    removeCard(id: string) {
+      const scope = requireSessionScope();
+      removePluginCard({ pluginId: manifest.id, sessionId: scope.id }, id);
+    },
+    clearCards() {
+      const scope = requireSessionScope();
+      clearPluginCards(manifest.id, scope.id);
+    },
+    openWindow(options: PluginWindowOptions): PluginWindowHandle {
+      const scope = requireSessionScope();
+      openPluginWindow({ pluginId: manifest.id, sessionId: scope.id, domain: scope.domain }, options);
+      return {
+        id: options.id,
+        minimize() {
+          const currentScope = requireSessionScope();
+          minimizePluginWindow({ pluginId: manifest.id, sessionId: currentScope.id }, options.id);
+        },
+        restore() {
+          const currentScope = requireSessionScope();
+          restorePluginWindow({ pluginId: manifest.id, sessionId: currentScope.id }, options.id);
+        },
+        focus() {
+          const currentScope = requireSessionScope();
+          focusPluginWindow({ pluginId: manifest.id, sessionId: currentScope.id }, options.id);
+        },
+        close() {
+          const currentScope = requireSessionScope();
+          closePluginWindow({ pluginId: manifest.id, sessionId: currentScope.id }, options.id);
+        },
+        setHeader(patch: PluginWindowHeaderPatch) {
+          const currentScope = requireSessionScope();
+          updatePluginWindow({ pluginId: manifest.id, sessionId: currentScope.id }, options.id, patch);
+        },
+      };
+    },
+    focusWindow(id: string) {
+      const scope = requireSessionScope();
+      focusPluginWindow({ pluginId: manifest.id, sessionId: scope.id }, id);
+    },
+    minimizeWindow(id: string) {
+      const scope = requireSessionScope();
+      minimizePluginWindow({ pluginId: manifest.id, sessionId: scope.id }, id);
+    },
+    closeWindow(id: string) {
+      const scope = requireSessionScope();
+      closePluginWindow({ pluginId: manifest.id, sessionId: scope.id }, id);
+    },
+    attachToPrompt(input: PromptAttachmentInput) {
+      requireSessionScope();
+      current().attachToPrompt?.(input);
+    },
   }, manifest.capabilities);
 }

@@ -34,10 +34,12 @@ import {
 } from 'lucide-react';
 
 import { CopyableCodeBlock, MarkdownText, TerminalSendContext } from './components/notes/Markdown';
+import { PluginAdeCard } from './components/PluginAdeCard';
 import { TerminalContextMenu, type TerminalContextMenuGroup } from './components/TerminalContextMenu';
 import { TerminalSearchBar } from './components/TerminalSearchBar';
 import { TRANSCRIPT_SEARCH_LIMIT, transcriptHighlightCss, useTranscriptSearch } from './hooks/useTranscriptSearch';
 import { SearchRevealContext } from './lib/transcriptSearch';
+import type { PluginCardRecord } from './plugins/pluginCards';
 import { isLightTheme, type ThemePalette } from './theme';
 import { isSearchHotkey } from './XtermPane';
 import { copyTextToClipboard } from './lib/clipboard';
@@ -1849,6 +1851,9 @@ export function NiuTranscriptStream({
   nowTick,
   onJumpToAgent,
   onApproveBlock,
+  pluginCards,
+  onPinPluginCard,
+  onDismissPluginCard,
   t,
 }: {
   /** Lets the pane title bar open the search. */
@@ -1868,8 +1873,38 @@ export function NiuTranscriptStream({
   nowTick: number;
   onJumpToAgent?: (herdrId: string) => void;
   onApproveBlock?: (block: NiuTranscriptBlock, decision: 'approved' | 'denied') => void;
+  pluginCards?: PluginCardRecord[];
+  onPinPluginCard?: (card: PluginCardRecord, placement: 'bottom' | 'sticky') => void;
+  onDismissPluginCard?: (card: PluginCardRecord) => void;
   t: HerdrThemeTokens;
 }) {
+  const { inlineByAnchor, unanchoredInlineCards, bottomCards } = useMemo(() => {
+    const byAnchor = new Map<string, PluginCardRecord[]>();
+    const unanchored: PluginCardRecord[] = [];
+    const bottom: PluginCardRecord[] = [];
+    if (!pluginCards || pluginCards.length === 0) {
+      return { inlineByAnchor: byAnchor, unanchoredInlineCards: unanchored, bottomCards: bottom };
+    }
+    const blockIds = new Set(blocks.map((b) => b.id));
+    const inline = pluginCards
+      .filter((c) => c.placement === 'inline')
+      .slice()
+      .sort((a, b) => a.createdAt - b.createdAt);
+    for (const card of inline) {
+      if (card.anchorBlockId && blockIds.has(card.anchorBlockId)) {
+        const list = byAnchor.get(card.anchorBlockId);
+        if (list) list.push(card);
+        else byAnchor.set(card.anchorBlockId, [card]);
+      } else {
+        unanchored.push(card);
+      }
+    }
+    for (const card of pluginCards) {
+      if (card.placement === 'bottom') bottom.push(card);
+    }
+    return { inlineByAnchor: byAnchor, unanchoredInlineCards: unanchored, bottomCards: bottom };
+  }, [pluginCards, blocks]);
+
   const agentsById = useMemo(() => {
     const map = new Map<string, HerdrAgentBrief>();
     for (const a of agents || []) {
@@ -2131,7 +2166,7 @@ export function NiuTranscriptStream({
       }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [blocks]);
+  }, [blocks, pluginCards]);
 
   return (
     <div className="relative flex-1 min-w-0 min-h-0 flex flex-col">
@@ -2180,7 +2215,8 @@ export function NiuTranscriptStream({
       )}
 
       {blocks.map((b, blockIndex) => {
-        if (b.kind === 'prompt') {
+        const blockNode = (() => {
+          if (b.kind === 'prompt') {
           const uploads = b.attachments?.filter(a => a.isImage).map(a => `![${a.name}](upload:${a.id}/${a.name})`) || [];
           const items = splitPromptTurnItems([b.text, ...uploads].filter(Boolean).join('\n\n'));
           if (items.length === 0) return null;
@@ -2403,7 +2439,60 @@ export function NiuTranscriptStream({
         }
 
         return null;
+        })();
+
+        const anchored = inlineByAnchor.get(b.id);
+        if (!anchored || anchored.length === 0) return blockNode;
+
+        return (
+          <React.Fragment key={b.id}>
+            {blockNode}
+            {anchored.map((card) => (
+              <PluginAdeCard
+                key={card.key}
+                record={card}
+                t={t}
+                onPinChange={onPinPluginCard}
+                onDismiss={onDismissPluginCard}
+              />
+            ))}
+          </React.Fragment>
+        );
       })}
+
+      {unanchoredInlineCards.map((card) => (
+        <PluginAdeCard
+          key={card.key}
+          record={card}
+          t={t}
+          onPinChange={onPinPluginCard}
+          onDismiss={onDismissPluginCard}
+        />
+      ))}
+
+      {bottomCards.length > 0 && (
+        <div className="space-y-2.5" data-plugin-cards-bottom>
+          {bottomCards.map((card) => (
+            <PluginAdeCard
+              key={card.key}
+              record={card}
+              t={t}
+              onPinChange={onPinPluginCard}
+              onDismiss={onDismissPluginCard}
+              onToggleExpand={(expanded) => {
+                if (expanded && stickToBottomRef.current) {
+                  window.requestAnimationFrame(() => {
+                    const el = scrollRef.current;
+                    if (el && stickToBottomRef.current) {
+                      el.scrollTop = el.scrollHeight;
+                    }
+                  });
+                }
+              }}
+            />
+          ))}
+        </div>
+      )}
       </div>
       </SearchRevealContext.Provider>
     </div>
