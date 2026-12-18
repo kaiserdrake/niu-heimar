@@ -20,7 +20,7 @@ export function useGraphEntries(active: boolean, domain: DomainName, sessionId: 
       const current = new AbortController();
       request = current;
       void Promise.allSettled(domains.map(source =>
-        fetchNoteGraph(source, source === domain || domain === 'WORK' ? sessionId || undefined : undefined, current.signal)
+        fetchNoteGraph(source, source === domain ? sessionId || undefined : undefined, current.signal)
       )).then(results => {
         if (current.signal.aborted) return;
         const entries = new Map<DomainName, NoteGraphEntry[]>();

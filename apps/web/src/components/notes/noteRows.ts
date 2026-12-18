@@ -100,8 +100,9 @@ export function mergeTrees(
     deleted: [], pendingDeletes: [], sync: [],
   };
   // The Wiki is one tree: every selected domain's wiki pages and folders are shown under the home section.
-  const isWikiFolder = (f: string) => /^wiki(?:\/|$)/i.test(f);
-  const isWikiPath = (rel: string | undefined) => !!rel && /^[^/]+\/(?:Archive\/)?Wiki(?:\/|$)/i.test(rel);
+  // A WORK session shows everything that way (its own Notes is often empty), one merged tree under WORK.
+  const isWikiFolder = (f: string) => active === 'WORK' || /^wiki(?:\/|$)/i.test(f);
+  const isWikiPath = (rel: string | undefined) => active === 'WORK' || (!!rel && /^[^/]+\/(?:Archive\/)?Wiki(?:\/|$)/i.test(rel));
   const seenTrash = new Set<string>();
   const seenPending = new Set<string>();
   for (const domain of new Set([home, ...domains.filter((d) => selected.includes(d)), 'UNASSIGNED'] as const)) {
@@ -126,6 +127,8 @@ export function mergeTrees(
     for (const kind of ['notes', 'archived'] as const) {
       for (const note of tree[kind]) {
         if (seen.has(note.id)) continue;
+        // Unsorted notes are never part of a WORK session.
+        if (active === 'WORK' && note.domain === 'UNASSIGNED') continue;
         seen.add(note.id);
         const row = domain === active ? note : { ...note, inSession: false, inProject: false };
         merged[kind].push(row);

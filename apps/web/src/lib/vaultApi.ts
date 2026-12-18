@@ -115,9 +115,8 @@ const notePath = (id: string) => `/api/vault/notes/${encodeURIComponent(id)}`;
  * each other, and a PERSONAL/EXTRAS session viewing WORK would be answered 400 'Session domain mismatch'.
  * `activeDomain` is the domain of the session the request is made for; it defaults to `domain`.
  */
-/** A WORK session always sends its id, so the hub limits reads of other domains to their Wiki. */
 export const readSession = (domain: DomainName, sessionId?: string, activeDomain: DomainName = domain) =>
-  activeDomain === 'WORK' && sessionId ? sessionId : undefined;
+  domain === 'WORK' && activeDomain === 'WORK' && sessionId ? sessionId : undefined;
 
 export const noteReadUrl = (id: string, sessionId?: string, suffix = '') =>
   `${notePath(id)}${suffix}${sessionId ? `?${new URLSearchParams({ sessionId })}` : ''}`;

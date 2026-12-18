@@ -828,7 +828,7 @@ export default function App() {
   const openBookmarkedNote = () => {
     const noteId = getBookmarkedNote(activeDomainRef.current);
     if (!noteId) return flashPill('No bookmarked note. Right-click a note and choose Bookmark.');
-    openNoteEditor(noteId);
+    openNoteEditor(noteId); // the same quick editor in every domain
   };
 
   const insertIntoPrompt = (text: string) => {
@@ -3706,6 +3706,11 @@ export default function App() {
                                 <div className="text-[10px] truncate" style={{ color: t.textMuted }}>
                                   {proj?.name || s.title.replace(/^Session\s*·?\s*/i, '')}
                                 </div>
+                                {getSessionBrief(s) && (
+                                  <div className="text-[10px] truncate italic" style={{ color: t.textMuted }}>
+                                    {getSessionBrief(s)}
+                                  </div>
+                                )}
                               </div>
                               <div className="shrink-0 flex items-center gap-1.5">
                                 {relTime && (
