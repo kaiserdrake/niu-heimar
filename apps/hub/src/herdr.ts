@@ -3,6 +3,8 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { parseBlockedTerminalPrompt } from './promptParse.js';
 import { promisify } from 'node:util';
 import { expandHome } from './db.js';
 import type { AgentRunRecord, DomainName, SkillRecord, AgentStatus, PermissionMode, ProviderId, RunActivityDiff, RunActivityDiffLine, RunActivityItem } from './types.js';
@@ -869,6 +871,52 @@ export class HerdrCoreBridge {
     }
   }
 
+  // Share the screen check and initialization wait across startup, polling and sends.
+  private readonly bypassChecks = new Map<string, Promise<boolean>>();
+  private readonly bypassAttempts = new Map<string, boolean>();
+  private readonly claudeStartups = new Map<string, Promise<void>>();
+
+  async acceptClaudeBypassPromptIfPresent(herdrId: string): Promise<boolean> {
+    const pending = this.bypassChecks.get(herdrId);
+    if (pending) return pending;
+    if (this.bypassAttempts.get(herdrId)) return false;
+
+    const check = (async () => {
+      const raw = await this.readTerminalText(herdrId, 40);
+      if (!/bypass permissions mode/i.test(raw)) return false;
+      const acceptOpt = parseBlockedTerminalPrompt(raw, '').options.find(
+        o => o.kind === 'approve' && /yes,\s*i accept/i.test(o.label),
+      );
+      if (!acceptOpt) return false;
+
+      // A failed hc call may have delivered some keys. Never replay navigation.
+      if (this.bypassAttempts.has(herdrId)) {
+        throw new Error('Claude bypass confirmation needs manual input in the terminal.');
+      }
+      this.bypassAttempts.set(herdrId, false);
+      const sent = await this.sendKeys(herdrId, acceptOpt.keys);
+      if (!sent.ok) throw new Error(`Claude bypass confirmation failed: ${sent.output}`);
+      this.bypassAttempts.set(herdrId, true);
+      await delay(800);
+      return true;
+    })();
+    this.bypassChecks.set(herdrId, check);
+    try {
+      return await check;
+    } finally {
+      this.bypassChecks.delete(herdrId);
+    }
+  }
+
+  private async watchClaudeStartup(herdrId: string): Promise<void> {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await delay(600);
+      const term = await this.getTerminal(herdrId, { timeout: 1000, inspectPrompt: false });
+      if (term?.state === 'finished' || this.bypassAttempts.has(herdrId)) return;
+      if (await this.acceptClaudeBypassPromptIfPresent(herdrId)) return;
+    }
+  }
+
   async sendKeys(address: string, keys: string[]): Promise<{ ok: boolean; output: string }> {
     const safeKeys = keys
       .map((k) => k.trim())
@@ -981,6 +1029,14 @@ export class HerdrCoreBridge {
       } catch {
         const idMatch = /\b(t\d+|hc-\w+)\b/.exec(stdout);
         herdrId = idMatch ? idMatch[1] : '';
+      }
+      if (herdrId && params.provider === 'claude' && cli.includes('--dangerously-skip-permissions')) {
+        this.bypassAttempts.delete(herdrId);
+        const startup = this.watchClaudeStartup(herdrId);
+        this.claudeStartups.set(herdrId, startup);
+        void startup.catch(() => {
+          // The blocked-prompt fallback still offers manual choices.
+        }).finally(() => this.claudeStartups.delete(herdrId));
       }
       if (!herdrId) {
         herdrId = `t${Math.floor(10 + Math.random() * 89)}`;
@@ -1189,6 +1245,16 @@ export class HerdrCoreBridge {
       else activities.push(merged);
       fallback?.onActivity?.(merged);
     };
+
+    const startup = this.claudeStartups.get(herdrId);
+    if (startup || fallback?.provider === 'claude') {
+      // An early message can arrive before Claude has painted the warning.
+      const accepted = await this.acceptClaudeBypassPromptIfPresent(herdrId);
+      if (!accepted && startup) {
+        await startup;
+        await this.acceptClaudeBypassPromptIfPresent(herdrId);
+      }
+    }
 
     try {
       const { stdout } = await execFileAsync(this.bin, ['send', '--json', herdrId, message], {

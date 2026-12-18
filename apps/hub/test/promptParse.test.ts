@@ -53,3 +53,37 @@ test('Codex shortcuts and y/n fallbacks are untouched', () => {
   const yn = parseBlockedTerminalPrompt('Proceed? [y/n]', '');
   assert.ok(yn.options.every((o) => o.freeText === undefined));
 });
+
+test('Claude Auto startup selects acceptance one row below the default exit', () => {
+  const raw = [
+    'WARNING: Claude Code running in Bypass Permissions mode',
+    '  Only continue if you accept the risks.',
+    '',
+    '❯ No, exit',
+    '  Yes, I accept',
+    '  enter to confirm · esc to cancel',
+  ].join('\r\n');
+  const { options, preview } = parseBlockedTerminalPrompt(raw, '');
+  assert.deepEqual(options, [
+    { id: 'opt-1', label: 'No, exit', kind: 'deny', keys: ['Enter'], keyHint: '↵' },
+    { id: 'opt-2', label: 'Yes, I accept', kind: 'approve', keys: ['Down', 'Enter'], keyHint: '↓↵' },
+  ]);
+  assert.match(preview, /Only continue/);
+  assert.doesNotMatch(preview, /No, exit|Yes, I accept|enter to confirm/);
+});
+
+test('cursor menus navigate both ways and stop at URLs and long prose', () => {
+  const raw = [
+    '  https://example.org',
+    '  First',
+    '  Second',
+    '› Third',
+    '  Fourth',
+    '  Fifth',
+    '  ' + 'Long prose '.repeat(10),
+  ].join('\n');
+  const { options } = parseBlockedTerminalPrompt(raw, '');
+  assert.deepEqual(options.map(o => o.keys), [
+    ['Up', 'Up', 'Enter'], ['Up', 'Enter'], ['Enter'], ['Down', 'Enter'], ['Down', 'Down', 'Enter'],
+  ]);
+});

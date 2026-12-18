@@ -31,17 +31,16 @@ function menuKey(label: string, digit: string): string {
   return shortcut === 'esc' ? 'Escape' : (shortcut ?? digit);
 }
 
+const footerRe = /^(?:Esc to cancel|↑↓ to navigate|Enter to confirm|Use arrow keys)/i;
+const cursorRe = /^(\s*)[❯>›]\s+(.+?)\s*$/;
+
 export function parseBlockedTerminalPrompt(
   rawText: string,
   statusSummary: string
 ): { title: string; preview: string; options: ParsedPromptOption[] } {
-  const lines = rawText
-    .replace(/\r/g, '\n')
-    .split('\n')
-    .map((l) => l.trimEnd())
-    .filter((l) => l.trim().length > 0 && !/^[─━═╭╰╯╮┌┐└┘│\s]+$/.test(l));
-
-  const tailLines = lines.slice(-30);
+  // Blank lines and borders separate menus from surrounding paragraphs.
+  const tailLines = rawText.trimEnd().split(/\r\n?|\n/).slice(-30)
+    .map((l) => /^[─━═╭╰╯╮┌┐└┘│\s]+$/.test(l) ? '' : l.trimEnd());
   const options: ParsedPromptOption[] = [];
   const optionLineIndices = new Set<number>();
 
@@ -73,9 +72,39 @@ export function parseBlockedTerminalPrompt(
     }
   });
 
+  if (options.length === 0) {
+    const isLabel = (s: string) => s.length > 0 && s.length <= 80
+      && !/https?:\/\/|www\./i.test(s) && !footerRe.test(s);
+    for (let cursor = tailLines.length - 1; cursor >= 0; cursor--) {
+      const match = cursorRe.exec(tailLines[cursor]);
+      if (!match || !isLabel(match[2])) continue;
+      const indent = tailLines[cursor].length - match[2].length;
+      const sibling = (line?: string) => line && line.length - line.trimStart().length === indent
+        && !cursorRe.test(line) && isLabel(line.trim());
+      let start = cursor;
+      let end = cursor;
+      while (sibling(tailLines[start - 1])) start--;
+      while (sibling(tailLines[end + 1])) end++;
+      if (start === end) break;
+      for (let i = start; i <= end; i++) {
+        const label = i === cursor ? match[2] : tailLines[i].trim();
+        const steps = Math.abs(i - cursor);
+        optionLineIndices.add(i);
+        options.push({
+          id: `opt-${i - start + 1}`,
+          label,
+          kind: classifyOptionKind(label),
+          keyHint: (i < cursor ? '↑' : '↓').repeat(steps) + '↵',
+          keys: [...Array(steps).fill(i < cursor ? 'Up' : 'Down'), 'Enter'],
+        });
+      }
+      break;
+    }
+  }
+
   // Fallback for [y/N] / (y/n) or generic approval prompts
   if (options.length === 0) {
-    const joined = tailLines.slice(-8).join('\n');
+    const joined = tailLines.filter(Boolean).slice(-8).join('\n');
     if (/\[y\/n\]|\(y\/n\)|\[Y\/n\]|\[y\/N\]/i.test(joined)) {
       options.push(
         { id: 'opt-yes', keyHint: 'y', label: 'Yes', keys: ['y', 'Enter'], kind: 'approve' },
@@ -90,8 +119,7 @@ export function parseBlockedTerminalPrompt(
   }
 
   const contextLines = tailLines
-    .filter((_, idx) => !optionLineIndices.has(idx))
-    .filter((l) => !/^\s*(?:Esc to cancel|↑↓ to navigate|Enter to confirm|Use arrow keys)/i.test(l))
+    .filter((l, idx) => l && !optionLineIndices.has(idx) && !footerRe.test(l.trimStart()))
     .slice(-8);
 
   const title =
