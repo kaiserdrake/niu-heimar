@@ -1228,7 +1228,7 @@ export function NoteWindowLayer({ activeDomain, sessionId, notifyError, t, fontS
       </div>
       <div
         ref={setDock}
-        className="fixed right-2 bottom-10 flex flex-wrap justify-end gap-1.5 max-w-[calc(100%-1rem)] pointer-events-none"
+        className="fixed right-2 bottom-10 flex flex-col items-end gap-1.5 max-w-[calc(100%-1rem)] pointer-events-none"
         style={{ zIndex: 39 }}
       />
     </>

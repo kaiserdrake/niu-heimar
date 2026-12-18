@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Archive,
-  ArchiveRestore,
   BookOpen,
   Check,
   ChevronDown,
@@ -19,6 +17,8 @@ import {
   Loader2,
   MessageSquare,
   PanelLeft,
+  PanelRight,
+  Reply,
   Pencil,
   RefreshCw,
   Save,
@@ -32,13 +32,15 @@ import { errorMessage, hubFetch } from '../api';
 import { ProviderIcon } from '../HerdrChat';
 import { AttachmentList } from '../components/AttachmentList';
 import { HerdrTerminalPromptBar, type PromptSlashCommand } from '../components/HerdrTerminalPromptBar';
+import { NotesTree, useNoteTree } from '../components/notes/NotesTree';
 import { Markdown } from '../components/notes/Markdown';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { formatRelativeShort } from '../lib/format';
-import { mergeProviderModels } from '../lib/providers';
+import { ResearchModelSelector } from '../components/ResearchModelSelector';
 import type { ThemeTokens } from '../theme';
 import type {
   ChatAttachment,
+  DomainName,
   ProviderEntry,
   ResearchCitation,
   ResearchGroundingMode,
@@ -71,6 +73,8 @@ export interface EphemeralResearchDraft {
 }
 
 export interface ResearchViewProps {
+  isMobile?: boolean;
+  domain?: DomainName;
   topics: ResearchTopicSummary[];
   selectedTopicId: string | null;
   ephemeralDraft: EphemeralResearchDraft;
@@ -81,7 +85,7 @@ export interface ResearchViewProps {
   onSelectEphemeral: () => void;
   onReloadTopics: () => Promise<void>;
   onDeleteTopic: (topic: ResearchTopicSummary) => void;
-  onToggleArchiveTopic: (topic: ResearchTopicSummary) => Promise<void>;
+  onToggleArchiveTopic?: (topic: ResearchTopicSummary) => Promise<void>;
   onRefreshTopic: (topicId: string) => Promise<void>;
   onCancelRefresh: (topicId: string, runId: string) => Promise<void>;
   refreshingTopicIds: Record<string, string | null>;
@@ -101,6 +105,9 @@ export interface ResearchViewProps {
   fontSize?: number;
   t: ThemeTokens;
 }
+
+type ThreadMessage = ResearchMessageRecord | EphemeralResearchMessage;
+type ReplyTarget = Pick<EphemeralResearchMessage, 'id' | 'role'> & { snippet: string };
 
 type ResearchTab = 'thread' | 'brief' | 'sources';
 
@@ -305,6 +312,8 @@ function CitationPanel({
 }
 
 export function ResearchView({
+  isMobile = false,
+  domain = 'PERSONAL',
   topics,
   selectedTopicId,
   ephemeralDraft,
@@ -315,7 +324,6 @@ export function ResearchView({
   onSelectEphemeral,
   onReloadTopics,
   onDeleteTopic,
-  onToggleArchiveTopic,
   onRefreshTopic,
   onCancelRefresh,
   refreshingTopicIds,
@@ -335,12 +343,18 @@ export function ResearchView({
   fontSize,
   t,
 }: ResearchViewProps) {
+  const [notesOpen, setNotesOpen] = useState(() => window.innerWidth >= 1280);
+  const noteTree = useNoteTree(domain, undefined, 'sidebar');
+  const [selectedNoteId, setSelectedNoteId] = useState('');
+  const openNote = (id: string) => onOpenVaultNote?.(id);
   const [activeTab, setActiveTab] = useState<ResearchTab>('thread');
   const [topicDetail, setTopicDetail] = useState<ResearchTopicRecord | null>(null);
   const [topicMessages, setTopicMessages] = useState<ResearchMessageRecord[]>([]);
   const [topicRuns, setTopicRuns] = useState<ResearchRunRecord[]>([]);
   const [loadingTopic, setLoadingTopic] = useState(false);
 
+  const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
+  const [edit, setEdit] = useState<{ id: string; text: string } | null>(null);
   const [promptInput, setPromptInput] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState('');
@@ -374,11 +388,6 @@ export function ResearchView({
     [researchProviders, providers, activeProviderId]
   );
 
-  const availableModels = useMemo(() => {
-    if (!activeProvider) return [];
-    return mergeProviderModels(activeProvider);
-  }, [activeProvider]);
-
   const activeModel = selectedTopicId
     ? topicDetail?.model || routing?.researchDefault?.model || activeProvider?.defaultModel || ''
     : ephemeralDraft.model || routing?.researchDefault?.model || activeProvider?.defaultModel || '';
@@ -403,6 +412,11 @@ export function ResearchView({
 
   const isTopicRefreshing = selectedTopicId ? selectedTopicId in refreshingTopicIds : false;
   const activeRefreshRunId = selectedTopicId ? refreshingTopicIds[selectedTopicId] ?? null : null;
+
+  useEffect(() => {
+    setReplyTo(null);
+    setEdit(null);
+  }, [selectedTopicId, selectedTopicId ? null : ephemeralDraft.messages[0]?.id]);
 
   const loadTopicDetail = useCallback(
     async (id: string, markRead = true) => {
@@ -469,10 +483,7 @@ export function ResearchView({
     abortRef.current = null;
   }, []);
 
-  const handleProviderChange = async (nextProviderId: string) => {
-    const prov = researchProviders.find((p) => p.id === nextProviderId);
-    const models = prov ? mergeProviderModels(prov) : [];
-    const nextModel = prov?.defaultModel || models[0]?.value || '';
+  const handleModelChange = async (nextProviderId: string, nextModel: string) => {
     if (!selectedTopicId) {
       onEphemeralDraftChange((prev) => ({
         ...prev,
@@ -487,26 +498,6 @@ export function ResearchView({
         {
           method: 'PATCH',
           body: JSON.stringify({ provider: nextProviderId, model: nextModel }),
-        }
-      );
-      setTopicDetail(res.topic);
-      void onReloadTopics();
-    } catch (err: unknown) {
-      setResearchError(`Failed to update provider: ${errorMessage(err)}`);
-    }
-  };
-
-  const handleModelChange = async (nextModel: string) => {
-    if (!selectedTopicId) {
-      onEphemeralDraftChange((prev) => ({ ...prev, model: nextModel }));
-      return;
-    }
-    try {
-      const res = await hubFetch<{ topic: ResearchTopicRecord }>(
-        `/api/research/topics/${encodeURIComponent(selectedTopicId)}`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ model: nextModel }),
         }
       );
       setTopicDetail(res.topic);
@@ -636,12 +627,12 @@ export function ResearchView({
   };
 
   const submitPromptText = useCallback(
-    async (rawText: string, attached: ChatAttachment[] = []) => {
-      const text = rawText.trim();
+    async (rawText: string, attached: ChatAttachment[] = [], editId?: string) => {
+      let text = rawText.trim();
       if (!text && attached.length === 0) return;
 
       // Intercept in-view slash commands before streaming
-      if (attached.length === 0 && text.startsWith('/')) {
+      if (!editId && attached.length === 0 && text.startsWith('/')) {
         const resMatch = /^\/research(?:\s+([\s\S]+))?$/i.exec(text);
         if (resMatch) {
           const arg = (resMatch[1] || '').trim();
@@ -694,11 +685,20 @@ export function ResearchView({
       }
 
       if (streaming) return;
+      const history = selectedTopicId ? topicMessages : ephemeralDraft.messages;
+      const editIndex = editId ? history.findIndex((m) => m.id === editId && m.role === 'user') : -1;
+      if (editId && (editIndex < 0 || isTopicRefreshing || loadingTopic)) return;
+      if (editId && selectedTopicId && topicDetail?.id !== selectedTopicId) return;
+      if (!editId && replyTo) text = `> ${replyTo.snippet}\n\n${text}`;
       setResearchError(null);
       setStreamingNotice(null);
       setInlineTopicListOpen(false);
       setActiveTab('thread');
-      setPromptInput('');
+      if (!editId) {
+        setPromptInput('');
+        setReplyTo(null);
+        setEdit(null);
+      }
 
       const controller = new AbortController();
       abortRef.current = controller;
@@ -723,14 +723,16 @@ export function ResearchView({
           attachments: attached.length > 0 ? attached : undefined,
           createdAt: new Date().toISOString(),
         };
-        const nextHistory = [...ephemeralDraft.messages, userMsg];
+        const previous = editId ? ephemeralDraft.messages.slice(0, editIndex) : ephemeralDraft.messages;
+        const nextHistory = [...previous, userMsg];
+        setEdit(null);
         const nextTitle =
           ephemeralDraft.draftTitle || (text || attached[0]?.name || 'Ephemeral Research').slice(0, 60);
 
         onEphemeralDraftChange((prev) => ({
           ...prev,
           draftTitle: prev.draftTitle || nextTitle,
-          messages: [...prev.messages, userMsg],
+          messages: nextHistory,
         }));
 
         let accText = '';
@@ -868,15 +870,24 @@ export function ResearchView({
         tokens_out: 0,
         created_at: new Date().toISOString(),
       };
-      setTopicMessages((prev) => [...prev, optimisticUser]);
 
       let accText = '';
       let accCitations: ResearchCitation[] = [];
       let accQueries: string[] = [];
 
       try {
+        const messagesUrl = `/api/research/topics/${encodeURIComponent(selectedTopicId)}/messages`;
+        if (editId) {
+          const response = await fetch(`${messagesUrl}/${encodeURIComponent(editId)}`, {
+            method: 'DELETE',
+            signal: controller.signal,
+          });
+          if (!response.ok) throw new Error(`Could not edit message (HTTP ${response.status})`);
+          setEdit(null);
+        }
+        setTopicMessages((prev) => [...(editId ? prev.slice(0, editIndex) : prev), optimisticUser]);
         await readSseStream(
-          `/api/research/topics/${encodeURIComponent(selectedTopicId)}/messages/stream`,
+          `${messagesUrl}/stream`,
           {
             content: text,
             attachments: attached.length > 0 ? attached : undefined,
@@ -924,10 +935,10 @@ export function ResearchView({
         await loadTopicDetail(selectedTopicId, false);
         void onReloadTopics();
       } catch (err: unknown) {
+        await loadTopicDetail(selectedTopicId, false);
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           setResearchError(errorMessage(err));
         }
-        await loadTopicDetail(selectedTopicId, false);
       } finally {
         abortRef.current = null;
         setStreaming(false);
@@ -938,6 +949,11 @@ export function ResearchView({
     },
     [
       streaming,
+      replyTo,
+      topicMessages,
+      topicDetail?.id,
+      loadingTopic,
+      isTopicRefreshing,
       activeGroundingOn,
       routing?.researchDefault,
       selectedTopicId,
@@ -1043,19 +1059,120 @@ export function ResearchView({
     await submitPromptText(text, attached);
   };
 
-  return (
-    <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
-      {/* Top Header Bar */}
-      <header
-        className="min-h-11 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0"
-        style={{ backgroundColor: t.bgChrome, borderBottom: `1px solid ${t.border}` }}
+  const renderActions = (message: ThreadMessage) => {
+    const { id, role, content, attachments } = message;
+    if (role === 'system' || streaming || edit?.id === id) return null;
+    return (
+      <div
+        className="flex gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity"
+        style={{ color: t.textMuted }}
       >
-        <div className="flex items-center gap-2 min-w-0 flex-1">
-          {!leftOpen && (
+        <button
+          type="button"
+          title="Reply"
+          aria-label="Reply"
+          className="p-1 rounded niu-hover-surface"
+          onClick={() => {
+            const context = content.trim().replace(/\s+/g, ' ') || attachments?.map((a) => a.name).join(', ') || role;
+            setEdit(null);
+            setReplyTo({ id, role, snippet: context.length > 240 ? `${context.slice(0, 240)}…` : context });
+          }}
+        >
+          <Reply className="w-3.5 h-3.5" />
+        </button>
+        {role === 'user' && (
+          <button
+            type="button"
+            title="Edit"
+            aria-label="Edit message"
+            disabled={loadingTopic || isTopicRefreshing}
+            className="p-1 rounded niu-hover-surface disabled:opacity-40"
+            onClick={() => {
+              setReplyTo(null);
+              setEdit({ id, text: content });
+            }}
+          >
+            <Pencil className="w-3 h-3" />
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const renderContent = (message: ThreadMessage) => {
+    if (edit?.id === message.id) {
+      return (
+        <div className="pl-4 space-y-1.5 text-xs">
+          <textarea
+            autoFocus
+            aria-label="Edit message"
+            rows={Math.min(12, Math.max(3, edit.text.split('\n').length))}
+            value={edit.text}
+            disabled={streaming}
+            onChange={(e) => setEdit({ id: message.id, text: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setEdit(null);
+            }}
+            className="w-full rounded-lg p-2 border resize-y"
+            style={{ backgroundColor: t.bgChrome, color: t.textPrimary, borderColor: t.border }}
+          />
+          <div className="flex flex-wrap items-center gap-2 text-[11px]" style={{ color: t.textMuted }}>
+            <span className="mr-auto">Resending replaces this message and removes later messages.</span>
+            <button
+              type="button"
+              disabled={streaming}
+              onClick={() => setEdit(null)}
+              className="rounded px-2 py-1 niu-hover-surface"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="rounded px-2 py-1 font-medium disabled:opacity-40"
+              style={{ backgroundColor: `${t.blue}22`, color: t.blue }}
+              disabled={streaming || loadingTopic || isTopicRefreshing || !edit.text.trim()}
+              onClick={() => void submitPromptText(edit.text, message.attachments, message.id)}
+            >
+              Save &amp; Resend
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return message.content && (
+      <div className="pl-4 text-xs leading-relaxed" style={{ color: t.textPrimary }}>
+        {message.role === 'user' ? (
+          <div className="whitespace-pre-wrap">{message.content}</div>
+        ) : (
+          <Markdown text={message.content} t={t} />
+        )}
+      </div>
+    );
+  };
+
+  const chat = (
+    <main
+      className="relative flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden p-2"
+      style={{ backgroundColor: t.bgChrome }}
+    >
+      <div
+        className="flex-1 min-h-0 flex flex-col rounded-xl overflow-hidden"
+        style={{
+          border: '1px solid rgba(156, 163, 175, 0.34)',
+          backgroundColor: t.bgPty,
+        }}
+      >
+      {/* Top Header Bar (40px, aligned with Workspace ADE pane bar) */}
+      <header
+        className={`px-2.5 flex items-center justify-between shrink-0 select-none ${isMobile ? 'flex-wrap gap-1 py-1' : 'h-10 gap-2'}`}
+        style={{ backgroundColor: t.bgMain, borderBottom: `1px solid ${t.borderSubtle}` }}
+      >
+        <div className="flex items-center gap-1 min-w-0">
+          {!isMobile && !leftOpen && (
             <button
               type="button"
               onClick={onOpenLeft}
-              className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 niu-hover-surface"
+              className="p-1.5 rounded-md niu-hover-surface transition-colors mr-0.5 shrink-0"
               style={{ color: t.textSecondary }}
               title="Show Research Topics sidebar"
               aria-label="Show Research Topics sidebar"
@@ -1064,10 +1181,11 @@ export function ResearchView({
             </button>
           )}
 
+          <div className={`flex items-center min-w-0 ${isMobile ? 'flex-wrap gap-1' : 'h-7 px-1.5 gap-2 overflow-hidden'}`}>
           {!selectedTopicId ? (
             <>
-              <FlaskConical className="w-4 h-4 shrink-0" style={{ color: t.purple }} />
-              <span className="text-xs font-semibold truncate" style={{ color: t.textPrimary }}>
+              <FlaskConical className="w-3.5 h-3.5 shrink-0" style={{ color: t.purple }} />
+              <span className="text-[12px] font-medium truncate" style={{ color: t.textPrimary }}>
                 Ephemeral Research
               </span>
               <span
@@ -1076,24 +1194,13 @@ export function ResearchView({
               >
                 Not saved
               </span>
-              <button
-                type="button"
-                disabled={ephemeralDraft.messages.length === 0 || savingTopic || streaming}
-                onClick={() => void handlePromoteEphemeral()}
-                className="px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-40 transition-opacity hover:opacity-90"
-                style={{ backgroundColor: t.blue, color: '#ffffff' }}
-                title="Promote this ephemeral thread to a saved Research Topic"
-              >
-                {savingTopic ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
-                Save Topic
-              </button>
               {ephemeralDraft.messages.length > 0 && (
                 <button
                   type="button"
                   disabled={streaming}
                   onClick={onClearEphemeral}
-                  className="px-2 py-1 rounded-lg text-[11px] font-medium shrink-0 niu-hover-surface disabled:opacity-40"
-                  style={{ color: t.textSecondary, border: `1px solid ${t.border}` }}
+                  className="h-6 px-2 rounded-md text-[10.5px] font-medium shrink-0 niu-hover-surface disabled:opacity-40"
+                  style={{ color: t.textSecondary, border: `1px solid ${t.borderSubtle}` }}
                 >
                   Clear
                 </button>
@@ -1118,7 +1225,7 @@ export function ResearchView({
                       setEditingTitle(false);
                     }
                   }}
-                  className="px-2 py-0.5 rounded text-xs font-semibold outline-none min-w-[160px] max-w-[320px]"
+                  className={`px-2 py-0.5 rounded text-[12px] font-medium outline-none max-w-[320px] ${isMobile ? 'min-w-0 flex-1' : 'min-w-[160px]'}`}
                   style={{
                     backgroundColor: t.bgMain,
                     border: `1px solid ${t.blue}`,
@@ -1133,7 +1240,7 @@ export function ResearchView({
                     setTitleDraft(topicDetail.title);
                     setEditingTitle(true);
                   }}
-                  className="group flex items-center gap-1 text-xs font-semibold truncate max-w-[260px] hover:opacity-85 text-left"
+                  className="group flex items-center gap-1 text-[12px] font-medium truncate max-w-[260px] hover:opacity-85 text-left"
                   style={{ color: t.textPrimary }}
                   title="Click to rename topic"
                 >
@@ -1145,15 +1252,14 @@ export function ResearchView({
               <button
                 type="button"
                 onClick={() => void handleCopyTopicId()}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-mono shrink-0 hover:opacity-90"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono shrink-0 hover:opacity-90"
                 style={{
                   backgroundColor: t.bgElevated,
-                  border: `1px solid ${t.border}`,
                   color: copiedId ? t.green : t.cyan,
                 }}
                 title="Copy /research command"
               >
-                <span>{selectedTopicId}</span>
+                <span className={isMobile ? 'max-w-[25vw] truncate' : undefined}>{selectedTopicId}</span>
                 {copiedId ? <Check className="w-2.5 h-2.5" /> : <Copy className="w-2.5 h-2.5" />}
               </button>
 
@@ -1161,10 +1267,10 @@ export function ResearchView({
                 <button
                   type="button"
                   onClick={() => void handleToggleTracking()}
-                  className="px-2 py-0.5 rounded-lg text-[10.5px] font-medium flex items-center gap-1 shrink-0 transition-colors"
+                  className="h-6 px-2 rounded-md text-[10.5px] font-medium flex items-center gap-1 shrink-0 transition-colors"
                   style={{
                     backgroundColor: topicDetail.tracking_enabled ? `${t.purple}24` : t.bgElevated,
-                    border: `1px solid ${topicDetail.tracking_enabled ? `${t.purple}66` : t.border}`,
+                    border: `1px solid ${topicDetail.tracking_enabled ? `${t.purple}66` : t.borderSubtle}`,
                     color: topicDetail.tracking_enabled ? t.purple : t.textSecondary,
                   }}
                   title="Toggle topic curation & tracking"
@@ -1175,92 +1281,11 @@ export function ResearchView({
               )}
             </>
           )}
+          </div>
         </div>
 
-        {/* Right Controls: Provider / Model / Grounding / Topic Actions */}
-        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-          {/* Provider selector */}
-          <select
-            aria-label="Research provider"
-            value={activeProviderId}
-            onChange={(e) => void handleProviderChange(e.target.value)}
-            disabled={streaming || researchProviders.length === 0}
-            className="h-7 rounded-lg px-2 text-[11px] font-mono outline-none cursor-pointer disabled:opacity-50"
-            style={{
-              backgroundColor: t.bgMain,
-              border: `1px solid ${t.border}`,
-              color: t.textPrimary,
-            }}
-          >
-            {researchProviders.length === 0 ? (
-              <option value={activeProviderId}>No research providers</option>
-            ) : (
-              researchProviders.map((p) => (
-                <option key={p.id} value={p.id} style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
-                  {p.name}
-                </option>
-              ))
-            )}
-          </select>
-
-          {/* Model selector */}
-          <select
-            aria-label="Research model"
-            value={activeModel}
-            onChange={(e) => void handleModelChange(e.target.value)}
-            disabled={streaming || availableModels.length === 0}
-            className="h-7 rounded-lg px-2 text-[11px] font-mono outline-none cursor-pointer max-w-[200px] disabled:opacity-50"
-            style={{
-              backgroundColor: t.bgMain,
-              border: `1px solid ${t.border}`,
-              color: t.blue,
-            }}
-          >
-            {availableModels.length === 0 ? (
-              <option value={activeModel}>{activeModel || 'Default'}</option>
-            ) : (
-              <>
-                {activeModel && !availableModels.some((m) => m.value === activeModel) && (
-                  <option value={activeModel} style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
-                    {activeModel}
-                  </option>
-                )}
-                {availableModels.map((m) => (
-                  <option key={m.value} value={m.value} style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
-                    {m.label}
-                  </option>
-                ))}
-              </>
-            )}
-          </select>
-
-          {/* Web Search Grounding toggle */}
-          <button
-            type="button"
-            onClick={() => void handleToggleGrounding()}
-            disabled={streaming}
-            className="h-7 px-2 rounded-lg text-[11px] font-mono inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
-            style={{
-              backgroundColor: activeGroundingOn && hasNativeGrounding ? `${t.green}1e` : t.bgElevated,
-              border: `1px solid ${activeGroundingOn && hasNativeGrounding ? `${t.green}55` : t.border}`,
-              color: activeGroundingOn && hasNativeGrounding ? t.green : t.textMuted,
-            }}
-            title={
-              hasNativeGrounding
-                ? activeGroundingOn
-                  ? 'Web Search Grounding enabled (click to disable)'
-                  : 'Web Search Grounding off (click to enable)'
-                : 'Offline model · No live web search on this provider'
-            }
-          >
-            {activeGroundingOn && hasNativeGrounding ? (
-              <Globe className="w-3 h-3" />
-            ) : (
-              <GlobeLock className="w-3 h-3" />
-            )}
-            <span>{activeGroundingOn && hasNativeGrounding ? 'Grounded' : 'Offline'}</span>
-          </button>
-
+        {/* Topic actions and Notes */}
+        <div className={isMobile ? 'flex flex-wrap items-center gap-1 empty:hidden' : 'flex items-center gap-1 shrink-0'}>
           {/* Saved-topic action buttons */}
           {selectedTopicId && topicDetail && (
             <>
@@ -1271,7 +1296,7 @@ export function ResearchView({
                     if (activeRefreshRunId) void onCancelRefresh(selectedTopicId, activeRefreshRunId);
                   }}
                   disabled={!activeRefreshRunId}
-                  className="h-7 px-2.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                  className="h-7 px-2 rounded-md text-[11px] font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
                   style={{
                     backgroundColor: `${t.red}20`,
                     border: `1px solid ${t.red}55`,
@@ -1286,7 +1311,7 @@ export function ResearchView({
                 <button
                   type="button"
                   onClick={() => void onRefreshTopic(selectedTopicId)}
-                  className="h-7 px-2.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1.5 hover:opacity-90"
+                  className="h-7 px-2 rounded-md text-[11px] font-medium inline-flex items-center gap-1.5 hover:opacity-90"
                   style={{
                     backgroundColor: `${t.cyan}20`,
                     border: `1px solid ${t.cyan}55`,
@@ -1309,8 +1334,8 @@ export function ResearchView({
                 type="button"
                 disabled={exportingNote || (!topicDetail.brief_markdown && topicMessages.length === 0)}
                 onClick={() => void handleExportToVault()}
-                className="h-7 px-2 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 niu-hover-surface disabled:opacity-40"
-                style={{ border: `1px solid ${t.border}`, color: t.textSecondary }}
+                className="h-7 px-2 rounded-md text-[11px] font-medium inline-flex items-center gap-1 niu-hover-surface disabled:opacity-40"
+                style={{ border: `1px solid ${t.borderSubtle}`, color: t.textSecondary }}
                 title="Save Living Brief to Vault (PERSONAL/Notes/)"
               >
                 {exportingNote ? <Loader2 className="w-3 h-3 animate-spin" /> : <FileDown className="w-3 h-3" />}
@@ -1319,20 +1344,9 @@ export function ResearchView({
 
               <button
                 type="button"
-                onClick={() => void onToggleArchiveTopic(topicDetail)}
-                className="h-7 w-7 rounded-lg inline-flex items-center justify-center niu-hover-surface"
-                style={{ border: `1px solid ${t.border}`, color: topicDetail.archived ? t.green : t.textSecondary }}
-                title={topicDetail.archived ? 'Unarchive topic' : 'Archive topic'}
-                aria-label={topicDetail.archived ? 'Unarchive topic' : 'Archive topic'}
-              >
-                {topicDetail.archived ? <ArchiveRestore className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
-              </button>
-
-              <button
-                type="button"
                 onClick={() => onDeleteTopic(topicDetail)}
-                className="h-7 w-7 rounded-lg inline-flex items-center justify-center niu-hover-surface"
-                style={{ border: `1px solid ${t.border}`, color: t.red }}
+                className="p-1.5 rounded-md inline-flex items-center justify-center niu-hover-surface transition-colors"
+                style={{ color: t.red }}
                 title="Delete topic"
                 aria-label="Delete topic"
               >
@@ -1340,20 +1354,36 @@ export function ResearchView({
               </button>
             </>
           )}
+          {!isMobile && (
+            <button
+              type="button"
+              aria-label="Toggle Notes"
+              title="Toggle Notes"
+              aria-expanded={notesOpen}
+              onClick={() => setNotesOpen((open) => !open)}
+              className="p-1.5 rounded-md niu-hover-surface transition-colors"
+              style={{ color: notesOpen ? t.textPrimary : t.textSecondary }}
+            >
+              <PanelRight className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </header>
 
       {/* Saved Topic Sub-Tabs + Offline Model Indicator */}
       {selectedTopicId && topicDetail && (
         <div
-          className="px-4 h-9 flex items-center justify-between gap-2 shrink-0 text-xs"
+          className={`px-2.5 flex items-center justify-between shrink-0 text-xs ${isMobile ? 'flex-wrap gap-1 py-1' : 'h-9 gap-2'}`}
           style={{ backgroundColor: t.bgChrome, borderBottom: `1px solid ${t.borderSubtle}` }}
         >
-          <div className="flex items-center gap-1">
+          <div
+            className={`inline-flex items-center rounded-md p-0.5 text-[11px] ${isMobile ? 'flex-wrap max-w-full' : ''}`}
+            style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}` }}
+          >
             {(
               [
                 { id: 'thread' as const, label: 'Thread', icon: MessageSquare, count: topicMessages.length },
-                { id: 'brief' as const, label: 'Living Brief', icon: BookOpen, count: topicRuns.length },
+                { id: 'brief' as const, label: isMobile ? 'Brief' : 'Living Brief', icon: BookOpen, count: topicRuns.length },
                 { id: 'sources' as const, label: 'Sources', icon: Link2, count: topicDetail.sources?.length || 0 },
               ] as const
             ).map((tab) => {
@@ -1364,14 +1394,13 @@ export function ResearchView({
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className="px-2.5 py-1 rounded-md inline-flex items-center gap-1.5 text-[11.5px] font-medium transition-colors"
+                  className="px-2 py-0.5 rounded inline-flex items-center gap-1.5 text-[11px] font-medium transition-colors"
                   style={{
                     backgroundColor: active ? t.bgElevated : 'transparent',
                     color: active ? t.textPrimary : t.textMuted,
-                    border: `1px solid ${active ? t.border : 'transparent'}`,
                   }}
                 >
-                  <Icon className="w-3.5 h-3.5" style={{ color: active ? t.blue : t.textMuted }} />
+                  <Icon className="w-3 h-3" style={{ color: active ? t.blue : t.textMuted }} />
                   <span>{tab.label}</span>
                   {tab.count > 0 && (
                     <span
@@ -1386,7 +1415,7 @@ export function ResearchView({
             })}
           </div>
 
-          <div className="flex items-center gap-2 text-[10.5px] font-mono" style={{ color: t.textMuted }}>
+          <div className={`flex items-center gap-2 text-[10.5px] font-mono ${isMobile ? 'flex-wrap min-w-0 empty:hidden' : ''}`} style={{ color: t.textMuted }}>
             {!hasNativeGrounding && (
               <span
                 className="px-1.5 py-0.5 rounded inline-flex items-center gap-1"
@@ -1474,7 +1503,7 @@ export function ResearchView({
       {/* Main Content Area */}
       <div
         ref={scrollRef}
-        className="flex-1 overflow-y-auto px-5 py-4 space-y-4"
+        className={`flex-1 min-h-0 overflow-y-auto py-4 space-y-4 ${isMobile ? 'min-w-0 px-3 break-words [overflow-wrap:anywhere] overflow-x-auto [&_pre]:overflow-x-auto [&_a]:break-all' : 'px-5'}`}
         style={{ backgroundColor: t.bgPty, fontSize: fontSize ? `${fontSize}px` : undefined }}
       >
         {/* Inline non-persisted `/research ls` table */}
@@ -1567,7 +1596,7 @@ export function ResearchView({
           <div className="max-w-4xl mx-auto space-y-4">
             {/* Standing Query Editor */}
             <div
-              className="rounded-xl p-3.5 space-y-2"
+              className="group rounded-xl p-3.5 space-y-2"
               style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
             >
               <div className="flex items-center justify-between gap-2">
@@ -1637,7 +1666,7 @@ export function ResearchView({
             {/* Selected Run Delta Summary */}
             {displayedRun && displayedRun.delta_summary && (
               <div
-                className="rounded-xl p-3.5 space-y-2"
+                className="group rounded-xl p-3.5 space-y-2"
                 style={{ backgroundColor: `${t.cyan}10`, border: `1px solid ${t.cyan}44` }}
               >
                 <div className="text-[11px] font-mono font-semibold" style={{ color: t.cyan }}>
@@ -1721,7 +1750,7 @@ export function ResearchView({
           </div>
         ) : (
           /* Thread Tab (Ephemeral or Saved) */
-          <div className="max-w-4xl mx-auto space-y-4">
+          <div className="space-y-4">
             {(!selectedTopicId ? ephemeralDraft.messages : topicMessages).length === 0 && !streaming ? (
               <div className="py-16 flex flex-col items-center justify-center text-center gap-2.5">
                 <FlaskConical className="w-8 h-8" style={{ color: t.purple }} />
@@ -1749,7 +1778,7 @@ export function ResearchView({
             ) : !selectedTopicId ? (
               /* Ephemeral messages */
               ephemeralDraft.messages.map((m) => (
-                <div key={m.id} className="space-y-1.5">
+                <div key={m.id} className="group space-y-1.5">
                   <div className="flex items-center gap-2 text-xs font-mono font-semibold">
                     {m.role === 'user' ? (
                       <span style={{ color: t.cyan }}>❯ you</span>
@@ -1767,19 +1796,9 @@ export function ResearchView({
                         )}
                       </>
                     )}
+                    {renderActions(m)}
                   </div>
-                  {m.content && (
-                    <div
-                      className="pl-4 text-xs leading-relaxed"
-                      style={{ color: t.textPrimary }}
-                    >
-                      {m.role === 'user' ? (
-                        <div className="whitespace-pre-wrap">{m.content}</div>
-                      ) : (
-                        <Markdown text={m.content} t={t} />
-                      )}
-                    </div>
-                  )}
+                  {renderContent(m)}
                   {m.attachments && m.attachments.length > 0 && (
                     <div className="pl-4">
                       <AttachmentList attachments={m.attachments} t={t} />
@@ -1807,7 +1826,7 @@ export function ResearchView({
                   return (
                     <div
                       key={m.id}
-                      className="rounded-xl p-3.5 space-y-2"
+                      className="group rounded-xl p-3.5 space-y-2"
                       style={{
                         backgroundColor: `${t.cyan}0d`,
                         border: `1px solid ${t.cyan}44`,
@@ -1818,6 +1837,7 @@ export function ResearchView({
                           <RefreshCw className="w-3 h-3" />
                           {sinceLabel}
                         </span>
+                        {renderActions(m)}
                         <span style={{ color: t.textMuted }}>
                           {linkedRun.status === 'no_changes' ? 'No major changes' : `${linkedRun.provider}/${linkedRun.model}`}
                           {' · '}
@@ -1837,7 +1857,7 @@ export function ResearchView({
                 }
 
                 return (
-                  <div key={m.id} className="space-y-1.5">
+                  <div key={m.id} className="group space-y-1.5">
                     <div className="flex items-center gap-2 text-xs font-mono font-semibold">
                       {m.role === 'user' ? (
                         <span style={{ color: t.cyan }}>❯ you</span>
@@ -1855,16 +1875,9 @@ export function ResearchView({
                       <span className="text-[10px] font-normal ml-auto" style={{ color: t.textMuted }}>
                         {formatRelativeShort(m.created_at, nowTick)}
                       </span>
+                      {renderActions(m)}
                     </div>
-                    {m.content && (
-                      <div className="pl-4 text-xs leading-relaxed" style={{ color: t.textPrimary }}>
-                        {m.role === 'user' ? (
-                          <div className="whitespace-pre-wrap">{m.content}</div>
-                        ) : (
-                          <Markdown text={m.content} t={t} />
-                        )}
-                      </div>
-                    )}
+                    {renderContent(m)}
                     {m.attachments && m.attachments.length > 0 && (
                       <div className="pl-4">
                         <AttachmentList attachments={m.attachments} t={t} />
@@ -1922,36 +1935,165 @@ export function ResearchView({
         )}
       </div>
 
+      {replyTo && (
+        <div
+          className={`flex items-center gap-2 py-1.5 border-t text-[11px] ${isMobile ? 'px-3' : 'px-4'}`}
+          style={{ backgroundColor: t.bgChrome, borderColor: t.border, color: t.textSecondary }}
+        >
+          <Reply className="w-3.5 h-3.5 shrink-0" style={{ color: t.blue }} />
+          <span className="shrink-0">Replying to {replyTo.role === 'user' ? 'yourself' : 'assistant'}</span>
+          <span className="truncate flex-1" style={{ color: t.textMuted }}>{replyTo.snippet}</span>
+          <button
+            type="button"
+            aria-label="Cancel reply"
+            onClick={() => setReplyTo(null)}
+            className="p-1 rounded niu-hover-surface"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Prompt Bar */}
-      <HerdrTerminalPromptBar
-        promptLabel="✦"
-        accentColor={t.purple}
-        value={promptInput}
-        onChange={setPromptInput}
-        onSubmit={handlePromptSubmit}
-        placeholder={
-          selectedTopicId
-            ? `Follow up on ${topicDetail?.title || selectedTopicId} (/refresh · /research <topic|id|ls>)...`
-            : `Ask ${activeModel || activeProviderId} (/save · /clear · /research <topic|id|ls>)...`
-        }
-        slashCommands={researchSlashCommands}
-        working={streaming}
-        workingProvider={activeProviderId}
-        workingModel={activeModel}
-        onStop={streaming ? handleStopStream : undefined}
-        fontSize={fontSize}
-        t={t}
-        leftHint={
-          selectedTopicId
-            ? `Saved topic · ${selectedTopicId}`
-            : 'Ephemeral Research · Not saved until you click Save Topic or run /save'
-        }
-        rightHint={
-          <span className="font-mono">
-            {activeProviderId}/{activeModel || 'default'}
-          </span>
-        }
-      />
+      <div className={isMobile ? 'shrink-0 min-w-0 [&>div]:px-3' : 'contents'}>
+        <HerdrTerminalPromptBar
+          promptLabel="✦"
+          accentColor={t.purple}
+          value={promptInput}
+          onChange={setPromptInput}
+          onSubmit={handlePromptSubmit}
+          placeholder={
+            selectedTopicId
+              ? `Follow up on ${topicDetail?.title || selectedTopicId} (/refresh · /research <topic|id|ls>)...`
+              : `Ask ${activeModel || activeProviderId} (/save · /clear · /research <topic|id|ls>)...`
+          }
+          slashCommands={researchSlashCommands}
+          working={streaming}
+          workingProvider={activeProviderId}
+          workingModel={activeModel}
+          onStop={streaming ? handleStopStream : undefined}
+          fontSize={fontSize}
+          isMobile={isMobile}
+          t={t}
+        />
+      </div>
+
+      {/* Compact status/controls footer matching Workspace ADE leadFooter */}
+      <div className="-mt-1 pt-0.5 pb-2.5 shrink-0" style={{ backgroundColor: t.bgChrome }}>
+        <div
+          className={`py-0.5 flex items-center justify-between gap-2 select-none text-[11px] font-mono ${isMobile ? 'relative px-3 flex-wrap' : 'px-4'}`}
+          style={{ color: t.textSecondary }}
+        >
+          <div className={`flex items-center gap-2 min-w-0 ${isMobile ? 'grow basis-24' : ''}`}>
+            {/* Web Search Grounding toggle */}
+            <button
+              type="button"
+              onClick={() => void handleToggleGrounding()}
+              disabled={streaming}
+              className="h-6 px-2 rounded-md text-[11px] font-mono inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 shrink-0"
+              style={{
+                backgroundColor: activeGroundingOn && hasNativeGrounding ? `${t.green}1e` : t.bgElevated,
+                border: `1px solid ${activeGroundingOn && hasNativeGrounding ? `${t.green}55` : t.border}`,
+                color: activeGroundingOn && hasNativeGrounding ? t.green : t.textMuted,
+              }}
+              title={
+                hasNativeGrounding
+                  ? activeGroundingOn
+                    ? 'Web Search Grounding enabled (click to disable)'
+                    : 'Web Search Grounding off (click to enable)'
+                  : 'Offline model · No live web search on this provider'
+              }
+            >
+              {activeGroundingOn && hasNativeGrounding ? (
+                <Globe className="w-3 h-3" />
+              ) : (
+                <GlobeLock className="w-3 h-3" />
+              )}
+              <span>{activeGroundingOn && hasNativeGrounding ? 'Grounded' : 'Offline'}</span>
+            </button>
+            <span className="truncate" style={{ color: t.textMuted }}>
+              {selectedTopicId ? `Saved topic · ${selectedTopicId}` : 'Save via the Ephemeral Draft menu or /save'}
+            </span>
+          </div>
+          <div className={isMobile ? 'flex min-w-0 max-w-full ml-auto' : 'flex items-center gap-1.5 shrink-0'}>
+            <ResearchModelSelector
+              isMobile={isMobile}
+              current={{ provider: activeProviderId, model: activeModel }}
+              defaults={routing?.researchDefault}
+              providers={researchProviders}
+              onSelect={handleModelChange}
+              disabled={streaming || researchProviders.length === 0}
+              t={t}
+            />
+          </div>
+        </div>
+      </div>
+      </div>
+    </main>
+  );
+
+  return (
+    <div className="flex flex-1 min-w-0 min-h-0 overflow-hidden">
+      {chat}
+      {!isMobile && notesOpen && (
+        <aside className="w-[360px] shrink-0 overflow-hidden">
+          <div
+            className="h-full flex flex-col overflow-hidden"
+            style={{ backgroundColor: t.bgChrome, borderLeft: `1px solid ${t.border}` }}
+          >
+            <div
+              className="h-11 px-2.5 flex items-center justify-between gap-1.5 shrink-0"
+              style={{ borderBottom: `1px solid ${t.border}` }}
+            >
+              <div
+                className="flex items-center rounded-lg p-0.5 text-[10.5px] overflow-x-auto"
+                style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}` }}
+              >
+                <span
+                  className="px-2 py-0.5 rounded-md font-medium shrink-0 flex items-center gap-1"
+                  style={{
+                    backgroundColor: t.bgElevated,
+                    color: t.textPrimary,
+                  }}
+                >
+                  Notes
+                  {noteTree.unseenIds.size > 0 && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full"
+                      style={{ backgroundColor: t.blue }}
+                      aria-label="Unseen notes"
+                    />
+                  )}
+                </span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  aria-label="Close Notes"
+                  onClick={() => setNotesOpen(false)}
+                  className="p-1 rounded hover:opacity-80"
+                  style={{ color: t.textSecondary }}
+                  title="Hide panel"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            <NotesTree
+              data={noteTree}
+              surface="sidebar"
+              domain={domain}
+              selectedId={selectedNoteId}
+              onSelect={setSelectedNoteId}
+              onRead={openNote}
+              onOpenInNotes={openNote}
+              onInsertReference={(text) => setPromptInput((value) => value ? `${value} ${text}` : text)}
+              notify={(message) => onNotify?.(message)}
+              t={t}
+            />
+          </div>
+        </aside>
+      )}
     </div>
   );
 }

@@ -44,6 +44,7 @@ export function NotesVaultView({
   target,
   onTargetHandled,
   onInsertReference,
+  onProposalApproved,
   notify,
   sidebarToasts,
   t,
@@ -54,6 +55,7 @@ export function NotesVaultView({
   target: NotesTarget | null;
   onTargetHandled: () => void;
   onInsertReference: (text: string) => void;
+  onProposalApproved?: (sessionId?: string | null) => void;
   notify: (message: string, kind?: ToastItem['kind']) => void;
   sidebarToasts?: ReactNode;
   t: ThemeTokens;
@@ -288,6 +290,7 @@ export function NotesVaultView({
               onCompare={() => setView((v) => ({ ...v, compare: true }))}
               onCreateNote={(title) => requestDraft(title, false)}
               onMissing={() => localStorage.removeItem(lastKey(activeDomain))}
+              onProposalApproved={onProposalApproved}
               notify={notify}
               t={t}
             />
@@ -328,6 +331,7 @@ export function NotesVaultView({
           onRead={(id) => navigate(id)}
           onOpenInNotes={navigate}
           onInsertReference={onInsertReference}
+          onProposalApproved={onProposalApproved}
           draftRequest={draftRequest}
           onDraftHandled={() => setDraftRequest(null)}
           notify={notify}

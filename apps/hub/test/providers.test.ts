@@ -83,8 +83,8 @@ test('capabilities filtering separates agent and research providers in validateR
           transport: 'gemini-http',
           capabilities: ['research'],
           allowInWorkDomain: true,
-          defaultModel: 'gemini-2.5-flash',
-          cachedModels: [{ value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', kind: 'model' }],
+          defaultModel: 'gemini-4-hydrogen',
+          cachedModels: [{ value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', kind: 'model' }],
         },
         {
           id: 'ollama',
@@ -116,13 +116,13 @@ test('capabilities filtering separates agent and research providers in validateR
 
   // gemini-api requires an API key
   assert.equal(
-    registry.validateRouteTarget({ provider: 'gemini-api', model: 'gemini-2.5-flash' }, undefined, { capability: 'research' }),
+    registry.validateRouteTarget({ provider: 'gemini-api', model: 'gemini-4-hydrogen' }, undefined, { capability: 'research' }),
     'api-key-missing',
   );
 
   secretStore.setKey('gemini-api', 'AIzaSyValidTestKey1234567890123456789012');
   assert.equal(
-    registry.validateRouteTarget({ provider: 'gemini-api', model: 'gemini-2.5-flash' }, undefined, { capability: 'research' }),
+    registry.validateRouteTarget({ provider: 'gemini-api', model: 'gemini-4-hydrogen' }, undefined, { capability: 'research' }),
     'ok',
   );
 
@@ -175,8 +175,8 @@ test('gemini-http health check and /v1beta/models parser use x-goog-api-key head
       JSON.stringify({
         models: [
           {
-            name: 'models/gemini-2.5-flash',
-            displayName: 'Gemini 2.5 Flash',
+            name: 'models/gemini-4-hydrogen',
+            displayName: 'Gemini 4 Hydrogen',
             description: 'Fast multimodal model',
             supportedGenerationMethods: ['generateContent', 'countTokens'],
           },
@@ -221,7 +221,7 @@ test('gemini-http health check and /v1beta/models parser use x-goog-api-key head
           baseUrl,
           apiKeyEnv: 'GEMINI_API_KEY',
           allowInWorkDomain: true,
-          defaultModel: 'gemini-2.5-flash',
+          defaultModel: 'gemini-4-hydrogen',
           cachedModels: [],
         },
       ],
@@ -254,7 +254,7 @@ test('gemini-http health check and /v1beta/models parser use x-goog-api-key head
   // 4. Paginated /v1beta/models fetch & filtering
   const fetched = await registry.fetchModels('gemini-api');
   const values = fetched.models.map((m) => m.value);
-  assert.equal(values.includes('gemini-2.5-flash'), true);
+  assert.equal(values.includes('gemini-4-hydrogen'), true);
   assert.equal(values.includes('gemini-2.5-pro'), true);
   assert.equal(values.includes('text-embedding-004'), false);
   assert.equal(values.includes('gemini-embedding-001'), false);

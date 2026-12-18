@@ -95,6 +95,7 @@ interface UsageApiResponse {
 }
 
 export interface UsageViewProps {
+  isMobile?: boolean;
   sessions?: SessionRecord[];
   agents?: AgentNode[];
   skills?: SkillRecord[];
@@ -133,7 +134,7 @@ function readCachedUsage(days: '1' | '7' | '30' | 'all'): UsageApiResponse | nul
   }
 }
 
-export function UsageView({ sessions = [], agents = [], skills = [], notes = [], t }: UsageViewProps) {
+export function UsageView({ isMobile = false, sessions = [], agents = [], skills = [], notes = [], t }: UsageViewProps) {
   const [windowDays, setWindowDays] = useState<'1' | '7' | '30' | 'all'>('7');
   const [data, setData] = useState<UsageApiResponse | null>(() => readCachedUsage('7'));
   const [loading, setLoading] = useState(() => !readCachedUsage('7'));
@@ -204,8 +205,13 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
     ...(data?.daily || []).map((d) => d.inputTokens + d.outputTokens)
   );
 
+  const mobileGrid = 'grid-cols-1 md:grid-cols-2 lg:grid-cols-3';
+  const cardGrid = isMobile
+    ? `${mobileGrid} [&>div]:overflow-x-auto`
+    : 'grid-cols-1 lg:grid-cols-2 max-md:[&>div]:overflow-x-auto';
+
   return (
-    <div className="flex-1 overflow-y-auto p-6 space-y-6 max-w-5xl" style={{ backgroundColor: t.bgMain }}>
+    <div className={`flex-1 min-w-0 overflow-y-auto space-y-6 max-w-5xl ${isMobile ? 'p-3' : 'p-3 md:p-6'}`} style={{ backgroundColor: t.bgMain }}>
       {/* Header */}
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div>
@@ -217,9 +223,9 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
           </p>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex min-w-0 items-center gap-2 flex-wrap">
           <div
-            className="inline-flex rounded-lg p-0.5 text-[11px]"
+            className="inline-flex flex-wrap rounded-lg p-0.5 text-[11px]"
             style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
           >
             {(
@@ -276,7 +282,7 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
           Live Provider Limits
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className={`grid gap-4 [&>div]:min-w-0 ${cardGrid}`}>
           {(data?.limits || []).map((snap) => {
             const accent = getProviderColor(snap.provider, t);
             return (
@@ -399,7 +405,7 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
       </div>
 
       {/* Live Workspace Telemetry Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className={`grid gap-3 ${isMobile ? mobileGrid : 'grid-cols-1 md:grid-cols-2 lg:grid-cols-4'}`}>
         {[
           {
             label: 'Tracked Turns',
@@ -462,7 +468,7 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
             Daily Token Activity
           </div>
           {data && data.daily.length > 0 ? (
-            <div className="h-32 flex gap-1.5 pt-2">
+            <div className="h-32 flex gap-1.5 pt-2 max-md:overflow-x-auto max-md:[&>div]:min-w-[40px]">
               {data.daily.slice(-14).map((d) => {
                 const tok = d.inputTokens + d.outputTokens;
                 const heightPct = Math.max(4, Math.round((tok / maxDailyTokens) * 100));
@@ -494,7 +500,7 @@ export function UsageView({ sessions = [], agents = [], skills = [], notes = [],
 
       {/* Token breakdowns, highest first */}
       {data && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className={`grid gap-4 [&>div]:min-w-0 ${cardGrid}`}>
           <BarList title="Tokens by Agent Type" rows={data.byRole ?? []} color={() => t.purple} t={t} />
           <BarList title="Tokens by Model" rows={data.byModel ?? []} color={(r) => getProviderColor(r.provider ?? '', t)} t={t} />
           <BarList title="Tokens by Session (top 8)" rows={data.bySession ?? []} color={() => t.cyan} t={t} />

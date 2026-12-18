@@ -47,9 +47,9 @@ function createTestEnv(prefix: string, opts?: { geminiKey?: string; routing?: Re
           baseUrl: 'https://generativelanguage.googleapis.com',
           apiKeyEnv: 'GEMINI_API_KEY',
           allowInWorkDomain: true,
-          defaultModel: 'gemini-2.5-flash',
+          defaultModel: 'gemini-4-hydrogen',
           cachedModels: [
-            { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', kind: 'model' },
+            { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', kind: 'model' },
             { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', kind: 'model' },
           ],
         },
@@ -75,7 +75,7 @@ function createTestEnv(prefix: string, opts?: { geminiKey?: string; routing?: Re
       opts?.routing ?? {
         schemaVersion: 1,
         defaultOrchestrator: { provider: 'gemini-neon', model: 'gemini-4-hydrogen-medium' },
-        researchDefault: { provider: 'gemini-api', model: 'gemini-2.5-flash', grounding: 'auto' },
+        researchDefault: { provider: 'gemini-api', model: 'gemini-4-hydrogen', grounding: 'auto' },
         roles: {},
       },
     ),
@@ -168,7 +168,7 @@ test('HubDatabase creates normalized research tables and migrates legacy researc
   assert.ok(topic);
   assert.equal(topic.title, 'Legacy Topic');
   assert.equal(topic.provider, 'gemini-api');
-  assert.equal(topic.model, 'gemini-2.5-flash');
+  assert.equal(topic.model, 'gemini-4-hydrogen');
   assert.equal(topic.query_prompt, 'What is MCP?');
 
   const msgs = db.listResearchMessages('res-legacy1');
@@ -181,6 +181,27 @@ test('HubDatabase creates normalized research tables and migrates legacy researc
   // Re-opening HubDatabase is idempotent
   const db2 = new HubDatabase(stateDir);
   assert.equal(db2.listResearchMessages('res-legacy1').length, 2);
+});
+
+test('Research message edits and inclusive truncation respect topic boundaries and message order', (t) => {
+  const { base, db, service } = createTestEnv('niu-res-edit-');
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const { topic, messages } = service.promoteToTopic({
+    messages: [
+      { role: 'user', content: 'first' },
+      { role: 'assistant', content: 'second' },
+      { role: 'user', content: 'third' },
+    ],
+  });
+  const other = service.promoteToTopic({ title: 'Other' }).topic;
+  const target = messages[1].id;
+  assert.equal(db.updateResearchMessageContent(other.id, target, 'wrong'), false);
+  assert.equal(db.deleteResearchMessagesFrom(other.id, target), false);
+  assert.equal(db.updateResearchMessageContent(topic.id, target, 'edited'), true);
+  assert.deepEqual(db.listResearchMessages(topic.id).map((m) => m.content), ['first', 'edited', 'third']);
+  assert.equal(db.deleteResearchMessagesFrom(topic.id, target), true);
+  assert.deepEqual(db.listResearchMessages(topic.id).map((m) => m.content), ['first']);
+  assert.equal(db.deleteResearchMessagesFrom(topic.id, target), false);
 });
 
 test('ResearchService.streamEphemeralTurn streams SSE events and writes 0 rows to research tables', async (t) => {
@@ -415,7 +436,7 @@ test('AgentRouter.resolveResearchRoute resolves override -> default -> fallback 
       defaultOrchestrator: { provider: 'gemini-neon', model: 'gemini-4-hydrogen-medium' },
       researchDefault: {
         provider: 'gemini-api',
-        model: 'gemini-2.5-flash',
+        model: 'gemini-4-hydrogen',
         grounding: 'auto',
         fallback: { provider: 'ollama', model: 'qwen2.5-coder:32b' },
       },
@@ -426,7 +447,7 @@ test('AgentRouter.resolveResearchRoute resolves override -> default -> fallback 
 
   const defaultRoute = envA.router.resolveResearchRoute();
   assert.equal(defaultRoute.provider, 'gemini-api');
-  assert.equal(defaultRoute.model, 'gemini-2.5-flash');
+  assert.equal(defaultRoute.model, 'gemini-4-hydrogen');
   assert.equal(defaultRoute.source, 'default');
   assert.deepEqual(defaultRoute.fallback, { provider: 'ollama', model: 'qwen2.5-coder:32b' });
 
@@ -451,7 +472,7 @@ test('AgentRouter.resolveResearchRoute resolves override -> default -> fallback 
       defaultOrchestrator: { provider: 'gemini-neon', model: 'gemini-4-hydrogen-medium' },
       researchDefault: {
         provider: 'gemini-api',
-        model: 'gemini-2.5-flash',
+        model: 'gemini-4-hydrogen',
         fallback: { provider: 'ollama', model: 'qwen2.5-coder:32b' },
       },
       roles: {},

@@ -83,6 +83,7 @@ export function ProviderCard({
   const [latestOnlyError, setLatestOnlyError] = useState<string>();
   const [savingConfig, setSavingConfig] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [showKeyEditor, setShowKeyEditor] = useState(false);
   const [savingApiKey, setSavingApiKey] = useState(false);
   const [clearingApiKey, setClearingApiKey] = useState(false);
   const [apiKeyError, setApiKeyError] = useState<string | null>(null);
@@ -143,6 +144,7 @@ export function ProviderCard({
       }
       setApiKeyDraft('');
       setApiKeyNotice('API key saved in Hub.');
+      setShowKeyEditor(false);
     } catch (err) {
       setApiKeyError(errorMessage(err));
     } finally {
@@ -164,6 +166,7 @@ export function ProviderCard({
         });
       }
       setApiKeyNotice('Cleared saved API key.');
+      setShowKeyEditor(false);
     } catch (err) {
       setApiKeyError(errorMessage(err));
     } finally {
@@ -328,18 +331,20 @@ export function ProviderCard({
 
               {/* HTTP API key status pill */}
               {isHttp && apiKeyInfo?.configured && (
-                <span
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono"
+                <button
+                  type="button"
+                  onClick={() => setShowKeyEditor((visible) => !visible)}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono cursor-pointer hover:opacity-80 transition-opacity"
                   style={{
                     backgroundColor: apiKeySource === 'env' ? `${t.cyan}18` : `${t.green}20`,
                     color: apiKeySource === 'env' ? t.cyan : t.green,
                     border: `1px solid ${apiKeySource === 'env' ? `${t.cyan}44` : `${t.green}44`}`,
                   }}
-                  title={apiKeyInfo.masked ? `Configured (${apiKeyInfo.masked})` : 'API key configured'}
+                  title="Click to replace or clear API key"
                 >
                   <KeyRound className="w-2.5 h-2.5" aria-hidden="true" />
                   {apiKeySource === 'env' ? 'Key (.env)' : 'Key set'}
-                </span>
+                </button>
               )}
               {isHttp && apiKeyInfo?.required && !apiKeyInfo.configured && (
                 <button
@@ -705,7 +710,7 @@ export function ProviderCard({
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center gap-2">
+              {(!apiKeyInfo?.configured || showKeyEditor) && <div className="flex flex-wrap items-center gap-2">
                 <input
                   id={apiKeyInputId}
                   type="password"
@@ -756,7 +761,7 @@ export function ProviderCard({
                     Clear
                   </button>
                 )}
-              </div>
+              </div>}
 
               {apiKeyError && (
                 <p role="alert" className="text-[10.5px]" style={{ color: t.red }}>

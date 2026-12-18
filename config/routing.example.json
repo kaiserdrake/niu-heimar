@@ -12,7 +12,7 @@
   },
   "researchDefault": {
     "provider": "gemini-api",
-    "model": "gemini-2.5-flash",
+    "model": "gemini-4-hydrogen",
     "grounding": "auto"
   },
   "roles": {

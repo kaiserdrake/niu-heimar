@@ -31,7 +31,7 @@ import {
   type NoteSummary,
   type NoteTree,
 } from '../../lib/vaultApi';
-import { getBookmarkedNote, setBookmarkedNote, useBookmarkedNote } from '../../lib/noteBookmark';
+import { removeBookmarkedNote, setPrimaryBookmarkedNote, toggleBookmarkedNote, useBookmarkedNotes, usePrimaryBookmarkedNote } from '../../lib/noteBookmark';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { TerminalContextMenu, type TerminalContextMenuGroup } from '../TerminalContextMenu';
 import { Modal } from '../Modal';
@@ -358,6 +358,7 @@ export function NotesTree({
   onRead,
   onOpenInNotes,
   onInsertReference,
+  onProposalApproved,
   draftRequest,
   onDraftHandled,
   notify,
@@ -376,6 +377,7 @@ export function NotesTree({
   onRead: (id: string) => void;
   onOpenInNotes: (id: string, compare?: boolean) => void;
   onInsertReference: (text: string) => void;
+  onProposalApproved?: (sessionId?: string | null) => void;
   draftRequest?: NoteDraftRequest | null;
   onDraftHandled?: () => void;
   notify: (message: string, kind?: ToastItem['kind']) => void;
@@ -386,7 +388,9 @@ export function NotesTree({
   // Trash & sync is closed on every entry, even when a returned file exists; the notice is the only prompt.
   const [trashOpen, setTrashOpen] = useState(false);
   const windows = useNoteWindows();
-  const bookmarkedId = useBookmarkedNote(domain);
+  const bookmarks = useBookmarkedNotes(domain);
+  const primaryBookmarkId = usePrimaryBookmarkedNote(domain);
+  const bookmarkedIds = useMemo(() => new Set(bookmarks), [bookmarks]);
   const [query, setQuery] = useSessionFilter(`notes:query:${surface}:${domain}`, sessionId, '');
   const [hits, setHits] = useState<{ tree: MergedTree; key: string; ids: Set<string>; failed: DomainName[] }>();
   // Archived notes are always listed in their own group, collapsed until opened.
@@ -583,9 +587,12 @@ export function NotesTree({
     notify(`Copied ${label}`);
   };
 
-  const changeStatus = async (note: NoteSummary, status: ProposalStatus) => {
+  const changeStatus = async (note: NoteSummary & { sessionId?: string | null }, status: ProposalStatus) => {
     try {
       const next = await setNoteStatus(note, status);
+      if (status === 'approved') {
+        onProposalApproved?.(note.sessionId);
+      }
       notify(next.notice ?? `${note.title}: ${STATUS_LABEL[status].toLowerCase()}`, 'success');
     } catch (err) {
       notify(
@@ -626,7 +633,7 @@ export function NotesTree({
       // The session id goes only with a WORK note deleted from a WORK session; never from PERSONAL/EXTRAS.
       await deleteNoteToTrash(note, readSession(note.domain === 'UNASSIGNED' ? domain : note.domain, sessionId, domain));
       if (!hasUnsavedDraft(note.id)) closeNoteWindow(note.id);
-      if (getBookmarkedNote(domain) === note.id) setBookmarkedNote(null);
+      removeBookmarkedNote(note.id);
       notify(`Moved ${note.title} to Trash`, 'success');
     });
   };
@@ -720,13 +727,20 @@ export function NotesTree({
           { id: 'read', label: 'Open in Notes view', onSelect: () => onOpenInNotes(note.id) },
           {
             id: 'bookmark',
-            label: note.id === bookmarkedId ? 'Remove bookmark' : 'Bookmark',
+            label: bookmarkedIds.has(note.id) ? 'Remove bookmark' : 'Bookmark',
             onSelect: () => {
-              const remove = note.id === bookmarkedId;
-              setBookmarkedNote(remove ? null : note.id);
-              notify(remove ? 'Bookmark removed' : `Bookmarked ${note.title}. Ctrl+Space, ? opens it.`);
+              const added = toggleBookmarkedNote(note.id);
+              notify(added ? `Bookmarked ${note.title}. Ctrl+Space, * shows bookmarks. Ctrl+Space, ? opens Quick Edit.` : 'Bookmark removed');
             },
           },
+          ...(bookmarkedIds.has(note.id) && note.id !== primaryBookmarkId ? [{
+            id: 'quick-edit',
+            label: 'Set as Quick Edit (?)',
+            onSelect: () => {
+              setPrimaryBookmarkedNote(note.id);
+              notify(`Quick Edit (?) set to ${note.title}. Ctrl+Space, ? opens it.`);
+            },
+          }] : []),
           {
             id: 'compare',
             label: 'Compare with previous',
@@ -1076,6 +1090,7 @@ export function NotesTree({
             );
           }
           const n = row.note;
+          const primary = n.id === primaryBookmarkId;
           const open = windows.find((w) => w.id === n.id);
           const selected = n.id === selectedId;
           return (
@@ -1122,8 +1137,11 @@ export function NotesTree({
               {scope !== 'session' && n.inSession && (
                 <span title="Current session" className="text-[10px] shrink-0" style={{ color: t.cyan }}>S</span>
               )}
-              {n.id === bookmarkedId && (
-                <Bookmark className="w-3 h-3 shrink-0" style={{ color: t.cyan }} aria-label="Bookmarked" />
+              {bookmarkedIds.has(n.id) && (
+                <span className="shrink-0" title={primary ? 'Quick Edit bookmark (Ctrl+Space, ?)' : 'Bookmarked (Ctrl+Space, *)'}>
+                  <Bookmark className="w-3 h-3" style={{ color: primary ? t.cyan : t.textMuted }}
+                    fill={primary ? 'currentColor' : 'none'} aria-label={primary ? 'Quick Edit bookmark' : 'Bookmarked'} />
+                </span>
               )}
               {(n.conflict || n.domain === 'UNASSIGNED') && (
                 <AlertTriangle
