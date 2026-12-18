@@ -658,7 +658,7 @@ export function InlineDiffBlock({
         </div>
       )}
 
-      <div className="overflow-x-auto py-0.5">
+      <div className="min-w-0 max-w-full overflow-x-auto py-0.5">
         {visibleLines.map((line, idx) => {
           const isAdd = line.kind === 'add';
           const isDel = line.kind === 'del';
@@ -958,7 +958,7 @@ function AgentMessageCard({
   return (
     <div className="flex justify-start">
       <div
-        className="max-w-[82%] rounded-xl px-4 py-3 text-[length:var(--niu-font-size)] leading-relaxed break-words space-y-2"
+        className="min-w-0 max-w-full md:max-w-[82%] rounded-xl px-3 md:px-4 py-3 text-[length:var(--niu-font-size)] leading-relaxed break-words space-y-2"
         style={{
           backgroundColor: light ? `${t.yellow}10` : `${t.yellow}14`,
           border: `1px solid ${light ? `${t.yellow}44` : `${t.yellow}38`}`,
@@ -1075,7 +1075,7 @@ function BlockedNoticeCard({
   return (
     <div className="flex justify-start">
       <div
-        className="max-w-[82%] rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-[length:var(--niu-font-size)]"
+        className="min-w-0 max-w-full md:max-w-[82%] rounded-xl px-3 md:px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-[length:var(--niu-font-size)]"
         style={{
           backgroundColor: cardBg,
           border: `1px solid ${cardBorder}`,
@@ -1105,7 +1105,7 @@ function BlockedNoticeCard({
           <span style={{ color: t.textSecondary }}>{statusVerb}</span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 max-md:max-w-full max-md:flex-wrap">
           <span
             className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[length:calc(var(--niu-font-size)*0.9)] font-mono font-semibold"
             style={{ backgroundColor: pillBg, color: pillColor }}
@@ -1145,7 +1145,7 @@ function SystemNoticeCard({ body, t }: { body: string; t: HerdrThemeTokens }) {
   return (
     <div className="flex justify-start">
       <div
-        className="max-w-[82%] rounded-xl px-4 py-2.5 text-[length:var(--niu-font-size)] leading-relaxed break-words space-y-1.5"
+        className="min-w-0 max-w-full md:max-w-[82%] rounded-xl px-3 md:px-4 py-2.5 text-[length:var(--niu-font-size)] leading-relaxed break-words space-y-1.5"
         style={{
           backgroundColor: t.bgChrome,
           border: `1px solid ${t.borderSubtle}`,
@@ -1232,7 +1232,7 @@ export function RichTerminalText({
   if (segments.length === 0) return null;
 
   return (
-    <div className="space-y-2">
+    <div className="min-w-0 max-w-full space-y-2">
       {segments.map((seg, i) => {
         if (seg.kind === 'hc') {
           if (seg.from) {
@@ -1449,7 +1449,7 @@ function HerdrActivityRow({
           <div className="min-w-0 flex-1" style={{ color: failed ? t.red : t.textSecondary }}>
             {expanded && summary && <div>{summary}</div>}
             {shown.length > 0 && (
-              <pre className="font-mono whitespace-pre-wrap break-words">
+              <pre className="max-w-full overflow-x-auto font-mono whitespace-pre-wrap break-words">
                 {(failed ? 'Error: ' : '') + shown.join('\n')}
               </pre>
             )}
@@ -1617,7 +1617,7 @@ export function NiuWorkerCard({
       }}
     >
       <div
-        className={`px-3.5 py-2.5 flex items-center justify-between gap-2 text-[length:var(--niu-font-size)] ${
+        className={`px-3 md:px-3.5 py-2.5 flex max-md:flex-wrap items-center justify-between gap-2 text-[length:var(--niu-font-size)] ${
           canExpand ? 'cursor-pointer select-none' : ''
         }`}
         onClick={() => canExpand && setExpanded((v) => !v)}
@@ -2134,10 +2134,10 @@ export function NiuTranscriptStream({
   }, [blocks]);
 
   return (
-    <div className="relative flex-1 min-h-0 flex flex-col">
+    <div className="relative flex-1 min-w-0 min-h-0 flex flex-col">
     <div
       ref={scrollRef}
-      className="flex-1 min-h-0 overflow-y-auto px-5 py-4"
+      className="flex-1 min-h-0 min-w-0 overflow-y-auto max-md:overflow-x-hidden px-3 md:px-5 py-4"
       onContextMenu={(e) => {
         // Links and text fields keep the browser's menu, as does Shift+Right-Click.
         if (e.shiftKey || (e.target as HTMLElement).closest('a[href], input, textarea, [contenteditable="true"]')) return;
@@ -2147,7 +2147,7 @@ export function NiuTranscriptStream({
       }}
     >
       <SearchRevealContext.Provider value={search.reveal}>
-      <div ref={contentRef} className="space-y-4">
+      <div ref={contentRef} className="min-w-0 space-y-4 max-md:[overflow-wrap:anywhere] max-md:[&_img]:max-w-full">
       {isWorker && coordinatorTitle && (
         <NiuWorkerCard
           provider={coordinatorProvider}
@@ -2166,8 +2166,8 @@ export function NiuTranscriptStream({
             Ready for instructions
           </div>
           <div className="text-[length:var(--niu-font-size)] max-w-sm" style={{ color: t.textMuted }}>
-            Ask anything below, type <span className="font-mono">/</span> for skills, or open{' '}
-            <span className="font-mono">TUI</span> in the tab bar to view live agent terminals.
+            Ask anything below, type <span className="font-mono">/</span> for skills<span className="md:hidden">.</span>
+            <span className="hidden md:inline">, or open <span className="font-mono">TUI</span> in the tab bar to view live agent terminals.</span>
           </div>
         </div>
       )}
@@ -2191,7 +2191,7 @@ export function NiuTranscriptStream({
                   return (
                     <div key={idx} className="flex justify-end">
                       <div
-                        className="max-w-[82%] rounded-xl px-4 py-3 text-[length:var(--niu-font-size)] leading-relaxed break-words"
+                        className="min-w-0 max-w-full md:max-w-[82%] rounded-xl px-3 md:px-4 py-3 text-[length:var(--niu-font-size)] leading-relaxed break-words"
                         style={{
                           backgroundColor: t.bgElevated,
                           border: `1px solid ${t.borderSubtle}`,
@@ -2263,7 +2263,7 @@ export function NiuTranscriptStream({
           return (
             <div
               key={b.id}
-              className="rounded-xl p-3.5 flex items-center justify-between gap-3 text-[length:var(--niu-font-size)]"
+              className="rounded-xl p-3 md:p-3.5 flex max-md:flex-wrap items-center justify-between gap-3 text-[length:var(--niu-font-size)]"
               style={{
                 backgroundColor: 'rgba(229, 169, 60, 0.08)',
                 border: `1px solid ${t.yellow}44`,
@@ -2276,7 +2276,7 @@ export function NiuTranscriptStream({
                 </span>
               ) : (
                 onApproveBlock && (
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0 max-md:flex-wrap max-md:[&_button]:min-h-10">
                     <button
                       type="button"
                       onClick={() => onApproveBlock(b, 'approved')}
@@ -2316,7 +2316,7 @@ export function NiuTranscriptStream({
                 }}
               >
                 <div
-                  className="px-3.5 py-2 flex items-center justify-between gap-2 text-[length:var(--niu-font-size)]"
+                  className="px-3 md:px-3.5 py-2 flex max-md:flex-wrap items-center justify-between gap-2 text-[length:var(--niu-font-size)]"
                   style={{
                     backgroundColor: t.bgElevated,
                     borderBottom: `1px solid ${t.borderSubtle}`,

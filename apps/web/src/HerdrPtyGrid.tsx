@@ -38,6 +38,7 @@ export interface HerdrPtyAgent extends HerdrAgentSummary {
 }
 
 interface HerdrPtyGridProps {
+  isMobile?: boolean;
   agents: HerdrPtyAgent[];
   sessionId: string;
   sessionTitle: string;
@@ -147,6 +148,7 @@ export function resolvePtySlotWorkers<T extends { herdr_id: string; status: stri
 }
 
 interface NiuPaneProps {
+  isMobile?: boolean;
   sessionId: string;
   agent: HerdrPtyAgent;
   isLead: boolean;
@@ -202,6 +204,7 @@ interface NiuPaneProps {
 }
 
 function NiuAgentPane({
+  isMobile = false,
   sessionId,
   agent,
   isLead,
@@ -271,7 +274,7 @@ function NiuAgentPane({
       style={{ backgroundColor: paneBg }}
       onMouseDown={onFocus}
     >
-      {/* Niu 40px Pane Tab Bar */}
+      {!isMobile && (
       <div
         className="h-10 px-2.5 flex items-center justify-between gap-2 shrink-0 select-none"
         style={{
@@ -447,12 +450,12 @@ function NiuAgentPane({
           )}
         </div>
       </div>
-
-      {isLead && diffOpen && diffDrawer}
+      )}
+      {!isMobile && isLead && diffOpen && diffDrawer}
 
       {/* Pane Body: PTY or Niu Stream */}
       <div className="flex-1 min-h-0 flex flex-col relative" style={{ backgroundColor: paneBg }}>
-        {/* Keep XtermPane mounted when in PTY mode so live terminal session stays connected */}
+        {!isMobile && (
         <div
           className={`flex-1 min-h-0 px-3 pt-2 pb-1 ${paneMode === 'pty' ? 'flex flex-col' : 'hidden'}`}
           style={{ backgroundColor: ptySurfaceBg }}
@@ -476,6 +479,7 @@ function NiuAgentPane({
             searchButton={false}
           />
         </div>
+        )}
 
         {paneMode === 'stream' && (
           <>
@@ -499,21 +503,25 @@ function NiuAgentPane({
                 activeBlockedPrompts={blockedPrompts}
                 blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
                 nowTick={nowTick}
-                onJumpToAgent={onJumpToAgent}
+                onJumpToAgent={isMobile ? undefined : onJumpToAgent}
                 onApproveBlock={onApproveBlock}
                 t={t}
               />
             </ImageContext.Provider>
             {isLead && blockedPrompts && blockedPrompts.length > 0 && onSelectBlockedOption && (
-              <StreamPromptCard
-                prompts={blockedPrompts}
-                onSelectOption={onSelectBlockedOption}
-                onOpenPty={(hid) => {
-                  onModeChange?.('pty');
-                  onJumpToAgent(hid);
-                }}
-                t={t}
-              />
+              <div className={isMobile
+                ? 'min-w-0 max-h-[35dvh] overflow-y-auto [overflow-wrap:anywhere] [&>div]:px-2 [&_button]:min-h-10 [&_button]:max-w-full [&_button_.truncate]:whitespace-normal [&_input]:min-h-10'
+                : 'contents'}>
+                <StreamPromptCard
+                  prompts={blockedPrompts}
+                  onSelectOption={onSelectBlockedOption}
+                  onOpenPty={isMobile ? undefined : (hid) => {
+                    onModeChange?.('pty');
+                    onJumpToAgent(hid);
+                  }}
+                  t={t}
+                />
+              </div>
             )}
             {isLead && !isAdeSupportedLead(agent.provider, agent.model) && (
               <div
@@ -546,6 +554,7 @@ function NiuAgentPane({
               </div>
             )}
             <HerdrTerminalPromptBar
+              isMobile={isMobile}
               key={`${sessionId}:${agent.herdr_id}`}
               imageTarget={agent.herdr_id}
               sessionId={sessionId}
@@ -553,7 +562,7 @@ function NiuAgentPane({
               value={promptValue}
               onChange={onPromptChange}
               onSubmit={(_e, val, atts) => handleSubmit(val ?? promptValue, atts ?? [])}
-              placeholder={isLead ? `Message ${tabTitle}… (type / for commands · Ctrl+Enter to send)` : `Steer ${tabTitle}… (Ctrl+Enter to send)`}
+              placeholder={isMobile ? `Message ${tabTitle}…` : isLead ? `Message ${tabTitle}… (type / for commands · Ctrl+Enter to send)` : `Steer ${tabTitle}… (Ctrl+Enter to send)`}
               skills={skills}
               routing={routing}
               slashCommands={slashCommands}
@@ -573,7 +582,9 @@ function NiuAgentPane({
 
         {isLead && footerSlot && (
           <div
-            className={paneMode === 'stream' ? '-mt-1 pt-0.5 pb-2.5 shrink-0' : 'py-1.5 shrink-0'}
+            className={isMobile
+              ? 'min-w-0 shrink-0 pb-1 [overflow-wrap:anywhere] [&>div]:px-2 [&>div]:flex-wrap [&>div>div]:flex-wrap [&_div]:max-w-full [&_select]:max-w-full [&_button]:max-w-full [&_button]:flex-wrap'
+              : paneMode === 'stream' ? '-mt-1 pt-0.5 pb-2.5 shrink-0' : 'py-1.5 shrink-0'}
             style={{
               backgroundColor: t.bgChrome,
               borderTop: paneMode === 'stream' ? undefined : `1px solid ${t.border}`,
@@ -593,6 +604,7 @@ const EMPTY_TRANSCRIPTS: Record<string, NiuTranscriptBlock[]> = {};
 const EMPTY_SKILLS: SkillRecord[] = [];
 
 export function HerdrPtyGrid({
+  isMobile = false,
   agents,
   sessionId,
   sessionTitle,
@@ -694,7 +706,7 @@ export function HerdrPtyGrid({
     border: '1px solid rgba(156, 163, 175, 0.34)',
   };
 
-  if (zoomedAgent) {
+  if (!isMobile && zoomedAgent) {
     const isLead = zoomedAgent.id === lead.id;
     const key = `${sessionId}:${zoomedAgent.herdr_id}`;
     return (
@@ -772,15 +784,16 @@ export function HerdrPtyGrid({
   }
 
   // In Stream mode, only the full-width Lead Stream is shown (subagent PTYs are hidden; subagent updates appear inline).
-  if (leadMode === 'stream' || visibleSlots.length === 0) {
+  if (isMobile || leadMode === 'stream' || visibleSlots.length === 0) {
     const key = `${sessionId}:${lead.herdr_id}`;
     return (
-      <div className="flex-1 min-h-0 flex flex-col p-2" style={{ backgroundColor: t.bgChrome }}>
+      <div className={isMobile ? 'flex flex-col flex-1 w-full h-full min-w-0 min-h-0' : 'flex-1 min-h-0 flex flex-col p-2'} style={{ backgroundColor: t.bgChrome }}>
         <div
-          className="flex-1 min-h-0 flex flex-col rounded-xl overflow-hidden"
-          style={leadFrameStyle}
+          className={isMobile ? 'contents' : 'flex-1 min-h-0 flex flex-col rounded-xl overflow-hidden'}
+          style={isMobile ? undefined : leadFrameStyle}
         >
         <NiuAgentPane
+          isMobile={isMobile}
           sessionId={sessionId}
           agent={lead}
           isLead={true}
@@ -825,8 +838,8 @@ export function HerdrPtyGrid({
           slashCommands={slashCommands}
           fontSize={fontSize}
           fontFamily={fontFamily}
-          controlledMode={leadMode}
-          onModeChange={onLeadModeChange}
+          controlledMode={isMobile ? 'stream' : leadMode}
+          onModeChange={isMobile ? undefined : onLeadModeChange}
           allAgents={agents}
           blockedPrompts={blockedPrompts}
           blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}

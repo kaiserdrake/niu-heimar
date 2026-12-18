@@ -763,7 +763,10 @@ async function syncHcTerminalToSession(term: HcTerminalInfo): Promise<void> {
   }
 }
 
-async function ensureSessionLeadTerminal(sessionId: string): Promise<string | null> {
+async function ensureSessionLeadTerminal(
+  sessionId: string,
+  opts?: { bypassPermissions?: boolean; permissionMode?: PermissionMode }
+): Promise<string | null> {
   const inflight = ensureLeadInFlight.get(sessionId);
   if (inflight) return inflight;
 
@@ -837,7 +840,8 @@ async function ensureSessionLeadTerminal(sessionId: string): Promise<string | nu
       sessionId,
       role: 'orchestrator',
       name: lead?.name || 'Main Lead',
-      bypassPermissions: false,
+      bypassPermissions: Boolean(opts?.bypassPermissions),
+      permissionMode: opts?.permissionMode,
       addDirs: sessionVaultDirs(sessionId),
     });
 
@@ -2149,10 +2153,16 @@ app.get<{ Params: { id: string } }>('/api/sessions/:id/agents', async (req) => {
   return { nodes, edges: data.edges };
 });
 
-app.post<{ Params: { id: string } }>('/api/sessions/:id/ensure-lead', async (req, reply) => {
+app.post<{
+  Params: { id: string };
+  Body?: { bypassPermissions?: boolean; permissionMode?: PermissionMode };
+}>('/api/sessions/:id/ensure-lead', async (req, reply) => {
   const sess = db.getSession(req.params.id);
   if (!sess) return reply.code(404).send({ error: 'Session not found' });
-  const leadHerdrId = await ensureSessionLeadTerminal(sess.id);
+  const leadHerdrId = await ensureSessionLeadTerminal(sess.id, {
+    bypassPermissions: Boolean(req.body?.bypassPermissions),
+    permissionMode: req.body?.permissionMode,
+  });
   const data = db.listSessionAgents(sess.id);
   const hcTerminals = await herdr.listTerminals(true);
   const byAddr = new Map(hcTerminals.map((t) => [t.address, t]));
@@ -3916,6 +3926,32 @@ app.patch<{
   if (!updated) return reply.code(404).send({ error: 'Research topic not found' });
   emitEvent('research:topic:updated', { topicId: updated.id, action: 'updated' });
   return { topic: serializeTopic(updated) };
+});
+
+type ResearchMessageParams = { id: string; messageId: string };
+
+app.patch<{
+  Params: ResearchMessageParams;
+  Body: { content: string };
+}>('/api/research/topics/:id/messages/:messageId', async (req, reply) => {
+  const { id, messageId } = req.params;
+  if (typeof req.body?.content !== 'string') {
+    return reply.code(400).send({ error: 'Message content must be a string' });
+  }
+  if (!db.updateResearchMessageContent(id, messageId, req.body.content)) {
+    return reply.code(404).send({ error: 'Research message not found' });
+  }
+  emitEvent('research:topic:updated', { topicId: id, action: 'updated' });
+  return { ok: true, topic: serializeTopic(db.getResearchTopic(id)!) };
+});
+
+app.delete<{ Params: ResearchMessageParams }>('/api/research/topics/:id/messages/:messageId', async (req, reply) => {
+  const { id, messageId } = req.params;
+  if (!db.deleteResearchMessagesFrom(id, messageId)) {
+    return reply.code(404).send({ error: 'Research message not found' });
+  }
+  emitEvent('research:topic:updated', { topicId: id, action: 'updated' });
+  return { ok: true, topic: serializeTopic(db.getResearchTopic(id)!) };
 });
 
 app.delete<{ Params: { id: string } }>('/api/research/topics/:id', async (req, reply) => {

@@ -3,6 +3,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Loader2,
   Paperclip,
+  Send,
   Square,
 } from 'lucide-react';
 import { hubFetch, readFileAsBase64 } from '../api';
@@ -35,6 +36,7 @@ type SlashSuggestion =
 export function HerdrTerminalPromptBar({
   sessionId,
   compact = false,
+  isMobile = false,
   promptLabel = '❯',
   accentColor,
   value,
@@ -60,6 +62,7 @@ export function HerdrTerminalPromptBar({
 }: {
   sessionId?: string;
   compact?: boolean;
+  isMobile?: boolean;
   promptLabel?: string;
   accentColor?: string;
   value: string;
@@ -433,12 +436,12 @@ export function HerdrTerminalPromptBar({
 
   return (
     <div
-      className={`relative shrink-0 font-mono text-xs ${compact ? 'p-1.5' : 'px-4 py-2.5'}`}
+      className={`relative shrink-0 font-mono text-xs ${isMobile ? 'min-w-0 px-2 py-1.5 [overflow-wrap:anywhere]' : compact ? 'p-1.5' : 'px-4 py-2.5'}`}
       style={{ backgroundColor: t.bgChrome, borderTop: `1px solid ${t.border}` }}
     >
       {slashSuggestions.length > 0 && (
         <div
-          className={`mb-1.5 rounded-xl overflow-hidden shadow-2xl z-30 ${compact ? '' : 'absolute bottom-full left-4 right-4'}`}
+          className={`mb-1.5 rounded-xl overflow-hidden shadow-2xl z-30 ${isMobile ? 'max-w-[calc(100vw-16px)]' : ''} ${compact ? '' : isMobile ? 'absolute bottom-full inset-x-2' : 'absolute bottom-full left-4 right-4'}`}
           style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
         >
           <div
@@ -559,7 +562,7 @@ export function HerdrTerminalPromptBar({
                 onClick={onStop}
                 title="Stop current processing (Ctrl+C)"
                 aria-label="Stop processing"
-                className="w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer transition-colors hover:opacity-90 shrink-0"
+                className={`${isMobile ? 'min-h-[36px] min-w-[36px]' : 'w-6 h-6'} rounded-md inline-flex items-center justify-center cursor-pointer transition-colors hover:opacity-90 shrink-0`}
                 style={{
                   backgroundColor: `${t.red}22`,
                   color: t.red,
@@ -636,7 +639,7 @@ export function HerdrTerminalPromptBar({
               className="flex-1 min-w-0 bg-transparent outline-none resize-none leading-relaxed overflow-y-auto"
               style={{
                 color: t.textPrimary,
-                fontSize: fontSize ? `${fontSize}px` : 'var(--niu-font-size, 12px)',
+                fontSize: isMobile ? Math.max(16, fontSize ?? 16) : fontSize ? `${fontSize}px` : 'var(--niu-font-size, 12px)',
                 minHeight: 22,
                 maxHeight: 168,
               }}
@@ -645,19 +648,30 @@ export function HerdrTerminalPromptBar({
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={uploading}
-              className="p-1.5 rounded-lg shrink-0 hover:opacity-80 disabled:opacity-40"
+              className={`${isMobile ? 'min-h-9 min-w-9 inline-flex items-center justify-center' : ''} p-1.5 rounded-lg shrink-0 hover:opacity-80 disabled:opacity-40`}
               style={{ backgroundColor: t.bgElevated, color: t.textSecondary, border: `1px solid ${t.border}` }}
               title="Attach image(s) or file(s)"
             >
               <Paperclip className="w-3.5 h-3.5" />
             </button>
+            {isMobile && (
+              <button
+                type="submit"
+                aria-label="Send message"
+                disabled={!canSend}
+                className="inline-flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-lg disabled:opacity-40"
+                style={{ backgroundColor: t.bgElevated, color: accentColor || t.blue }}
+              >
+                <Send className="h-4 w-4" />
+              </button>
+            )}
           </div>
         </div>
 
         {(leftHint || rightHint) && (
-          <div className="flex items-center justify-between gap-2 text-[10.5px] px-1" style={{ color: t.textMuted }}>
-            <div className="flex items-center gap-2 truncate">{leftHint}</div>
-            <div className="shrink-0">{rightHint}</div>
+          <div className={`flex items-center justify-between gap-2 text-[10.5px] px-1 ${isMobile ? 'flex-wrap [&_button]:max-w-full' : ''}`} style={{ color: t.textMuted }}>
+            <div className={isMobile ? 'flex min-w-0 max-w-full flex-wrap items-center gap-2' : 'flex items-center gap-2 truncate'}>{leftHint}</div>
+            <div className={isMobile ? 'flex min-w-0 max-w-full flex-wrap items-center gap-2' : 'shrink-0'}>{rightHint}</div>
           </div>
         )}
       </form>

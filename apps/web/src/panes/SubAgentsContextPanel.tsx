@@ -101,6 +101,7 @@ export function SubAgentsContextPanel({
   projectId,
   onOpenInNotes,
   onInsertReference,
+  onProposalApproved,
   t,
 }: {
   ptySlots: [string | null, string | null];
@@ -132,6 +133,7 @@ export function SubAgentsContextPanel({
   projectId?: string;
   onOpenInNotes: (noteId: string, compare?: boolean) => void;
   onInsertReference: (text: string) => void;
+  onProposalApproved?: (sessionId?: string | null) => void;
   t: ThemeTokens;
 }) {
   const now = useNow();
@@ -493,6 +495,7 @@ export function SubAgentsContextPanel({
           onRead={onOpenInNotes}
           onOpenInNotes={onOpenInNotes}
           onInsertReference={onInsertReference}
+          onProposalApproved={onProposalApproved}
           notify={notify}
           t={t}
         />

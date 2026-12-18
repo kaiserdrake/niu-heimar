@@ -13,7 +13,7 @@ Self-hosted Multi-LLM Agentic IDE built on **`herdr-core` (`hc`)**, Fastify, SQL
   - `implementer` -> Claude (`sonnet` for low/medium, `opus` for high)
   - `reviewer` & `tester` -> OpenCode (`default`)
   - `explorer` -> Ollama (`qwen2.5-coder:32b`)
-  - `research` (projectless) -> Gemini (`gemini-2.5-flash`), auto-deleted after 7 days unless archived
+  - `research` (projectless) -> Gemini (`gemini-4-hydrogen`), auto-deleted after 7 days unless archived
 - **Obsidian-Style Notes & Proposals Vault**: Markdown notes with `[[wikilinks]]`, backlinks, revision diffs, and proposal approval gates.
 - **Installable Skills**: `/slug` triggers in chat, 4-step Creation Wizard, Hub guard & static review verification, and usage statistics.
 - **Custom Right-Sidebar UI Plugins**: Register any local/remote web app in `config/plugins.json` with `postMessage` tab-title alert forwarding (see `docs/PLUGIN_SPEC.md`).

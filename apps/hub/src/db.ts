@@ -132,7 +132,7 @@ export class HubDatabase {
         title TEXT NOT NULL,
         query_prompt TEXT NOT NULL DEFAULT '',
         provider TEXT NOT NULL DEFAULT 'gemini-api',
-        model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+        model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
         grounding_enabled INTEGER NOT NULL DEFAULT 1,
         tracking_enabled INTEGER NOT NULL DEFAULT 0,
         pinned INTEGER NOT NULL DEFAULT 0,
@@ -840,7 +840,7 @@ export class HubDatabase {
           continue;
         }
         const mappedProvider = row.provider === 'gemini-neon' || row.provider === 'gemini' ? 'gemini-api' : row.provider;
-        const mappedModel = row.provider === 'gemini-neon' || row.provider === 'gemini' ? 'gemini-2.5-flash' : row.model;
+        const mappedModel = row.provider === 'gemini-neon' || row.provider === 'gemini' ? 'gemini-4-hydrogen' : row.model;
         let parsedMessages: Array<{ role?: string; text?: string; content?: string; attachments?: ChatAttachment[] }> = [];
         try {
           const parsed = JSON.parse(row.messages_json || '[]');
@@ -1115,6 +1115,29 @@ export class HubDatabase {
     return this.db
       .prepare('SELECT * FROM research_messages WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC')
       .all(topicId) as unknown as ResearchMessageRecord[];
+  }
+
+  updateResearchMessageContent(topicId: string, messageId: string, content: string): boolean {
+    const result = this.db
+      .prepare('UPDATE research_messages SET content = ? WHERE topic_id = ? AND id = ?')
+      .run(content, topicId, messageId);
+    if (!result.changes) return false;
+    this.db.prepare("UPDATE research_topics SET updated_at = datetime('now') WHERE id = ?").run(topicId);
+    return true;
+  }
+
+  deleteResearchMessagesFrom(topicId: string, messageId: string): boolean {
+    const result = this.db
+      .prepare(
+        `DELETE FROM research_messages
+         WHERE topic_id = ? AND (created_at, rowid) >= (
+           SELECT created_at, rowid FROM research_messages WHERE topic_id = ? AND id = ?
+         )`,
+      )
+      .run(topicId, topicId, messageId);
+    if (!result.changes) return false;
+    this.db.prepare("UPDATE research_topics SET updated_at = datetime('now') WHERE id = ?").run(topicId);
+    return true;
   }
 
   appendResearchMessage(msg: {

@@ -8,6 +8,7 @@ import {
   Copy,
   FlaskConical,
   Loader2,
+  MoreHorizontal,
   Pencil,
   Pin,
   PinOff,
@@ -76,11 +77,14 @@ export function ResearchTopicsSidebar({
   onNotify,
   t,
 }: ResearchTopicsSidebarProps) {
+  const [draftMenuOpen, setDraftMenuOpen] = useState(false);
+  const draftButton = React.useRef<HTMLButtonElement>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [topicMenuId, setTopicMenuId] = useState<string | null>(null);
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -147,6 +151,11 @@ export function ResearchTopicsSidebar({
         key={topic.id}
         onClick={() => {
           if (!isRenaming) onSelectTopic(topic.id);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setTopicMenuId(topic.id);
         }}
         className={`group rounded-lg px-2 py-1.5 cursor-pointer transition-colors ${
           isArchived ? 'opacity-75 hover:opacity-100' : ''
@@ -227,78 +236,73 @@ export function ResearchTopicsSidebar({
           </div>
         </div>
 
-        {/* Hover / Active Action Bar */}
         {!isRenaming && (
-          <div
-            className="mt-1 pt-1 flex items-center justify-end gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity"
-            style={{ borderTop: `1px solid ${t.borderSubtle}` }}
-            onClick={(e) => e.stopPropagation()}
-          >
+          <div className="relative flex justify-end -mt-5" onClick={(e) => e.stopPropagation()}>
+            <button type="button" aria-label={`${topic.title} actions`} aria-expanded={topicMenuId === topic.id}
+              onClick={() => setTopicMenuId((id) => id === topic.id ? null : topic.id)}
+              onBlur={(e) => { if (!e.currentTarget.parentElement?.contains(e.relatedTarget)) setTopicMenuId(null); }}
+              className={`p-1 rounded niu-hover-surface transition-opacity ${isSelected || topicMenuId === topic.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}`}
+              style={{ color: t.textMuted }}>
+              <MoreHorizontal className="w-3.5 h-3.5" />
+            </button>
+            {topicMenuId === topic.id && (
+              <div onMouseDown={(e) => e.preventDefault()} className="absolute right-0 top-full z-20 w-40 rounded-lg p-1 shadow-lg text-[11px]"
+                style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}>
+            {!isArchived && <button type="button" disabled={isRefreshing} onClick={() => { setTopicMenuId(null); onRefreshTopic(topic.id); }} className="flex w-full items-center gap-2 rounded px-2 py-1.5 niu-hover-surface disabled:opacity-40" style={{ color: t.cyan }}><RefreshCw className={`w-3 h-3 ${isRefreshing ? 'animate-spin' : ''}`} /> Refresh</button>}
             {!isArchived && (
               <button
                 type="button"
-                disabled={isRefreshing}
-                onClick={() => onRefreshTopic(topic.id)}
-                className="p-1 rounded niu-hover-surface disabled:opacity-40"
-                style={{ color: t.cyan }}
-                title="Refresh topic"
-                aria-label="Refresh topic"
-              >
-                <RefreshCw className={`w-3 h-3 ${isRefreshing ? 'animate-spin' : ''}`} />
-              </button>
-            )}
-            {!isArchived && (
-              <button
-                type="button"
-                onClick={() => onTogglePin(topic)}
-                className="p-1 rounded niu-hover-surface"
+                onClick={() => { setTopicMenuId(null); onTogglePin(topic); }}
+                className="flex w-full items-center gap-2 rounded px-2 py-1.5 niu-hover-surface"
                 style={{ color: topic.pinned ? t.yellow : t.textMuted }}
                 title={topic.pinned ? 'Unpin topic' : 'Pin topic'}
                 aria-label={topic.pinned ? 'Unpin topic' : 'Pin topic'}
               >
-                {topic.pinned ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
+                {topic.pinned ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />} {topic.pinned ? 'Unpin' : 'Pin'}
               </button>
             )}
             <button
               type="button"
-              onClick={() => startRename(topic)}
-              className="p-1 rounded niu-hover-surface"
+              onClick={() => { setTopicMenuId(null); startRename(topic); }}
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 niu-hover-surface"
               style={{ color: t.textMuted }}
               title="Rename topic"
               aria-label="Rename topic"
             >
-              <Pencil className="w-3 h-3" />
+              <Pencil className="w-3 h-3" /> Rename
             </button>
             <button
               type="button"
-              onClick={() => void handleCopyCommand(topic.id)}
-              className="p-1 rounded niu-hover-surface"
+              onClick={() => { setTopicMenuId(null); void handleCopyCommand(topic.id); }}
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 niu-hover-surface"
               style={{ color: copiedId === topic.id ? t.green : t.textMuted }}
               title={`Copy /research ${topic.id}`}
               aria-label={`Copy /research ${topic.id}`}
             >
-              {copiedId === topic.id ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+              {copiedId === topic.id ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />} {copiedId === topic.id ? 'Copied' : 'Copy command'}
             </button>
             <button
               type="button"
-              onClick={() => onToggleArchive(topic)}
-              className="p-1 rounded niu-hover-surface"
+              onClick={() => { setTopicMenuId(null); onToggleArchive(topic); }}
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 niu-hover-surface"
               style={{ color: isArchived ? t.green : t.textMuted }}
               title={isArchived ? 'Unarchive topic' : 'Archive topic'}
               aria-label={isArchived ? 'Unarchive topic' : 'Archive topic'}
             >
-              {isArchived ? <ArchiveRestore className="w-3 h-3" /> : <Archive className="w-3 h-3" />}
+              {isArchived ? <ArchiveRestore className="w-3 h-3" /> : <Archive className="w-3 h-3" />} {isArchived ? 'Unarchive' : 'Archive'}
             </button>
             <button
               type="button"
-              onClick={() => onDeleteTopic(topic)}
-              className="p-1 rounded niu-hover-surface"
+              onClick={() => { setTopicMenuId(null); onDeleteTopic(topic); }}
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 niu-hover-surface"
               style={{ color: t.red }}
               title="Delete topic"
               aria-label="Delete topic"
             >
-              <Trash2 className="w-3 h-3" />
+              <Trash2 className="w-3 h-3" /> Delete
             </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -306,9 +310,9 @@ export function ResearchTopicsSidebar({
   };
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-1.5">
       {/* Header */}
-      <div className="px-1.5 flex items-center justify-between">
+      <div className="px-1.5 mb-2 flex items-center justify-between">
         <span
           className="text-[10.5px] font-semibold uppercase tracking-wider flex items-center gap-1.5"
           style={{ color: t.textMuted }}
@@ -364,10 +368,15 @@ export function ResearchTopicsSidebar({
       {showEphemeralRow && (
         <div
           onClick={onSelectEphemeral}
-          className="rounded-lg p-2 cursor-pointer transition-colors space-y-1.5"
+          onContextMenu={(e) => {
+            e.preventDefault();
+            draftButton.current?.focus();
+            setDraftMenuOpen(true);
+          }}
+          className="group rounded-lg px-2 py-1.5 cursor-pointer transition-colors niu-hover-surface"
           style={{
-            backgroundColor: selectedTopicId === null ? `${t.purple}1a` : t.bgElevated,
-            border: `1px dashed ${selectedTopicId === null ? t.purple : t.border}`,
+            backgroundColor: selectedTopicId === null ? t.bgElevated : 'transparent',
+            border: `1px solid ${selectedTopicId === null ? t.border : 'transparent'}`,
           }}
         >
           <div className="flex items-center gap-1.5 min-w-0">
@@ -383,30 +392,67 @@ export function ResearchTopicsSidebar({
             >
               Unsaved · Ephemeral
             </span>
-            {ephemeralMessageCount > 0 && (
-              <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                <button
-                  type="button"
-                  onClick={onSaveEphemeral}
-                  className="px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-1 hover:opacity-90"
-                  style={{ backgroundColor: `${t.blue}26`, color: t.blue }}
-                  title="Save draft as a Research Topic"
+            <div
+              className="relative"
+              onClick={(e) => e.stopPropagation()}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget)) setDraftMenuOpen(false);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setDraftMenuOpen(false);
+                  draftButton.current?.focus();
+                }
+              }}
+            >
+              <button
+                ref={draftButton}
+                type="button"
+                aria-label="Ephemeral Draft menu"
+                aria-expanded={draftMenuOpen}
+                onClick={(e) => {
+                  e.currentTarget.focus();
+                  setDraftMenuOpen((open) => !open);
+                }}
+                className={`p-1 rounded niu-hover-surface transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 ${
+                  selectedTopicId === null || draftMenuOpen ? 'opacity-100' : 'opacity-0'
+                }`}
+                style={{ color: t.textMuted }}
+              >
+                <MoreHorizontal className="w-3.5 h-3.5" />
+              </button>
+              {draftMenuOpen && (
+                <div
+                  onMouseDown={(e) => e.preventDefault()}
+                  className="absolute right-0 top-full z-20 w-36 rounded-lg p-1 shadow-lg text-[11px]"
+                  style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
                 >
-                  <Save className="w-2.5 h-2.5" />
-                  Save
-                </button>
-                <button
-                  type="button"
-                  onClick={onClearEphemeral}
-                  className="p-0.5 rounded niu-hover-surface"
-                  style={{ color: t.textMuted }}
-                  title="Clear ephemeral draft"
-                  aria-label="Clear ephemeral draft"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-            )}
+                  <button
+                    type="button"
+                    disabled={!ephemeralMessageCount}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 niu-hover-surface disabled:opacity-40"
+                    style={{ color: t.textPrimary }}
+                    onClick={() => {
+                      setDraftMenuOpen(false);
+                      onSaveEphemeral();
+                    }}
+                  >
+                    <Save className="w-3 h-3" /> Save Topic
+                  </button>
+                  <button
+                    type="button"
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 niu-hover-surface"
+                    style={{ color: t.red }}
+                    onClick={() => {
+                      setDraftMenuOpen(false);
+                      onClearEphemeral();
+                    }}
+                  >
+                    <Trash2 className="w-3 h-3" /> Clear Draft
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
           {ephemeralProvider && (
             <div className="flex items-center gap-1.5 text-[10px] font-mono truncate" style={{ color: t.textMuted }}>
@@ -439,7 +485,7 @@ export function ResearchTopicsSidebar({
           <button
             type="button"
             onClick={() => setArchivedOpen((o) => !o)}
-            className="w-full px-1.5 py-1 flex items-center justify-between text-[10.5px] font-medium rounded niu-hover-surface"
+            className="w-full px-1.5 mb-2 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider rounded niu-hover-surface"
             style={{ color: t.textMuted }}
             aria-expanded={archivedOpen}
           >
@@ -449,7 +495,7 @@ export function ResearchTopicsSidebar({
             </span>
           </button>
           {archivedOpen && (
-            <div className="mt-1 space-y-1">
+            <div className="space-y-0.5">
               {archivedTopics.map((topic) => renderTopicRow(topic, true))}
             </div>
           )}

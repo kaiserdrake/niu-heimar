@@ -21,6 +21,8 @@ export interface LeadModelSelectorProps {
   onSelect: (provider: ProviderId, model: string) => void;
   /** Which side of the trigger the menu opens on. */
   placement?: 'top' | 'bottom';
+  /** Anchor the menu to the full-width mobile footer when the controls wrap. */
+  isMobile?: boolean;
   disabled?: boolean;
   t: ThemeTokens;
 }
@@ -34,6 +36,7 @@ export function LeadModelSelector({
   providers,
   onSelect,
   placement = 'top',
+  isMobile = false,
   disabled = false,
   t,
 }: LeadModelSelectorProps) {
@@ -105,7 +108,7 @@ export function LeadModelSelector({
   };
 
   return (
-    <div ref={rootRef} className="relative inline-flex items-center shrink-0">
+    <div ref={rootRef} className={`${isMobile ? 'static' : 'relative'} inline-flex items-center shrink-0`}>
       <button
         type="button"
         disabled={disabled}
@@ -134,7 +137,7 @@ export function LeadModelSelector({
       {open && (
         <div
           role="menu"
-          className={`absolute right-0 ${placement === 'top' ? 'bottom-full mb-1.5' : 'top-full mt-1.5'} w-64 rounded-xl shadow-2xl py-1.5 z-50 font-mono text-[11px]`}
+          className={`absolute ${isMobile ? 'right-3' : 'right-0'} ${placement === 'top' ? 'bottom-full mb-1.5' : 'top-full mt-1.5'} ${isMobile ? 'w-[min(16rem,calc(100vw-24px))]' : 'w-64 max-w-[calc(100vw-24px)]'} rounded-xl shadow-2xl py-1.5 z-50 font-mono text-[11px]`}
           style={{
             backgroundColor: t.bgChrome,
             border: `1px solid ${t.border}`,

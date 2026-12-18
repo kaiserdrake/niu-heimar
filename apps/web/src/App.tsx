@@ -2,7 +2,7 @@ import { sessionDot } from './lib/sessionDot';
 import { applyStatuses, endRun, mergeFetchedAgents, startRun, type ActiveRuns, type StatusSnapshot } from './lib/runState';
 import { byNewestSession } from './lib/sessionOrder';
 import { isUnackedError, type SessionAttention } from '../../hub/src/sessionWaiting';
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -88,8 +88,8 @@ import { SpawnModal } from './components/SpawnModal';
 import { ToastStack, type ToastItem } from './components/Toast';
 import { NoteWindowLayer } from './components/notes/NoteWindowLayer';
 import { openNoteEditor, publishNoteEvent, requestMinimizeVisibleNotes, useNoteWindows } from './lib/noteWindows';
+import { getPrimaryBookmarkedNote } from './lib/noteBookmark';
 import { doubleEscapeDetector } from './lib/doubleEscape';
-import { getBookmarkedNote } from './lib/noteBookmark';
 import { fetchNote, publishWikiJobsChanged, queueWikiUpdate, readSession } from './lib/vaultApi';
 import { useWikiJobs, useWikiUpdateActive, WikiJobsContext } from './lib/useWikiJobs';
 import type { NotesTarget } from './views/NotesVaultView';
@@ -108,6 +108,11 @@ import { ProjectBadge } from './components/ProjectBadge';
 import { SubAgentsContextPanel } from './panes/SubAgentsContextPanel';
 import { workspaceRoute } from './lib/workspaceRoute';
 import { TuiView } from './views/TuiView';
+import { useIsMobile, useMobileViewportHeight, useVirtualKeyboardOpen } from './hooks/useIsMobile';
+import { MobileHeader } from './components/mobile/MobileHeader';
+import { MobileNavBar, type MobileNavId } from './components/mobile/MobileNavBar';
+import { MobileDrawer } from './components/mobile/MobileDrawer';
+import { MobileSessionsList, type MobileSessionAttention } from './components/mobile/MobileSessionsList';
 
 // Secondary views/panes are code-split: they load on first use instead of in the initial bundle.
 const GitVcsPluginPane = lazy(() => import('./panes/GitVcsPluginPane').then((m) => ({ default: m.GitVcsPluginPane })));
@@ -494,7 +499,7 @@ export default function App() {
   const [ephemeralResearchDraft, setEphemeralResearchDraft] = useState<EphemeralResearchDraft>({
     draftTitle: '',
     provider: 'gemini-api',
-    model: 'gemini-2.5-flash',
+    model: '',
     grounding: 'auto',
     messages: [],
   });
@@ -561,6 +566,8 @@ export default function App() {
     return 'ask';
   });
   const autoApprove = permissionMode === 'auto';
+  const permissionModeRef = useRef(permissionMode);
+  permissionModeRef.current = permissionMode;
   const [diffText, setDiffText] = useState('');
   const [gitStatus, setGitStatus] = useState<{
     staged: number;
@@ -773,10 +780,17 @@ export default function App() {
     if (ensureLead) setLoadingLead(true);
     const requestedAt = Date.now();
     try {
+      const currentMode = permissionModeRef.current;
       const data = ensureLead
         ? await hubFetch<{ nodes: AgentNode[]; edges: AgentEdge[]; leadHerdrId?: string }>(
             `/api/sessions/${encodeURIComponent(sid)}/ensure-lead`,
-            { method: 'POST', body: JSON.stringify({}) }
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                bypassPermissions: currentMode === 'auto',
+                permissionMode: currentMode,
+              }),
+            }
           )
         : await hubFetch<{ nodes: AgentNode[]; edges: AgentEdge[] }>(
             `/api/sessions/${encodeURIComponent(sid)}/agents`
@@ -844,10 +858,21 @@ export default function App() {
     setNotesTarget({ ...request, seq: ++notesTargetSeqRef.current });
   };
 
-  const openBookmarkedNote = () => {
-    const noteId = getBookmarkedNote(activeDomainRef.current);
+  const openQuickBookmarkedNote = () => {
+    const noteId = getPrimaryBookmarkedNote(activeDomainRef.current);
     if (!noteId) return flashPill('No bookmarked note. Right-click a note and choose Bookmark.');
-    openNoteEditor(noteId); // the same quick editor in every domain
+    openNoteEditor(noteId);
+  };
+
+  const handleProposalApproved = (proposalSessionId?: string | null) => {
+    if (
+      proposalSessionId &&
+      proposalSessionId !== activeSessionIdRef.current &&
+      sessions.some((s) => s.id === proposalSessionId)
+    ) {
+      selectSession(proposalSessionId);
+    }
+    acceptAdeSuggestion();
   };
 
   const insertIntoPrompt = (text: string) => {
@@ -952,6 +977,12 @@ export default function App() {
     if (res.status === 'fulfilled') setResearchTopics(res.value.topics || []);
     if (prov.status === 'fulfilled') {
       setProviders(prov.value.providers);
+      setEphemeralResearchDraft((prev) => {
+        if (prev.messages.length > 0 || prev.model) return prev;
+        const matched = prov.value.providers.find((p) => p.id === prev.provider);
+        const fallbackModel = matched?.defaultModel || matched?.cachedModels?.[0]?.value || '';
+        return fallbackModel ? { ...prev, model: fallbackModel } : prev;
+      });
       if (!prov.value.onboardingCompleted) {
         setOnboardingOpen(true);
         void handleRecheckProviders();
@@ -3151,7 +3182,22 @@ export default function App() {
         setPaletteQuery('');
       },
     },
-    { id: 'n-bookmark', label: '/note bookmark', desc: 'Open the bookmarked note (Ctrl+Space, ?)', run: openBookmarkedNote },
+    {
+      id: 'n-bookmark-quick',
+      label: '/note quick',
+      desc: 'Open Quick Edit bookmark in floating editor (Ctrl+Space, ?)',
+      run: openQuickBookmarkedNote,
+    },
+    {
+      id: 'n-bookmark',
+      label: '/note bookmarks',
+      desc: 'Show bookmarked notes (Ctrl+Space, *)',
+      keepOpen: true,
+      run: () => {
+        setPaletteMode('bookmarks');
+        setPaletteQuery('');
+      },
+    },
     { id: 'n-new', label: '/note new', desc: 'New note', run: () => openNotesView({ draft: { isProposal: false } }) },
     { id: 'v-plugins', label: '/plugins', desc: 'Plugins', run: () => setActiveNav('plugins') },
     { id: 'v-skills', label: '/skills', desc: 'Skills, Wizard & Stats', run: () => setActiveNav('skills') },
@@ -3303,9 +3349,585 @@ export default function App() {
     return dynamic;
   }, [runtime.commands, allPaletteCommands, paletteQuery, researchTopics, dispatchResearchCommand]);
 
+  const isMobile = useIsMobile();
+  const keyboardOpen = useVirtualKeyboardOpen();
+  const mobileVh = useMobileViewportHeight();
+  const sessionDomain = sessionProject?.domain;
+  const previousSessionDomain = useRef(sessionDomain);
+
+  useLayoutEffect(() => {
+    if (!sessionDomain) return;
+    if (isMobile && previousSessionDomain.current && previousSessionDomain.current !== sessionDomain) {
+      setPromptValue('');
+    }
+    previousSessionDomain.current = sessionDomain;
+  }, [isMobile, sessionDomain]);
+
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [mobileDomain, setMobileDomain] = useState<DomainName>(activeDomain);
+
+  useEffect(() => {
+    setMobileDomain(activeDomain);
+  }, [activeDomain]);
+
+  useEffect(() => {
+    if (!isMobile) setMobileDrawerOpen(false);
+  }, [isMobile]);
+
+  useEffect(() => {
+    setMobileDrawerOpen(false);
+  }, [activeNav]);
+
+  const mobileNav: MobileNavId =
+    activeNav === 'workspace' || activeNav === 'research' || activeNav === 'usage'
+      ? activeNav
+      : 'workspace';
+
+  const mobileDomains = useMemo<DomainName[]>(() => {
+    const seen = new Set<DomainName>();
+    for (const p of projects) {
+      if (p.domain) seen.add(p.domain);
+    }
+    if (seen.size === 0) seen.add(activeDomain);
+    return Array.from(seen);
+  }, [projects, activeDomain]);
+
+  const mobileSessionAttention = useMemo<Record<string, MobileSessionAttention>>(() => {
+    const out: Record<string, MobileSessionAttention> = {};
+    for (const [sid, att] of Object.entries(sessionAttention)) {
+      out[sid] = {
+        error: Boolean(att?.error),
+        waiting: Boolean(att?.blocked),
+        working: Boolean(att?.working || att?.waiting),
+      };
+    }
+    return out;
+  }, [sessionAttention]);
+
+  const workspaceAttentionDot = useMemo<string | null>(() => {
+    let hasBlocked = false;
+    let hasWorking = false;
+    for (const att of Object.values(sessionAttention)) {
+      if (att?.error) return t.red;
+      if (att?.blocked) hasBlocked = true;
+      if (att?.working || att?.waiting) hasWorking = true;
+    }
+    if (hasBlocked) return t.yellow;
+    if (hasWorking) return t.blue;
+    return null;
+  }, [sessionAttention, t.red, t.yellow, t.blue]);
+
+  const activeSessionDot = useMemo<{ color: string | null; pulse: boolean }>(() => {
+    const att = activeSessionId ? sessionAttention[activeSessionId] : undefined;
+    if (att?.error) return { color: t.red, pulse: false };
+    if (att?.blocked) return { color: t.yellow, pulse: true };
+    if (att?.working || att?.waiting) return { color: t.blue, pulse: true };
+    return { color: null, pulse: false };
+  }, [activeSessionId, sessionAttention, t.red, t.yellow, t.blue]);
+
+  const selectedResearchTopic = useMemo(
+    () => (selectedResearchTopicId ? researchTopics.find((tp) => tp.id === selectedResearchTopicId) || null : null),
+    [researchTopics, selectedResearchTopicId]
+  );
+
   return (
     <PluginProvider runtime={runtime}>
     <WikiJobsContext.Provider value={sessionWikiJobs}>
+    {isMobile ? (
+      <div
+        className="h-full w-full overflow-hidden flex flex-col text-sm relative"
+        style={{ backgroundColor: t.bgMain, color: t.textPrimary, height: mobileVh ? `${mobileVh}px` : undefined }}
+      >
+        {mobileNav === 'workspace' && (
+          <MobileHeader
+            title={activeSession?.title || activeProject?.name || 'Workspace'}
+            subtitle={activeSession?.worktree_branch || activeProject?.name || null}
+            statusDotColor={activeSessionDot.color}
+            statusPulse={activeSessionDot.pulse}
+            onMenuClick={() => setMobileDrawerOpen(true)}
+            menuAriaLabel="Open sessions"
+            menuAttentionDot={workspaceAttentionDot}
+            onTitleClick={() => setMobileDrawerOpen(true)}
+            rightActions={
+              <>
+                <button
+                  type="button"
+                  onClick={() => openNewSessionModal(activeProject?.id)}
+                  aria-label="New session"
+                  className="w-10 h-10 rounded-md flex items-center justify-center niu-hover-surface active:opacity-80"
+                  style={{ color: t.textPrimary }}
+                >
+                  <Plus size={19} strokeWidth={2} />
+                </button>
+                <button
+                  type="button"
+                  onClick={lockNow}
+                  aria-label="Lock screen"
+                  className="w-10 h-10 rounded-md flex items-center justify-center niu-hover-surface active:opacity-80"
+                  style={{ color: t.textSecondary }}
+                >
+                  <Lock size={17} strokeWidth={1.8} />
+                </button>
+              </>
+            }
+            t={t}
+          />
+        )}
+
+        {mobileNav === 'research' && (
+          <MobileHeader
+            title={selectedResearchTopic?.title || 'Ephemeral Research'}
+            subtitle={selectedResearchTopic ? 'Saved topic' : 'Scratchpad'}
+            onMenuClick={() => setMobileDrawerOpen(true)}
+            menuAriaLabel="Open research topics"
+            onTitleClick={() => setMobileDrawerOpen(true)}
+            rightActions={
+              <>
+                <button
+                  type="button"
+                  onClick={handleNewEphemeralResearch}
+                  aria-label="New ephemeral research"
+                  className="w-10 h-10 rounded-md flex items-center justify-center niu-hover-surface active:opacity-80"
+                  style={{ color: t.textPrimary }}
+                >
+                  <Plus size={19} strokeWidth={2} />
+                </button>
+                <button
+                  type="button"
+                  onClick={lockNow}
+                  aria-label="Lock screen"
+                  className="w-10 h-10 rounded-md flex items-center justify-center niu-hover-surface active:opacity-80"
+                  style={{ color: t.textSecondary }}
+                >
+                  <Lock size={17} strokeWidth={1.8} />
+                </button>
+              </>
+            }
+            t={t}
+          />
+        )}
+
+        {mobileNav === 'usage' && (
+          <MobileHeader
+            title="Usage Monitor"
+            subtitle="All providers"
+            rightActions={
+              <button
+                type="button"
+                onClick={lockNow}
+                aria-label="Lock screen"
+                className="w-10 h-10 rounded-md flex items-center justify-center niu-hover-surface active:opacity-80"
+                style={{ color: t.textSecondary }}
+              >
+                <Lock size={17} strokeWidth={1.8} />
+              </button>
+            }
+            t={t}
+          />
+        )}
+
+        <main className="flex-1 min-h-0 flex flex-col overflow-hidden relative" style={{ backgroundColor: t.bgMain }}>
+          {mobileNav === 'workspace' && bootState === 'error' && (
+            <div className="flex-1 flex items-center justify-center p-4" style={{ backgroundColor: t.bgMain }}>
+              <div
+                role="alert"
+                className="max-w-md w-full rounded-xl p-5 space-y-3"
+                style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.red}55` }}
+              >
+                <div className="flex items-center gap-2 font-semibold" style={{ color: t.red }}>
+                  <AlertTriangle className="w-4 h-4" /> Could not reach the Niu-Heimar Hub
+                </div>
+                <p className="text-xs font-mono break-words" style={{ color: t.textSecondary }}>{bootError}</p>
+                <p className="text-xs" style={{ color: t.textMuted }}>
+                  Check that the hub is running (npm run dev:hub) and that HUB_HOST/HUB_PORT match the web proxy.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void loadBootstrap()}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5"
+                  style={{ backgroundColor: t.blue, color: '#fff' }}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Retry
+                </button>
+              </div>
+            </div>
+          )}
+
+          {mobileNav === 'workspace' && bootState !== 'error' && workspaceProject && (
+            <div
+              role="status"
+              className="flex-1 flex items-center justify-center p-6 text-center"
+              style={{ backgroundColor: t.bgMain }}
+            >
+              <div className="max-w-sm space-y-3">
+                <div className="text-[13px] font-semibold" style={{ color: t.textPrimary }}>
+                  No session yet for {workspaceProject.name}
+                </div>
+                <p className="text-xs" style={{ color: t.textMuted }}>
+                  Start a session to work in this workspace.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => openNewSessionModal(workspaceProject.id)}
+                  className="px-3 py-2 rounded-lg text-xs font-semibold"
+                  style={{ backgroundColor: t.blue, color: '#ffffff' }}
+                >
+                  + New session
+                </button>
+              </div>
+            </div>
+          )}
+
+          {mobileNav === 'workspace' && bootState !== 'error' && !workspaceProject && (
+            <TerminalSendContext.Provider value={(code) => void handleSendToTerminal(code)}>
+              <div className="flex-1 min-h-0 flex flex-col" style={{ backgroundColor: t.bgChrome }}>
+                <HerdrPtyGrid
+                  isMobile={true}
+                  hidePanelToggles
+                  onApproveBlock={handleApproveBlock}
+                  agents={agents}
+                  sessionId={activeSessionId}
+                  sessionTitle={activeSession?.title || ''}
+                  workspacePath={activeSession?.worktree_path || activeProject?.path}
+                  transcriptsByKey={transcriptsByKey}
+                  nowTick={nowTick}
+                  leadPromptValue={promptValue}
+                  onLeadPromptChange={setPromptValue}
+                  onSendToAgent={(hid, text, atts) => handleSteerAgent(hid, text, false, atts)}
+                  onInterruptAgent={handleInterruptAgent}
+                  skills={skills}
+                  routing={routing}
+                  slashCommands={allPaletteCommands}
+                  fontSize={fontSize}
+                  fontFamily={activeFontStack}
+                  paneGaps={paneGaps}
+                  leadMode="stream"
+                  onPromptReady={focusAdePrompt ? () => setFocusAdePrompt(false) : undefined}
+                  blockedPrompts={Object.values(blockedPromptsByKey).filter(
+                    (p) => p.sessionId === activeSessionId
+                  )}
+                  blockedResolutionsByHerdrId={Object.entries(blockedResolutionsByKey).reduce<
+                    Record<string, BlockedResolutionRecord[]>
+                  >((acc, [k, v]) => {
+                    const prefix = `${activeSessionId}:`;
+                    if (k.startsWith(prefix)) acc[k.slice(prefix.length)] = v;
+                    return acc;
+                  }, {})}
+                  onSelectBlockedOption={handleSelectBlockedOption}
+                  leadFooter={
+                    <div
+                      className="relative px-3 py-0.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 select-none text-[11px] font-mono"
+                      style={{ color: t.textSecondary }}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        {(() => {
+                          const branchLabel =
+                            activeSession?.worktree_branch || activeProject?.name || 'workspace';
+                          return (
+                            <>
+                              <span
+                                className="inline-flex items-center gap-1.5 truncate max-w-[160px]"
+                                title={activeSession?.worktree_path || branchLabel}
+                              >
+                                <GitBranch className="w-3 h-3 shrink-0" style={{ color: t.textMuted }} />
+                                <span className="truncate">{branchLabel}</span>
+                              </span>
+                              {leadAgent && (() => {
+                                const leadKey = `${activeSessionId}:${leadAgent.herdr_id}`;
+                                const blocks = transcriptsByKey[leadKey] || [];
+                                const transcriptChars = blocks.reduce((acc, b) => {
+                                  let n = (b.text || '').length;
+                                  if (b.activities) {
+                                    for (const a of b.activities) {
+                                      if (a.kind === 'text') continue;
+                                      n += (a.label?.length || 0) + (a.target?.length || 0) + (a.detail?.length || 0);
+                                    }
+                                  }
+                                  return acc + n;
+                                }, 0);
+                                const dbTokens = (leadAgent.tokens_in || 0) + (leadAgent.tokens_out || 0);
+                                const usedTokens = Math.max(dbTokens, Math.ceil(transcriptChars / 4));
+                                const maxTokens = getModelContextWindow(leadAgent.provider, leadAgent.model);
+                                const rawPct = maxTokens > 0 ? (usedTokens / maxTokens) * 100 : 0;
+                                const pct = Math.min(100, Math.round(rawPct));
+                                const ctxLabel = usedTokens > 0 && pct === 0 ? '<1%' : `${pct}%`;
+                                const ctxColor =
+                                  pct >= 85 ? t.red : pct >= 60 ? t.yellow : t.textMuted;
+                                return (
+                                  <>
+                                    <span className="h-3 w-px shrink-0" style={{ backgroundColor: t.borderSubtle }} />
+                                    <span
+                                      className="inline-flex items-center gap-1 text-[10.5px] font-mono shrink-0 tabular-nums"
+                                      style={{ color: ctxColor }}
+                                      title={`Estimated context: ~${formatCompactTokens(usedTokens)} / ${formatCompactTokens(maxTokens)} tokens (${rawPct.toFixed(1)}%)`}
+                                    >
+                                      <span>{ctxLabel} ctx</span>
+                                    </span>
+                                  </>
+                                );
+                              })()}
+                            </>
+                          );
+                        })()}
+                      </div>
+
+                      {leadAgent && (() => {
+                        const { primaryLead, secondaryLead } = resolveLeadTargets(routing);
+                        const modeColor =
+                          permissionMode === 'auto'
+                            ? t.green
+                            : permissionMode === 'accept-edits'
+                              ? t.cyan
+                              : permissionMode === 'plan'
+                                ? t.purple
+                                : t.textMuted;
+                        return (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <select
+                              value={permissionMode}
+                              onChange={(e) =>
+                                void handlePermissionModeChange(
+                                  e.target.value as 'ask' | 'accept-edits' | 'plan' | 'auto'
+                                )
+                              }
+                              title="Orchestrator permission mode (Ask · Accept Edits · Plan · Auto)"
+                              aria-label="Orchestrator permission mode"
+                              className="h-6 rounded-md px-2 text-[11px] font-medium font-mono leading-none outline-none cursor-pointer transition-colors hover:opacity-90"
+                              style={{
+                                backgroundColor: permissionMode === 'ask' ? t.bgElevated : `${modeColor}22`,
+                                color: modeColor,
+                                border: 'none',
+                              }}
+                            >
+                              <option value="ask" style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
+                                Ask
+                              </option>
+                              <option value="accept-edits" style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
+                                Edits
+                              </option>
+                              <option value="plan" style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
+                                Plan
+                              </option>
+                              <option value="auto" style={{ backgroundColor: t.bgChrome, color: t.textPrimary }}>
+                                Auto
+                              </option>
+                            </select>
+                            <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: t.borderSubtle }} />
+                            <LeadModelSelector
+                              isMobile
+                              currentProvider={leadAgent.provider}
+                              currentModel={leadAgent.model}
+                              herdrId={leadAgent.herdr_id}
+                              primaryLead={primaryLead}
+                              secondaryLead={secondaryLead}
+                              providers={providers}
+                              onSelect={(prov, mod) => void handleSwitchOrchestrator(prov, mod)}
+                              t={t}
+                            />
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  }
+                  activeHerdrId={currentAgent?.herdr_id || activeHerdrId}
+                  onFocusAgent={(hid) => {
+                    setActiveHerdrId(hid);
+                    setSelectedNodeId(hid);
+                  }}
+                  onSpawnClick={() => setSpawnModalOpen(true)}
+                  onRestartAgent={(hid) => void handleRestartAgent(hid)}
+                  onCloseAgent={(hid) => void handleCloseAgent(hid)}
+                  diffOpen={false}
+                  diffStats={chatDiffStats}
+                  onToggleDiff={() => {}}
+                  loadingLead={loadingLead}
+                  t={t}
+                />
+              </div>
+            </TerminalSendContext.Provider>
+          )}
+
+          {mobileNav === 'research' && (
+            <Suspense fallback={<ViewLoading t={t} />}>
+              <ResearchView
+                isMobile={true}
+                topics={researchTopics}
+                selectedTopicId={selectedResearchTopicId}
+                ephemeralDraft={ephemeralResearchDraft}
+                onEphemeralDraftChange={setEphemeralResearchDraft}
+                onClearEphemeral={handleClearEphemeralResearch}
+                onSaveEphemeral={handleSaveEphemeralResearch}
+                onSelectTopic={(id) => setSelectedResearchTopicId(id)}
+                onSelectEphemeral={() => setSelectedResearchTopicId(null)}
+                onReloadTopics={loadResearchTopics}
+                onDeleteTopic={(tp) => void handleDeleteResearchTopic(tp)}
+                onToggleArchiveTopic={handleToggleArchiveResearchTopic}
+                onRefreshTopic={handleRefreshResearchTopic}
+                onCancelRefresh={handleCancelResearchRefresh}
+                refreshingTopicIds={researchRefreshingIds}
+                topicRefreshSeq={researchTopicRefreshSeq}
+                pendingPrompt={pendingResearchPrompt}
+                onPendingPromptHandled={(seq) =>
+                  setPendingResearchPrompt((cur) => (cur && cur.seq === seq ? null : cur))
+                }
+                onDispatchResearchCommand={dispatchResearchCommand}
+                providers={providers}
+                routing={routing}
+                leftOpen={mobileDrawerOpen}
+                onOpenLeft={() => setMobileDrawerOpen(true)}
+                onOpenProviders={() => notify('Configure providers on desktop')}
+                onOpenRouting={() => notify('Configure agent routing on desktop')}
+                domain={activeDomain}
+                onNotify={flashPill}
+                nowTick={nowTick}
+                fontSize={fontSize}
+                t={t}
+              />
+            </Suspense>
+          )}
+
+          {mobileNav === 'usage' && (
+            <Suspense fallback={<ViewLoading t={t} />}>
+              <UsageView
+                isMobile={true}
+                sessions={sessions}
+                agents={agents}
+                skills={skills}
+                notes={vaultNotes}
+                t={t}
+              />
+            </Suspense>
+          )}
+        </main>
+
+        <MobileNavBar
+          activeNav={mobileNav}
+          onSelect={(nav) => {
+            setMobileDrawerOpen(false);
+            setSettingsOpen(false);
+            setMcpMenuOpen(false);
+            setActiveNav(nav);
+            if (nav === 'workspace') setActiveView('chat');
+          }}
+          workspaceAttentionDot={workspaceAttentionDot}
+          hidden={keyboardOpen}
+          t={t}
+        />
+
+        {mobileNav === 'workspace' && (
+          <MobileDrawer
+            open={mobileDrawerOpen}
+            title="Sessions"
+            onClose={() => setMobileDrawerOpen(false)}
+            t={t}
+          >
+            <MobileSessionsList
+              domains={mobileDomains}
+              activeDomain={mobileDomain}
+              onSelectDomain={setMobileDomain}
+              projects={projects}
+              sessions={sessions}
+              activeSessionId={activeSessionId || null}
+              sessionAttention={mobileSessionAttention}
+              onSelectSession={(sessionId) => {
+                void selectSession(sessionId);
+                setActiveView('chat');
+                setMobileDrawerOpen(false);
+              }}
+              onNewSession={(projectId) => {
+                setMobileDrawerOpen(false);
+                openNewSessionModal(
+                  projectId ?? projects.find((p) => p.domain === mobileDomain)?.id ?? activeProject?.id
+                );
+              }}
+              t={t}
+            />
+          </MobileDrawer>
+        )}
+
+        {mobileNav === 'research' && (
+          <MobileDrawer
+            open={mobileDrawerOpen}
+            title="Research Topics"
+            onClose={() => setMobileDrawerOpen(false)}
+            t={t}
+          >
+            <div className="p-2">
+              <ResearchTopicsSidebar
+                topics={researchTopics}
+                selectedTopicId={selectedResearchTopicId}
+                ephemeralMessageCount={ephemeralResearchDraft.messages.length}
+                ephemeralTitle={ephemeralResearchDraft.draftTitle}
+                ephemeralProvider={ephemeralResearchDraft.provider}
+                ephemeralModel={ephemeralResearchDraft.model}
+                refreshingTopicIds={researchRefreshingIds}
+                nowTick={nowTick}
+                onSelectEphemeral={() => {
+                  setSelectedResearchTopicId(null);
+                  setMobileDrawerOpen(false);
+                }}
+                onNewEphemeral={() => {
+                  handleNewEphemeralResearch();
+                  setMobileDrawerOpen(false);
+                }}
+                onSaveEphemeral={() => void handleSaveEphemeralResearch()}
+                onClearEphemeral={handleClearEphemeralResearch}
+                onSelectTopic={(id) => {
+                  setSelectedResearchTopicId(id);
+                  setMobileDrawerOpen(false);
+                }}
+                onRefreshTopic={(id) => void handleRefreshResearchTopic(id)}
+                onTogglePin={(tp) => void handleTogglePinResearchTopic(tp)}
+                onRenameTopic={handleRenameResearchTopic}
+                onToggleArchive={(tp) => void handleToggleArchiveResearchTopic(tp)}
+                onDeleteTopic={(tp) => void handleDeleteResearchTopic(tp)}
+                onNotify={flashPill}
+                t={t}
+              />
+            </div>
+          </MobileDrawer>
+        )}
+
+        <ToastStack
+          toasts={visibleToasts}
+          onDismiss={dismissToast}
+          positionClassName="fixed bottom-16 right-3 left-3"
+          t={t}
+        />
+
+        {confirmDialog}
+
+        {onboardingOpen && (
+          <OnboardingModal
+            providers={providers}
+            routing={routing}
+            worktreeByDefault={worktreeByDefault}
+            onComplete={handleCompleteOnboarding}
+            onSkip={handleSkipOnboarding}
+            providerActions={providerActions}
+            t={t}
+          />
+        )}
+
+        {newSessionModalProjectId !== null && (
+          <NewSessionModal
+            projects={projects}
+            initialProjectId={newSessionModalProjectId}
+            worktreeByDefault={worktreeByDefault}
+            routing={routing}
+            providers={providers}
+            busy={newSessionBusy}
+            error={newSessionError}
+            onCancel={() => {
+              setNewSessionModalProjectId(null);
+              setNewSessionError(null);
+            }}
+            onCreate={(payload) => void handleCreateSession(payload)}
+            t={t}
+          />
+        )}
+      </div>
+    ) : (
     <div
       className="h-full w-full overflow-hidden flex flex-col text-sm relative"
       style={{ backgroundColor: t.bgMain, color: t.textPrimary }}
@@ -3319,10 +3941,10 @@ export default function App() {
         <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
           {[
             { id: 'workspace' as const, icon: Code2, label: 'Workspace' },
-            { id: 'tmux' as const, icon: LayoutGrid, label: 'Global tmux terminal' },
-            { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
-            { id: 'skills' as const, icon: Sparkles, label: 'Skills' },
             { id: 'research' as const, icon: FlaskConical, label: 'Research' },
+            { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
+            { id: 'tmux' as const, icon: LayoutGrid, label: 'Global tmux terminal' },
+            { id: 'skills' as const, icon: Sparkles, label: 'Skills' },
             { id: 'providers' as const, icon: Cpu, label: 'Providers' },
             { id: 'routing' as const, icon: Route, label: 'Agent Routing' },
           ].map((item) => {
@@ -3605,6 +4227,7 @@ export default function App() {
           target={notesTarget}
           onTargetHandled={() => setNotesTarget(null)}
           onInsertReference={insertIntoPrompt}
+          onProposalApproved={handleProposalApproved}
           notify={notify}
           sidebarToasts={
             <ToastStack
@@ -4360,6 +4983,7 @@ export default function App() {
                 onOpenLeft={() => setLeftOpen(true)}
                 onOpenProviders={() => setActiveNav('providers')}
                 onOpenRouting={() => setActiveNav('routing')}
+                domain={activeDomain}
                 onOpenVaultNote={(noteId) => openNotesView({ noteId })}
                 onNotify={flashPill}
                 nowTick={nowTick}
@@ -4850,6 +5474,7 @@ export default function App() {
                   projectId={activeProject?.id}
                   onOpenInNotes={(noteId, compare) => openNotesView({ noteId, compare })}
                   onInsertReference={insertIntoPrompt}
+                  onProposalApproved={handleProposalApproved}
                   onOpenFile={(path) => {
                     if (activeNav === 'workspace' && activeView === 'diff') setDiffReveal(path);
                   }}
@@ -4927,10 +5552,16 @@ export default function App() {
                 acceptAdeSuggestion();
                 return;
               }
-              // `?` likewise opens the bookmarked note.
+              // `?` opens the assigned Quick Edit bookmark in the floating editor.
               if (query === '?') {
                 setPaletteOpen(false);
-                openBookmarkedNote();
+                openQuickBookmarkedNote();
+                return;
+              }
+              // `*` switches the palette into bookmarks dropdown mode.
+              if (query === '*') {
+                setPaletteMode('bookmarks');
+                setPaletteQuery('');
                 return;
               }
               // `#` switches the palette into fuzzy note search mode.
@@ -4943,6 +5574,7 @@ export default function App() {
             setPaletteQuery(query);
           }}
           commands={paletteCommands}
+          vaultNotes={vaultNotes}
           researchTopics={researchTopics}
           onSelectResearchTopic={(id) => dispatchResearchCommand(id)}
           onStartResearchQuery={(q) => dispatchResearchCommand(q)}
@@ -5389,6 +6021,7 @@ export default function App() {
         t={t}
       />
     </div>
+    )}
     </WikiJobsContext.Provider>
     </PluginProvider>
   );

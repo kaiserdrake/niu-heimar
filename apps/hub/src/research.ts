@@ -513,7 +513,8 @@ export class ResearchService {
   } {
     const cfg = this.deps.getRouter().getConfig().researchDefault;
     const provider = (input.provider || cfg?.provider || 'gemini-api').trim();
-    const model = (input.model || cfg?.model || 'gemini-2.5-flash').trim();
+    const model = input.model?.trim() || cfg?.model?.trim() || this.getProviderConfig(provider).defaultModel?.trim();
+    if (!model) throw new Error(`No Research model configured for provider "${provider}".`);
     const initialMessages = Array.isArray(input.messages) ? input.messages : [];
     const title = (input.title || '').trim() || defaultTopicTitle(initialMessages, input.queryPrompt);
     const firstUser = initialMessages.find((m) => m.role === 'user' && m.content.trim())?.content || '';

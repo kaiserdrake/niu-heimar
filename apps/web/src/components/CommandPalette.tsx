@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Command, CornerDownLeft, FlaskConical, Pin, Sparkles } from 'lucide-react';
+import { Bookmark, ChevronRight, Command, CornerDownLeft, FlaskConical, Pin, Sparkles } from 'lucide-react';
 import { formatRelativeShort } from '../lib/format';
+import { removeBookmarkedNote, setPrimaryBookmarkedNote, useBookmarkedNotes, usePrimaryBookmarkedNote } from '../lib/noteBookmark';
+import { NoteStatusChip } from './notes/NotesTree';
 import type { ThemeTokens } from '../theme';
-import type { DomainName, ResearchTopicSummary } from '../types';
+import type { DomainName, ResearchTopicSummary, VaultNoteRecord } from '../types';
 import { NoteSearchList } from './NoteSearchList';
 import { PaletteFrame } from './PaletteFrame';
 
-export type PaletteMode = 'commands' | 'notes' | 'research';
+export type PaletteMode = 'commands' | 'notes' | 'bookmarks' | 'research';
 
 export interface PaletteCommand {
   id: string;
@@ -118,6 +120,7 @@ export interface CommandPaletteProps {
   onQueryChange: (query: string) => void;
   /** Already filtered by `query`. */
   commands: PaletteCommand[];
+  vaultNotes?: VaultNoteRecord[];
   researchTopics?: ResearchTopicSummary[];
   onSelectResearchTopic?: (topicId: string) => void;
   onStartResearchQuery?: (query: string) => void;
@@ -126,6 +129,117 @@ export interface CommandPaletteProps {
   onEditNote: (noteId: string) => void;
   onClose: () => void;
   t: ThemeTokens;
+}
+
+function BookmarksPaletteList({
+  domain, vaultNotes, query, onQueryChange, onModeChange, onOpenNote, onEditNote, onClose, t,
+}: Pick<CommandPaletteProps,
+  'domain' | 'vaultNotes' | 'query' | 'onQueryChange' | 'onModeChange' | 'onOpenNote' | 'onEditNote' | 'onClose' | 't'
+>) {
+  const ids = useBookmarkedNotes(domain);
+  const primaryBookmarkId = usePrimaryBookmarkedNote(domain);
+  const notes = useMemo(() => new Map(vaultNotes?.map(note => [note.id, note])), [vaultNotes]);
+  const q = query.trim().toLowerCase();
+  const filtered = ids.filter(id => {
+    const note = notes.get(id);
+    return !q || [id, note?.title, note?.folder, note?.domain].some(value => value?.toLowerCase().includes(q));
+  });
+  const [index, setIndex] = useState(0);
+  const selected = Math.max(0, Math.min(index, filtered.length - 1));
+  const open = (id: string, inNotes = false) => {
+    if (inNotes) onOpenNote(id);
+    else onEditNote(id);
+    onClose();
+  };
+
+  return (
+    <PaletteFrame
+      ariaLabel="Bookmarks"
+      listId="niu-bookmarks-list"
+      listAriaLabel="Bookmarked notes"
+      inputAriaLabel="Filter bookmarks"
+      placeholder="Filter by title, ID, folder, or domain..."
+      leading={
+        <span className="inline-flex items-center gap-1.5 rounded px-2 py-1 text-xs font-medium"
+          style={{ backgroundColor: `${t.cyan}22`, color: t.cyan }}>
+          <Bookmark className="w-3.5 h-3.5" /> Bookmarks
+          <span className="rounded-full px-1.5 font-mono" style={{ backgroundColor: t.bgMain }}>{ids.length}</span>
+        </span>
+      }
+      query={query}
+      onQueryChange={value => {
+        setIndex(0);
+        onQueryChange(value);
+      }}
+      itemCount={filtered.length}
+      selectedIdx={selected}
+      onSelectedIdxChange={setIndex}
+      activeDescendantId={filtered.length ? `palette-bookmark-${selected}` : undefined}
+      onConfirm={(idx, e) => open(filtered[idx], e.shiftKey)}
+      onExtraKeyDown={e => {
+        if (e.key === '?' && filtered[selected]) {
+          e.preventDefault();
+          setPrimaryBookmarkedNote(filtered[selected]);
+        } else if (e.key === 'Backspace' && !query) {
+          e.preventDefault();
+          onModeChange('commands');
+        }
+      }}
+      onClose={onClose}
+      footerLeft="↑↓ navigate · ↵ quick edit · Shift+↵ open · ? set default · esc close"
+      t={t}
+    >
+      {!filtered.length && (
+        <div className="px-3 py-6 text-center text-xs" style={{ color: t.textMuted }}>
+          {ids.length ? 'No matching bookmarks.' : 'No bookmarked notes yet. Right-click a note in Notes and choose Bookmark.'}
+        </div>
+      )}
+      {filtered.map((id, idx) => {
+        const note = notes.get(id);
+        const title = note?.title || id;
+        const active = idx === selected;
+        const primary = id === primaryBookmarkId;
+        return (
+          <div key={id} onMouseEnter={() => setIndex(idx)}
+            className="flex items-center gap-2 rounded-lg px-2 text-xs"
+            style={{
+              backgroundColor: active ? t.bgElevated : 'transparent',
+              border: `1px solid ${active ? t.blue : 'transparent'}`,
+            }}>
+            <button type="button" role="option" id={`palette-bookmark-${idx}`} aria-selected={active}
+              className="flex flex-1 min-w-0 items-center gap-2 py-2 text-left" onClick={() => open(id)}>
+              <span className="flex-1 min-w-0">
+                <span className="block truncate font-medium" style={{ color: t.textPrimary }}>{title}</span>
+                {note && (
+                  <span className="block truncate font-mono text-[10.5px]" style={{ color: t.textMuted }}>
+                    {[note.domain, note.folder, id].filter(Boolean).join(' · ')}
+                  </span>
+                )}
+              </span>
+              {!!note?.is_proposal && <NoteStatusChip status={note.status} t={t} />}
+            </button>
+            <button type="button" className="px-1.5 py-1 rounded niu-hover-surface" style={{ color: t.cyan }}
+              onClick={() => open(id, true)}>
+              Open
+            </button>
+            <button type="button" disabled={primary}
+              title={primary ? 'Current Quick Edit bookmark (Ctrl+Space, ?)' : 'Set as Quick Edit bookmark (Ctrl+Space, ?)'}
+              aria-label={primary ? `Current Quick Edit bookmark: ${title}` : `Set ${title} as Quick Edit bookmark`}
+              className="px-1.5 py-0.5 rounded-full font-mono font-bold niu-hover-surface"
+              style={{ color: primary ? t.cyan : t.textMuted, backgroundColor: primary ? `${t.cyan}22` : undefined }}
+              onMouseDown={e => e.preventDefault()} onClick={() => setPrimaryBookmarkedNote(id)}>
+              ?
+            </button>
+            <button type="button" title="Remove Bookmark" aria-label={`Remove Bookmark for ${title}`}
+              className="px-1.5 rounded text-lg niu-hover-surface" style={{ color: t.textSecondary }}
+              onMouseDown={e => e.preventDefault()} onClick={() => removeBookmarkedNote(id)}>
+              ×
+            </button>
+          </div>
+        );
+      })}
+    </PaletteFrame>
+  );
 }
 
 function ResearchTopicsPaletteList({
@@ -334,6 +448,7 @@ export function CommandPalette({
   query,
   onQueryChange,
   commands,
+  vaultNotes,
   researchTopics = [],
   onSelectResearchTopic,
   onStartResearchQuery,
@@ -348,6 +463,22 @@ export function CommandPalette({
   useEffect(() => {
     setSelectedIdx(0);
   }, [query, commands.length, mode]);
+
+  if (mode === 'bookmarks') {
+    return (
+      <BookmarksPaletteList
+        domain={domain}
+        vaultNotes={vaultNotes}
+        query={query}
+        onQueryChange={onQueryChange}
+        onModeChange={onModeChange}
+        onOpenNote={onOpenNote}
+        onEditNote={onEditNote}
+        onClose={onClose}
+        t={t}
+      />
+    );
+  }
 
   if (mode === 'notes') {
     return (
@@ -404,14 +535,21 @@ export function CommandPalette({
       placeholder="Type a command or shorthand (/v t, /v st, /s n, /spawn)..."
       leading={<Command className="w-4 h-4 shrink-0" style={{ color: t.cyan }} />}
       query={query}
-      onQueryChange={onQueryChange}
+      onQueryChange={value => {
+        if (mode === 'commands' && value === '*') {
+          onModeChange('bookmarks');
+          onQueryChange('');
+        } else {
+          onQueryChange(value);
+        }
+      }}
       itemCount={commands.length}
       selectedIdx={selectedIdx}
       onSelectedIdxChange={setSelectedIdx}
       activeDescendantId={activeCmd ? `palette-cmd-${activeCmd.id}` : undefined}
       onConfirm={(idx) => execute(commands[idx] || commands[0])}
       onClose={onClose}
-      footerLeft="> ADE · ? bookmark · # notes · ↑↓ navigate · ↵ run · esc close"
+      footerLeft="> ADE · ? quick note · * bookmarks · # notes · ↑↓ navigate · ↵ run · esc close"
       footerRight={`${commands.length} command${commands.length === 1 ? '' : 's'}`}
       t={t}
     >

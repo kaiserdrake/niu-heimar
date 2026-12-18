@@ -75,9 +75,9 @@ const BUILTIN_PRESET_MODELS: Record<string, ProviderModelOption[]> = {
     { value: 'deepseek-r1:32b', label: 'deepseek-r1:32b', kind: 'model' },
   ],
   'gemini-api': [
-    { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', kind: 'model' },
+    { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', kind: 'model' },
     { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', kind: 'model' },
-    { value: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite', kind: 'model' },
+    { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite', kind: 'model' },
   ],
 };
 
@@ -105,7 +105,7 @@ function defaultGeminiApiProvider(enabled: boolean): ProviderConfig {
     baseUrl: 'https://generativelanguage.googleapis.com',
     apiKeyEnv: 'GEMINI_API_KEY',
     allowInWorkDomain: true,
-    defaultModel: 'gemini-2.5-flash',
+    defaultModel: 'gemini-4-hydrogen',
     cachedModels: BUILTIN_PRESET_MODELS['gemini-api'].map((m) => ({ ...m })),
     modelsFetchedAt: null,
     modelsSource: 'preset',

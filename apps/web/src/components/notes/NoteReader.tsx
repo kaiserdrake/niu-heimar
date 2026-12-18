@@ -38,6 +38,7 @@ export function NoteReader({
   onCompare,
   onCreateNote,
   onMissing,
+  onProposalApproved,
   notify,
   t,
 }: {
@@ -58,6 +59,7 @@ export function NoteReader({
   onCreateNote: (title: string) => void;
   /** The note could not be loaded. */
   onMissing?: () => void;
+  onProposalApproved?: (sessionId?: string | null) => void;
   notify: (message: string, kind?: ToastItem['kind']) => void;
   t: ThemeTokens;
 }) {
@@ -261,6 +263,7 @@ export function NoteReader({
       setNote(next);
       markNoteSeen(next.id, next.version);
       notify(next.notice ?? `${next.title}: ${status.replace('_', ' ')}`, 'success');
+      if (status === 'approved') onProposalApproved?.(next.sessionIds[0] ?? current.sessionIds[0] ?? sessionId);
     } catch (err) {
       if (err instanceof NoteConflictError) setPending(err.current);
       else notify(`Proposal update failed: ${errorText(err)}`, 'error');
