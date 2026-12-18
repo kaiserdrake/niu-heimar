@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Plus,
@@ -6,6 +6,7 @@ import {
   Sparkles,
   Wand2,
 } from 'lucide-react';
+import { hubFetch } from '../api';
 import type { ThemeTokens } from '../theme';
 import type { NewProviderInput, ProviderConfig, ProviderEntry, RouteTarget } from '../types';
 import { ProviderCard } from './ProviderCard';
@@ -29,6 +30,7 @@ export interface ProvidersManagerProps {
   onFetchModels: (id: string) => Promise<void>;
   onFetchAllModels: () => Promise<void>;
   onInstallDep: (depId: string) => Promise<void>;
+  onProvidersChange?: (providers: ProviderEntry[]) => void;
   onOpenOnboarding?: () => void;
   t: ThemeTokens;
 }
@@ -50,20 +52,55 @@ export function ProvidersManager({
   onFetchModels,
   onFetchAllModels,
   onInstallDep,
+  onProvidersChange,
   onOpenOnboarding,
   t,
 }: ProvidersManagerProps) {
   const [showRegister, setShowRegister] = useState(false);
   const [signInProvider, setSignInProvider] = useState<ProviderEntry | null>(null);
+  const [providersOverride, setProvidersOverride] = useState<ProviderEntry[] | null>(null);
 
-  const enabledCount = providers.filter((p) => p.enabled).length;
-  const readyCount = providers.filter((p) => p.status?.ready).length;
-  const authNeededCount = providers.filter((p) => p.status?.installed && p.status.authOk === false).length;
+  useEffect(() => {
+    setProvidersOverride(null);
+  }, [providers]);
+
+  const activeProviders = providersOverride ?? providers;
+
+  const applyProvidersUpdate = (next: ProviderEntry[]) => {
+    if (onProvidersChange) {
+      onProvidersChange(next);
+    } else {
+      setProvidersOverride(next);
+      void onRecheckAll();
+    }
+  };
+
+  const handleSaveApiKey = async (id: string, apiKey: string) => {
+    const res = await hubFetch<{ provider: ProviderEntry; providers: ProviderEntry[] }>(
+      `/api/providers/${encodeURIComponent(id)}/secret`,
+      { method: 'PUT', body: JSON.stringify({ apiKey }) },
+    );
+    applyProvidersUpdate(res.providers);
+  };
+
+  const handleClearApiKey = async (id: string) => {
+    const res = await hubFetch<{ provider: ProviderEntry; providers: ProviderEntry[] }>(
+      `/api/providers/${encodeURIComponent(id)}/secret`,
+      { method: 'DELETE' },
+    );
+    applyProvidersUpdate(res.providers);
+  };
+
+  const enabledCount = activeProviders.filter((p) => p.enabled).length;
+  const readyCount = activeProviders.filter((p) => p.status?.ready).length;
+  const authNeededCount = activeProviders.filter(
+    (p) => (p.status?.installed && p.status.authOk === false) || (p.apiKey?.required && !p.apiKey.configured),
+  ).length;
 
   const leadProviderDisabled =
     mode === 'settings' &&
     defaultLead &&
-    providers.some((p) => p.id === defaultLead.provider && !p.enabled);
+    activeProviders.some((p) => p.id === defaultLead.provider && !p.enabled);
 
   return (
     <div className="space-y-3.5">
@@ -139,7 +176,7 @@ export function ProvidersManager({
       >
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
           <span style={{ color: t.textPrimary }}>
-            <strong>{enabledCount}</strong> / {providers.length} enabled
+            <strong>{enabledCount}</strong> / {activeProviders.length} enabled
           </span>
           <span style={{ color: t.textMuted }}>·</span>
           <span style={{ color: readyCount > 0 ? t.green : t.yellow }}>
@@ -199,6 +236,7 @@ export function ProvidersManager({
       {showRegister && (
         <RegisterProviderForm
           onRegister={onRegisterProvider}
+          onProvidersUpdated={applyProvidersUpdate}
           onCancel={() => setShowRegister(false)}
           t={t}
         />
@@ -206,7 +244,7 @@ export function ProvidersManager({
 
       {/* Provider Cards */}
       <div className="space-y-2.5">
-        {providers.map((p) => (
+        {activeProviders.map((p) => (
           <ProviderCard
             key={p.id}
             provider={p}
@@ -218,6 +256,8 @@ export function ProvidersManager({
             onUpdate={(patch) => onUpdateProvider(p.id, patch)}
             onDelete={!p.builtIn ? () => onDeleteProvider(p.id) : undefined}
             onFetchModels={() => onFetchModels(p.id)}
+            onSaveApiKey={(apiKey) => handleSaveApiKey(p.id, apiKey)}
+            onClearApiKey={() => handleClearApiKey(p.id)}
             onInstallDep={onInstallDep}
             // Onboarding is itself a modal that would trap focus and take Esc from the terminal.
             onSignIn={mode === 'settings' ? () => setSignInProvider(p) : undefined}

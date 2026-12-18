@@ -120,6 +120,7 @@ export function resolveProviderKey(provider?: string, model?: string, role?: str
   const r = (role || '').toLowerCase();
   // An explicit provider always wins over model-name heuristics, so the same model
   // (e.g. claude-sonnet) served by Antigravity is not mistaken for Claude Code.
+  if (p === 'gemini-api') return 'gemini-api';
   if (p === 'gemini-neon' || p === 'gemini' || p === 'antigravity') return 'gemini';
   if (p === 'opencode') return 'opencode';
   if (p === 'ollama') return 'ollama';
@@ -174,6 +175,14 @@ export function getProviderMeta(
         shortName: 'Grok',
         accent: light ? '#383a42' : '#d4d4d8',
         badgeBg: light ? 'rgba(56, 58, 66, 0.1)' : 'rgba(212, 212, 216, 0.14)',
+      };
+    case 'gemini-api':
+      return {
+        id: 'gemini-api',
+        displayName: 'Gemini API',
+        shortName: 'Gemini API',
+        accent: light ? '#0b877d' : '#2dd4bf',
+        badgeBg: light ? 'rgba(11, 135, 125, 0.12)' : 'rgba(45, 212, 191, 0.15)',
       };
     case 'gemini':
       return {
@@ -290,6 +299,39 @@ export function ProviderIcon({
         <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <rect x="2" y="3" width="12" height="10" rx="2" fill={meta.accent} />
           <path d="M5 10.5L11 5.5M5.5 6l3 4.5" stroke={t.bgMain} strokeWidth="1.6" strokeLinecap="round" />
+        </svg>
+      </span>
+    );
+  }
+
+  if (meta.id === 'gemini-api') {
+    // Direct Google Gemini API dual-sparkle + API ring glyph (distinct from Antigravity)
+    return (
+      <span
+        className="inline-flex items-center justify-center shrink-0"
+        style={{ width: size, height: size }}
+        title="Gemini API"
+      >
+        <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect
+            x="1.2"
+            y="1.2"
+            width="13.6"
+            height="13.6"
+            rx="3.4"
+            fill={meta.badgeBg}
+            stroke={meta.accent}
+            strokeWidth="1.15"
+          />
+          <path
+            d="M7.2 3.1C7.6 5.6 9.4 7.4 11.9 7.8C9.4 8.2 7.6 10 7.2 12.5C6.8 10 5 8.2 2.5 7.8C5 7.4 6.8 5.6 7.2 3.1Z"
+            fill={meta.accent}
+          />
+          <path
+            d="M11.8 2.6C12 3.7 12.7 4.4 13.8 4.6C12.7 4.8 12 5.5 11.8 6.6C11.6 5.5 10.9 4.8 9.8 4.6C10.9 4.4 11.6 3.7 11.8 2.6Z"
+            fill={meta.accent}
+            opacity="0.85"
+          />
         </svg>
       </span>
     );
