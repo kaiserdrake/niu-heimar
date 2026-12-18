@@ -7,7 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseBlockedTerminalPrompt } from './promptParse.js';
 import { promisify } from 'node:util';
 import { expandHome } from './db.js';
-import type { AgentRunRecord, DomainName, SkillRecord, AgentStatus, PermissionMode, ProviderId, RunActivityDiff, RunActivityDiffLine, RunActivityItem } from './types.js';
+import type { AgentRunRecord, DomainName, McpServerConfig, SkillRecord, AgentStatus, PermissionMode, ProviderId, RunActivityDiff, RunActivityDiffLine, RunActivityItem } from './types.js';
+import { isMcpAllowedInDomain } from './guard.js';
 import { codexApprovalPrompt } from './codexPrompt.js';
 
 const execFileAsync = promisify(execFile);
@@ -106,13 +107,31 @@ export function sessionSendTarget(nodes: AgentRunRecord[], sessionId: string, do
 }
 
 // The web composer already expands normal slash commands. Never scan annotation text here.
-export function withPickedSkill(message: string, slug: unknown, domain: DomainName, skills: SkillRecord[]) {
+export function withPickedSkill(
+  message: string,
+  slug: unknown,
+  domain: DomainName,
+  skills: SkillRecord[],
+  mcpServers: McpServerConfig[] = [],
+) {
   if (slug === undefined) return message;
-  const skill = skills.find(sk => sk.slug === slug && sk.enabled === 1);
+  const skill = skills.find(sk => sk.slug === slug && sk.enabled !== 0);
   if (!skill) return null;
   let domains: unknown;
   try { domains = JSON.parse(skill.domains_json); } catch { return null; }
   if (!Array.isArray(domains) || !domains.includes(domain)) return null;
+  if (domain === 'WORK') {
+    if (skill.verified !== 1) return null;
+    let requiredMcps: unknown;
+    try { requiredMcps = JSON.parse(skill.required_mcps_json); } catch { return null; }
+    if (!Array.isArray(requiredMcps)) return null;
+    for (const mcpId of requiredMcps) {
+      if (typeof mcpId !== 'string') return null;
+      const cfg = mcpServers.find((m) => m.id === mcpId || m.name === mcpId);
+      if (!cfg) return null;
+      if (!isMcpAllowedInDomain(cfg, 'WORK')) return null;
+    }
+  }
   return `${message}\n\n---\n[Skill ${skill.slug} — ${skill.name}]\n${skill.prompt_template}`;
 }
 

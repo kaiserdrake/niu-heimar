@@ -2,7 +2,7 @@ import { Plug } from 'lucide-react';
 import { PluginSettings } from '../components/PluginSettings';
 import type { ThemeTokens } from '../theme';
 
-/** Plugins page: add, enable and configure plugins (formerly a Settings tab). */
+/** Plugins page: enable and configure built-in plugins. */
 export function PluginsView({ t }: { t: ThemeTokens }) {
   return (
     <div className="flex-1 flex flex-col overflow-hidden" style={{ backgroundColor: t.bgMain }}>

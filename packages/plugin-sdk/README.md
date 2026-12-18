@@ -72,9 +72,10 @@ plugin.commands[0].run({ host });
 
 Plugin ids use lowercase ASCII letters and digits separated by single
 hyphens. The validator checks required metadata and command collisions
-within a plugin. The registry handles cross-plugin collisions. The hub
-validates iframe URLs. Supply a panel title, using the plugin name for a
-saved iframe with no title. Settings load a default React component that
+within a plugin. The registry handles cross-plugin collisions.
+Define each panel with an `id`, a `title`, `type: 'component'` and a
+`render({ host })` function returning a React node.
+Settings load a default React component that
 receives `{ host }`. Image actions receive a file, blob or URL plus the
 image name and optional original attachment id.
 
@@ -82,7 +83,6 @@ Use `wrapHost(host, capabilities)` for reviewed framework code. It checks
 agent listing and sending against `agents:send`, uploads and deletes against
 `attachments`, skill listing against `skills:read` and preference access
 against `storage`. These checks catch mistakes. Code review remains essential.
-The host handles `panels:alert` separately and never passes a host to frames.
 
 Pass the fake host session, eligible agents and allowed skills as fixtures.
 Busy targets can receive sends. Blocked targets reject them. Inspect

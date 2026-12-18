@@ -10,10 +10,12 @@
     { "example": "config/workspaces.example.json", "target": "config/workspaces.json" },
     { "example": "config/ollama.example.json", "target": "config/ollama.json" },
     { "example": "config/routing.example.json", "target": "config/routing.json" },
+    { "example": "config/commit-formats.example.json", "target": "config/commit-formats.json" },
     { "example": "config/mcps.example.json", "target": "config/mcps.json" },
     { "example": "config/plugins.example.json", "target": "config/plugins.json" },
     { "example": "config/livesync.example.json", "target": "config/livesync.json", "mode": "600" },
-    { "example": "config/providers.example.json", "target": "config/providers.json" }
+    { "example": "config/providers.example.json", "target": "config/providers.json" },
+    { "example": "config/skills.example.json", "target": "config/skills.json" }
   ],
   "dependencies": [
     {

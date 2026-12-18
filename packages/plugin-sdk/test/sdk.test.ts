@@ -6,6 +6,7 @@ import { createFakeHost } from '../src/testing.js';
 const manifest = definePlugin({
   id: 'test-plugin', name: 'Test', version: '1.0.0-beta.1+build.02', apiVersion: 1,
   domains: ['PERSONAL', 'WORK', 'EXTRAS'], capabilities: ['agents:send'],
+  panels: [{ id: 'preview', title: 'Preview', type: 'component', render: () => null }],
   commands: [{ id: 'open', title: 'Open', slash: '/open', aliases: ['/show'], shortcut: 'Alt+A',
     run({ host }) { host.openDialog(() => null); } }],
 });
@@ -18,6 +19,9 @@ test('API compatibility and manifest fields', () => {
     { id: 'Bad id' }, { id: '-id' }, { version: '1.0' }, { version: '1.02.3' },
     { version: '1.0.0-01' }, { version: '1.0.0+a..b' }, { apiVersion: 2 },
     { domains: [] }, { domains: ['HOME'] }, { capabilities: ['shell'] },
+    { capabilities: ['panels:alert'] },
+    { panels: [{ id: 'old', title: 'Old', type: 'iframe', url: 'https://example.org' }] },
+    { panels: [{ type: 'component' }] },
     { commands: [null] }, { commands: {} },
   ]) assert.ok(validateManifest({ ...manifest, ...change }).length, JSON.stringify(change));
   assert.ok(validateManifest(null).length);

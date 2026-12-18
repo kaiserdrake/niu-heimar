@@ -137,6 +137,7 @@ export function HerdrTerminalPromptBar({
     }
   }, [value]);
 
+  const enabledSkills = useMemo(() => skills.filter((sk) => sk.enabled), [skills]);
   const slashContext = useMemo<{
     isStart: boolean;
     startIdx: number;
@@ -158,7 +159,7 @@ export function HerdrTerminalPromptBar({
 
     // Leading "/" on a single-line prompt -> full command + route + skill suggestions
     if (value.startsWith('/') && !value.includes('\n')) {
-      if (isCompletedSlash(value, routing, skills)) return null;
+      if (isCompletedSlash(value, routing, enabledSkills)) return null;
       const lower = value.toLowerCase();
       // Once the user is typing free-form arguments to /research or /save (other than /research ls),
       // let Enter submit the prompt instead of hijacking it with autocomplete.
@@ -190,7 +191,7 @@ export function HerdrTerminalPromptBar({
       query: q,
       queryNoSlash: q.slice(1),
     };
-  }, [slashDismissed, value, caretPos, routing, skills]);
+  }, [slashDismissed, value, caretPos, routing, enabledSkills]);
 
   const slashSuggestions = useMemo<SlashSuggestion[]>(() => {
     if (!slashContext) return [];
@@ -251,8 +252,7 @@ export function HerdrTerminalPromptBar({
       }
     }
 
-    for (const sk of skills) {
-      if (!sk.enabled) continue;
+    for (const sk of enabledSkills) {
       const hay = `${sk.slug} ${sk.name} ${sk.role}`.toLowerCase();
       if (matchesQuery(hay, qNoSlash) || sk.slug.toLowerCase().startsWith(q)) {
         items.push({
@@ -269,7 +269,7 @@ export function HerdrTerminalPromptBar({
     // Entries that start with what was typed come first, so Enter picks them.
     const startsWithQuery = (item: SlashSuggestion) => Number(item.label.toLowerCase().startsWith(q));
     return items.sort((a, b) => startsWithQuery(b) - startsWithQuery(a)).slice(0, 14);
-  }, [slashContext, pluginCommands, slashCommands, routing, skills]);
+  }, [slashContext, pluginCommands, slashCommands, routing, enabledSkills]);
 
   const applySuggestion = (item: SlashSuggestion) => {
     if (item.kind === 'command') {

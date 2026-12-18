@@ -10,10 +10,12 @@ data/
 config/workspaces.json
 config/ollama.json
 config/routing.json
+config/commit-formats.json
 config/mcps.json
 config/plugins.json
 config/providers.json
 config/livesync.json
+config/skills.json
 .DS_Store
 ~/
 apps/hub/~/

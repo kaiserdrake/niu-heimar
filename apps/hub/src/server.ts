@@ -58,7 +58,10 @@ import {
 import { bearer, ProviderRegistry, type RegisterProviderInput } from './providers.js';
 import { captureAndStripProviderEnvKeys, ProviderSecretStore } from './providerSecrets.js';
 import { ResearchConflictError, ResearchNotFoundError, ResearchService, serializeMessage, serializeRun, serializeTopic, type ResearchSseEvent } from './research.js';
+import { draftSkillFromSpecs, registerSkillRoutes } from './skills/routes.js';
+import { SkillHttpError, SkillsService } from './skills/service.js';
 import { AgentRouter, RouteTargetError, WIKI_CURATOR_ROLE } from './routing.js';
+import { buildCommitMessagePrompt, loadCommitFormats, resolveCommitFormat, saveCommitFormats } from './commitFormat.js';
 import { exportRoutingMarkdown, routingExportModels } from './routingExport.js';
 import { TerminalManager } from './terminal.js';
 import type {
@@ -84,6 +87,7 @@ import { WorkspaceService, isValidSshTarget } from './workspace.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '../../..');
+const CONFIG_DIR = path.join(ROOT_DIR, 'config');
 dotenv.config({ path: path.join(ROOT_DIR, '.env') });
 // Held by the hub only: every agent terminal and command inherits process.env.
 const envProviderKeys = captureAndStripProviderEnvKeys(process.env);
@@ -521,6 +525,14 @@ const researchService = new ResearchService({
   attachments,
   broadcastEvent: emitEvent,
   vaultDir: vault.store.getVaultDir(),
+});
+
+const skillsService = new SkillsService({
+  db,
+  configDir: CONFIG_DIR,
+  getMcpConfigs: () => mcpServers,
+  onSkillsUpdated: (payload) => emitEvent('skills:updated', payload),
+  onSyncChanged: (status) => emitEvent('skills:sync', status),
 });
 
 function sessionVaultDirs(sessionId: string): string[] {
@@ -2924,7 +2936,7 @@ app.post<{
       return reply.code(409).send({ error: 'Cannot send. The agent is waiting for your answer in the terminal.' });
     }
     const message = withPickedSkill(req.body.message || '', req.body.skillSlug, project.domain,
-      req.body.skillSlug === undefined ? [] : db.listSkills());
+      req.body.skillSlug === undefined ? [] : db.listSkills(), mcpServers);
     if (message === null) return reply.code(404).send({ error: 'Skill unavailable in this domain' });
     const prepared = await attachments.prepareForSend(
       req.body.attachments ?? [],
@@ -2959,7 +2971,7 @@ app.post<{
         allowPermissions: Boolean(req.body.approveOnce),
       }).catch((err: Error) => err);
       if (btwRes instanceof Error) return reply.code(502).send({ error: btwRes.message });
-      if (req.body.skillSlug) db.recordSkillRun(req.body.skillSlug, true);
+      if (req.body.skillSlug) skillsService.recordRun(req.body.skillSlug, true);
       return {
         output: btwRes.output || 'Queued additional message.',
         pending: true,
@@ -3008,6 +3020,7 @@ app.post<{
       },
     }).catch((err: Error) => err);
     if (res instanceof Error) {
+      if (req.body.skillSlug) skillsService.recordRun(req.body.skillSlug, false);
       activeComposerRuns.delete(composerKey);
       emitEvent('agent:run:done', {
         sessionId: sess.id, herdrId: target, runId, durationMs: Date.now() - startedAt,
@@ -3016,7 +3029,7 @@ app.post<{
       return reply.code(502).send({ error: res.message });
     }
     if (agent.role === 'orchestrator' && !req.body.btw) briefedLeads.add(composerKey);
-    if (req.body.skillSlug) db.recordSkillRun(req.body.skillSlug, true);
+    if (req.body.skillSlug) skillsService.recordRun(req.body.skillSlug, true);
     const workingNode = db.upsertAgentRun({
       id: agent.id,
       sessionId: sess.id,
@@ -3468,12 +3481,32 @@ async function runOneShotAgentPrompt(
   }
 }
 
+app.get('/api/config/commit-formats', async () => loadCommitFormats(CONFIG_DIR));
+
+app.put('/api/config/commit-formats', async (req, reply) => {
+  try {
+    return saveCommitFormats(CONFIG_DIR, req.body);
+  } catch (err) {
+    if (err instanceof TypeError) return reply.code(400).send({ error: err.message });
+    throw err;
+  }
+});
+
+app.get<{ Params: { id: string } }>('/api/sessions/:id/vcs/commit-format', async (req, reply) => {
+  const sess = db.getSession(req.params.id);
+  if (!sess) return reply.code(404).send({ error: 'Session not found' });
+  const project = projectsById.get(sess.project_id);
+  if (!project) return reply.code(404).send({ error: 'Project not found' });
+  return resolveCommitFormat(sess.worktree_path || project.path, sess.project_domain ?? project.domain, CONFIG_DIR);
+});
+
 app.post<{ Params: { id: string }; Body: Partial<RouteTarget> }>(
   '/api/sessions/:id/vcs/generate-commit-message',
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const project = projectsById.get(sess.project_id)!;
+    const project = projectsById.get(sess.project_id);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
     const ctx = await workspace.getGitCommitContext(project, sess.worktree_path || undefined);
     if (!ctx.hasChanges) {
       return reply.code(400).send({ error: 'Working tree is clean — nothing to commit.' });
@@ -3496,41 +3529,9 @@ app.post<{ Params: { id: string }; Body: Partial<RouteTarget> }>(
       return reply.code(422).send(err.toResponse());
     }
 
-    const maxDiffChars = 12_000;
-    const diffSnippet =
-      ctx.diff.length > maxDiffChars
-        ? `${ctx.diff.slice(0, maxDiffChars)}\n... (diff truncated)`
-        : ctx.diff;
-
-    const prompt = [
-      'Generate a single Conventional Commit message (Conventional Commits 1.0.0) for the git changes below.',
-      '',
-      'Format:',
-      '<type>[optional scope]: <short imperative description>',
-      '',
-      '[optional body: concise bullet points or short paragraph explaining what changed and why]',
-      '',
-      '[optional footers: e.g. BREAKING CHANGE: ... or Refs: #...]',
-      '',
-      'Strict rules:',
-      '- Output ONLY the raw commit message text (no markdown code fences, no preamble, no explanation).',
-      '- Use a standard type: feat, fix, refactor, docs, style, test, chore, perf, ci, build.',
-      '- Keep the subject line <= 72 characters, lowercase, imperative mood, with no trailing period.',
-      '- Include an optional body when multiple files or non-trivial changes are present.',
-      '- Include optional footers only when genuinely applicable (e.g. BREAKING CHANGE or issue references).',
-      '- NEVER add any "Co-Authored-By", "Signed-off-by", "Generated with", or any AI attribution line.',
-      '',
-      '=== git status --short ===',
-      ctx.status || '(none)',
-      '',
-      '=== git diff --stat ===',
-      ctx.stat || '(none)',
-      '',
-      '=== git diff ===',
-      diffSnippet || '(new/untracked files only — summarize from git status above)',
-    ].join('\n');
-
     const cwd = sess.worktree_path || project.path;
+    const format = resolveCommitFormat(cwd, sess.project_domain ?? project.domain, CONFIG_DIR);
+    const prompt = buildCommitMessagePrompt(format, ctx);
     let active: RouteTarget = resolved;
     let warnings = resolved.warnings;
     let usedFallback = Boolean(resolved.usedFallback);
@@ -3568,6 +3569,8 @@ app.post<{ Params: { id: string }; Body: Partial<RouteTarget> }>(
 
     return {
       message,
+      formatSource: format.source,
+      formatLabel: format.label,
       provider: active.provider,
       model: active.model,
       effort: active.effort,
@@ -3729,58 +3732,22 @@ registerVaultRoutes(app, {
   onFeedback: (note, verdict, feedback) => notifyFeedback(note, verdict, feedback, approvalDeps(note)),
 });
 
-app.get('/api/skills', async () => ({ skills: db.listSkills() }));
-
-app.post<{
-  Body: { slug: string; promptTemplate: string; domains: DomainName[]; requiredMcps: string[] };
-}>('/api/skills/verify', async (req) => {
-  const validSlug = /^\/[a-z0-9-]+$/.test(req.body.slug.trim());
-  const envLeak = /\.env\b|printenv/i.test(req.body.promptTemplate);
-  const workSelected = req.body.domains.includes('WORK');
-  const blockedMcps = req.body.requiredMcps.filter((id) => {
-    const m = mcpServers.find((x) => x.id === id);
-    return m ? !isMcpAllowedInDomain(m, 'WORK') : ['github', 'notebooklm-mcp'].includes(id);
-  });
-  const checks = [
-    { label: 'Valid trigger slug', ok: validSlug },
-    { label: 'No .env / secret leak patterns', ok: !envLeak },
-    { label: 'WORK domain MCP isolation', ok: !(workSelected && blockedMcps.length > 0) },
-  ];
-  const passed = checks.every((c) => c.ok);
-  return { passed, score: passed ? '97/100' : '60/100', checks };
-});
-
-app.post<{
-  Body: {
-    slug: string;
-    name: string;
-    role: string;
-    domains: DomainName[];
-    requiredMcps: string[];
-    promptTemplate: string;
-    source?: string;
-  };
-}>('/api/skills', async (req) => {
-  const skill = db.upsertSkill({
-    id: `skill-${crypto.randomUUID().slice(0, 6)}`,
-    slug: req.body.slug.startsWith('/') ? req.body.slug : `/${req.body.slug}`,
-    name: req.body.name,
-    version: '1.0.0',
-    source: req.body.source || 'local/wizard',
-    role: req.body.role || 'implementer',
-    domains: req.body.domains || ['PERSONAL'],
-    requiredMcps: req.body.requiredMcps || ['herdr-core'],
-    promptTemplate: req.body.promptTemplate,
-    verified: true,
-    reviewScore: '97/100',
-    reviewNotes: 'Verified via Hub Guard.',
-  });
-  return { skill };
-});
-
-app.post<{ Body: { slug: string } }>('/api/skills/run', async (req) => {
-  db.recordSkillRun(req.body.slug, true);
-  return { ok: true };
+registerSkillRoutes(app, {
+  skillsService,
+  draftSkill: async (specs, existing) => {
+    const config = router.getConfig();
+    if (!config.researchDefault?.provider) {
+      throw new SkillHttpError(422, 'Configure a Research provider and model in Agent Routing to draft skills.');
+    }
+    const describeRoutes = (routes: Record<string, { label?: string; description?: string }>) =>
+      Object.entries(routes)
+        .filter(([id]) => !router.isHubOnlyRole(id))
+        .map(([id, route]) => ({ id, label: route.label || id, description: route.description || '' }));
+    const roles = describeRoutes(config.roles);
+    const taskRoutes = describeRoutes(config.taskRoutes || {});
+    const existingSlugs = skillsService.listSkills().map(skill => skill.slug);
+    return draftSkillFromSpecs(specs, existing, roles, taskRoutes, mcpServers, existingSlugs, researchService);
+  },
 });
 
 // ---- Research API (Ephemeral Streaming, Saved Topics, Delta Refresh) ----
@@ -4192,9 +4159,11 @@ app.addHook('onClose', async () => {
   clearInterval(transcriptLinkTimer);
   await wikiJobs.stop();
   vault.stop();
+  skillsService.stop();
 });
 
 await app.listen({ host: HUB_HOST, port: HUB_PORT });
+skillsService.init();
 // After listen, so a second hub that fails to bind never migrates or writes the vault.
 // A failed init leaves the vault unwatched: ingesting before the import finished would drop approvals.
 try {

@@ -4,36 +4,24 @@ import { createFakeHost } from '@9hub/plugin-sdk/testing';
 import type { AgentMessage, PluginManifest } from '@9hub/plugin-sdk';
 import { activePlugins, BUILTINS, BUILTIN_PLUGIN_IDS, matchesShortcut, mergePlugins, shortcutBlocked, slashCommands } from '../src/plugins/registry';
 import { createHost, type HostState } from '../src/plugins/hostApi';
-import { panelAlert, panelSite } from '../src/plugins/iframe';
 import { guardPlugin, PluginBoundary } from '../src/plugins/PluginBoundary';
 import type { PluginConfig } from '../src/plugins/types';
 
-const board: PluginConfig['plugins'][number] = {
-  id: 'board', name: 'Board', version: '1.0.0', apiVersion: 1,
-  domains: ['WORK', 'PERSONAL'], capabilities: ['panels:alert'],
-  panels: [{ id: 'tab', type: 'iframe', url: 'https://board.example/' }],
-};
-const config = { plugins: [board], state: {} };
+const config: PluginConfig = { state: {} };
 const editor = BUILTINS[0];
 
-test('builtins are unique, valid and cannot be shadowed by saved entries', () => {
+test('builtins are valid and duplicate IDs cannot shadow the first manifest', () => {
   assert.deepEqual(BUILTIN_PLUGIN_IDS, ['annotateimg']);
-  const rows = mergePlugins({ plugins: [board, board, { ...board, id: editor.id }], state: {} }, 'PERSONAL');
-  assert.deepEqual(rows.map(r => r.source), ['builtin', 'user']);
+  const rows = mergePlugins(config, 'PERSONAL', [editor, { ...editor, name: 'Duplicate' }]);
+  assert.equal(rows.length, 1);
   assert.equal(rows[0].manifest, editor);
-  assert.equal(rows[1].manifest.panels?.[0].title, 'Board');
-  assert.ok(rows.every(r => r.active && !r.incompatible));
-  const injected = { ...board, commands: editor.commands };
-  assert.equal(mergePlugins({ plugins: [injected], state: {} }, 'PERSONAL')[1].manifest.commands, undefined);
+  assert.ok(rows[0].active && !rows[0].incompatible);
 });
 
-test('explicit WORK permission plus domain membership, disabled and narrowed builtin', () => {
+test('builtins respect disabled state and domain restrictions', () => {
   assert.deepEqual(activePlugins(config, 'WORK').map(r => r.manifest.id), [editor.id]);
-  const state = { board: { allowedInWork: true }, annotateimg: { enabled: false } };
-  assert.deepEqual(activePlugins({ ...config, state }, 'WORK').map(r => r.manifest.id), ['board']);
-  assert.deepEqual(activePlugins({ ...config, state: {
-    board: { allowedInWork: true, domains: ['PERSONAL'] }, annotateimg: { domains: ['EXTRAS'] },
-  } }, 'WORK'), []);
+  assert.deepEqual(activePlugins({ state: { annotateimg: { enabled: false } } }, 'WORK'), []);
+  assert.deepEqual(activePlugins({ state: { annotateimg: { domains: ['EXTRAS'] } } }, 'WORK'), []);
   assert.equal(activePlugins(config, 'EXTRAS').length, 1);
   assert.ok(mergePlugins(config, null).every(r => !r.active));
 });
@@ -41,9 +29,9 @@ test('explicit WORK permission plus domain membership, disabled and narrowed bui
 test('incompatible rows and collisions stay visible with no active contributions', () => {
   const duplicate = (id: string, fields: object): PluginManifest => ({ ...editor, id,
     commands: [{ id, title: id, run() {}, ...fields }] });
-  const rows = mergePlugins({ plugins: [{ ...board, apiVersion: 2 }], state: {} }, 'PERSONAL',
+  const rows = mergePlugins(config, 'PERSONAL',
     [editor, duplicate('key', { shortcut: 'a + ALT' }), duplicate('alias', { slash: '/AnnotateImg' }),
-      duplicate('slash', { aliases: ['/annotate'] })]);
+      duplicate('slash', { aliases: ['/annotate'] }), { ...editor, id: 'future', apiVersion: 2 }]);
   assert.match(rows[1].incompatible!, /shortcut/);
   assert.match(rows[2].incompatible!, /slash/);
   assert.match(rows[3].incompatible!, /slash/);
@@ -126,29 +114,6 @@ test('host locks session, filters targets and skills, checks permissions and sep
   assert.deepEqual(host.skills(), []);
   await assert.rejects(host.sendToAgent('t1', message), /session changed/);
   await assert.rejects(host.deleteAttachment('id'), /session changed/);
-});
-
-test('iframe requires external HTTP(S), matching window, exact origin, shape and capability', () => {
-  const hub = 'https://hub.example/';
-  for (const raw of [hub, 'http://hub.example:8080/', 'https://HUB.example./', 'data:,test', '/relative',
-    'javascript:void(0)', 'file:///tmp/test', 'https://user@board.example']) assert.equal(panelSite(raw, hub, true), null);
-  const url = board.panels[0].url;
-  const site = panelSite(url, hub)!;
-  assert.ok(!site.sandbox.includes('allow-same-origin'));
-  assert.ok(panelSite(url, hub, true)!.sandbox.includes('allow-same-origin'));
-  const frame = {} as Window;
-  const event = { source: frame, origin: site.eventOrigin, data: { type: 'niu:title-alert', title: 'Hello' } };
-  const read = (changes: Partial<MessageEvent>) => panelAlert({ ...event, ...changes }, frame, site.eventOrigin, board.capabilities);
-  assert.equal(read({}), 'Hello');
-  assert.equal(read({ data: { type: 'niu:clear-alert' } }), null);
-  for (const changes of [{ source: {} as Window }, { source: null }, { origin: 'https://evil.example' }, { origin: hub },
-    { data: null }, { data: { type: 'niu:title-alert', title: 3 } }, { data: { type: 'niu:send-prompt' } }]) {
-    assert.equal(read(changes), undefined);
-  }
-  assert.equal(site.eventOrigin, 'null');
-  assert.equal(panelSite(url, hub, true)!.eventOrigin, 'https://board.example');
-  assert.equal(panelAlert(event, frame, site.eventOrigin, []), undefined);
-  assert.equal(panelAlert(event, null, site.eventOrigin, board.capabilities), undefined);
 });
 
 test('render and handler failures are isolated', async () => {

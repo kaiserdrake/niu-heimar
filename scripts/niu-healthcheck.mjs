@@ -295,7 +295,7 @@ function inspectOnboardingState(fileEnv, deps, scaffoldedFiles) {
           ? `${missingLocalProjects.length} local project path(s) not found on disk`
           : 'Customized and local project paths exist',
       guide:
-        'Edit `config/workspaces.json` to register your local (`Midgard`) and SSH (`Vanaheim`) repositories under `WORK` (`allowPersonalMcps: false`), `PERSONAL`, and `EXTRAS`.',
+        'Edit `config/workspaces.json` to register your local (`Midgard`) and SSH (`SSH Remote`) repositories under `WORK` (`allowPersonalMcps: false`), `PERSONAL`, and `EXTRAS`.',
       missingLocalProjects,
     },
     {

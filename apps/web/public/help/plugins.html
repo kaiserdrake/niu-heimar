@@ -52,35 +52,6 @@
 <nav aria-label="Help"><a href="./index.html">Help index</a></nav>
 <main>
 <h1>Plugins</h1>
-<h2 id="add-a-plugin">Add a plugin</h2>
-<p>Open <strong>Plugins</strong> in the left toolbar (or <strong>Settings → Plugins</strong>). Enter a name and an external HTTP(S) URL without credentials. Use a different hostname from the hub, even if the port differs.</p>
-<p>Choose the domains where the tab should appear. PERSONAL and EXTRAS start selected. Select <strong>Allow in WORK</strong> only if the site is appropriate for work. Leave site storage off unless you trust the site. Press <strong>+Plugin</strong> to save, then open its sidebar tab to load the page.</p>
-<p>Changes to enabled state and domains apply across browsers using this hub. Clear <strong>Enabled</strong> to keep the configuration but stop the plugin. <strong>Remove</strong> deletes an Installed entry. Built in plugins ship with the app and can be disabled.</p>
-<h2 id="create-an-iframe-page">Create an iframe page</h2>
-<p>Host a page that permits embedding by your hub. Replace the example parent origin with your hub&#39;s exact scheme, hostname and port.</p>
-<pre><code>&lt;!doctype html&gt;
-&lt;title&gt;Team board&lt;/title&gt;
-&lt;button id=&quot;ready&quot;&gt;Flag this tab&lt;/button&gt;
-&lt;button id=&quot;clear&quot;&gt;Clear&lt;/button&gt;
-&lt;script&gt;
-  const hub = &#39;https://hub.example.org:8443&#39;;
-  document.querySelector(&#39;#ready&#39;).onclick = () =&gt;
-    parent.postMessage({ type: &#39;niu:title-alert&#39;, title: &#39;Ready&#39; }, hub);
-  document.querySelector(&#39;#clear&#39;).onclick = () =&gt;
-    parent.postMessage({ type: &#39;niu:clear-alert&#39; }, hub);
-&lt;/script&gt;</code></pre>
-<p>For <strong>Team board</strong>, the hub assigns a unique ID and generates a manifest like this in the plugins array of <code>config/plugins.json</code>. The version describes the saved definition. The website can change independently.</p>
-<pre><code>{
-  &quot;id&quot;: &quot;team-board&quot;, &quot;name&quot;: &quot;Team board&quot;,
-  &quot;version&quot;: &quot;1.0.0&quot;, &quot;apiVersion&quot;: 1,
-  &quot;domains&quot;: [&quot;PERSONAL&quot;, &quot;EXTRAS&quot;],
-  &quot;capabilities&quot;: [&quot;panels:alert&quot;],
-  &quot;panels&quot;: [
-    { &quot;id&quot;: &quot;team-board&quot;, &quot;type&quot;: &quot;iframe&quot;, &quot;url&quot;: &quot;https://board.example.org/&quot; }
-  ]
-}</code></pre>
-<p>The sandbox permits scripts, forms and popups. By default the frame has an opaque origin to isolate it from site storage. <strong>Allow site storage and sign-in</strong> adds <code>allow-same-origin</code>. The site may then share data and sign-in across WORK and PERSONAL. Browser privacy settings may still restrict cookies.</p>
-<p>Frames receive no host object, even inside a framework plugin. They cannot call host methods or read session data through the SDK. The host checks the active frame window, origin, message format and capability before updating that tab. <strong>Planned for Phase 4</strong> are <code>niu:theme</code> and <code>niu:send-prompt</code> (draft only, the user sends it).</p>
 <h2 id="create-a-framework-plugin">Create a framework plugin</h2>
 <p>Start a standalone repository. Follow <code>packages/plugin-sdk/README.md</code> to verify and pin the SDK archive in your development dependencies and commit the lockfile. Declare React and the SDK as peers so production uses the host copies. See the first-party builtin AnnotateImg in <code>apps/web/src/plugins/builtin/annotateimg/</code> for a working example using SDK v1.1 APIs.</p>
 <pre><code>import { definePlugin } from &#39;@9hub/plugin-sdk&#39;;
@@ -101,13 +72,12 @@ export default definePlugin({
 export const BUILTINS: readonly PluginManifest[] = [annotateimg, hello];</code></pre>
 <p>AnnotateImg ships as <strong>Built in</strong> through <strong>Settings → Updates</strong>. For vendored plugins, <code>scripts/verify-vendor.mjs</code> verifies each <code>vendor/*.lock.json</code> against its source files, revision, manifest and SDK compatibility, and fails on a <code>vendor/&lt;name&gt;</code> directory without a lockfile.</p>
 <h2 id="host-api-and-security">Host API and security</h2>
-<p>Framework code runs with the app&#39;s privileges. The host rejects undeclared calls to catch mistakes. Code review protects the app because a permission prompt cannot isolate JavaScript running inside it. Runtime additions are limited to sandboxed URLs.</p>
+<p>Framework code runs with the app&#39;s privileges. The host rejects undeclared calls to catch mistakes. Code review protects the app because a permission prompt cannot isolate JavaScript running inside it.</p>
 <div class="table"><table><thead><tr><th scope="col">Capability</th><th scope="col">Access</th></tr></thead><tbody>
 <tr><td><code>agents:send</code></td><td><code>agents()</code> and <code>sendToAgent()</code> for the current session</td></tr>
 <tr><td><code>attachments</code></td><td><code>uploadAttachment()</code> and <code>deleteAttachment()</code></td></tr>
 <tr><td><code>skills:read</code></td><td><code>skills()</code> for enabled skills allowed in this domain</td></tr>
 <tr><td><code>storage</code></td><td><code>storage.get()</code> and <code>storage.set()</code> for preferences</td></tr>
-<tr><td><code>panels:alert</code></td><td>Frame messages to flag or clear that tab</td></tr>
 <tr><td><code>ade:cards</code></td><td>Publish and manage ADE cards</td></tr>
 <tr><td><code>windows</code></td><td>Open and manage floating plugin windows</td></tr>
 <tr><td><code>prompt:attach</code></td><td>Append text and attachments to an ADE prompt</td></tr>
@@ -136,7 +106,7 @@ const host = createFakeHost({
 hello.commands[0].run({ host });
 if (host.dialog?.() !== &#39;Hello&#39;) throw new Error(&#39;Unexpected greeting&#39;);</code></pre>
 <p>Try blocked agents, failed sends and a session switch with synthetic data. In the example repo run <code>npm ci</code>, <code>npm run dev</code>, then <code>npm run typecheck</code>, <code>npm test</code> and <code>npm run build</code>. Repeat the checks in 9hub against the host SDK before shipping.</p>
-<p>In the app, check shortcuts and slash commands, tab alerts and clearing, disabling, and switching into WORK. Verify that a conflicting shortcut or unsupported API version leaves the plugin listed with a reason and no active contributions.</p>
+<p>In the app, check shortcuts and slash commands, disabling, and switching into WORK. Verify that a conflicting shortcut or unsupported API version leaves the plugin listed with a reason and no active contributions.</p>
 </main>
 </body>
 </html>
