@@ -176,6 +176,8 @@ export interface DepStatusItem {
   authHint?: string;
   canInstall: boolean;
   canUpdate: boolean;
+  requiresSudo?: boolean;
+  terminalCmd?: string;
   updateAvailable: boolean | null;
   latestVersion?: string;
 }

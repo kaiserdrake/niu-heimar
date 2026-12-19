@@ -3,7 +3,7 @@ import { useSessionFilter } from '../../lib/sessionFilters';
 import { isProjectProposalPath, isProtectedWikiFolder, isWikiNote, isWikiRoot, noteLink } from '../../lib/noteImages';
 import { revisionKey, canCompare } from '../../lib/noteAutosave';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { AlertTriangle, Bookmark, ChevronDown, ChevronRight, Loader2, MoreHorizontal, Pencil, Plus, X } from 'lucide-react';
+import { AlertTriangle, Bookmark, CheckCheck, ChevronDown, ChevronRight, Loader2, MoreHorizontal, Pencil, Plus, X } from 'lucide-react';
 import type { ThemePalette, ThemeTokens } from '../../theme';
 import type { DomainName, ProposalStatus } from '../../types';
 import {
@@ -21,12 +21,16 @@ import {
   deleteFolder,
   renameFolder,
   moveNote,
+  fetchMemoryStaleness,
   fetchNoteTree,
   NoteConflictError,
   readSession,
   restoreNote,
   searchNotes,
   setNoteStatus,
+  uploadNoteFile,
+  type MemoryType,
+  type NoteStaleness,
   type NoteDetail,
   type NoteSummary,
   type NoteTree,
@@ -72,6 +76,70 @@ export function noteStatusStyle(status: ProposalStatus, t: ThemePalette) {
     evergreen: t.purple,
   }[status];
   return { color, outline: status === 'changes_requested' };
+}
+
+export function MemoryTypeChip({ type, t }: { type: MemoryType; t: ThemePalette }) {
+  const color = { gotcha: t.yellow, module: t.cyan, adr: t.purple, invariant: t.blue, spec: t.textMuted }[type];
+  return (
+    <span className="shrink-0 rounded px-1 font-mono text-[9px]" style={{ color, backgroundColor: `${color}20` }}>
+      {type}
+    </span>
+  );
+}
+
+export function staleLabel(info?: NoteStaleness) {
+  if (info?.stale !== true) return undefined;
+  const count = info.commitsBehind;
+  return count == null ? 'Stale: verify in code' : `Stale: ${count} commit${count === 1 ? '' : 's'} behind`;
+}
+
+type StalenessMap = Record<string, NoteStaleness>;
+
+// Share one project result while a tree or reader is mounted. A fresh tree refreshes both.
+const memoryCache = new Map<string, {
+  data?: StalenessMap;
+  request?: Promise<StalenessMap>;
+  listeners: Set<(data: StalenessMap) => void>;
+}>();
+
+export function useMemoryStaleness(
+  domain: DomainName | undefined, projectId?: string | null, sessionId?: string, tree?: MergedTree,
+) {
+  const key = JSON.stringify([domain, projectId, sessionId]);
+  const [result, setResult] = useState<{ key: string; data: StalenessMap }>();
+  useEffect(() => {
+    if (!domain || !projectId) return;
+    let entry = memoryCache.get(key);
+    if (!entry) {
+      entry = { listeners: new Set() };
+      memoryCache.set(key, entry);
+    }
+    const update = (data: StalenessMap) => setResult({ key, data });
+    entry.listeners.add(update);
+    if (entry.data) update(entry.data);
+    const refresh = () => {
+      if (entry.request || (!tree && entry.data)) return;
+      const request = fetchMemoryStaleness(domain, projectId, sessionId);
+      entry.request = request;
+      void request.then(data => {
+        if (entry.request !== request) return;
+        entry.data = data;
+        entry.request = undefined;
+        entry.listeners.forEach(listener => listener(data));
+      });
+    };
+    const idle = typeof window.requestIdleCallback === 'function'
+      ? window.requestIdleCallback(refresh, { timeout: 1000 })
+      : undefined;
+    const timer = idle === undefined ? window.setTimeout(refresh, 150) : undefined;
+    return () => {
+      if (idle !== undefined) window.cancelIdleCallback(idle);
+      window.clearTimeout(timer);
+      entry.listeners.delete(update);
+      if (!entry.listeners.size) memoryCache.delete(key);
+    };
+  }, [key, domain, projectId, sessionId, tree]);
+  return result?.key === key ? result.data : undefined;
 }
 
 export function NoteStatusChip({ status, t }: { status: ProposalStatus; t: ThemePalette }) {
@@ -183,6 +251,22 @@ export function markNoteSeen(id: string, version: number): void {
   } catch {
     // ignore
   }
+  for (const l of seenListeners) l();
+}
+
+export function markNoteUnseen(id: string): void {
+  const cur = getSeen();
+  seen = { ...cur, versions: { ...cur.versions, [id]: 0 } };
+  try { localStorage.setItem(SEEN_KEY, JSON.stringify(seen)); } catch { /* ignore */ }
+  for (const l of seenListeners) l();
+}
+
+export function markAllNotesSeen(notes: ReadonlyArray<Pick<NoteSummary, 'id' | 'version'>>): void {
+  const cur = getSeen();
+  const versions = { ...cur.versions };
+  for (const n of notes) versions[n.id] = Math.max(cur.versions[n.id] ?? 0, n.version);
+  seen = { since: Date.now(), versions };
+  try { localStorage.setItem(SEEN_KEY, JSON.stringify(seen)); } catch { /* ignore */ }
   for (const l of seenListeners) l();
 }
 
@@ -361,7 +445,7 @@ export function NotesTree({
   onRead,
   onOpenInNotes,
   onInsertReference,
-  onProposalApproved,
+  onOpenProposalSession,
   draftRequest,
   onDraftHandled,
   notify,
@@ -380,13 +464,17 @@ export function NotesTree({
   onRead: (id: string) => void;
   onOpenInNotes: (id: string, compare?: boolean) => void;
   onInsertReference: (text: string) => void;
-  onProposalApproved?: (sessionId?: string | null) => void;
+  onOpenProposalSession?: (sessionId?: string | null) => void;
   draftRequest?: NoteDraftRequest | null;
   onDraftHandled?: () => void;
   notify: (message: string, kind?: ToastItem['kind']) => void;
   t: ThemeTokens;
 }) {
   const { tree, error, failed, reload, unseenIds, view, changeView, domains: selected } = data;
+  const markAllRead = () => { if (!tree || unseenIds.size === 0) return; markAllNotesSeen([...tree.notes, ...tree.archived]); };
+  const staleness = useMemoryStaleness(
+    domain, tree && selected.includes(domain) ? projectId : undefined, readSession(domain, sessionId), tree ?? undefined,
+  );
   const { ask, dialog: confirmDialog } = useConfirm(t);
   // Trash & sync is closed on every entry, even when a returned file exists; the notice is the only prompt.
   const [trashOpen, setTrashOpen] = useState(false);
@@ -413,6 +501,8 @@ export function NotesTree({
   const [folderEdit, setFolderEdit] = useState<{ parent: string; from?: string; name: string } | null>(null);
   const [moving, setMoving] = useState<NoteSummary | string | null>(null);
   const [busy, setBusy] = useState(false);
+  const uploadInput = useRef<HTMLInputElement>(null);
+  const uploadFolder = useRef('');
   useEffect(() => {
     setMenu(null);
     setDraft(null);
@@ -594,7 +684,9 @@ export function NotesTree({
     try {
       const next = await setNoteStatus(note, status);
       if (status === 'approved') {
-        onProposalApproved?.(note.sessionId);
+        onOpenProposalSession?.(note.sessionId);
+      } else if (status === 'changes_requested' && next.targetSessionId) {
+        onOpenProposalSession?.(next.targetSessionId);
       }
       notify(next.notice ?? `${note.title}: ${STATUS_LABEL[status].toLowerCase()}`, 'success');
     } catch (err) {
@@ -619,6 +711,44 @@ export function NotesTree({
       setBusy(false);
       reload();
     }
+  };
+
+  const startUpload = (folder: string) => {
+    if (busy) return;
+    setCreateMenuOpen(false);
+    uploadFolder.current = folder;
+    uploadInput.current?.click();
+  };
+
+  const handleUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = '';
+    if (!files.length) return;
+
+    const folder = uploadFolder.current;
+    const uploaded: NoteDetail[] = [];
+    const errors: string[] = [];
+    await runMutation(async () => {
+      for (const file of files) {
+        try {
+          const note = await uploadNoteFile({ domain, folder, file, sessionId: sessionId || undefined, projectId });
+          uploaded.push(note);
+        } catch (err) {
+          errors.push(`${file.name}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      if (uploaded.length && folder) setOpen(`${domain}/folder/${folder}`, true);
+    });
+
+    const lastUploaded = uploaded[uploaded.length - 1];
+    if (lastUploaded) {
+      onSelect(lastUploaded.id);
+      notify(
+        uploaded.length === 1 ? `Uploaded ${lastUploaded.title}` : `Uploaded ${uploaded.length} files to ${folder || 'vault'}`,
+        'success'
+      );
+    }
+    if (errors.length) notify(errors.join('\n'), 'error');
   };
 
   const requestDelete = async (note: NoteSummary) => {
@@ -676,8 +806,10 @@ export function NotesTree({
     return [{
       id: 'folder',
       items: [
+        { id: 'mark-all-read', label: 'Mark All as Read', disabled: unseenIds.size === 0, onSelect: markAllRead },
         { id: 'note', label: 'New note here', disabled: isProtectedWikiFolder(path), onSelect: () => startDraft(false, path) },
         { id: 'proposal', label: 'New proposal here', disabled: isProtectedWikiFolder(path), onSelect: () => startDraft(true, path) },
+        { id: 'upload', label: 'Upload file', disabled: isProtectedWikiFolder(path), onSelect: () => startUpload(path) },
         { id: 'subfolder', label: 'New subfolder', disabled: isProtectedWikiFolder(path) && !isWikiRoot(path), onSelect: () => setFolderEdit({ parent: path, name: '' }) },
         { id: 'rename', label: 'Rename', shortcut: 'F2', disabled: locked, onSelect: () => beginRename(path) },
         { id: 'move', label: 'Move to folder...', disabled: locked, onSelect: () => setMoving(path) },
@@ -728,6 +860,8 @@ export function NotesTree({
             onSelect: () => openNoteEditor(note.id),
           },
           { id: 'read', label: 'Open in Notes view', onSelect: () => onOpenInNotes(note.id) },
+          { id: 'toggle-read', label: unseenIds.has(note.id) ? 'Mark as Read' : 'Mark as Unread', onSelect: () => { if (unseenIds.has(note.id)) markNoteSeen(note.id, note.version); else markNoteUnseen(note.id); } },
+          { id: 'mark-all-read', label: 'Mark All as Read', disabled: unseenIds.size === 0, onSelect: markAllRead },
           {
             id: 'bookmark',
             label: bookmarkedIds.has(note.id) ? 'Remove bookmark' : 'Bookmark',
@@ -774,6 +908,12 @@ export function NotesTree({
             label: 'New note in folder',
             disabled: !local || !noteFolder(note) || isProtectedWikiFolder(noteFolder(note)),
             onSelect: () => startDraft(note.isProposal, noteFolder(note)),
+          },
+          {
+            id: 'upload',
+            label: 'Upload file in folder',
+            disabled: !local || !noteFolder(note) || isProtectedWikiFolder(noteFolder(note)),
+            onSelect: () => startUpload(noteFolder(note)),
           },
         ],
       },
@@ -864,6 +1004,14 @@ export function NotesTree({
 
   return (
     <div ref={rootRef} className="flex-1 min-h-0 flex flex-col overflow-hidden">
+      <input
+        ref={uploadInput}
+        type="file"
+        accept=".md,.markdown,.txt,text/markdown,text/plain"
+        multiple
+        className="hidden"
+        onChange={handleUpload}
+      />
       <div className="relative p-2 space-y-1.5 shrink-0" style={{ borderBottom: `1px solid ${t.borderSubtle}` }}>
         <div ref={toolbarRef} className="flex items-center gap-1.5">
           <SidebarSearch t={t} searchRef={searchRef} label="Search notes" query={query} setQuery={setQuery}
@@ -883,6 +1031,9 @@ export function NotesTree({
               onShowEverything={showAll}
             />
           </div>
+          <button type="button" onClick={markAllRead} disabled={unseenIds.size === 0}
+            className="p-1.5 rounded-lg niu-hover-surface disabled:opacity-40" style={{ color: t.textSecondary, border: `1px solid ${t.border}` }}
+            title="Mark all as read" aria-label="Mark all as read"><CheckCheck className="w-3.5 h-3.5" /></button>
           <div className="relative shrink-0" data-note-create-menu>
             <button
               type="button"
@@ -999,9 +1150,15 @@ export function NotesTree({
       <div ref={listRef} className="flex-1 overflow-y-auto text-xs font-mono">
       <div role="tree" aria-label="Notes" className="py-1">
         {status === 'loading' && (
-          <div role="status" className="p-3 flex items-center justify-center gap-2" style={{ color: t.textMuted }}>
-            <Loader2 className="w-4 h-4 animate-spin" />
-            <span>Loading notes…</span>
+          <div role="status" className="motion-safe:animate-pulse">
+            <span className="sr-only">Loading notes…</span>
+            {[46, 64, 52, 38, 58, 44].map((width, index) => (
+              <div key={index} aria-hidden="true" className="flex h-6 items-center gap-1.5 pr-2"
+                style={{ paddingLeft: index % 3 === 0 ? 6 : 18 }}>
+                <span className="h-3 w-3 rounded-sm" style={{ backgroundColor: t.borderSubtle }} />
+                <span className="h-2.5 rounded" style={{ width: `${width}%`, backgroundColor: t.bgElevated }} />
+              </div>
+            ))}
           </div>
         )}
         {kind && (
@@ -1093,6 +1250,8 @@ export function NotesTree({
             );
           }
           const n = row.note;
+          const memoryIndex = n.relPath.endsWith('/_index.md');
+          const stale = n.domain === domain ? staleLabel(staleness?.[n.id]) : undefined;
           const primary = n.id === primaryBookmarkId;
           const open = windows.find((w) => w.id === n.id);
           const selected = n.id === selectedId;
@@ -1129,8 +1288,21 @@ export function NotesTree({
                   )
                 )}
               </span>
-              <span className="truncate flex-1 min-w-0 font-sans text-[12px]" style={{ color: t.textPrimary }}>
-                {n.title}
+              <span className="truncate flex-1 min-w-0 font-sans text-[12px]" style={{ color: memoryIndex ? t.textMuted : t.textPrimary }}>
+                {(() => {
+                  if (memoryIndex) return 'Memory Index';
+                  if (view.group === 'recent') return n.title;
+                  const projectMatch = /^Wiki\/Projects\/([^/]+)\//.exec(noteFolder(n) + '/');
+                  if (!projectMatch) return n.title;
+                  if (/\/index\.md$/i.test(n.relPath) && noteFolder(n) === `Wiki/Projects/${projectMatch[1]}`) return 'Overview';
+                  const proj = projectMatch[1];
+                  const escaped = proj.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                  const stripped = n.title
+                    .replace(new RegExp(`^${escaped}\\s*(?:·|\\s)\\s*`, 'i'), '')
+                    .replace(new RegExp(`\\s*·\\s*${escaped}$`, 'i'), '')
+                    .trim();
+                  return stripped ? stripped.charAt(0).toUpperCase() + stripped.slice(1) : n.title;
+                })()}
                 {view.group === 'recent' && noteFolder(n) && (
                   <span className="ml-1.5 text-[10px]" style={{ color: t.textMuted }}>
                     {secondaryText(n, noteFolder(n), false, false)}
@@ -1153,6 +1325,11 @@ export function NotesTree({
                   aria-label={n.conflict ? 'Has a conflict' : 'Unsorted'}
                 />
               )}
+              {stale && (
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: t.yellow }}
+                  title={stale} aria-label={stale} />
+              )}
+              {n.memoryType && <MemoryTypeChip type={n.memoryType} t={t} />}
               {n.isProposal && <NoteStatusChip status={n.status} t={t} />}
               <span className="text-[10px] shrink-0" style={{ color: t.textMuted }}>
                 v{revisionKey(n)}

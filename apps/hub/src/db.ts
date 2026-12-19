@@ -26,6 +26,30 @@ import type {
 
 import type { AutomationRecord, AutomationRunRecord, AutomationStepRunRecord } from './automation/types.js';
 import { redactSecrets } from './guard.js';
+import type { ParsedSection } from './vault/memoryIndexer.js';
+
+export interface MemoryCandidateRecord {
+  id: number;
+  domain: DomainName;
+  project_id: string;
+  session_id: string;
+  memory_type: string;
+  title: string;
+  summary: string;
+  paths_json: string;
+  detail: string;
+  created_at: string;
+  consumed_at: string | null;
+}
+
+export interface NoteEmbedding {
+  note_id: string;
+  header_hash: string;
+  model: string;
+  dims: number;
+  vector: Uint8Array;
+  updated_at: string;
+}
 
 const automationColumns = {
   automations: [
@@ -645,6 +669,14 @@ export class HubDatabase {
       ['returned_path', 'TEXT'],
       ['returned_sha', 'TEXT'],
       ['trash_path', 'TEXT'],
+      ['memory_type', 'TEXT'],
+      ['memory_status', 'TEXT'],
+      ['paths_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['summary', "TEXT NOT NULL DEFAULT ''"],
+      ['source_commit', 'TEXT'],
+      ['header_hash', 'TEXT'],
+      ['hit_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['last_accessed_at', 'TEXT'],
     ]) {
       if (!vaultColNames.has(name)) this.db.exec(`ALTER TABLE vault_notes ADD COLUMN ${name} ${type};`);
     }
@@ -663,6 +695,58 @@ export class HubDatabase {
       END;
       CREATE TABLE IF NOT EXISTS vault_sync_conflicts (rel_path TEXT PRIMARY KEY, note_id TEXT);
       CREATE INDEX IF NOT EXISTS vault_notes_rel_path ON vault_notes (rel_path);
+      CREATE INDEX IF NOT EXISTS vault_notes_memory_scope
+        ON vault_notes (domain, project_id, memory_status, memory_type)
+        WHERE deleted_at IS NULL AND memory_type IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS vault_memory_candidates (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        domain      TEXT NOT NULL,
+        project_id  TEXT NOT NULL,
+        session_id  TEXT NOT NULL,
+        memory_type TEXT NOT NULL, -- 'gotcha' | 'module' | 'invariant' | 'adr'
+        title       TEXT NOT NULL,
+        summary     TEXT NOT NULL,
+        paths_json  TEXT NOT NULL DEFAULT '[]',
+        detail      TEXT NOT NULL DEFAULT '',
+        created_at  TEXT NOT NULL,
+        consumed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS vault_memory_candidates_pending
+        ON vault_memory_candidates (domain, project_id, consumed_at);
+
+      CREATE TABLE IF NOT EXISTS vault_note_sections (
+        note_id        TEXT    NOT NULL REFERENCES vault_notes(id) ON DELETE CASCADE,
+        ordinal        INTEGER NOT NULL,
+        level          INTEGER NOT NULL,
+        heading        TEXT    NOT NULL,
+        parent_heading TEXT,
+        heading_path   TEXT    NOT NULL,
+        byte_start     INTEGER NOT NULL,
+        byte_end       INTEGER NOT NULL,
+        token_est      INTEGER NOT NULL,
+        PRIMARY KEY (note_id, ordinal)
+      );
+      CREATE INDEX IF NOT EXISTS vault_note_sections_lookup
+        ON vault_note_sections (note_id, heading);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS vault_notes_fts USING fts5(
+        note_id UNINDEXED,
+        title,
+        summary,
+        headings,
+        body,
+        tokenize = 'porter unicode61 tokenchars ''_-./'''
+      );
+
+      CREATE TABLE IF NOT EXISTS vault_note_embeddings (
+        note_id     TEXT    PRIMARY KEY REFERENCES vault_notes(id) ON DELETE CASCADE,
+        header_hash TEXT    NOT NULL,
+        model       TEXT    NOT NULL,
+        dims        INTEGER NOT NULL,
+        vector      BLOB    NOT NULL,
+        updated_at  TEXT    NOT NULL
+      );
       -- Durable records have no cascading foreign keys to the disposable vault_notes index.
       CREATE TABLE IF NOT EXISTS vault_decisions (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, note_id TEXT NOT NULL, domain TEXT NOT NULL,
@@ -993,6 +1077,129 @@ export class HubDatabase {
     return this.db
       .prepare('SELECT * FROM vault_notes WHERE id = ?')
       .get(id) as unknown as VaultNoteRecord | undefined;
+  }
+
+  recordNoteAccess(noteIds: string[], accessedAt = new Date().toISOString()): void {
+    if (!noteIds.length) return;
+    this.db.prepare(`
+      UPDATE vault_notes SET hit_count = hit_count + 1, last_accessed_at = ?
+      WHERE id IN (SELECT value FROM json_each(?))
+    `).run(accessedAt, JSON.stringify(noteIds));
+  }
+
+  addMemoryCandidate(input: {
+    domain: DomainName;
+    project_id: string;
+    session_id: string;
+    memory_type: string;
+    title: string;
+    summary: string;
+    paths_json: string;
+    detail: string;
+    created_at?: string;
+  }): number {
+    const result = this.db.prepare(`
+      INSERT INTO vault_memory_candidates
+        (domain, project_id, session_id, memory_type, title, summary, paths_json, detail, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.domain, input.project_id, input.session_id, input.memory_type, input.title,
+      input.summary, input.paths_json, input.detail, input.created_at ?? new Date().toISOString(),
+    );
+    return Number(result.lastInsertRowid);
+  }
+
+  countSessionMemoryCandidates(sessionId: string): number {
+    const row = this.db.prepare(
+      'SELECT COUNT(*) AS count FROM vault_memory_candidates WHERE session_id = ?',
+    ).get(sessionId);
+    return Number(row!.count);
+  }
+
+  listPendingMemoryCandidates(domain: DomainName, projectId: string, limit = 20): MemoryCandidateRecord[] {
+    return this.db.prepare(`
+      SELECT * FROM vault_memory_candidates
+      WHERE domain = ? AND project_id = ? AND consumed_at IS NULL
+      ORDER BY id ASC LIMIT ?
+    `).all(domain, projectId, limit) as unknown as MemoryCandidateRecord[];
+  }
+
+  markMemoryCandidatesConsumed(ids: number[], consumedAt = new Date().toISOString()): void {
+    if (!ids.length) return;
+    this.db.prepare(`
+      UPDATE vault_memory_candidates SET consumed_at = ?
+      WHERE id IN (SELECT value FROM json_each(?)) AND consumed_at IS NULL
+    `).run(consumedAt, JSON.stringify(ids));
+  }
+
+  upsertVaultNote(note: VaultNoteRecord): void {
+    // Omitted columns retain existing values on updates and use SQLite defaults on insert.
+    const columns = (Object.keys(note) as Array<keyof VaultNoteRecord>).filter((key) => note[key] !== undefined);
+    const names = columns.map((key) => `"${key.replaceAll('"', '""')}"`);
+    const updates = names.filter((name) => name !== '"id"').map((name) => `${name} = excluded.${name}`);
+    this.db.prepare(
+      `INSERT INTO vault_notes (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')})
+       ON CONFLICT(id) DO UPDATE SET ${updates.join(', ')}`
+    ).run(...columns.map((key) => note[key] ?? null));
+  }
+
+  replaceNoteSections(noteId: string, sections: ParsedSection[]): void {
+    this.db.prepare('DELETE FROM vault_note_sections WHERE note_id = ?').run(noteId);
+    if (!sections.length) return;
+    const insert = this.db.prepare(
+      `INSERT INTO vault_note_sections
+       (note_id, ordinal, level, heading, parent_heading, heading_path, byte_start, byte_end, token_est)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const s of sections) {
+      insert.run(noteId, s.ordinal, s.level, s.heading, s.parent_heading, s.heading_path, s.byte_start, s.byte_end, s.token_est);
+    }
+  }
+
+  listNoteSections(noteId: string): ParsedSection[] {
+    return this.db.prepare(
+      `SELECT ordinal, level, heading, parent_heading, heading_path, byte_start, byte_end, token_est
+       FROM vault_note_sections WHERE note_id = ? ORDER BY ordinal`
+    ).all(noteId) as unknown as ParsedSection[];
+  }
+
+  upsertNoteFts(noteId: string, fields: { title: string; summary: string; headings: string; body: string }): void {
+    this.deleteNoteFts(noteId);
+    this.db.prepare('INSERT INTO vault_notes_fts (note_id, title, summary, headings, body) VALUES (?, ?, ?, ?, ?)')
+      .run(noteId, fields.title, fields.summary, fields.headings, fields.body);
+  }
+
+  deleteNoteFts(noteId: string): void {
+    this.db.prepare('DELETE FROM vault_notes_fts WHERE note_id = ?').run(noteId);
+  }
+
+  clearMemoryDerivedIndex(): void {
+    this.db.exec('DELETE FROM vault_notes_fts; DELETE FROM vault_note_sections; DELETE FROM vault_note_embeddings;');
+  }
+
+  countNoteFts(): number {
+    return Number(this.db.prepare('SELECT COUNT(*) AS count FROM vault_notes_fts').get()!.count);
+  }
+
+  getNoteEmbedding(noteId: string): NoteEmbedding | undefined {
+    return this.db.prepare('SELECT * FROM vault_note_embeddings WHERE note_id = ?')
+      .get(noteId) as unknown as NoteEmbedding | undefined;
+  }
+
+  upsertNoteEmbedding(row: NoteEmbedding): void {
+    this.db.prepare(
+      `INSERT INTO vault_note_embeddings (note_id, header_hash, model, dims, vector, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(note_id) DO UPDATE SET header_hash = excluded.header_hash, model = excluded.model,
+         dims = excluded.dims, vector = excluded.vector, updated_at = excluded.updated_at`
+    ).run(row.note_id, row.header_hash, row.model, row.dims, row.vector, row.updated_at);
+  }
+
+  listNoteEmbeddings(domain: VaultNoteRecord['domain'], projectId?: string): NoteEmbedding[] {
+    return this.db.prepare(
+      `SELECT e.* FROM vault_note_embeddings e JOIN vault_notes n ON n.id = e.note_id
+       WHERE n.deleted_at IS NULL AND n.domain = ? AND (? IS NULL OR n.project_id = ?)`
+    ).all(domain, projectId ?? null, projectId ?? null) as unknown as NoteEmbedding[];
   }
 
   // ---- Git-Backed Skills Cache & Usage State ----

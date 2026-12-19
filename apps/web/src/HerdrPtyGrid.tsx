@@ -39,6 +39,21 @@ export interface HerdrPtyAgent extends HerdrAgentSummary {
   summary?: string;
 }
 
+export type LeadLoadState = 'idle' | 'restoring' | 'starting';
+
+export function WorkspaceSkeleton() {
+  return (
+    <div role="status" className="flex flex-col gap-3 text-xs font-mono">
+      <div aria-hidden="true" className="space-y-2 opacity-20 motion-safe:animate-pulse">
+        <div className="h-1.5 w-40 rounded bg-current" />
+        <div className="h-1.5 w-24 rounded bg-current" />
+        <div className="h-1.5 w-32 rounded bg-current" />
+      </div>
+      Restoring workspace…
+    </div>
+  );
+}
+
 interface HerdrPtyGridProps {
   isMobile?: boolean;
   agents: HerdrPtyAgent[];
@@ -57,6 +72,7 @@ interface HerdrPtyGridProps {
   onToggleDiff: () => void;
   diffDrawer?: React.ReactNode;
   loadingLead?: boolean;
+  leadLoadState?: LeadLoadState;
   /** Hide the per-pane sidebar toggles when the host header already owns them. */
   hidePanelToggles?: boolean;
   /** Per-agent transcripts keyed by `${sessionId}:${herdrId}` */
@@ -671,6 +687,7 @@ export function HerdrPtyGrid({
   onToggleDiff,
   diffDrawer,
   loadingLead = false,
+  leadLoadState = loadingLead ? 'starting' : 'idle',
   hidePanelToggles = false,
   transcriptsByKey = EMPTY_TRANSCRIPTS,
   nowTick = 0,
@@ -739,8 +756,14 @@ export function HerdrPtyGrid({
         className="flex-1 min-h-0 flex items-center justify-center p-4 text-[13px] gap-2.5"
         style={{ backgroundColor: t.bgMain, color: t.textSecondary }}
       >
-        <Loader2 className="w-4 h-4 animate-spin" style={{ color: t.yellow }} />
-        <span>{loadingLead ? 'Starting agent session…' : 'Waiting for active session...'}</span>
+        {leadLoadState === 'restoring' ? (
+          <WorkspaceSkeleton />
+        ) : (
+          <>
+            <Loader2 className="w-4 h-4 animate-spin" style={{ color: t.yellow }} />
+            <span>{leadLoadState === 'starting' ? 'Starting agent session…' : 'Waiting for active session...'}</span>
+          </>
+        )}
       </div>
     );
   }

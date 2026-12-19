@@ -12,10 +12,11 @@ const HEADER_BUTTON =
 interface UpdatesSettingsProps {
   active: boolean;
   t: ThemeTokens;
+  onRunInTerminal: (command: string) => void;
   onNotify: (message: string) => void;
 }
 
-export function UpdatesSettings({ active, t, onNotify }: UpdatesSettingsProps) {
+export function UpdatesSettings({ active, t, onNotify, onRunInTerminal }: UpdatesSettingsProps) {
   const { status, busy: depsBusy, log: depsLog, error, loadError, progress, checking } =
     useSyncExternalStore(store.subscribe, store.getSnapshot);
   const depsError = [error, loadError].filter(Boolean).join(' · ');
@@ -57,7 +58,7 @@ export function UpdatesSettings({ active, t, onNotify }: UpdatesSettingsProps) {
               <button
                 type="button"
                 disabled={Boolean(depsBusy)}
-                onClick={() => void store.run('missing', onNotify)}
+                onClick={() => void store.run('missing', onNotify, onRunInTerminal)}
                 className={HEADER_BUTTON}
                 style={{ backgroundColor: `${t.green}24`, color: t.green, border: `1px solid ${t.green}55` }}
               >
@@ -68,7 +69,7 @@ export function UpdatesSettings({ active, t, onNotify }: UpdatesSettingsProps) {
               <button
                 type="button"
                 disabled={Boolean(depsBusy)}
-                onClick={() => void store.run('updates', onNotify)}
+                onClick={() => void store.run('updates', onNotify, onRunInTerminal)}
                 className={HEADER_BUTTON}
                 style={{ backgroundColor: `${t.green}24`, color: t.green, border: `1px solid ${t.green}55` }}
               >
@@ -125,6 +126,11 @@ export function UpdatesSettings({ active, t, onNotify }: UpdatesSettingsProps) {
                   >
                     {dep.installed ? 'installed' : dep.required ? 'missing (required)' : 'optional'}
                   </span>
+                  {dep.requiresSudo && (dep.installed ? dep.canUpdate && dep.updateAvailable !== false : dep.canInstall) && (
+                    <span className="text-[10px] font-mono" style={{ color: t.textSecondary }} title="Runs in the built-in terminal">
+                      sudo
+                    </span>
+                  )}
                   {dep.authOk === false && (
                     <span className="text-[10px] px-1.5 py-0.5 rounded" style={{ backgroundColor: `${t.yellow}20`, color: t.yellow }}>
                       auth needed
@@ -143,7 +149,7 @@ export function UpdatesSettings({ active, t, onNotify }: UpdatesSettingsProps) {
                 <button
                   type="button"
                   disabled={Boolean(depsBusy)}
-                  onClick={() => void store.run(dep, onNotify)}
+                  onClick={() => void store.run(dep, onNotify, onRunInTerminal)}
                   className="px-2.5 py-1 rounded text-[11px] shrink-0 disabled:opacity-40"
                   title={dep.installed && dep.updateAvailable == null ? 'Latest version cannot be checked' : undefined}
                   style={{

@@ -223,6 +223,7 @@ export function syncThemeCssVars(t: ThemePalette): void {
   root.style.setProperty('--niu-scrollbar-thumb', light ? 'rgba(0, 0, 0, 0.18)' : 'rgba(255, 255, 255, 0.14)');
   root.style.setProperty('--niu-scrollbar-hover', light ? 'rgba(0, 0, 0, 0.32)' : 'rgba(255, 255, 255, 0.26)');
   root.style.setProperty('--niu-hover-surface', light ? 'rgba(0, 0, 0, 0.05)' : 'rgba(255, 255, 255, 0.06)');
+  root.style.setProperty('--niu-prompt-selection', light ? 'rgba(64, 120, 242, 0.22)' : 'rgba(97, 175, 239, 0.28)');
   root.style.colorScheme = light ? 'light' : 'dark';
 }
 

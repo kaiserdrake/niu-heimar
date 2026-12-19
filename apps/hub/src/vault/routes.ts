@@ -4,6 +4,10 @@ import type { HubDatabase } from '../db.js';
 import type { DomainName, ProposalStatus } from '../types.js';
 import { isArchivedPath, isDomain, VaultPathError } from '../vaultfs.js';
 import { cleanFeedback } from './approval.js';
+import { auditProjectDrift } from './driftAudit.js';
+import type { GitStalenessCache } from './staleness.js';
+import { memorySearchFilters, rememberMemory } from './mcp.js';
+import type { VaultRetrievalService } from './retrieval.js';
 import { buildVaultBrief } from './brief.js';
 import { domainsCompatible, VaultConflictError, VaultError, type SessionInfo, type VaultService, type NoteDetail } from './service.js';
 import type { WikiJobs } from './wikiJobs.js';
@@ -34,6 +38,9 @@ export function registerVaultRoutes(
   deps: {
     db: HubDatabase;
     vault: VaultService;
+    retrieval?: VaultRetrievalService;
+    staleness?: GitStalenessCache;
+    projectName?: (projectId: string) => string | undefined;
     sessionInfo: (id: string) => SessionInfo | undefined;
     wiki?: {
       jobs: WikiJobs;
@@ -42,7 +49,7 @@ export function registerVaultRoutes(
     /** Called after a proposal becomes approved; returns what to tell the user. */
     onApproved?: (note: NoteDetail, targetSessionId?: string) => Promise<string>;
     /** Called when the user rejects or asks for changes, with their typed details (may be empty). */
-    onFeedback?: (note: NoteDetail, verdict: 'rejected' | 'changes_requested', feedback: string) => Promise<string>;
+    onFeedback?: (note: NoteDetail, verdict: 'rejected' | 'changes_requested', feedback: string, targetSessionId?: string) => Promise<string>;
   }
 ): void {
   const { db, vault } = deps;
@@ -97,6 +104,96 @@ export function registerVaultRoutes(
       return reply.code(404).send({ error: 'Not found' });
   });
 
+  const runAsync = async <T>(reply: FastifyReply, task: () => Promise<T>) => {
+    try {
+      return await task();
+    } catch (err) {
+      return run(reply, () => { throw err; });
+    }
+  };
+  const requireRetrieval = () => {
+    if (!deps.retrieval) throw new VaultError(503, 'Memory retrieval unavailable');
+    return deps.retrieval;
+  };
+  type MemoryQuery = { Querystring: Record<string, unknown> };
+  type MemoryPost = MemoryQuery & { Body: Record<string, unknown> };
+  const memorySession = (id: unknown) => {
+    if (id === undefined) return undefined;
+    const session = typeof id === 'string' && deps.sessionInfo(id);
+    if (!session) throw new VaultError(404, 'Session not found');
+    return session;
+  };
+
+  app.post<MemoryPost>('/api/vault/memory/remember', async ({ body }, reply) =>
+    run(reply, () => {
+      const session = memorySession(body?.sessionId);
+      if (!session) throw new VaultError(400, 'sessionId is required');
+      return rememberMemory(db, session, body);
+    })
+  );
+  app.post<MemoryPost>('/api/vault/memory/audit', async ({ body, query }, reply) =>
+    runAsync(reply, async () => {
+      const session = memorySession(body?.sessionId ?? query.sessionId);
+      const domain = session ? session.domain : domainOf(body?.domain);
+      const projectId = session ? session.projectId : str(body?.projectId, 'projectId');
+      if (!projectId?.trim()) throw new VaultError(400, 'projectId is required');
+      const commitThreshold = body?.commitThreshold;
+      if (commitThreshold !== undefined && (typeof commitThreshold !== 'number' ||
+          !Number.isSafeInteger(commitThreshold) || commitThreshold < 0))
+        throw new VaultError(400, 'commitThreshold must be a non-negative integer');
+      if (!deps.staleness) throw new VaultError(503, 'Memory audit unavailable');
+      return auditProjectDrift({ db, vault, staleness: deps.staleness, domain, projectId, commitThreshold });
+    })
+  );
+  app.post<MemoryPost>('/api/vault/memory/search', async ({ body, query }, reply) =>
+    runAsync(reply, async () => {
+      const session = memorySession(body?.sessionId ?? query.sessionId);
+      const domain = session ? session.domain : domainOf(body?.domain);
+      const projectId = session ? session.projectId : typeof body?.projectId === 'string' ? body.projectId : undefined;
+      return requireRetrieval().search({ domain, projectId, ...memorySearchFilters(body ?? {}) });
+    })
+  );
+  app.post<MemoryPost>('/api/vault/memory/read', async ({ body, query }, reply) =>
+    runAsync(reply, async () => {
+      const session = memorySession(body?.sessionId ?? query.sessionId);
+      const domain = session ? session.domain : domainOf(body?.domain);
+      return requireRetrieval().read({
+        domain, id: str(body?.id, 'id'), heading: typeof body?.heading === 'string' ? body.heading : undefined,
+      });
+    })
+  );
+  app.post<MemoryPost>('/api/vault/memory/links', async ({ body, query }, reply) =>
+    runAsync(reply, async () => {
+      const session = memorySession(body?.sessionId ?? query.sessionId);
+      const domain = session ? session.domain : domainOf(body?.domain);
+      return requireRetrieval().links({ domain, id: str(body?.id, 'id') });
+    })
+  );
+  app.get<MemoryQuery>('/api/vault/memory/boot', async ({ query }, reply) =>
+    runAsync(reply, async () => {
+      const session = memorySession(query.sessionId);
+      if (!session) throw new VaultError(404, 'Session not found');
+      const activePaths = typeof query.paths === 'string'
+        ? query.paths.split(',').map(path => path.trim()).filter(Boolean) : undefined;
+      const retrieval = requireRetrieval();
+      const { buildMemoryBootBrief } = await import('./memoryBrief.js');
+      return buildMemoryBootBrief({
+        vault, retrieval, domain: session.domain, projectId: session.projectId,
+        projectName: session.projectId ? deps.projectName?.(session.projectId) : undefined,
+        sessionId: session.id, role: typeof query.role === 'string' ? query.role : 'orchestrator', activePaths,
+      });
+    })
+  );
+  app.get<MemoryQuery>('/api/vault/memory/staleness', async ({ query }, reply) =>
+    runAsync(reply, async () => {
+      const session = memorySession(query.sessionId);
+      const domain = session ? session.domain : domainOf(query.domain);
+      const projectId = typeof query.projectId === 'string' ? query.projectId : session?.projectId;
+      if (!projectId || !deps.retrieval) return { staleness: {} };
+      return { staleness: await deps.retrieval.projectStaleness(domain, projectId) };
+    })
+  );
+
   /** Listings leave archived notes out; the tree returns them as their own group. */
   const activeNotes = () => db.listVaultNotes().filter((n) => !isArchivedPath(n.rel_path));
 
@@ -117,6 +214,21 @@ export function registerVaultRoutes(
       run(reply, () => vault.dismissReturn(params.id, domainOf(body?.domain)))
   );
 
+  app.post<{ Body: Record<string, unknown> }>('/api/vault/notes/upload', async (req, reply) =>
+    run(reply, () => {
+      const body = req.body ?? {};
+      const note = vault.uploadFile({
+        domain: domainOf(body.domain),
+        folder: typeof body.folder === 'string' ? body.folder : '',
+        fileName: str(body.fileName, 'fileName'),
+        content: str(body.content, 'content'),
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        projectId: typeof body.projectId === 'string' ? body.projectId : undefined,
+      });
+      return { note: vault.detail(note.id) };
+    })
+  );
+
   app.get<{ Querystring: { domain?: string; sessionId?: string } }>('/api/vault/tree', async (req, reply) =>
     run(reply, () => vault.tree(domainOf(req.query.domain), req.query.sessionId))
   );
@@ -128,6 +240,13 @@ export function registerVaultRoutes(
 
   const wiki = deps.wiki;
   if (wiki) {
+    app.post<{ Params: { projectId: string }; Body: { domain?: unknown } }>(
+      '/api/vault/wiki/projects/:projectId/bootstrap', async ({ params, body }, reply) =>
+        runAsync(reply, async () => {
+          await wiki.jobs.queueBootstrap(domainOf(body?.domain), params.projectId);
+          return reply.code(202).send({ ok: true });
+        })
+    );
     app.get<{ Querystring: { domain?: string; sessionId?: string; projectId?: string } }>(
       '/api/vault/wiki/jobs', async ({ query }, reply) => {
         reply.header('Cache-Control', 'no-store');
@@ -297,7 +416,8 @@ export function registerVaultRoutes(
         }
         if (!current.isProposal) throw new VaultError(409, 'Not a proposal');
         const approving = req.body?.status === 'approved' && current.status !== 'approved';
-        if (approving) {
+        const requestingChanges = req.body?.status === 'changes_requested' && current.status !== 'changes_requested';
+        if (approving || requestingChanges) {
           const targetSid = req.body?.targetSessionId;
           if (typeof targetSid === 'string' && targetSid) {
             const session = deps.sessionInfo?.(targetSid);
@@ -306,7 +426,7 @@ export function registerVaultRoutes(
             if (!domainsCompatible(current.domain, session.domain)) throw new VaultError(403, 'Domain mismatch');
             validatedTargetSessionId = targetSid;
           }
-          if (!current.hasSession && !validatedTargetSessionId) throw new VaultError(409, 'No active session to approve for');
+          if (approving && !current.hasSession && !validatedTargetSessionId) throw new VaultError(409, 'No active session to approve for');
         }
         const note = vault.setStatus(req.params.id, req.body?.status as ProposalStatus, baseVersion, baseHash);
         if (approving) approved = note;
@@ -318,9 +438,12 @@ export function registerVaultRoutes(
       });
       if (verdict && deps.onFeedback) {
         const feedback = cleanFeedback(req.body?.feedback);
-        const notice = await deps.onFeedback(verdict.note, verdict.status, feedback)
+        const targetSessionId = verdict.status === 'changes_requested'
+          ? validatedTargetSessionId ?? vault.activeSessions(verdict.note.id)[0]
+          : undefined;
+        const notice = await deps.onFeedback(verdict.note, verdict.status, feedback, targetSessionId)
           .catch(() => 'The session could not be told. Tell its lead yourself.');
-        return { note: verdict.note, notice };
+        return { note: verdict.note, notice, targetSessionId };
       }
       if (!approved || !deps.onApproved) return result;
       // The approval is already saved, so a failed notice must not turn into a failed request.

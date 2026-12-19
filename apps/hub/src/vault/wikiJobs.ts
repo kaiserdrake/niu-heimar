@@ -1,6 +1,8 @@
+import { collectRepoBootstrap } from './wikiBootstrap.js';
 import { CuratorError, curatorJson } from './wikiResponse.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import picomatch from 'picomatch';
 import type { HubDatabase } from '../db.js';
 import { redactSecrets } from '../guard.js';
 import type { DomainName, ProjectConfig, RouteTarget, SessionRecord, TaskComplexity } from '../types.js';
@@ -8,11 +10,14 @@ import { domainOfPath, isDomain, sha256 } from '../vaultfs.js';
 import { VaultError, WIKI_EDIT_GRACE, type VaultService } from './service.js';
 import { appendWikiLog, hasWikiMarker, mergeWikiSections, refreshWikiPages, wikiAdr, wikiEventMarker,
   wikiLogEntry, wikiSections, withoutWikiPages, type WikiPageLink, type WikiSessionEvent } from './wikiPage.js';
-import { isWikiSpec, validWikiSpecPath, wikiAdrPath, wikiIdentity, wikiMigrationMove, wikiProjectFolder, type WikiSpecPath } from './wikiLayout.js';
+import { isWikiSpec, validWikiSpecPath, wikiAdrPath, wikiIdentity, wikiMigrationMove, wikiProjectFolder,
+  type WikiPath, type WikiSpecPath } from './wikiLayout.js';
 import { existingWikiAdr, migrateWiki, supersedeWikiAdrs } from './wikiMigrate.js';
-import { buildWikiDrafts, matchesWikiBase, matchingWikiQuotes, parseWikiChoice, wikiBodyHash, wikiCatalogue,
+import { buildMemoryCurationPrompt, buildWikiDrafts, matchesWikiBase, matchingWikiQuotes,
+  parseAndValidateMemoryDrafts, parseWikiChoice, wikiBodyHash, wikiCatalogue,
   wikiCuratedPages, wikiLinkedIds, wikiPromptPages, wikiQuoteLength, wikiSectionContract, wikiSmallProject,
-  type WikiCuratedPage, type WikiPageBase, type WikiPlan } from './wikiPlan.js';
+  type MemoryCandidateNote, type MemoryCuratorDraft, type SupersededAdrDraft,
+  type WikiCuratedPage, type WikiMemoryPage, type WikiPageBase, type WikiPlan } from './wikiPlan.js';
 import { wikiNewSpecLimit, wikiSpecLimit, wikiSpecMatches, wikiSpecs } from './wikiSpecs.js';
 import { approvalSnapshot, cleanWikiEvidence, limitWikiEvidence, wikiActivity, wikiNoteEvidence,
   type ApprovalDecision, type ApprovalSnapshot, type SessionCapture, type WikiEvidence, type WorkSnapshot } from './wikiSnapshot.js';
@@ -36,13 +41,25 @@ interface WikiJob {
 }
 
 interface WikiJobsOptions {
-  project(id: string): WikiProject | undefined;
+  project(id: string): WikiProject | ProjectConfig | undefined;
+  runRemote?: Parameters<typeof collectRepoBootstrap>[1];
   blocked(): boolean;
   route(complexity: TaskComplexity, domain: DomainName): RouteTarget & { fallback?: RouteTarget };
   run(target: RouteTarget, prompt: string, domain: DomainName, signal: AbortSignal): Promise<string>;
+  /** Optional Phase 4 hook: returns an existing note ID if summary cosine similarity >= 0.82. */
+  semanticDedup?: (domain: DomainName, projectId: string, summary: string) => Promise<string | null>;
   changed?(): void;
   log?(message: string): void;
   now?(): number;
+}
+
+function memoryPaths(json: string | null): string[] {
+  try {
+    const paths = JSON.parse(json || '[]');
+    return Array.isArray(paths) ? paths.filter((p): p is string => typeof p === 'string') : [];
+  } catch {
+    return [];
+  }
 }
 
 const WORK_PART_SIZE = 40_000;
@@ -303,14 +320,26 @@ export class WikiJobs {
     )`).run(sessionId);
   }
 
+  private hasPendingUpdate(domain: DomainName, projectId: string): boolean {
+    return Boolean(this.db.db.prepare(`SELECT 1 FROM wiki_jobs
+      WHERE domain = ? AND project_id = ? AND decision_seq = 0 AND event_key LIKE '["update",%'
+        AND state IN ('queued', 'running', 'paused')`).get(domain, projectId));
+  }
+
+  async queueBootstrap(domain: DomainName, projectId: string): Promise<void> {
+    const project = this.options.project(projectId);
+    if (!project || project.domain !== domain) throw new VaultError(404, 'Project not found in this domain');
+    if (this.hasPendingUpdate(domain, projectId)) return;
+    if (!('path' in project) || !project.path) throw new VaultError(422, 'Project repository path unavailable');
+    const bootstrap = await collectRepoBootstrap(project, this.options.runRemote);
+    this.enqueueUpdate(domain, projectId, bootstrap);
+  }
+
   async queueProject(domain: DomainName, projectId: string, past: (domain: DomainName, projectId: string,
     copiedSessions: ReadonlySet<string>) => Promise<{ evidence: WikiEvidence[]; partial: string[] }>): Promise<void> {
     const project = this.options.project(projectId);
     if (!project || project.domain !== domain) throw new VaultError(404, 'Project not found in this domain');
-    const pending = () => this.db.db.prepare(`SELECT 1 FROM wiki_jobs
-      WHERE domain = ? AND project_id = ? AND decision_seq = 0 AND event_key LIKE '["update",%'
-        AND state IN ('queued', 'running', 'paused')`).get(domain, projectId);
-    if (pending()) return;
+    if (this.hasPendingUpdate(domain, projectId)) return;
     const earlier = this.db.db.prepare(`SELECT j.*, c.session_id FROM wiki_jobs j JOIN wiki_session_copies c USING (event_key)
       WHERE j.domain = ? AND j.project_id = ? AND j.snapshot_name IS NOT NULL
         AND j.state NOT IN ('captured', 'interrupted', 'dismissed')
@@ -318,6 +347,10 @@ export class WikiJobs {
     const evidence: WikiEvidence[] = [];
     const partial: string[] = [];
     const copiedSessions = new Set<string>();
+    const touchedSet = new Set<string>();
+    let latestHeadCommit = '';
+    const diffStats: string[] = [];
+    const diffExcerpts: string[] = [];
     for (const row of earlier) {
       try {
         const copy = this.readSnapshot(row);
@@ -327,6 +360,12 @@ export class WikiJobs {
           })));
           partial.push(...copy.partial);
           copiedSessions.add(row.session_id);
+          if (copy.gitDelta) {
+            if (copy.gitDelta.headCommit) latestHeadCommit = copy.gitDelta.headCommit;
+            for (const p of copy.gitDelta.touchedPaths) touchedSet.add(p);
+            if (copy.gitDelta.diffStat) diffStats.push(copy.gitDelta.diffStat);
+            if (copy.gitDelta.diffExcerpts) diffExcerpts.push(copy.gitDelta.diffExcerpts);
+          }
         }
       } catch {
         partial.push('An earlier session copy was unavailable');
@@ -335,7 +374,24 @@ export class WikiJobs {
     const history = await past(domain, projectId, copiedSessions);
     evidence.push(...history.evidence);
     partial.push(...history.partial);
-    if (pending()) return;
+    const mergedExcerpts = diffExcerpts.join('\n\n').slice(0, 24 * 1024);
+    this.enqueueUpdate(domain, projectId, {
+      evidence, partial,
+      ...(latestHeadCommit || touchedSet.size || diffStats.length || mergedExcerpts ? {
+        gitDelta: {
+          headCommit: latestHeadCommit,
+          touchedPaths: [...touchedSet],
+          diffStat: diffStats.slice(-5).join('\n').slice(0, 4096),
+          diffExcerpts: mergedExcerpts,
+        },
+      } : {}),
+    });
+  }
+
+  private enqueueUpdate(domain: DomainName, projectId: string,
+    { evidence, partial, gitDelta }: Pick<WorkSnapshot, 'evidence' | 'partial' | 'gitDelta'>): void {
+    // Collection can yield to another update or a project configuration change.
+    if (this.hasPendingUpdate(domain, projectId)) return;
     if (this.options.project(projectId)?.domain !== domain) throw new VaultError(404, 'Project not found in this domain');
     evidence.push(...wikiNoteEvidence(this.db, { domain, projectId }));
     let at = this.now();
@@ -347,6 +403,7 @@ export class WikiJobs {
     const snapshot: WorkSnapshot = {
       domain, projectId, event: { action: 'update', capturedAt: new Date(at).toISOString() },
       evidence: limitWikiEvidence(clean, partial), partial: [...new Set(partial)],
+      gitDelta,
     };
     const name = this.writeSnapshot(workName(key), snapshot);
     this.db.db.prepare(`INSERT INTO wiki_jobs
@@ -489,7 +546,7 @@ export class WikiJobs {
     const file = path.join(this.snapshotDir, planName(job));
     if (!fs.existsSync(file)) return;
     const plan = JSON.parse(fs.readFileSync(file, 'utf8')) as WikiPlan;
-    if (plan.format !== 1 || plan.eventKey !== job.event_key || plan.projectId !== job.project_id || plan.domain !== job.domain) {
+    if ((plan.format !== 1 && plan.format !== 2) || plan.eventKey !== job.event_key || plan.projectId !== job.project_id || plan.domain !== job.domain) {
       throw new Error('Wiki result does not match the job');
     }
     return plan;
@@ -501,7 +558,7 @@ export class WikiJobs {
     this.options.changed?.();
   }
 
-  private pageBase(project: WikiProject, page: WikiCuratedPage): WikiPageBase {
+  private pageBase(project: WikiProject, page: WikiPath): WikiPageBase {
     try {
       return this.vault.wikiBase(project, page);
     } catch (err) {
@@ -703,6 +760,228 @@ export class WikiJobs {
     throw new CuratorError(failures.join(' | ') || 'No curator route available');
   }
 
+  private findMemoryCandidates(project: WikiProject, touchedPaths: string[]): {
+    candidates: MemoryCandidateNote[];
+    activeModuleCount: number;
+    activeGotchaCount: number;
+    existingAdrPages: Set<string>;
+  } {
+    const rows = this.db.db.prepare(`
+      SELECT id, title, memory_type, memory_status, paths_json, summary, markdown
+      FROM vault_notes
+      WHERE domain = ? AND project_id = ? AND deleted_at IS NULL AND delete_pending IS NULL
+        AND memory_type IN ('module', 'gotcha', 'adr')
+        AND memory_status = 'active'
+    `).all(project.domain, project.id) as Array<{
+      id: string;
+      title: string;
+      memory_type: 'module' | 'gotcha' | 'adr';
+      memory_status: 'active' | 'needs_review' | 'superseded';
+      paths_json: string;
+      summary: string;
+      markdown: string;
+    }>;
+
+    let activeModuleCount = 0;
+    let activeGotchaCount = 0;
+    const existingAdrPages = new Set<string>();
+    const scored: Array<{ note: MemoryCandidateNote; score: number }> = [];
+
+    for (const row of rows) {
+      const identity = wikiIdentity(row.id, project.id, project.domain);
+      if (!identity) continue;
+      const page = identity.page;
+      if (row.memory_type === 'module') activeModuleCount++;
+      else if (row.memory_type === 'gotcha') activeGotchaCount++;
+      else if (row.memory_type === 'adr' && page.startsWith('decisions/')) existingAdrPages.add(page);
+
+      if (!page.startsWith('modules/') && !page.startsWith('gotchas/') && !page.startsWith('decisions/')) continue;
+      const globs = memoryPaths(row.paths_json);
+
+      let score = 0;
+      if (touchedPaths.length && globs.length) {
+        for (const glob of globs) {
+          let matcher: ((p: string) => boolean) | null = null;
+          try {
+            matcher = picomatch(glob, { dot: true });
+          } catch {
+            matcher = null;
+          }
+          if (!matcher) continue;
+          for (const touched of touchedPaths) {
+            if (matcher(touched)) {
+              score = Math.max(score, glob === touched ? 1.0 : 0.7);
+            }
+          }
+        }
+      }
+      if (score > 0 || (touchedPaths.length === 0 && (row.memory_type === 'module' || row.memory_type === 'gotcha'))) {
+        if (row.memory_type === 'gotcha' && score > 0) score = Math.min(1.0, score + 0.2);
+        scored.push({
+          score,
+          note: {
+            page: page as WikiMemoryPage | `decisions/${string}`,
+            id: row.id,
+            title: row.title,
+            memoryType: row.memory_type,
+            memoryStatus: row.memory_status,
+            summary: row.summary,
+            paths: globs,
+            markdown: row.markdown,
+          },
+        });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return {
+      candidates: scored.slice(0, 8).map(item => item.note),
+      activeModuleCount,
+      activeGotchaCount,
+      existingAdrPages,
+    };
+  }
+
+  private async curateMemory(job: WikiJob, project: WikiProject, snapshot: WorkSnapshot, signal: AbortSignal): Promise<{
+    memoryPages: Partial<Record<WikiMemoryPage, MemoryCuratorDraft>>;
+    supersededAdrs: SupersededAdrDraft[];
+    notices: string[];
+    consumedCandidateIds: number[];
+  }> {
+    const hasSourcePrefix = (source: string, prefix: string) =>
+      source.startsWith(prefix) || source.includes(` · ${prefix}`);
+    const pendingCandidates = this.db.listPendingMemoryCandidates(project.domain, project.id, 20);
+    const sessionCandidates = pendingCandidates.map(c => ({
+      memoryType: c.memory_type, title: c.title, summary: c.summary, paths: memoryPaths(c.paths_json), detail: c.detail,
+    }));
+    const touchedPaths = [...new Set([
+      ...(snapshot.gitDelta?.touchedPaths ?? []), ...sessionCandidates.flatMap(c => c.paths),
+    ])];
+    const workerSummaries = snapshot.evidence.filter(item => hasSourcePrefix(item.source, 'Worker summary'));
+    const linkedNotes = snapshot.evidence.filter(item =>
+      hasSourcePrefix(item.source, 'Note ') || hasSourcePrefix(item.source, 'Proposal '));
+    const isManualUpdate = snapshot.event.action === 'update';
+    if (!pendingCandidates.length && !touchedPaths.length && !workerSummaries.length && !(isManualUpdate && linkedNotes.length)) {
+      return { memoryPages: {}, supersededAdrs: [], notices: [], consumedCandidateIds: [] };
+    }
+    const { candidates, activeModuleCount, activeGotchaCount, existingAdrPages } =
+      this.findMemoryCandidates(project, touchedPaths);
+    const newNoteLimit = snapshot.event.action === 'update' ? 5 : 2;
+    const headCommit = snapshot.gitDelta?.headCommit ?? '';
+
+    const bases: Partial<Record<WikiMemoryPage, WikiPageBase>> = {};
+    for (const candidate of candidates) {
+      if (candidate.page.startsWith('modules/') || candidate.page.startsWith('gotchas/')) {
+        bases[candidate.page as WikiMemoryPage] = this.pageBase(project, candidate.page);
+      }
+    }
+
+    const allowedTargets = this.vault.wikiLinkTargets(project.domain, project.id, new Set())
+      .filter(note => redactSecrets(note.id) === note.id)
+      .slice(0, 100);
+    const allowedNotes = allowedTargets.map(note => ({ id: note.id, title: redactSecrets(note.title) }));
+    const allowedIds = new Set(allowedTargets.map(note => note.id));
+
+    const route = this.options.route('medium', job.domain);
+    const targets = [route, route.fallback].filter((target): target is RouteTarget => Boolean(target));
+
+    for (const target of targets) {
+      try {
+        const run = (prompt: string) => {
+          this.assertActive(job, signal);
+          return this.options.run(target, prompt, job.domain, signal);
+        };
+        const basePromptInput = {
+          projectName: project.name,
+          headCommit,
+          touchedPaths,
+          diffStat: snapshot.gitDelta?.diffStat ?? '',
+          diffExcerpts: snapshot.gitDelta?.diffExcerpts ?? '',
+          workerSummaries: workerSummaries.map(item => ({ source: item.source, text: item.text })),
+          linkedNotes: linkedNotes.map(item => ({ source: item.source, text: item.text })),
+          sessionCandidates,
+          candidates,
+          newNoteLimit,
+          activeModuleCount,
+          activeGotchaCount,
+          allowedNotes,
+        };
+
+        const raw = await run(buildMemoryCurationPrompt(basePromptInput));
+        let validated = parseAndValidateMemoryDrafts(raw, {
+          projectName: project.name,
+          headCommit,
+          bases,
+          allowedIds,
+          newNoteLimit,
+          activeModuleCount,
+          activeGotchaCount,
+          existingAdrPages,
+        });
+
+        const drafts: Partial<Record<WikiMemoryPage, MemoryCuratorDraft>> = { ...validated.drafts };
+        const notices = [...validated.notices];
+        const supersededAdrs = [...validated.supersededAdrs];
+
+        // One condense retry if any memory note exceeded the 150-line cap
+        if (validated.rejectedOverLimit.length > 0) {
+          try {
+            const retryRaw = await run(buildMemoryCurationPrompt({
+              ...basePromptInput,
+              condenseRetry: validated.rejectedOverLimit,
+            }));
+            const retried = parseAndValidateMemoryDrafts(retryRaw, {
+              projectName: project.name,
+              headCommit,
+              bases,
+              allowedIds,
+              newNoteLimit,
+              activeModuleCount,
+              activeGotchaCount,
+              existingAdrPages,
+            });
+            for (const item of validated.rejectedOverLimit) {
+              const condensed = retried.drafts[item.page];
+              if (condensed) {
+                drafts[item.page] = condensed;
+              } else {
+                notices.push(`Skipped ${item.page}: exceeded 150-line limit (${item.lineCount} lines) after condense retry`);
+              }
+            }
+          } catch (err) {
+            this.assertActive(job, signal);
+            if (err instanceof VaultError) throw err;
+            for (const item of validated.rejectedOverLimit) {
+              notices.push(`Skipped ${item.page}: exceeded 150-line limit (${item.lineCount} lines)`);
+            }
+          }
+        }
+
+        // Optional Phase 4 write-time semantic dedup hook for newly created memory notes
+        if (this.options.semanticDedup) {
+          for (const [page, draft] of Object.entries(drafts) as Array<[WikiMemoryPage, MemoryCuratorDraft | undefined]>) {
+            if (!draft || draft.base || !draft.memoryMeta.summary) continue;
+            try {
+              const dupId = await this.options.semanticDedup(project.domain, project.id, draft.memoryMeta.summary);
+              if (dupId) {
+                notices.push(`Skipped ${page}: semantically duplicates ${redactSecrets(dupId)}`);
+                delete drafts[page];
+              }
+            } catch {
+              // Fail open if embedding service is unavailable
+            }
+          }
+        }
+
+        return { memoryPages: drafts, supersededAdrs, notices, consumedCandidateIds: pendingCandidates.map(c => c.id) };
+      } catch (err) {
+        if (signal.aborted || this.options.blocked() || err instanceof VaultError) throw err;
+        this.options.log?.(`Wiki memory curator attempt ${job.attempts + 1} failed on ${target.provider}`);
+      }
+    }
+    return { memoryPages: {}, supersededAdrs: [], notices: [], consumedCandidateIds: [] };
+  }
+
   private assertActive(job: WikiJob, signal: AbortSignal): void {
     if (signal.aborted || this.options.blocked()) throw new Error('Curator paused');
     if (!this.vault.wikiAvailable()) throw new VaultError(503, 'Vault unavailable');
@@ -813,6 +1092,76 @@ export class WikiJobs {
     for (const page of Object.keys(plan.pages)) if (isWikiSpec(page)) await savePage(page);
     await savePage('architecture');
     await savePage('runbook');
+
+    // Save delta-curated memory pages (modules/ and gotchas/) inside the checkpointed loop
+    if (plan.memoryPages) {
+      for (const page of Object.keys(plan.memoryPages) as WikiMemoryPage[]) {
+        const draft = plan.memoryPages[page];
+        if (!draft || draft.done) continue;
+        const base = this.pageBase(project, page);
+        if (base.unstable) {
+          wait();
+          continue;
+        }
+        if (draft.writeHash && base.note && base.note.textHash === draft.writeHash) {
+          draft.done = true;
+          persist();
+          continue;
+        }
+        if (base.lastEditAt && base.lastEditAt + WIKI_EDIT_GRACE > this.now()) {
+          wait(base.lastEditAt + WIKI_EDIT_GRACE);
+          continue;
+        }
+        attempt(() => {
+          const latest = this.vault.wikiBase(project, page).note;
+          if (latest?.id !== base.note?.id || latest?.version !== base.note?.version || latest?.textHash !== base.note?.textHash) {
+            throw new VaultError(409, 'Memory page changed before save');
+          }
+          draft.writeHash = wikiBodyHash(draft.markdown);
+          draft.writeBaseVersion = latest?.version ?? 0;
+          persist();
+          this.vault.saveWiki(project, latest, draft.markdown, {
+            page,
+            folder,
+            title: latest?.title ?? draft.title,
+            memoryMeta: draft.memoryMeta,
+          });
+          draft.done = true;
+          persist();
+        });
+      }
+    }
+
+    // Mark contradicted ADRs as superseded without deleting them
+    if (plan.supersededAdrs?.length) {
+      for (const item of plan.supersededAdrs) {
+        if (item.done) continue;
+        attempt(() => {
+          const base = this.vault.wikiBase(project, item.page).note;
+          if (!base) {
+            item.done = true;
+            persist();
+            return;
+          }
+          const line = `- Status: Superseded by [[${item.successorId}]]`;
+          const markdown = /^- Status: Superseded by \[\[/m.test(base.markdown)
+            ? base.markdown.replace(/^- Status: Superseded by \[\[[^\]]+\]\].*$/m, line)
+            : base.markdown.replace(/^(# .+\n+)/, `$1${line}\n\n`);
+          this.vault.saveWiki(project, base, markdown, {
+            page: item.page,
+            folder,
+            title: base.title,
+            hubOnly: true,
+            memoryMeta: {
+              memory_type: 'adr',
+              memory_status: 'superseded',
+            },
+          });
+          item.done = true;
+          persist();
+        });
+      }
+    }
     let adr: WikiPageLink | undefined;
     const event = snapshot.event;
     if ('noteId' in event) attempt(() => {
@@ -832,7 +1181,7 @@ export class WikiJobs {
       const marker = wikiEventMarker(event);
       if (!hasWikiMarker(markdown, marker)) {
         const entry = 'noteId' in event ? wikiLogEntry(event, '', new Set(), adr) : plan.logEntry!;
-        markdown = appendWikiLog(markdown, `${project.name} log`, [entry]);
+        markdown = appendWikiLog(markdown, 'Log', [entry]);
         this.vault.saveWiki(project, log, markdown, { page: 'log', folder, title: log?.title, hubOnly: true });
       }
       plan.logLarge = Buffer.byteLength(markdown) >= 512 * 1024;
@@ -846,6 +1195,10 @@ export class WikiJobs {
       const markdown = refreshWikiPages(body, this.vault.wikiPageLinks(project, folder), this.vault.wikiProposalLinks(project, folder));
       this.vault.saveWiki(project, index, markdown, { folder, title: index?.title, hubOnly: true });
     });
+    // Deterministically recompile _index.md after savePlan() completes
+    attempt(() => {
+      this.vault.rebuildProjectMemoryIndex(project.domain, project.id);
+    });
     if (conflictFailure) throw conflictFailure;
     if (waitUntil < Infinity) {
       this.setState(job, 'queued', 'Waiting for edited or conflicting wiki pages', waitUntil);
@@ -854,6 +1207,7 @@ export class WikiJobs {
     const notices = [...plan.dropped.map(page => `Skipped ${redactSecrets(page)}: no matching source quote`), ...(plan.specNotices ?? [])];
     if (plan.logLarge) notices.push('The project wiki log reached 512 KB');
     this.setState(job, 'succeeded', notices.join('. ') || null);
+    if (plan.consumedCandidateIds?.length) this.db.markMemoryCandidatesConsumed(plan.consumedCandidateIds);
   }
 
   private async process(job: WikiJob, signal: AbortSignal): Promise<void> {
@@ -900,10 +1254,17 @@ export class WikiJobs {
       }
       this.setState(job, 'running');
       const result = await this.curate(job, project, snapshot, signal);
+      const memory = 'evidence' in snapshot
+        ? await this.curateMemory(job, project, snapshot, signal)
+        : { memoryPages: {}, supersededAdrs: [], notices: [], consumedCandidateIds: [] };
       const plan: WikiPlan = {
-        format: 1, eventKey: job.event_key, domain: job.domain, projectId: job.project_id,
-        source: result.source, pages: result.pages, logEntry: result.logEntry, adr: result.adr, dropped: result.dropped,
-        specNotices: result.specNotices,
+        format: 2, eventKey: job.event_key, domain: job.domain, projectId: job.project_id,
+        source: result.source, pages: result.pages,
+        ...(Object.keys(memory.memoryPages).length ? { memoryPages: memory.memoryPages } : {}),
+        ...(memory.consumedCandidateIds.length ? { consumedCandidateIds: memory.consumedCandidateIds } : {}),
+        ...(memory.supersededAdrs.length ? { supersededAdrs: memory.supersededAdrs } : {}),
+        logEntry: result.logEntry, adr: result.adr, dropped: result.dropped,
+        specNotices: [...result.specNotices, ...memory.notices],
       };
       this.writeSnapshot(planName(job), plan);
       await this.savePlan(job, project, snapshot, plan, signal, false);

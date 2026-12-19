@@ -53,12 +53,23 @@ export function createUpdatesStore(request: Request) {
     }
   }
 
-  async function run(action: 'missing' | 'updates' | 'self' | DepStatusItem, notify: (msg: string) => void) {
+  async function run(
+    action: 'missing' | 'updates' | 'self' | DepStatusItem,
+    notify: (msg: string) => void,
+    runInTerminal?: (command: string) => void,
+  ) {
     if (state.busy || !state.status) return;
     const actions = updateActions(state.status);
     if (action === 'missing' && !actions.installMissing || action === 'self' && !actions.selfUpdate) return;
-    const targets = action === 'updates' ? actions.updates : [action];
-    if (!targets.length) return;
+    const { dependencies } = state.status;
+    const selected = action === 'missing' ? dependencies.filter(d => d.required && !d.installed && d.canInstall)
+      : action === 'updates' ? actions.updates : action === 'self' ? [] : [action];
+    const interactive = selected.filter(d => d.requiresSudo);
+    // The unscoped missing endpoint would also attempt the interactive installs.
+    const targets: ('self' | 'missing' | DepStatusItem)[] =
+      action === 'self' || (action === 'missing' && !interactive.length)
+        ? [action] : selected.filter(d => !d.requiresSudo);
+    if (!targets.length && !interactive.length) return;
     ++revision;
     patch({ busy: typeof action === 'string' ? action : action.id, error: null, log: '', checking: false });
     const failures: string[] = [];
@@ -81,9 +92,23 @@ export function createUpdatesStore(request: Request) {
         patch({ log: state.log + 'Error: ' + message(err) + '\n' });
       }
     }
+    if (interactive.length) {
+      try {
+        if (!runInTerminal || interactive.some(d => !d.terminalCmd)) {
+          throw new Error('Dependency terminal command unavailable');
+        }
+        runInTerminal(interactive.map(d => d.terminalCmd).join(' && '));
+      } catch (err) {
+        failures.push(message(err));
+      }
+    }
     const error = failures.length ? 'Failed: ' + failures.join(', ') : null;
     patch({ busy: null, progress: '', error });
-    void refresh();
+    if (targets.length) void refresh();
+    if (interactive.length) {
+      if (error) notify(error);
+      return;
+    }
     notify(error ?? (action === 'updates' ? `Updated ${targets.length} dependencies` : 'Operation complete'));
   }
 

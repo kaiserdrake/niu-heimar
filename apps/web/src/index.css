@@ -81,6 +81,56 @@
   color: var(--niu-text-muted);
 }
 
+/* ADE chat prompt syntax-highlight mirrored backdrop & textarea parity */
+.niu-prompt-backdrop,
+.niu-prompt-textarea {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  box-sizing: border-box;
+  font-family: inherit;
+  font-weight: 400;
+  font-style: normal;
+  letter-spacing: normal;
+  word-spacing: normal;
+  line-height: 1.625;
+  tab-size: 4;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
+  text-align: left;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+}
+
+.niu-prompt-backdrop {
+  scrollbar-color: transparent transparent;
+}
+
+.niu-prompt-backdrop::-webkit-scrollbar-thumb,
+.niu-prompt-backdrop::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.niu-prompt-token {
+  border-radius: 3px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.niu-prompt-textarea::placeholder {
+  color: var(--niu-text-muted);
+  -webkit-text-fill-color: var(--niu-text-muted);
+  opacity: 1;
+}
+
+.niu-prompt-textarea::selection {
+  background-color: var(--niu-prompt-selection, rgba(97, 175, 239, 0.28));
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
 .niu-hover-surface:hover {
   background-color: var(--niu-hover-surface);
 }

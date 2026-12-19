@@ -27,6 +27,11 @@ import { INTERNAL_PROMPT_MARKER, readClaudePermissionMode, readRichAgentTranscri
 import { TranscriptResolver } from './transcriptResolver.js';
 import { notifyApproval, notifyFeedback, type ApprovalDeps } from './vault/approval.js';
 import { buildVaultBrief } from './vault/brief.js';
+import { buildMemoryBootBrief, extractPathsFromTask } from './vault/memoryBrief.js';
+import { VaultRetrievalService } from './vault/retrieval.js';
+import { VaultEmbeddingService } from './vault/embeddings.js';
+import { auditProjectDrift } from './vault/driftAudit.js';
+import { GitStalenessCache, type RemoteCommandRunner } from './vault/staleness.js';
 import { forwardVaultEvents, registerVaultRoutes } from './vault/routes.js';
 import { VaultError, VaultService, type SessionInfo } from './vault/service.js';
 import { WikiJobs } from './vault/wikiJobs.js';
@@ -528,6 +533,17 @@ function vaultSessionInfo(sessionId: string): SessionInfo | undefined {
 }
 
 const vault = new VaultService(db, { sessionInfo: vaultSessionInfo, project: id => projectsById.get(id) });
+const runRemote: RemoteCommandRunner = (project, command, cwd) => workspace.runCommand(project, command, cwd);
+const stalenessCache = new GitStalenessCache({
+  getProject: id => projectsById.get(id),
+  runRemote,
+});
+const vaultRetrieval = new VaultRetrievalService({ db, vault, staleness: stalenessCache });
+const vaultEmbeddings = new VaultEmbeddingService({ db, vault });
+vaultRetrieval.setSemanticFallback(vaultEmbeddings.semanticFallback);
+const unsubscribeEmbeddings = vault.subscribe(e => {
+  if (e.type === 'updated') vaultEmbeddings.enqueueNote(e.note.id);
+});
 forwardVaultEvents(vault, emitEvent);
 
 const researchService = new ResearchService({
@@ -627,8 +643,25 @@ const DELEGATION_BRIEF_CLOSE = '</niu-delegation-policy>';
  * Tells a Main Lead that it is an orchestrator inside niu-heimar and how to hand work to routed workers.
  * Without this, nothing in the lead's context mentions the delegate API, so it just does everything itself.
  */
-function buildLeadDelegationBrief(sessionId: string): string {
-  const hubUrl = `http://${HUB_HOST === '0.0.0.0' ? '127.0.0.1' : HUB_HOST}:${HUB_PORT}`;
+const hubUrl = `http://${HUB_HOST === '0.0.0.0' ? '127.0.0.1' : HUB_HOST}:${HUB_PORT}`;
+
+async function sessionMemoryBrief(sessionId: string, role: string, activePaths?: string[]): Promise<string> {
+  const info = vaultSessionInfo(sessionId);
+  if (!info) return '';
+  try {
+    const brief = await buildMemoryBootBrief({
+      vault, retrieval: vaultRetrieval, domain: info.domain, projectId: info.projectId,
+      projectName: projectsById.get(info.projectId)?.name, sessionId, role, activePaths, hubUrl,
+    });
+    return brief.text;
+  } catch (err) {
+    app.log.warn({ err, sessionId }, 'Unable to build vault memory brief');
+    return '';
+  }
+}
+
+async function buildLeadDelegationBrief(sessionId: string): Promise<string> {
+  const memory = await sessionMemoryBrief(sessionId, 'orchestrator');
   return [
     DELEGATION_BRIEF_OPEN,
     'You are the Main Lead orchestrator of a niu-heimar session. Do not do all the work yourself:',
@@ -643,6 +676,7 @@ function buildLeadDelegationBrief(sessionId: string): string {
     router.renderDelegationPolicy(sessionId, hubUrl, vaultSessionInfo(sessionId)?.domain),
     '',
     buildSessionVaultBrief(sessionId),
+    ...(memory ? [memory] : []),
     DELEGATION_BRIEF_CLOSE,
   ].join('\n');
 }
@@ -960,6 +994,8 @@ registerAuthRoutes(app);
 // "Stop and block" from the lock screen: every agent terminal is killed and none can start until unlock.
 let agentsBlocked = false;
 const wikiJobs = new WikiJobs(db, vault, {
+  runRemote,
+  semanticDedup: (domain, projectId, summary) => vaultEmbeddings.findDuplicateSummary(domain, projectId, summary),
   project: id => projectsById.get(id),
   blocked: () => agentsBlocked,
   route(complexity, domain) {
@@ -1591,7 +1627,6 @@ app.post<{
 
 app.get<{ Querystring: { sessionId?: string } }>('/api/routing/policy', async (req) => {
   const sid = req.query?.sessionId || '<session-id>';
-  const hubUrl = `http://${HUB_HOST === '0.0.0.0' ? '127.0.0.1' : HUB_HOST}:${HUB_PORT}`;
   return { policy: router.renderDelegationPolicy(sid, hubUrl, vaultSessionInfo(sid)?.domain) };
 });
 
@@ -1923,7 +1958,7 @@ app.put<{ Body: RoutingConfigFile; Querystring: { domain?: DomainName } }>('/api
 });
 
 const scopedMcps = registerSessionMcps(app, vault, vaultSessionInfo, () => mcpServers,
-  `http://${HUB_HOST === '0.0.0.0' ? '127.0.0.1' : HUB_HOST}:${HUB_PORT}`);
+  hubUrl, vaultRetrieval, db);
 app.post<{ Body: McpServerConfig }>('/api/mcps', async (req) => {
   mcpServers = [...mcpServers, req.body];
   fs.writeFileSync(path.join(ROOT_DIR, 'config/mcps.json'), JSON.stringify({ servers: mcpServers }, null, 2));
@@ -2229,6 +2264,7 @@ app.post<{
     taskType?: string;
     complexity?: TaskComplexity;
     task: string;
+    activePaths?: string[];
     provider?: ProviderId;
     model?: string;
     effort?: string;
@@ -2239,6 +2275,10 @@ app.post<{
 }>('/api/sessions/:id/spawn', async (req, reply) => {
   if (router.isHubOnlyRole(req.body?.role) || router.isHubOnlyRole(req.body?.taskType)) {
     return reply.code(403).send({ error: 'This role is reserved for the hub' });
+  }
+  const { task, activePaths } = req.body;
+  if (activePaths !== undefined && (!Array.isArray(activePaths) || activePaths.some(p => typeof p !== 'string'))) {
+    return reply.code(400).send({ error: 'activePaths must be an array of strings' });
   }
   const sess = db.getSession(req.params.id);
   if (!sess) return reply.code(404).send({ error: 'Session not found' });
@@ -2274,10 +2314,12 @@ app.post<{
     (parentHerdrId ? `${sess.id}:${parentHerdrId}` : null);
 
   // Workers get the vault rules directly, so it does not depend on the lead passing them on.
-  const workerTask =
-    req.body.task && !req.body.task.includes('<niu-vault>')
-      ? `${req.body.task}\n\n${buildSessionVaultBrief(sess.id)}`
-      : req.body.task;
+  let workerTask = task;
+  if (task && !task.includes('<niu-vault>')) workerTask += `\n\n${buildSessionVaultBrief(sess.id)}`;
+  if (task && !task.includes('<niu-vault-memory>')) {
+    const memory = await sessionMemoryBrief(sess.id, resolved.normalizedRole, activePaths ?? extractPathsFromTask(task));
+    if (memory) workerTask += `\n\n${memory}`;
+  }
 
   // Codex and Antigravity workers follow a lead running in Auto; otherwise they stop at every prompt.
   // Codex stays sandboxed. Antigravity's Auto skips every check: its reviewed `--mode auto` needs a
@@ -2619,6 +2661,7 @@ app.post<{
     taskType?: string;
     complexity?: TaskComplexity;
     task: string;
+    activePaths?: string[];
     provider?: ProviderId;
     model?: string;
     effort?: string;
@@ -2765,7 +2808,7 @@ app.patch<{
       sessionId: sess.id,
       role: 'orchestrator',
       name: 'Main Lead',
-      task: handoffTask ? `${buildLeadDelegationBrief(sess.id)}\n\n${handoffTask}` : handoffTask,
+      task: handoffTask ? `${await buildLeadDelegationBrief(sess.id)}\n\n${handoffTask}` : handoffTask,
       bypassPermissions: Boolean(req.body.bypassPermissions),
       permissionMode: req.body.permissionMode,
       addDirs: sessionVaultDirs(sess.id),
@@ -2977,7 +3020,7 @@ app.post<{
     if (agent?.role === 'orchestrator' && !req.body.btw) {
       const briefKey = `${sess.id}:${agent.herdr_id}`;
       if (!briefedLeads.has(briefKey)) {
-        promptText = `${buildLeadDelegationBrief(sess.id)}\n\n${promptText}`;
+        promptText = `${await buildLeadDelegationBrief(sess.id)}\n\n${promptText}`;
       }
     }
     const runId = req.body.runId || `run-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
@@ -3750,6 +3793,9 @@ const approvalDeps = (_note: { id: string }, targetSessionId?: string): Approval
 });
 
 registerVaultRoutes(app, {
+  staleness: stalenessCache,
+  retrieval: vaultRetrieval,
+  projectName: id => projectsById.get(id)?.name,
   db,
   vault,
   sessionInfo: vaultSessionInfo,
@@ -3764,7 +3810,8 @@ registerVaultRoutes(app, {
     });
     return result;
   },
-  onFeedback: (note, verdict, feedback) => notifyFeedback(note, verdict, feedback, approvalDeps(note)),
+  onFeedback: (note, verdict, feedback, targetSessionId) =>
+    notifyFeedback(note, verdict, feedback, approvalDeps(note, targetSessionId)),
 });
 
 registerSkillRoutes(app, {
@@ -4313,6 +4360,10 @@ app.post<{ Params: { id: string }; Body: { text?: string; execute?: boolean } }>
   }
 );
 
+app.get('/ws/deps-terminal', { websocket: true }, (socket) => {
+  terminals.attachDependencyTerminal(socket, ROOT_DIR, depsManager.terminalCommands());
+});
+
 app.get('/ws/tmux', { websocket: true }, async (socket) => {
   await terminals.attachGlobalTmux(socket);
 });
@@ -4383,6 +4434,24 @@ const stopHcEvents = herdr.startEventStream((ev) => {
   }
 });
 
+async function auditLocalProjects() {
+  for (const project of projectsById.values()) {
+    if (project.type !== 'local') continue;
+    const { domain, id: projectId } = project;
+    try {
+      const { flagged } = await auditProjectDrift({ db, vault, staleness: stalenessCache, domain, projectId });
+      if (flagged.length) app.log.info({ domain, projectId, flagged: flagged.length }, 'Vault memory needs review');
+    } catch {
+      // A project may be unavailable. Continue with the others and retry next cycle.
+    }
+  }
+}
+let driftAudit: Promise<void> | undefined;
+const driftAuditTimer = setInterval(() => {
+  driftAudit ??= auditLocalProjects().finally(() => { driftAudit = undefined; });
+}, 6 * 60 * 60 * 1000);
+driftAuditTimer.unref();
+
 let transcriptLinkTimer: ReturnType<typeof setInterval>;
 
 app.addHook('onClose', async () => {
@@ -4391,8 +4460,14 @@ app.addHook('onClose', async () => {
   usageLimits.stopBackgroundPolling();
   stopHcEvents();
   clearInterval(transcriptLinkTimer);
+  clearInterval(driftAuditTimer);
+  await driftAudit;
   await wikiJobs.stop();
   await automationService?.stop();
+  unsubscribeEmbeddings();
+  vaultEmbeddings.dispose();
+  vaultRetrieval.dispose();
+  stalenessCache.dispose();
   vault.stop();
   skillsService.stop();
 });

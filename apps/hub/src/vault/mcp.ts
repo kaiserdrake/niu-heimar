@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { isMcpAllowedInDomain } from '../guard.js';
-import type { McpServerConfig } from '../types.js';
+import type { HubDatabase } from '../db.js';
+import { checkFilePathGuard, isMcpAllowedInDomain, redactSecrets } from '../guard.js';
+import type { McpServerConfig, MemoryType } from '../types.js';
 import { isDomain } from '../vaultfs.js';
-import { WIKI_WRITE_PROTECTED, type SessionInfo, type VaultService } from './service.js';
+import type { MemorySearchInput, VaultRetrievalService } from './retrieval.js';
+import { WIKI_WRITE_PROTECTED, VaultError, type SessionInfo, type VaultService } from './service.js';
 
 const string = { type: 'string' };
 const tool = (name: string, properties: Record<string, object>, required = Object.keys(properties)) =>
   ({ name, inputSchema: { type: 'object', properties, required, additionalProperties: false } });
-const tools = [
+const noteTools = [
   tool('list_notes', {}),
   tool('search_notes', { query: string }),
   tool('read_note', { id: string }),
@@ -16,7 +18,75 @@ const tools = [
   tool('save_note', { id: string, markdown: string, baseVersion: { type: 'integer' }, baseHash: string }),
 ];
 
-function call(vault: VaultService, session: SessionInfo, name: string, args: Record<string, unknown>) {
+const memoryTypes: MemoryType[] = ['adr', 'module', 'gotcha', 'invariant', 'spec'];
+const memoryTools = [
+  tool('vault_search', {
+    query: string,
+    active_paths: { type: 'array', items: string },
+    types: { type: 'array', items: { ...string, enum: memoryTypes } },
+    scope: { ...string, enum: ['project', 'domain'] },
+    limit: { type: 'number' },
+  }, []),
+  tool('vault_read', { id: string, heading: string }, ['id']),
+  tool('vault_links', { id: string }),
+];
+
+const candidateTypes = ['gotcha', 'module', 'invariant', 'adr'];
+const rememberTool = tool('vault_remember', {
+  memory_type: { ...string, enum: candidateTypes, default: 'gotcha' },
+  title: { ...string, minLength: 1, maxLength: 120 },
+  summary: { ...string, minLength: 1, maxLength: 240 },
+  paths: { type: 'array', maxItems: 15, items: { ...string, maxLength: 120 } },
+  detail: { ...string, maxLength: 1000 },
+}, ['title', 'summary']);
+
+class CandidateError extends VaultError {}
+
+export function rememberMemory(db: HubDatabase, session: SessionInfo, args: Record<string, unknown>) {
+  if (session.archived) throw new CandidateError(403, 'Session is archived');
+  if (!session.projectId) throw new CandidateError(400, 'Session has no project');
+  if (db.countSessionMemoryCandidates(session.id) >= 10)
+    throw new CandidateError(429, 'Session memory candidate limit (10) reached');
+
+  const { memory_type = 'gotcha', title, summary, paths = [], detail = '' } = args;
+  if (typeof memory_type !== 'string' || !candidateTypes.includes(memory_type))
+    throw new CandidateError(400, 'Invalid memory_type');
+  if (typeof title !== 'string' || !title.trim() || title.length > 120)
+    throw new CandidateError(400, 'Title must be non-empty and at most 120 characters');
+  if (typeof summary !== 'string' || !summary.trim() || summary.length > 240)
+    throw new CandidateError(400, 'Summary must be non-empty and at most 240 characters');
+  if (typeof detail !== 'string' || detail.length > 1000)
+    throw new CandidateError(400, 'Detail must be a string of at most 1000 characters');
+  if (!Array.isArray(paths) || paths.length > 15 || paths.some(path =>
+    typeof path !== 'string' || !path.trim() || path.length > 120 || !checkFilePathGuard(path).allowed))
+    throw new CandidateError(400, 'Invalid or protected memory paths');
+
+  const id = db.addMemoryCandidate({
+    domain: session.domain, project_id: session.projectId, session_id: session.id, memory_type,
+    title: redactSecrets(title.trim()), summary: redactSecrets(summary.trim()),
+    paths_json: JSON.stringify(paths), detail: redactSecrets(detail),
+  });
+  return { ok: true, id, queued: true };
+}
+
+// Both transports accept the same filters. Domain and project come from the caller separately.
+export function memorySearchFilters(args: Record<string, unknown>): Omit<MemorySearchInput, 'domain' | 'projectId'> {
+  const { scope, query, active_paths, types, limit } = args;
+  const strings = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every(item => typeof item === 'string');
+  const validTypes = (value: unknown): value is MemoryType[] =>
+    strings(value) && value.every(item => memoryTypes.some(type => type === item));
+  if ((scope !== undefined && scope !== 'project' && scope !== 'domain') ||
+      (query !== undefined && typeof query !== 'string') ||
+      (active_paths !== undefined && !strings(active_paths)) ||
+      (types !== undefined && !validTypes(types)) ||
+      (limit !== undefined && typeof limit !== 'number'))
+    throw new VaultError(400, 'Invalid memory search filters');
+  return { scope, query, active_paths, types, limit };
+}
+
+function call(vault: VaultService, session: SessionInfo, name: string, args: Record<string, unknown>,
+  tools: typeof noteTools, retrieval?: VaultRetrievalService, db?: HubDatabase) {
   const { domain } = session;
   const schema = tools.find(t => t.name === name)?.inputSchema;
   if (!schema || Object.keys(args).some(k => !Object.hasOwn(schema.properties, k)) ||
@@ -26,6 +96,12 @@ function call(vault: VaultService, session: SessionInfo, name: string, args: Rec
     if (typeof value !== 'string') throw Error();
     return value;
   };
+  if (db && name === 'vault_remember') return rememberMemory(db, session, args);
+  if (retrieval && name === 'vault_search')
+    return retrieval.search({ domain, projectId: session.projectId, ...memorySearchFilters(args) });
+  if (retrieval && name === 'vault_read')
+    return retrieval.read({ domain, id: text('id'), heading: args.heading === undefined ? undefined : text('heading') });
+  if (retrieval && name === 'vault_links') return retrieval.links({ domain, id: text('id') });
   if (name === 'create_note') {
     const folder = args.folder === undefined ? '' : text('folder');
     const row = vault.create({ domain, sessionId: session.id, title: text('title'), markdown: text('markdown'),
@@ -60,7 +136,9 @@ const isVault = (m: McpServerConfig) => m.id === 'obsidian-vault-mcp' || m.name 
 // Replace legacy shared-root commands at discovery, including local overrides.
 // Each opaque URL is bound to one session and invalidated on restart or domain change.
 export function registerSessionMcps(app: FastifyInstance, vault: VaultService,
-  lookup: (id: string) => SessionInfo | undefined, servers: () => McpServerConfig[], origin: string) {
+  lookup: (id: string) => SessionInfo | undefined, servers: () => McpServerConfig[], origin: string,
+  retrieval?: VaultRetrievalService, db?: HubDatabase) {
+  const tools = [...noteTools, ...(retrieval ? memoryTools : []), ...(db ? [rememberTool] : [])];
   const bindings = new Map<string, SessionInfo>();
   function scoped(session?: SessionInfo) {
     let url: string | undefined;
@@ -94,10 +172,10 @@ export function registerSessionMcps(app: FastifyInstance, vault: VaultService,
     if (body.method !== 'tools/call' || !body.params)
       return { ...rpc, error: { code: -32601, message: 'Unknown method' } };
     try {
-      const value = call(vault, session, body.params.name, body.params.arguments ?? {});
+      const value = await call(vault, session, body.params.name, body.params.arguments ?? {}, tools, retrieval, db);
       return { ...rpc, result: { content: [{ type: 'text', text: JSON.stringify(value) }] } };
     } catch (err) {
-      const text = err instanceof Error && err.message === WIKI_WRITE_PROTECTED
+      const text = err instanceof CandidateError || (err instanceof Error && err.message === WIKI_WRITE_PROTECTED)
         ? err.message : 'Invalid request, unavailable note or stale edit';
       return { ...rpc, result: { isError: true, content: [{ type: 'text', text }] } };
     }

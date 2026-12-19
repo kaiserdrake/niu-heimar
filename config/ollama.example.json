@@ -6,6 +6,7 @@
       "apiKeyFile": "",
       "allowDomains": ["PERSONAL", "WORK", "EXTRAS"],
       "defaultModel": "qwen2.5-coder:32b",
+      "embeddingModel": "nomic-embed-text",
       "timeoutMs": 60000
     },
     {
@@ -14,6 +15,7 @@
       "apiKeyFile": "",
       "allowDomains": ["PERSONAL", "WORK", "EXTRAS"],
       "defaultModel": "qwen2.5-coder:3b",
+      "embeddingModel": "nomic-embed-text",
       "timeoutMs": 30000
     }
   ]

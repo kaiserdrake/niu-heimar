@@ -45,7 +45,7 @@ import { setTabStatus, type TabStatus } from './lib/tabStatus';
 import type { HealthcheckReport } from './components/HealthcheckPanel';
 import type { SettingsTabId } from './views/SettingsView';
 import { LiveSessionDiffDrawer, ProviderIcon, TerminalSendContext, parseUnifiedDiffFiles } from './HerdrChat';
-import { HerdrPtyGrid, resolvePtySlotWorkers } from './HerdrPtyGrid';
+import { HerdrPtyGrid, resolvePtySlotWorkers, type LeadLoadState } from './HerdrPtyGrid';
 import { XtermPane } from './XtermPane';
 import { MachineProjectsModal } from './components/MachineProjectsModal';
 import { McpAddForm } from './components/McpAddForm';
@@ -128,6 +128,9 @@ import { MobileSessionsList, type MobileSessionAttention } from './components/mo
 // Secondary views/panes are code-split: they load on first use instead of in the initial bundle.
 const GitVcsPluginPane = lazy(() => import('./panes/GitVcsPluginPane').then((m) => ({ default: m.GitVcsPluginPane })));
 const DiffView = lazy(() => import('./views/DiffView').then((m) => ({ default: m.DiffView })));
+const preloadNotes = () => {
+  void import('./views/NotesVaultView');
+};
 const NotesVaultView = lazy(() => import('./views/NotesVaultView').then((m) => ({ default: m.NotesVaultView })));
 const ResearchView = lazy(() => import('./views/ResearchView').then((m) => ({ default: m.ResearchView })));
 const RoutingView = lazy(() => import('./views/RoutingView').then((m) => ({ default: m.RoutingView })));
@@ -192,6 +195,7 @@ function mergeRichLeadTranscript(
 // ============================================================================
 
 const WIKI_UPDATE_COMMAND = '/wiki-update';
+const WIKI_BOOTSTRAP_COMMAND = '/wiki-bootstrap';
 const TOAST_DURATION_MS = 3500;
 const NOTES_TOAST_DURATION_MS = 3000;
 
@@ -346,6 +350,11 @@ export default function App() {
   }, [paneGaps]);
 
   const [activeNav, setActiveNav] = useState<NavId>(initialRoute.activeNav);
+  const [notesVisited, setNotesVisited] = useState(false);
+  useEffect(() => {
+    if (activeNav === 'notes') setNotesVisited(true);
+  }, [activeNav]);
+
   const activeNavRef = useRef(activeNav);
   activeNavRef.current = activeNav;
   const [selectedAutomationId, setSelectedAutomationId] = useState<string | null>(initialRoute.initialAutomationId);
@@ -362,6 +371,28 @@ export default function App() {
   quakeOpenRef.current = quakeOpen;
   const doubleEscapeRef = useRef(doubleEscapeDetector());
   const [quakeConn, setQuakeConn] = useState<QuakeConnState>('idle');
+  const [dependencyRun, setDependencyRun] = useState<{ command: string; id: number } | null>(null);
+  const dependencyCommand = dependencyRun?.command;
+  // Hiding the drawer must not kill an in-progress package manager.
+  useEffect(() => {
+    if (dependencyRun && !quakeOpen && quakeConn === 'exited') {
+      setDependencyRun(null);
+      setQuakeConn('idle');
+    }
+  }, [dependencyRun, quakeOpen, quakeConn]);
+
+  const runDependencyInTerminal = (command: string) => {
+    setSettingsOpen(false);
+    setQuakeOpen(true);
+    setQuakeFocusSeq(s => s + 1);
+    if (dependencyCommand && quakeConn !== 'exited') {
+      throw new Error('Finish the current terminal operation first, then retry');
+    }
+    setQuakeConn('connecting');
+    setDependencyRun(prev => ({ command, id: (prev?.id ?? 0) + 1 }));
+    flashPill('Opened terminal for sudo. Click Recheck in Updates when done.');
+  };
+
   const toggleQuakeTerminal = () => {
     setQuakeOpen((prev) => {
       const next = !prev;
@@ -603,6 +634,16 @@ export default function App() {
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
   const [bootState, setBootState] = useState<'loading' | 'ready' | 'error'>('loading');
+  useEffect(() => {
+    if (bootState !== 'ready') return;
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(preloadNotes);
+      return () => window.cancelIdleCallback(id);
+    }
+    const id = window.setTimeout(preloadNotes, 1500);
+    return () => window.clearTimeout(id);
+  }, [bootState]);
+
   const [bootError, setBootError] = useState<string | null>(null);
   /** Bumped on agent activity in the active session; the Files tab refreshes (debounced) on change. */
   const [filesDirtySeq, setFilesDirtySeq] = useState(0);
@@ -786,7 +827,8 @@ export default function App() {
     setAdeSuggestion(null);
   };
 
-  const [loadingLead, setLoadingLead] = useState(false);
+  const [leadLoadState, setLeadLoadState] = useState<LeadLoadState>('idle');
+  const leadRequestRef = useRef(0);
 
   const syncBlockedAgentNode = (sid: string, node: AgentNode) => {
     if (!sid || !node?.herdr_id) return;
@@ -844,27 +886,13 @@ export default function App() {
 
   const loadSessionAgents = async (sid: string, ensureLead = true) => {
     if (!sid) return;
-    if (ensureLead) setLoadingLead(true);
-    const requestedAt = Date.now();
-    try {
-      const currentMode = permissionModeRef.current;
-      const data = ensureLead
-        ? await hubFetch<{ nodes: AgentNode[]; edges: AgentEdge[]; leadHerdrId?: string }>(
-            `/api/sessions/${encodeURIComponent(sid)}/ensure-lead`,
-            {
-              method: 'POST',
-              body: JSON.stringify({
-                bypassPermissions: currentMode === 'auto',
-                permissionMode: currentMode,
-              }),
-            }
-          )
-        : await hubFetch<{ nodes: AgentNode[]; edges: AgentEdge[] }>(
-            `/api/sessions/${encodeURIComponent(sid)}/agents`
-          );
+    type Graph = { nodes: AgentNode[]; edges: AgentEdge[] };
+    const base = `/api/sessions/${encodeURIComponent(sid)}`;
+    const request = ensureLead ? ++leadRequestRef.current : leadRequestRef.current;
+    const isCurrent = () => sid === activeSessionIdRef.current && request === leadRequestRef.current;
+    const applyGraph = (data: Graph, requestedAt: number) => {
+      if (!isCurrent()) return;
       syncBlockedSessionNodes(sid, data.nodes);
-      // Drop responses for a session the user has already switched away from.
-      if (sid !== activeSessionIdRef.current) return;
       setAgents(mergeFetchedAgents(data.nodes, requestedAt, statusSnapshotRef.current));
       setEdges(data.edges);
       const fallback = (data.nodes.find(isLeadNode) || data.nodes[0])?.herdr_id;
@@ -874,10 +902,36 @@ export default function App() {
         setActiveHerdrId(keepOrFallback);
         setSelectedNodeId(keepOrFallback);
       }
+    };
+    const reportError = (err: unknown) => {
+      if (isCurrent()) notifyError(`Could not load agents: ${errorMessage(err)}`);
+    };
+    const ensure = async () => {
+      const requestedAt = Date.now();
+      const permissionMode = permissionModeRef.current;
+      const data = await hubFetch<Graph>(`${base}/ensure-lead`, {
+        method: 'POST',
+        body: JSON.stringify({ bypassPermissions: permissionMode === 'auto', permissionMode }),
+      });
+      applyGraph(data, requestedAt);
+    };
+
+    if (ensureLead && (!agents.length || sid !== activeSessionId)) setLeadLoadState('restoring');
+    try {
+      const requestedAt = Date.now();
+      const data = await hubFetch<Graph>(`${base}/agents`);
+      if (!isCurrent()) return;
+      if (!ensureLead || data.nodes.some(isLeadNode)) {
+        applyGraph(data, requestedAt);
+        if (ensureLead) void ensure().catch(reportError);
+        return;
+      }
+      setLeadLoadState('starting');
+      await ensure();
     } catch (err) {
-      if (sid === activeSessionIdRef.current) notifyError(`Could not load agents: ${errorMessage(err)}`);
+      reportError(err);
     } finally {
-      if (ensureLead && sid === activeSessionIdRef.current) setLoadingLead(false);
+      if (ensureLead && isCurrent()) setLeadLoadState('idle');
     }
   };
 
@@ -931,7 +985,7 @@ export default function App() {
     openNoteEditor(noteId);
   };
 
-  const handleProposalApproved = (proposalSessionId?: string | null) => {
+  const openProposalSession = (proposalSessionId?: string | null) => {
     if (
       proposalSessionId &&
       proposalSessionId !== activeSessionIdRef.current &&
@@ -2664,6 +2718,25 @@ export default function App() {
     }
   };
 
+  const runWikiBootstrap = async () => {
+    const session = sessions.find((entry) => entry.id === activeSessionId);
+    const project = projects.find((entry) => entry.id === session?.project_id);
+    if (!session || !project) {
+      notifyError('Wiki bootstrap requires an active session with a project');
+      return;
+    }
+    const { domain, id: projectId } = project;
+    try {
+      await hubFetch<{ ok: true }>(`/api/vault/wiki/projects/${encodeURIComponent(projectId)}/bootstrap`, {
+        method: 'POST', body: JSON.stringify({ domain }),
+      });
+      publishWikiJobsChanged();
+      notify('Wiki bootstrap queued', 'success');
+    } catch (err) {
+      notifyError(`Wiki bootstrap failed: ${errorMessage(err)}`);
+    }
+  };
+
   const handleClearEphemeralResearch = useCallback(() => {
     setEphemeralResearchDraft((prev) => ({
       ...prev,
@@ -2915,6 +2988,10 @@ export default function App() {
     }
     if (!pluginInput && !isRetryApproval && message.trim().toLowerCase() === WIKI_UPDATE_COMMAND) {
       void runWikiUpdate();
+      return true;
+    }
+    if (!pluginInput && !isRetryApproval && message.trim().toLowerCase() === WIKI_BOOTSTRAP_COMMAND) {
+      void runWikiBootstrap();
       return true;
     }
     const researchCmdMatch =
@@ -3302,6 +3379,7 @@ export default function App() {
   const allPaletteCommands: PaletteCommand[] = [
     { id: 'sys-brief', label: '/brief', desc: 'Report a summary to the Discord Briefs webhook (DISCORD_WEBHOOK_BRIEFS)', run: () => { setActiveNav('workspace'); setActiveView('chat'); setPromptValue('/brief '); } },
     { id: 'wiki-update', label: WIKI_UPDATE_COMMAND, desc: 'Queue a wiki update for this session’s project', run: runWikiUpdate },
+    { id: 'wiki-bootstrap', label: WIKI_BOOTSTRAP_COMMAND, desc: 'Bootstrap modules/ and gotchas/ memory from the repository and recent git history', run: runWikiBootstrap },
     {
       id: 'v-ade',
       label: '/view ade',
@@ -3983,7 +4061,7 @@ export default function App() {
                   diffOpen={false}
                   diffStats={chatDiffStats}
                   onToggleDiff={() => {}}
-                  loadingLead={loadingLead}
+                  leadLoadState={activeSessionId ? leadLoadState : 'idle'}
                   t={t}
                 />
               </div>
@@ -4210,6 +4288,8 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
+                onMouseEnter={item.id === 'notes' ? preloadNotes : undefined}
+                onFocus={item.id === 'notes' ? preloadNotes : undefined}
                 onClick={() => {
                   setSettingsOpen(false);
                   setMcpMenuOpen(false);
@@ -4481,31 +4561,36 @@ export default function App() {
       )}
 
       {/* Secondary Activity Bar Views */}
-      <Suspense fallback={<ViewLoading t={t} />}>
-      {activeNav === 'notes' && (
-        <NotesVaultView
-          sessions={sessionsWithDomain}
-          activeDomain={activeDomain}
-          sessionId={activeSessionId}
-          projectId={activeProject?.id}
-          target={notesTarget}
-          onTargetHandled={() => setNotesTarget(null)}
-          onInsertReference={insertIntoPrompt}
-          onProposalApproved={handleProposalApproved}
-          notify={notify}
-          sidebarToasts={
-            <ToastStack
-              toasts={visibleToasts}
-              onDismiss={dismissToast}
-              positionClassName="absolute bottom-4 right-4"
-              animate
+      {(notesVisited || activeNav === 'notes') && (
+        <div className={activeNav === 'notes' ? 'flex-1 min-h-0 flex' : 'hidden'}>
+          <Suspense fallback={<ViewLoading t={t} />}>
+            <NotesVaultView
+              active={activeNav === 'notes'}
+              sessions={sessionsWithDomain}
+              activeDomain={activeDomain}
+              sessionId={activeSessionId}
+              projectId={activeProject?.id}
+              target={notesTarget}
+              onTargetHandled={() => setNotesTarget(null)}
+              onInsertReference={insertIntoPrompt}
+              onOpenProposalSession={openProposalSession}
+              notify={notify}
+              sidebarToasts={
+                <ToastStack
+                  toasts={visibleToasts}
+                  onDismiss={dismissToast}
+                  positionClassName="absolute bottom-4 right-4"
+                  animate
+                  t={t}
+                />
+              }
               t={t}
             />
-          }
-          t={t}
-        />
+          </Suspense>
+        </div>
       )}
 
+      <Suspense fallback={<ViewLoading t={t} />}>
       {activeNav === 'plugins' && (
         <Suspense fallback={<ViewLoading t={t} />}>
           <PluginsView t={t} />
@@ -4553,7 +4638,7 @@ export default function App() {
             setActiveNav('research');
           }}
           onOpenSession={(sessionId) => {
-            setActiveSessionId(sessionId);
+            selectSession(sessionId);
             setActiveNav('workspace');
           }}
           onNotify={(msg, kind) => notify(msg, kind === 'error' ? 'error' : 'info')}
@@ -5652,7 +5737,7 @@ export default function App() {
                   diffOpen={chatDiffOpen}
                   diffStats={chatDiffStats}
                   onToggleDiff={() => setChatDiffOpen((v) => !v)}
-                  loadingLead={loadingLead}
+                  leadLoadState={activeSessionId ? leadLoadState : 'idle'}
                   diffDrawer={
                     <LiveSessionDiffDrawer
                       diffText={diffText}
@@ -5675,7 +5760,7 @@ export default function App() {
             {activeView === 'tui' && bootState !== 'error' && (
               <TuiView
                 agents={agents}
-                loadingLead={loadingLead}
+                leadLoadState={activeSessionId ? leadLoadState : 'idle'}
                 layout={tuiLayout}
                 onLayoutChange={setTuiLayout}
                 paneState={activeTuiPaneState}
@@ -5796,7 +5881,7 @@ export default function App() {
                   projectId={activeProject?.id}
                   onOpenInNotes={(noteId, compare) => openNotesView({ noteId, compare })}
                   onInsertReference={insertIntoPrompt}
-                  onProposalApproved={handleProposalApproved}
+                  onOpenProposalSession={openProposalSession}
                   onOpenFile={(path) => {
                     if (activeNav === 'workspace' && activeView === 'diff') setDiffReveal(path);
                   }}
@@ -6147,6 +6232,7 @@ export default function App() {
           >
             <Suspense fallback={<ViewLoading t={t} />}>
               <SettingsView
+                onRunInTerminal={runDependencyInTerminal}
                 activeTab={settingsTab}
                 setActiveTab={setSettingsTab}
                 initialAddMachineOpen={settingsOpenAddMachine}
@@ -6204,11 +6290,13 @@ export default function App() {
       )}
 
       <QuakeTerminalDrawer
+        key={dependencyRun?.id ?? 'session'}
+        initialCommand={dependencyCommand}
         open={quakeOpen}
         onClose={() => setQuakeOpen(false)}
-        sessionId={activeSessionId}
-        branchName={activeSession?.worktree_branch || activeProject?.name}
-        worktreePath={activeSession?.worktree_path || activeProject?.path}
+        sessionId={dependencyCommand ? 'Updates' : activeSessionId}
+        branchName={dependencyCommand ? 'Hub' : activeSession?.worktree_branch || activeProject?.name}
+        worktreePath={dependencyCommand ? null : activeSession?.worktree_path || activeProject?.path}
         fontSize={fontSize}
         fontFamily={activeFontStack}
         focusSeq={quakeFocusSeq}

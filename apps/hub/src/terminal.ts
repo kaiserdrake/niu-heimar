@@ -146,6 +146,17 @@ export class TerminalManager {
   async attachGlobalTmux(ws: WebSocket): Promise<void> {
     // Share the session through tmux itself. Each viewer needs a complete initial
     // frame at its fitted size, even when another viewer has identical dimensions.
+    this.attachLocalTerminal(ws);
+  }
+
+  attachDependencyTerminal(ws: WebSocket, cwd: string, commands: Set<string>): void {
+    this.attachLocalTerminal(ws, { cwd, commands });
+  }
+
+  // Dependency commands need a fresh hub-local PTY, independent of the selected
+  // project (which may be remote) and any foreground job in its session.
+  private attachLocalTerminal(ws: WebSocket, deps?: { cwd: string; commands: Set<string> }): void {
+    let size: { cols: number; rows: number } | undefined;
     let client: import('node-pty').IPty | undefined;
     const cleanup = () => {
       const proc = client;
@@ -165,21 +176,33 @@ export class TerminalManager {
         client?.write(msg.data);
         return;
       }
-      if (msg?.type !== 'resize') return;
-      const { cols, rows } = msg;
-      if (![cols, rows].every(n => Number.isInteger(n) && n > 0 && n <= 65535)) return;
       try {
-        if (client) {
-          client.resize(cols, rows);
+        let command: string | undefined;
+        if (msg?.type === 'resize') {
+          const { cols, rows } = msg;
+          if (![cols, rows].every(n => Number.isInteger(n) && n > 0 && n <= 65535)) return;
+          if (client) return client.resize(cols, rows);
+          if (deps && !size) ws.send(JSON.stringify({ type: 'ready' }));
+          size = { cols, rows };
+          if (deps) return;
+        } else if (deps && size && !client && msg?.type === 'start' && typeof msg.data === 'string') {
+          // Never expose an arbitrary command runner or type into a shared shell.
+          command = msg.data.trimEnd() as string;
+          if (!command.split(' && ').every(part => deps.commands.has(part))) {
+            ws.close(1008, 'Unknown dependency command');
+            return;
+          }
+          ws.send(JSON.stringify({ type: 'data', data: '$ ' + command + '\r\n' }));
+        } else {
           return;
         }
         // Load lazily and synchronously so subsequent frames cannot race startup.
         const nodePty: typeof import('node-pty') = createRequire(import.meta.url)('node-pty');
-        client = nodePty.spawn('tmux', ['new-session', '-A', '-s', 'niu-hub'], {
+        const args = command ? ['-c', command] : ['new-session', '-A', '-s', 'niu-hub'];
+        client = nodePty.spawn(command ? 'bash' : 'tmux', args, {
           name: 'xterm-256color',
-          cols,
-          rows,
-          cwd: os.homedir(),
+          ...size,
+          cwd: deps?.cwd ?? os.homedir(),
           env: { ...process.env, TERM: 'xterm-256color' },
         });
         client.onData((data) => {
@@ -189,11 +212,11 @@ export class TerminalManager {
           client = undefined;
           if (ws.readyState === 1) {
             ws.send(JSON.stringify({ type: 'exit', exitCode }));
-            ws.close(1000, 'Tmux client exited');
+            ws.close(1000, 'Terminal exited');
           }
         });
       } catch {
-        ws.close(1011, 'Tmux PTY failed');
+        ws.close(1011, 'Terminal PTY failed');
       }
     });
   }

@@ -19,10 +19,51 @@ import { TerminalContextMenu } from '../TerminalContextMenu';
 import type { ToastItem } from '../Toast';
 import { Markdown } from './Markdown';
 import { useConfirm } from '../../lib/useConfirm';
-import { archiveProposal, markNoteSeen, NoteStatusChip, restoreProposal } from './NotesTree';
+import {
+  archiveProposal, markNoteSeen, MemoryTypeChip, NoteStatusChip, restoreProposal, staleLabel, useMemoryStaleness,
+} from './NotesTree';
 import { isLocal } from './noteRows';
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+function MemoryMetadata({ note, sessionId, t }: { note: NoteDetail; sessionId?: string; t: ThemeTokens }) {
+  const staleness = useMemoryStaleness(
+    note.domain === 'UNASSIGNED' ? undefined : note.domain, note.projectId, sessionId,
+  );
+  const stale = staleLabel(staleness?.[note.id]);
+  const statusColor = note.memoryStatus === 'needs_review' ? t.yellow
+    : note.memoryStatus === 'superseded' ? t.red : t.textSecondary;
+  return (
+    <aside
+      aria-label="Project memory"
+      className="space-y-1.5 rounded-lg px-3 py-2 text-xs"
+      style={{ backgroundColor: t.bgElevated, border: `1px solid ${t.borderSubtle}`, color: t.textSecondary }}
+    >
+      <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
+        {note.memoryType && <MemoryTypeChip type={note.memoryType} t={t} />}
+        {note.memoryStatus && (
+          <span className="rounded px-1" style={{ color: statusColor, backgroundColor: `${statusColor}20` }}>
+            {note.memoryStatus.replace('_', ' ')}
+          </span>
+        )}
+        {note.sourceCommit && <code title={note.sourceCommit}>{note.sourceCommit.slice(0, 8)}</code>}
+        {stale && (
+          <span className="rounded px-1" style={{ color: t.yellow, backgroundColor: `${t.yellow}20` }}>{stale}</span>
+        )}
+      </div>
+      {note.summary && <p className="break-words leading-relaxed">{note.summary}</p>}
+      {!!note.paths?.length && (
+        <div className="flex flex-wrap gap-1">
+          {note.paths.map(path => (
+            <code key={path} className="break-all rounded px-1.5 py-0.5 text-[10px]" style={{ backgroundColor: t.bgMain }}>
+              {path}
+            </code>
+          ))}
+        </div>
+      )}
+    </aside>
+  );
+}
 
 export function NoteReader({
   noteId,
@@ -39,7 +80,7 @@ export function NoteReader({
   onCompare,
   onCreateNote,
   onMissing,
-  onProposalApproved,
+  onOpenProposalSession,
   notify,
   t,
 }: {
@@ -61,7 +102,7 @@ export function NoteReader({
   onCreateNote: (title: string) => void;
   /** The note could not be loaded. */
   onMissing?: () => void;
-  onProposalApproved?: (sessionId?: string | null) => void;
+  onOpenProposalSession?: (sessionId?: string | null) => void;
   notify: (message: string, kind?: ToastItem['kind']) => void;
   t: ThemeTokens;
 }) {
@@ -278,14 +319,14 @@ export function NoteReader({
     (id) => id && eligibleSessions.some((s) => s.id === id)
   ) ?? eligibleSessions[0]?.id ?? '';
   const selectedTargetSession = eligibleSessions.find((s) => s.id === selectedTargetSessionId);
-  const selectedTargetTooltip = selectedTargetSession
-    ? [
-        `${selectedTargetSession.title || selectedTargetSession.id} (${selectedTargetSession.id})`,
-        selectedTargetSession.description?.trim(),
-      ]
-        .filter(Boolean)
-        .join('\n')
-    : undefined;
+  const showSessionSelector = current.status !== 'approved' && eligibleSessions.length > 0;
+  const selectedTargetTooltip = [
+    boundTooltip ? `Bound: ${boundTooltip}` : 'Unbound',
+    selectedTargetSession && selectedTargetSessionId !== boundSessionId
+      ? `Target: ${selectedTargetSession.title || selectedTargetSessionId} (${selectedTargetSessionId})`
+      : undefined,
+    selectedTargetSessionId !== boundSessionId && selectedTargetSession?.description?.trim(),
+  ].filter(Boolean).join('\n');
   const hasTarget = Boolean(selectedTargetSessionId) || current.hasSession;
   const canApprove = !blocked && current.status !== 'approved' && hasTarget;
   const noSessionHint = hasTarget || current.status === 'approved' ? undefined : 'No active session to approve for';
@@ -294,7 +335,8 @@ export function NoteReader({
     setBusy(true);
     try {
       const next = await setNoteStatus(
-        current, status, details, status === 'approved' ? (selectedTargetSessionId || undefined) : undefined
+        current, status, details,
+        showSessionSelector && status !== 'rejected' ? selectedTargetSessionId : undefined
       );
       setVerdict(null);
       setFeedback('');
@@ -303,7 +345,9 @@ export function NoteReader({
       markNoteSeen(next.id, next.version);
       notify(next.notice ?? `${next.title}: ${status.replace('_', ' ')}`, 'success');
       if (status === 'approved') {
-        onProposalApproved?.(selectedTargetSessionId || next.sessionIds[0] || current.sessionIds[0] || sessionId);
+        onOpenProposalSession?.(selectedTargetSessionId || next.sessionIds[0] || current.sessionIds[0] || sessionId);
+      } else if (status === 'changes_requested' && next.targetSessionId) {
+        onOpenProposalSession?.(next.targetSessionId);
       }
     } catch (err) {
       if (err instanceof NoteConflictError) setPending(err.current);
@@ -457,21 +501,23 @@ export function NoteReader({
           )}
           {current.isProposal && (
             <div className="ml-auto flex items-center gap-2 flex-wrap" title={blockedHint}>
-              <span
-                className="max-w-48 truncate rounded px-2 py-1 text-xs"
-                style={{ backgroundColor: t.bgElevated, color: t.textSecondary }}
-                title={boundTooltip}
-              >
-                {boundSessionId ? `Bound: ${boundLabel}` : 'Unbound'}
-              </span>
+              {!showSessionSelector && (
+                <span
+                  className="max-w-48 truncate rounded px-2 py-1 text-xs"
+                  style={{ backgroundColor: t.bgElevated, color: t.textSecondary }}
+                  title={boundTooltip}
+                >
+                  {boundSessionId ? `Bound: ${boundLabel}` : 'Unbound'}
+                </span>
+              )}
               {(blockedHint ?? noSessionHint) && (
                 <span className="text-[10.5px] font-mono" style={{ color: t.textMuted }}>
                   {blockedHint ?? noSessionHint}
                 </span>
               )}
-              {current.status !== 'approved' && eligibleSessions.length > 0 && (
+              {showSessionSelector && (
                 <select
-                  aria-label="Target session for approval"
+                  aria-label="Target session for approval or change requests"
                   title={selectedTargetTooltip}
                   className="max-w-48 rounded px-1.5 py-1 text-xs"
                   style={{ backgroundColor: t.bgElevated, color: t.textPrimary, border: `1px solid ${t.border}` }}
@@ -481,7 +527,7 @@ export function NoteReader({
                 >
                   {eligibleSessions.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.title || s.id}{s.id === boundSessionId ? ' (bound)' : ''}
+                      {s.id === boundSessionId ? 'Bound: ' : ''}{s.title || s.id}
                     </option>
                   ))}
                 </select>
@@ -590,6 +636,7 @@ export function NoteReader({
             </h1>
           )}
           {meta}
+          {current.memoryType && <MemoryMetadata note={current} sessionId={readSid} t={t} />}
           <Markdown
             text={isWiki
               ? displayMarkdown.replace(/ <!-- wiki-event: (?:approval:[A-Za-z0-9_-]+:\d+|(?:archive|delete):[A-Za-z0-9_-]+:[\dT:Z.-]+|update:[\dT:Z.-]+) -->$/gm, '')

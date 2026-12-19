@@ -78,6 +78,7 @@ export interface SettingsViewProps {
   onAdeSuggestionsChange: (value: boolean) => void;
   layout: IdeLayout;
   onLayoutChange: (layout: IdeLayout) => void;
+  onRunInTerminal: (command: string) => void;
   onNotify: (message: string) => void;
   t: ThemeTokens;
 }
@@ -180,6 +181,7 @@ export function SettingsView({
   onAdeSuggestionsChange,
   layout,
   onLayoutChange,
+  onRunInTerminal,
   onNotify,
   t,
 }: SettingsViewProps) {
@@ -1047,7 +1049,7 @@ export function SettingsView({
             onRunFix={onRunHealthcheckFix}
             t={t}
           />
-          <UpdatesSettings active={activeTab === 'updates'} t={t} onNotify={onNotify} />
+          <UpdatesSettings onRunInTerminal={onRunInTerminal} active={activeTab === 'updates'} t={t} onNotify={onNotify} />
 
           {activeTab === 'worktrees' && (
             <div className="space-y-6">

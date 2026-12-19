@@ -38,6 +38,7 @@ export interface NotesTarget {
 const clampWidth = (w: number) => Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, w));
 
 export function NotesVaultView({
+  active = true,
   activeDomain,
   sessionId,
   sessions,
@@ -45,11 +46,12 @@ export function NotesVaultView({
   target,
   onTargetHandled,
   onInsertReference,
-  onProposalApproved,
+  onOpenProposalSession,
   notify,
   sidebarToasts,
   t,
 }: {
+  active?: boolean;
   activeDomain: DomainName;
   sessionId: string;
   sessions?: SessionRecord[];
@@ -57,7 +59,7 @@ export function NotesVaultView({
   target: NotesTarget | null;
   onTargetHandled: () => void;
   onInsertReference: (text: string) => void;
-  onProposalApproved?: (sessionId?: string | null) => void;
+  onOpenProposalSession?: (sessionId?: string | null) => void;
   notify: (message: string, kind?: ToastItem['kind']) => void;
   sidebarToasts?: ReactNode;
   t: ThemeTokens;
@@ -104,7 +106,7 @@ export function NotesVaultView({
   const readSid = readSession(selectedDomain && selectedDomain !== 'UNASSIGNED' ? selectedDomain : activeDomain, sessionId, activeDomain);
   const graphKey = JSON.stringify([contextKey, data.domains]);
   const reading = mode === 'Note' && Boolean(selectedId && allowed && !compare);
-  const graphResult = useGraphEntries(mode === 'Graph' || reading, activeDomain, sessionId, data.domains.join(','));
+  const graphResult = useGraphEntries(active && (mode === 'Graph' || reading), activeDomain, sessionId, data.domains.join(','));
   const resolvedGraph = useMemo(() => data.tree
     ? resolveNoteGraph(data.tree, graphResult?.entries ?? new Map(), data.domains)
     : undefined, [data.tree, graphResult, graphKey]);
@@ -230,7 +232,7 @@ export function NotesVaultView({
         </div>
         <NoteGraph
           key={graphKey}
-          active={mode === 'Graph'}
+          active={active && mode === 'Graph'}
           domain={activeDomain}
           data={data}
           result={graphResult}
@@ -270,7 +272,7 @@ export function NotesVaultView({
                 <FloatingGraphPanel title="Local Graph" t={t}>
                   <NoteGraph
                     key={JSON.stringify([graphKey, selectedId])}
-                    active
+                    active={active && reading}
                     openNote={openNote}
                     domain={activeDomain}
                     data={data}
@@ -293,7 +295,7 @@ export function NotesVaultView({
               onCompare={() => setView((v) => ({ ...v, compare: true }))}
               onCreateNote={(title) => requestDraft(title, false)}
               onMissing={() => localStorage.removeItem(lastKey(activeDomain))}
-              onProposalApproved={onProposalApproved}
+              onOpenProposalSession={onOpenProposalSession}
               notify={notify}
               t={t}
             />
@@ -334,7 +336,7 @@ export function NotesVaultView({
           onRead={(id) => navigate(id)}
           onOpenInNotes={navigate}
           onInsertReference={onInsertReference}
-          onProposalApproved={onProposalApproved}
+          onOpenProposalSession={onOpenProposalSession}
           draftRequest={draftRequest}
           onDraftHandled={() => setDraftRequest(null)}
           notify={notify}

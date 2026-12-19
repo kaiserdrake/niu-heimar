@@ -1,5 +1,5 @@
 import { useSlashCommands } from '../plugins/PluginProvider';
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useState, useEffect, useMemo, useRef } from 'react';
 import {
   Loader2,
   Paperclip,
@@ -13,6 +13,7 @@ import type { ChatAttachment, RoutingConfig, SkillRecord } from '../types';
 import { ActivitySprite } from './ActivitySprite';
 import { AttachmentList } from '../components/AttachmentList';
 import { INLINE_MENTION, INLINE_SLASH, isCompletedSlash, matchesQuery, modelMentions } from '../lib/suggest';
+import { getPromptTokenStyle, tokenizePrompt } from '../lib/promptHighlight';
 
 export interface PromptSlashCommand {
   id: string;
@@ -95,7 +96,9 @@ export function HerdrTerminalPromptBar({
 }) {
   const pluginCommands = useSlashCommands();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [isComposing, setIsComposing] = useState(false);
   const [attachments, setAttachments] = useState<{ attachment: ChatAttachment; file?: File }[]>([]);
   const lastQueuedSeqRef = useRef(0);
   useEffect(() => {
@@ -119,12 +122,21 @@ export function HerdrTerminalPromptBar({
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [caretPos, setCaretPos] = useState<number>(value.length);
 
+  const syncScroll = useCallback(() => {
+    const ta = textareaRef.current;
+    const bd = backdropRef.current;
+    if (!ta || !bd) return;
+    bd.scrollTop = ta.scrollTop;
+    bd.scrollLeft = ta.scrollLeft;
+  }, []);
+
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
-  }, [value, fontSize]);
+    syncScroll();
+  }, [value, fontSize, syncScroll]);
 
   useEffect(() => {
     setSlashDismissed(false);
@@ -138,6 +150,15 @@ export function HerdrTerminalPromptBar({
   }, [value]);
 
   const enabledSkills = useMemo(() => skills.filter((sk) => sk.enabled), [skills]);
+  const highlightTokens = useMemo(
+    () =>
+      tokenizePrompt(value, {
+        skills: enabledSkills,
+        routing,
+        commandLabels: [...pluginCommands, ...slashCommands].map((cmd) => cmd.label),
+      }),
+    [value, enabledSkills, routing, pluginCommands, slashCommands],
+  );
   const slashContext = useMemo<{
     isStart: boolean;
     startIdx: number;
@@ -282,6 +303,7 @@ export function HerdrTerminalPromptBar({
           if (el) {
             el.focus();
             el.setSelectionRange(item.insert!.length, item.insert!.length);
+            syncScroll();
           }
         });
         return;
@@ -303,6 +325,7 @@ export function HerdrTerminalPromptBar({
         if (el) {
           el.focus();
           el.setSelectionRange(nextCaret, nextCaret);
+          syncScroll();
         }
       });
       return;
@@ -657,29 +680,66 @@ export function HerdrTerminalPromptBar({
             <span className="font-bold pt-0.5 shrink-0 select-none" style={{ color: accentColor || t.blue }}>
               {promptLabel}
             </span>
-            <textarea
-              ref={textareaRef}
-              data-hc-prompt="true"
-              rows={1}
-              value={value}
-              onChange={(e) => {
-                setCaretPos(e.target.selectionStart ?? e.target.value.length);
-                onChange(e.target.value);
-              }}
-              onClick={(e) => setCaretPos(e.currentTarget.selectionStart ?? value.length)}
-              onKeyUp={(e) => setCaretPos(e.currentTarget.selectionStart ?? value.length)}
-              onSelect={(e) => setCaretPos(e.currentTarget.selectionStart ?? value.length)}
-              onKeyDown={handleKeyDown}
-              onPaste={handlePaste}
-              placeholder={placeholder}
-              className="flex-1 min-w-0 bg-transparent outline-none resize-none leading-relaxed overflow-y-auto"
-              style={{
-                color: t.textPrimary,
-                fontSize: isMobile ? Math.max(16, fontSize ?? 16) : fontSize ? `${fontSize}px` : 'var(--niu-font-size, 12px)',
-                minHeight: 22,
-                maxHeight: 168,
-              }}
-            />
+            <div className="relative flex-1 min-w-0">
+              <div
+                ref={backdropRef}
+                aria-hidden="true"
+                className="niu-prompt-backdrop pointer-events-none select-none absolute inset-0 overflow-y-auto overflow-x-hidden leading-relaxed"
+                style={{
+                  color: t.textPrimary,
+                  fontSize: isMobile ? `${Math.max(16, fontSize ?? 16)}px` : fontSize ? `${fontSize}px` : 'var(--niu-font-size, 12px)',
+                  minHeight: 22,
+                  maxHeight: 168,
+                  opacity: isComposing ? 0 : 1,
+                }}
+              >
+                {highlightTokens.map((tok, i) =>
+                  tok.kind === 'plain' ? (
+                    <React.Fragment key={i}>{tok.text}</React.Fragment>
+                  ) : (
+                    <span
+                      key={i}
+                      className="niu-prompt-token"
+                      style={getPromptTokenStyle(tok.kind, t)}
+                    >
+                      {tok.text}
+                    </span>
+                  )
+                )}
+                {value.endsWith('\n') ? '\u200b' : null}
+              </div>
+              <textarea
+                ref={textareaRef}
+                data-hc-prompt="true"
+                rows={1}
+                value={value}
+                onChange={(e) => {
+                  setCaretPos(e.target.selectionStart ?? e.target.value.length);
+                  onChange(e.target.value);
+                }}
+                onScroll={syncScroll}
+                onCompositionStart={() => setIsComposing(true)}
+                onCompositionEnd={() => {
+                  setIsComposing(false);
+                  syncScroll();
+                }}
+                onClick={(e) => setCaretPos(e.currentTarget.selectionStart ?? value.length)}
+                onKeyUp={(e) => setCaretPos(e.currentTarget.selectionStart ?? value.length)}
+                onSelect={(e) => setCaretPos(e.currentTarget.selectionStart ?? value.length)}
+                onKeyDown={handleKeyDown}
+                onPaste={handlePaste}
+                placeholder={placeholder}
+                className="niu-prompt-textarea relative block w-full bg-transparent outline-none resize-none leading-relaxed overflow-y-auto"
+                style={{
+                  color: isComposing ? t.textPrimary : 'transparent',
+                  WebkitTextFillColor: isComposing ? t.textPrimary : 'transparent',
+                  caretColor: t.textPrimary,
+                  fontSize: isMobile ? `${Math.max(16, fontSize ?? 16)}px` : fontSize ? `${fontSize}px` : 'var(--niu-font-size, 12px)',
+                  minHeight: 22,
+                  maxHeight: 168,
+                }}
+              />
+            </div>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}

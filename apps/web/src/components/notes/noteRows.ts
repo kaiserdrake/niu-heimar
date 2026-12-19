@@ -45,8 +45,8 @@ export function viewFromFilter(scope: Scope, filter: Filter): ViewState {
 
 const rank = (name: string) => isWikiRoot(name) ? -1 : name === 'Proposals' ? 0 : name === 'Notes' ? 1 : name === 'Unsorted' ? 3 : 2;
 const compare = (a: string, b: string) => rank(a) - rank(b) || a.localeCompare(b);
-const wikiCorePages = ['index', 'architecture', 'runbook', 'log'];
-const wikiPageFolders = ['decisions', 'specs'];
+const wikiCorePages = ['index', '_index', 'architecture', 'runbook', 'log'];
+const wikiPageFolders = ['decisions', 'specs', 'modules', 'gotchas'];
 
 class Branch {
   children = new Map<string, Branch>();
@@ -179,8 +179,15 @@ export function buildRows(
 
   function append(notes: TreeNote[], archived: boolean, domain: NoteDomain, level: number) {
     const root = new Branch();
-    if (!archived && scope === 'all' && !narrowed) {
-      for (const folder of tree.sections.get(domain)!.folders) root.ensure(folder);
+    if (!archived && !narrowed) {
+      const folders = tree.sections.get(domain)?.folders ?? [];
+      if (scope === 'all') {
+        for (const folder of folders) root.ensure(folder);
+      } else {
+        for (const folder of ['Proposals', 'Notes']) {
+          if (folders.includes(folder)) root.ensure(folder);
+        }
+      }
     }
     for (const note of notes) root.ensure(noteFolder(note)).notes.push(note);
 
