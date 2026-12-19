@@ -710,7 +710,9 @@ export async function executeStep(
       if (composed === null) {
         throw new Error(`Skill "${step.skillSlug}" is unavailable, unverified, or blocked in domain "${domain}".`);
       }
-      const skill = skills.find((s) => s.slug === step.skillSlug)!;
+      const rawSlug = step.skillSlug.trim();
+      const normalizedSlug = rawSlug.startsWith('/') ? rawSlug : '/' + rawSlug;
+      const skill = skills.find((s) => s.slug === rawSlug || s.slug === normalizedSlug)!;
       const router = deps.getRouter();
       const role = step.roleOverride || skill.role || undefined;
       if (role && router.isHubOnlyRole(role)) {

@@ -1164,6 +1164,11 @@ export default function App() {
       list.find((x) => x.status !== 'archived') ||
       list[0];
     if (current) selectSession(current.id);
+    else if (sess.status === 'fulfilled' && activeSessionIdRef.current) {
+      activeSessionIdRef.current = '';
+      setActiveSessionId('');
+      localStorage.removeItem('niu:activeSessionId');
+    }
     void loadAttentionAgents();
   };
 
@@ -1683,7 +1688,10 @@ export default function App() {
       } else if (event === 'research:topic:updated') {
         const topicId = String(p.topicId || p.id || '');
         void loadResearchTopics();
-        if (topicId && topicId === selectedResearchTopicIdRef.current) {
+        if (p.action === 'deleted' && topicId && topicId === selectedResearchTopicIdRef.current) {
+          selectedResearchTopicIdRef.current = null;
+          setSelectedResearchTopicId(null);
+        } else if (p.action !== 'deleted' && topicId && topicId === selectedResearchTopicIdRef.current) {
           setResearchTopicRefreshSeq((n) => n + 1);
         }
       } else if (event === 'research:run:start') {
@@ -1883,7 +1891,8 @@ export default function App() {
   const sessionPluginCards = usePluginCards({ sessionId: activeSessionId, domain: activeDomain });
   const sessionProject = projects.find((p) => p.id === selectedSession?.project_id);
   const activityProject = sessionProject?.domain === activeDomain ? sessionProject : undefined;
-  const sessionWikiJobs = useWikiJobs(activeDomain, activityProject?.id, selectedSession?.id);
+  const notesSessionId = !workspaceProject && sessionProject?.domain === activeDomain ? selectedSession?.id || '' : '';
+  const sessionWikiJobs = useWikiJobs(activeDomain, activityProject?.id, notesSessionId || undefined);
   const wikiUpdateActive = useWikiUpdateActive(sessionWikiJobs.jobs);
   const backgroundActivities: BackgroundActivity[] = [
     {
@@ -2860,6 +2869,7 @@ export default function App() {
       try {
         await hubFetch(`/api/research/topics/${encodeURIComponent(topic.id)}`, { method: 'DELETE' });
         if (selectedResearchTopicIdRef.current === topic.id) {
+          selectedResearchTopicIdRef.current = null;
           setSelectedResearchTopicId(null);
         }
         await loadResearchTopics();
@@ -4568,7 +4578,7 @@ export default function App() {
               active={activeNav === 'notes'}
               sessions={sessionsWithDomain}
               activeDomain={activeDomain}
-              sessionId={activeSessionId}
+              sessionId={notesSessionId}
               projectId={activeProject?.id}
               target={notesTarget}
               onTargetHandled={() => setNotesTarget(null)}
@@ -5303,8 +5313,15 @@ export default function App() {
                                 >
                                   <SessionCheckoutIcon session={s} projectPath={proj?.path} />
                                   <Archive className="w-3 h-3 shrink-0" style={{ color: t.textMuted }} />
-                                  <span className="text-[11px] truncate" style={{ color: t.textSecondary }}>
-                                    {s.title}
+                                  <span className="min-w-0 flex-1 leading-tight">
+                                    <span className="block text-[11px] truncate" style={{ color: t.textSecondary }}>
+                                      {s.title}
+                                    </span>
+                                    {getSessionBrief(s) && (
+                                      <span className="block text-[10px] truncate italic" style={{ color: t.textMuted }}>
+                                        {getSessionBrief(s)}
+                                      </span>
+                                    )}
                                   </span>
                                 </button>
                                 <button
@@ -5873,6 +5890,7 @@ export default function App() {
                   onClearTitleAlert={() => setTitleAlert(null)}
                   onClose={() => setRightOpen(false)}
                   sessionId={panelSessionId}
+                  notesSessionId={notesSessionId}
                   notify={notify}
                   filesDirtySeq={filesDirtySeq}
                   mode={panelMode}

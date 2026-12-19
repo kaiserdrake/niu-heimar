@@ -1894,9 +1894,12 @@ function syncCodexUsage(days: number): void {
         key: `codex:${run.id}`,
         agentId: agent?.id ?? null,
         sessionId: session?.id ?? null,
+        projectId: session?.project_id ?? project?.id ?? null,
         // A Codex Lead lives for the whole session, so it is found by the session, not by when it started.
-        role: agent?.role ?? (session && agents.some((a) => a.session_id === session.id && a.role === 'orchestrator')
-          ? 'orchestrator' : 'unattributed'),
+        role: agent?.role ?? (session
+          ? (agents.some((a) => a.session_id === session.id && a.role === 'orchestrator')
+            ? 'orchestrator' : 'session-unlinked')
+          : 'external-cli'),
         provider: 'codex' as ProviderId,
         model: run.model,
         domain: ((session && projectsById.get(session.project_id)?.domain) ?? project?.domain ?? 'EXTRAS') as DomainName,
@@ -1912,13 +1915,14 @@ function syncCodexUsage(days: number): void {
   }
 }
 
-app.get<{ Querystring: { days?: string; refresh?: string } }>('/api/usage', async (req) => {
+app.get<{ Querystring: { days?: string; refresh?: string; scope?: string } }>('/api/usage', async (req) => {
+  const hubOnly = req.query?.scope === 'hub';
   const rawDays = req.query?.days;
   const days = rawDays === 'all' ? 0 : Math.max(1, Math.min(365, Number(rawDays) || 30));
   const forceRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
   syncCodexUsage(days);
   const [report, rawLimits] = await Promise.all([
-    Promise.resolve(db.getUsageReport(days)),
+    Promise.resolve(db.getUsageReport(days, { hubOnly })),
     usageLimits.getLimits(forceRefresh),
   ]);
   const limits = filterLimitsByEnabledProviders(rawLimits);
@@ -1937,8 +1941,24 @@ app.get<{ Querystring: { days?: string; refresh?: string } }>('/api/usage', asyn
     }
   }
 
+  const roleLabels = new Map([
+    ['orchestrator', 'lead-agent'],
+    ['external-cli', 'External CLI (Codex)'],
+    ['session-unlinked', 'Session (unlinked role)'],
+    ['unattributed', 'External / Unlinked'],
+  ]);
+  const sessionLabel = (key: string) => {
+    if (key.startsWith('external:')) {
+      const pid = key.slice('external:'.length);
+      return pid === 'other' ? 'External CLI · other dir' : `External CLI · ${projectsById.get(pid)?.name ?? pid}`;
+    }
+    if (key === 'none') return 'External CLI · other dir';
+    return db.getSession(key)?.title || key;
+  };
+
   return {
     days,
+    scope: hubOnly ? 'hub' : 'all',
     limits,
     summary: {
       totalRequests: report.totals.requests,
@@ -1963,11 +1983,11 @@ app.get<{ Querystring: { days?: string; refresh?: string } }>('/api/usage', asyn
     byModel: report.byModel,
     byRole: report.byRole.map(row => ({
       ...row,
-      label: row.key === 'orchestrator' ? 'lead-agent' : row.key === 'unattributed' ? 'Unattributed' : row.label,
+      label: roleLabels.get(row.key) ?? row.label,
     })),
     bySession: report.bySession.map(row => ({
       ...row,
-      label: row.key === 'none' ? 'Unattributed' : db.getSession(row.key)?.title || row.key,
+      label: sessionLabel(row.key),
     })),
   };
 });

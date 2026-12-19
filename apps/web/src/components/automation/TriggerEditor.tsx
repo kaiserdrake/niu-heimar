@@ -46,11 +46,14 @@ function detectPreset(trigger: AutomationTrigger): {
   minute: number;
   dow: string;
 } {
+  if (!trigger) return { preset: 'manual', hour: 8, minute: 0, dow: '1' };
   if (trigger.kind === 'manual') return { preset: 'manual', hour: 8, minute: 0, dow: '1' };
   if (trigger.kind === 'interval') return { preset: 'interval', hour: 8, minute: 0, dow: '1' };
   if (trigger.kind === 'event') return { preset: 'event', hour: 8, minute: 0, dow: '1' };
+  if (trigger.kind !== 'cron') return { preset: 'manual', hour: 8, minute: 0, dow: '1' };
 
-  const parts = trigger.expression.trim().split(/\s+/);
+  const expression = typeof trigger.expression === 'string' ? trigger.expression.trim() : '';
+  const parts = expression.split(/\s+/);
   if (parts.length === 5 && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1]) && parts[2] === '*' && parts[3] === '*') {
     const minute = Math.min(59, Math.max(0, Number(parts[0])));
     const hour = Math.min(23, Math.max(0, Number(parts[1])));
@@ -112,7 +115,7 @@ export function TriggerEditor({
   const [cronPreview, setCronPreview] = useState<CronValidationResponse | null>(null);
   const [validatingCron, setValidatingCron] = useState(false);
 
-  const cronExpr = trigger.kind === 'cron' ? trigger.expression : '';
+  const cronExpr = trigger?.kind === 'cron' && typeof trigger.expression === 'string' ? trigger.expression : '';
   const cronTz = trigger.kind === 'cron' ? trigger.timezone || defaultTimezone : defaultTimezone;
 
   useEffect(() => {
@@ -354,7 +357,7 @@ export function TriggerEditor({
                 <span>Cron</span>
                 <input
                   type="text"
-                  value={trigger.expression}
+                  value={cronExpr}
                   onChange={(e) => onChange({ ...trigger, expression: e.target.value })}
                   placeholder="0 8 * * 1-5"
                   className="flex-1 px-2.5 py-1 rounded-lg text-xs font-mono outline-none"

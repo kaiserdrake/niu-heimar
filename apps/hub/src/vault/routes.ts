@@ -3,6 +3,9 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { HubDatabase } from '../db.js';
 import type { DomainName, ProposalStatus } from '../types.js';
 import { isArchivedPath, isDomain, VaultPathError } from '../vaultfs.js';
+import {
+  getLiveSyncConfig, saveLiveSyncConfig, testLiveSyncConnection, restartLiveSyncService, type LiveSyncInput,
+} from './livesyncConfig.js';
 import { cleanFeedback } from './approval.js';
 import { auditProjectDrift } from './driftAudit.js';
 import type { GitStalenessCache } from './staleness.js';
@@ -205,6 +208,12 @@ export function registerVaultRoutes(
     '/api/vault/livesync', async ({ body }, reply) =>
       run(reply, () => vault.reportLiveSync(domainOf(body?.domain), body.running, body.conflicts, body.resolved))
   );
+  app.get('/api/vault/livesync/config', (_, reply) => runAsync(reply, () => getLiveSyncConfig(vault)));
+  app.put<{ Body: LiveSyncInput }>('/api/vault/livesync/config', ({ body }, reply) =>
+    runAsync(reply, () => saveLiveSyncConfig(body, vault)));
+  app.post<{ Body: LiveSyncInput }>('/api/vault/livesync/test', ({ body }, reply) =>
+    runAsync(reply, () => testLiveSyncConnection(body)));
+  app.post('/api/vault/livesync/restart', (_, reply) => runAsync(reply, () => restartLiveSyncService(vault)));
   app.post<{ Body: { domain: DomainName; ids: string[] } }>(
     '/api/vault/confirm-deletes', async ({ body }, reply) =>
       run(reply, () => vault.confirmDeletes(domainOf(body?.domain), body.ids))

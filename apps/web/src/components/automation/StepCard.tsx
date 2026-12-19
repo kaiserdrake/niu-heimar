@@ -91,7 +91,7 @@ export function StepCard({
 }: StepCardProps) {
   const [expanded, setExpanded] = useState(true);
   const [copiedChip, setCopiedChip] = useState<string | null>(null);
-  const meta = STEP_TYPE_META[step.type];
+  const meta = STEP_TYPE_META[step.type] ?? STEP_TYPE_META['notify.discord'];
   const Icon = getStepIcon(step.type);
   const isEnabled = step.enabled !== false;
 
@@ -104,12 +104,12 @@ export function StepCard({
   const warnings = useMemo(() => {
     const list: string[] = [];
     if (step.type === 'skill.invoke' && step.skillSlug) {
-      const sk = skills.find((s) => s.slug === step.skillSlug);
+      const sk = skills.find((s) => s.slug === step.skillSlug || s.slug === (step.skillSlug!.startsWith('/') ? step.skillSlug : '/' + step.skillSlug));
       if (!sk) {
         list.push(`Skill "${step.skillSlug}" was not found.`);
       }
     }
-    if (step.type === 'vault.write_note' && /^wiki\/projects/i.test(step.folder.trim())) {
+    if (step.type === 'vault.write_note' && typeof step.folder === 'string' && /^wiki\/projects/i.test(step.folder.trim())) {
       list.push('Wiki/Projects/* is write-protected; automations cannot write there.');
     }
     if (step.type === 'session.resume' && step.permissionMode === 'auto') {
@@ -123,6 +123,7 @@ export function StepCard({
     const chips: string[] = [];
     for (const prev of previousSteps) {
       const prevMeta = STEP_TYPE_META[prev.type];
+      if (!prevMeta) continue;
       for (const field of prevMeta.outputFields.slice(0, 3)) {
         chips.push(`{{steps.${prev.id}.${field}}}`);
       }
@@ -499,7 +500,7 @@ export function StepCard({
                 <label className="flex items-center gap-1.5 text-[11px] flex-1 min-w-[200px]" style={{ color: t.textSecondary }}>
                   <span>Skill</span>
                   <select
-                    value={step.skillSlug}
+                    value={skills.find((sk) => sk.slug === step.skillSlug || sk.slug === (step.skillSlug?.startsWith('/') ? step.skillSlug : '/' + step.skillSlug))?.slug || ''}
                     onChange={(e) => onChange({ ...step, skillSlug: e.target.value })}
                     className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
                     style={inputStyle}
@@ -912,7 +913,7 @@ export function StepCard({
                 <label className="flex items-center gap-1.5 text-[11px]" style={{ color: t.textSecondary }}>
                   <span>Optional Skill</span>
                   <select
-                    value={step.skillSlug || ''}
+                    value={skills.find((sk) => sk.slug === step.skillSlug || sk.slug === (step.skillSlug?.startsWith('/') ? step.skillSlug : '/' + step.skillSlug))?.slug || ''}
                     onChange={(e) => onChange({ ...step, skillSlug: e.target.value || undefined })}
                     className="px-2 py-1 rounded text-[11px] outline-none"
                     style={inputStyle}

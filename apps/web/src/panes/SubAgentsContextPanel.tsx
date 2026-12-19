@@ -90,6 +90,7 @@ export function SubAgentsContextPanel({
   onClearTitleAlert,
   onClose,
   sessionId,
+  notesSessionId,
   leadWaiting,
   notify,
   filesDirtySeq,
@@ -121,6 +122,7 @@ export function SubAgentsContextPanel({
   onClearTitleAlert: () => void;
   onClose: () => void;
   sessionId: string;
+  notesSessionId?: string;
   sessions?: SessionRecord[];
   leadWaiting?: string;
   notify: (message: string, kind?: ToastItem['kind']) => void;
@@ -143,7 +145,8 @@ export function SubAgentsContextPanel({
   const [agentsView, setAgentsView] = useState<'list' | 'graph'>(() =>
     localStorage.getItem('niu:agentsPanelView:v2') === 'list' ? 'list' : 'graph'
   );
-  const noteTree = useNoteTree(domain, sessionId, 'sidebar');
+  const vaultSessionId = notesSessionId !== undefined ? notesSessionId : (sessionId.startsWith('project:') ? '' : sessionId);
+  const noteTree = useNoteTree(domain, vaultSessionId || undefined, 'sidebar');
   const [selectedNoteId, setSelectedNoteId] = useState('');
   const [steerMap, setSteerMap] = useState<Record<string, string>>({});
   const [zoom, setZoom] = useState(1);
@@ -489,7 +492,7 @@ export function SubAgentsContextPanel({
           data={noteTree}
           surface="sidebar"
           domain={domain}
-          sessionId={sessionId}
+          sessionId={vaultSessionId || undefined}
           projectId={projectId}
           selectedId={selectedNoteId}
           onSelect={setSelectedNoteId}

@@ -596,6 +596,9 @@ export class HubDatabase {
       .prepare('PRAGMA table_info(usage_events)')
       .all() as unknown as Array<{ name: string }>;
     const usageColNames = new Set(usageCols.map((c) => c.name));
+    if (!usageColNames.has('project_id')) {
+      this.db.exec('ALTER TABLE usage_events ADD COLUMN project_id TEXT;');
+    }
     if (!usageColNames.has('herdr_id')) {
       this.db.exec('ALTER TABLE usage_events ADD COLUMN herdr_id TEXT;');
     }
@@ -2114,6 +2117,7 @@ export class HubDatabase {
     /** The agent run these tokens belong to; its own counters are set to match. */
     agentId?: string | null;
     sessionId: string | null;
+    projectId?: string | null;
     role: string;
     provider: ProviderId;
     model: string;
@@ -2125,11 +2129,11 @@ export class HubDatabase {
   }>): void {
     const find = this.db.prepare('SELECT id FROM usage_events WHERE herdr_id = ?');
     const update = this.db.prepare(
-      'UPDATE usage_events SET session_id = ?, role = ?, model = ?, domain = ?, input_tokens = ?, output_tokens = ?, duration_ms = ?, created_at = ? WHERE id = ?'
+      'UPDATE usage_events SET session_id = ?, project_id = ?, role = ?, model = ?, domain = ?, input_tokens = ?, output_tokens = ?, duration_ms = ?, created_at = ? WHERE id = ?'
     );
     const insert = this.db.prepare(
-      `INSERT INTO usage_events (session_id, herdr_id, role, provider, model, domain, input_tokens, output_tokens, cost_usd, duration_ms, source, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'exact', ?)`
+      `INSERT INTO usage_events (session_id, project_id, herdr_id, role, provider, model, domain, input_tokens, output_tokens, cost_usd, duration_ms, source, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'exact', ?)`
     );
     const setAgent = this.db.prepare('UPDATE agent_runs SET tokens_in = ?, tokens_out = ? WHERE id = ?');
     this.db.exec('BEGIN');
@@ -2138,9 +2142,9 @@ export class HubDatabase {
         const herdrId = `log:${r.key}`;
         const existing = find.get(herdrId) as { id: number } | undefined;
         if (existing) {
-          update.run(r.sessionId, r.role, r.model, r.domain, r.inputTokens, r.outputTokens, r.durationMs, r.createdAt, existing.id);
+          update.run(r.sessionId, r.projectId ?? null, r.role, r.model, r.domain, r.inputTokens, r.outputTokens, r.durationMs, r.createdAt, existing.id);
         } else {
-          insert.run(r.sessionId, herdrId, r.role, r.provider, r.model, r.domain, r.inputTokens, r.outputTokens, r.durationMs, r.createdAt);
+          insert.run(r.sessionId, r.projectId ?? null, herdrId, r.role, r.provider, r.model, r.domain, r.inputTokens, r.outputTokens, r.durationMs, r.createdAt);
         }
         if (r.agentId) setAgent.run(r.inputTokens, r.outputTokens, r.agentId);
       }
@@ -2198,7 +2202,7 @@ export class HubDatabase {
     }
   }
 
-  getUsageReport(days: number): {
+  getUsageReport(days: number, options?: { hubOnly?: boolean }): {
     totals: {
       requests: number;
       inputTokens: number;
@@ -2233,13 +2237,20 @@ export class HubDatabase {
     byRole: UsageBreakdownRow[];
     bySession: UsageBreakdownRow[];
   } {
-    const hasWindow = Number.isFinite(days) && days > 0;
-    const whereClause = hasWindow ? `WHERE created_at >= datetime('now', ?)` : '';
-    const windowArg = `-${Math.floor(days)} days`;
+    const conditions: string[] = [];
+    const params: string[] = [];
+    if (Number.isFinite(days) && days > 0) {
+      conditions.push("created_at >= datetime('now', ?)");
+      params.push(`-${Math.floor(days)} days`);
+    }
+    if (options?.hubOnly) {
+      conditions.push("session_id IS NOT NULL", "COALESCE(role, '') != 'external-cli'");
+    }
+    const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const runAll = <T>(sql: string): T[] =>
-      (hasWindow ? this.db.prepare(sql).all(windowArg) : this.db.prepare(sql).all()) as unknown as T[];
+      this.db.prepare(sql).all(...params) as unknown as T[];
     const runGet = <T>(sql: string): T =>
-      (hasWindow ? this.db.prepare(sql).get(windowArg) : this.db.prepare(sql).get()) as unknown as T;
+      this.db.prepare(sql).get(...params) as unknown as T;
 
     const totals = runGet<{
       requests: number;
@@ -2332,7 +2343,8 @@ export class HubDatabase {
       );
     const byModel = breakdown("provider || '/' || model", "model", 12);
     const byRole = breakdown("COALESCE(NULLIF(role, ''), 'unknown')", "COALESCE(NULLIF(role, ''), 'unknown')", 12);
-    const bySession = breakdown("COALESCE(usage_events.session_id, 'none')", "COALESCE(usage_events.session_id, 'none')", 8);
+    const sessionKey = "COALESCE(session_id, 'external:' || COALESCE(NULLIF(project_id, ''), 'other'))";
+    const bySession = breakdown(sessionKey, sessionKey, 8);
 
     return { totals, byProvider, byDomain, daily, recent, byModel, byRole, bySession };
   }

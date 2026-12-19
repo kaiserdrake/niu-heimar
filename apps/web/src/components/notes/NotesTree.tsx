@@ -339,9 +339,10 @@ export function useNotesView(surface: NotesSurface, domain: DomainName, sessionI
  * vault events. A domain that is not selected is never requested (a WORK session only ever requests WORK).
  */
 export function useNoteTree(domain: DomainName, sessionId?: string, surface: NotesSurface = 'sidebar'): NoteTreeData {
-  const { view, changeView, domains } = useNotesView(surface, domain, sessionId);
+  const vaultSessionId = sessionId && !sessionId.startsWith('project:') ? sessionId : undefined;
+  const { view, changeView, domains } = useNotesView(surface, domain, vaultSessionId);
   const domainsKey = domains.join();
-  const key = `${domain}\n${sessionId || ''}\n${domainsKey}`;
+  const key = `${domain}\n${vaultSessionId || ''}\n${domainsKey}`;
   const [state, setState] = useState<{ key: string; tree: MergedTree | null; error: string | null; failed: DomainName[] }>({
     key,
     tree: null,
@@ -356,7 +357,7 @@ export function useNoteTree(domain: DomainName, sessionId?: string, surface: Not
     if (currentKey.current !== key) return;
     const seq = ++seqRef.current;
     const sources = domainsKey.split(',') as DomainName[];
-    void Promise.allSettled(sources.map((d) => fetchNoteTree(d, d === domain ? sessionId || undefined : undefined)))
+    void Promise.allSettled(sources.map((d) => fetchNoteTree(d, d === domain ? vaultSessionId : undefined)))
       .then((results) => {
         if (seq !== seqRef.current) return;
         const trees = new Map<DomainName, NoteTree>();
@@ -371,7 +372,7 @@ export function useNoteTree(domain: DomainName, sessionId?: string, surface: Not
         });
         setState({ key, tree: mergeTrees(domain, trees, sources), error: errors.join(', ') || null, failed });
       });
-  }, [domain, sessionId, key, domainsKey]);
+  }, [domain, vaultSessionId, key, domainsKey]);
 
   useEffect(() => {
     reload();
@@ -643,7 +644,7 @@ export function NotesTree({
   };
 
   /** Archived notes are read-only, so "edit" reads them instead. */
-  const edit = (note: NoteSummary) => (note.archived ? onRead(note.id) : openNoteEditor(note.id));
+  const edit = (note: NoteSummary) => (note.archived ? onRead(note.id) : openNoteEditor(note.id, undefined, { preview: false }));
 
   const startDraft = (isProposal: boolean, folder?: string) => {
     setCreateMenuOpen(false);
@@ -667,7 +668,7 @@ export function NotesTree({
       markNoteSeen(note.id, note.version);
       reload();
       onSelect(note.id);
-      openNoteEditor(note.id);
+      openNoteEditor(note.id, undefined, { preview: false });
     } catch (err) {
       notify(`Could not create note: ${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
@@ -857,7 +858,7 @@ export function NotesTree({
             label: note.archived ? 'Edit (restore first)' : 'Edit',
             shortcut: 'E',
             disabled: note.archived,
-            onSelect: () => openNoteEditor(note.id),
+            onSelect: () => openNoteEditor(note.id, undefined, { preview: false }),
           },
           { id: 'read', label: 'Open in Notes view', onSelect: () => onOpenInNotes(note.id) },
           { id: 'toggle-read', label: unseenIds.has(note.id) ? 'Mark as Read' : 'Mark as Unread', onSelect: () => { if (unseenIds.has(note.id)) markNoteSeen(note.id, note.version); else markNoteUnseen(note.id); } },
@@ -1251,6 +1252,22 @@ export function NotesTree({
           }
           const n = row.note;
           const memoryIndex = n.relPath.endsWith('/_index.md');
+          const folder = noteFolder(n);
+          const projectName = /^Wiki\/Projects\/([^/]+)\//.exec(folder + '/')?.[1];
+          const displayTitle = (() => {
+            if (memoryIndex) return 'Memory Index';
+            if (!projectName) return n.title;
+            if (/\/index\.md$/i.test(n.relPath) && folder === `Wiki/Projects/${projectName}`) return 'Overview';
+            const escaped = projectName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const stripped = n.title
+              .replace(new RegExp(`^${escaped}\\s*(?:·|\\s)\\s*`, 'i'), '')
+              .replace(new RegExp(`\\s*·\\s*${escaped}$`, 'i'), '')
+              .trim();
+            return stripped ? stripped.charAt(0).toUpperCase() + stripped.slice(1) : n.title;
+          })();
+          const recentSubtitle = view.group === 'recent'
+            ? (projectName ?? (folder ? secondaryText(n, folder, false, false) : ''))
+            : '';
           const stale = n.domain === domain ? staleLabel(staleness?.[n.id]) : undefined;
           const primary = n.id === primaryBookmarkId;
           const open = windows.find((w) => w.id === n.id);
@@ -1261,7 +1278,9 @@ export function NotesTree({
               {...common}
               aria-selected={selected}
               onClick={() => onSelect(n.id)}
-              onDoubleClick={() => edit(n)}
+              onDoubleClick={() => n.archived
+                ? onRead(n.id)
+                : openNoteEditor(n.id, undefined, { preview: !bookmarkedIds.has(n.id) })}
               onContextMenu={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -1288,24 +1307,13 @@ export function NotesTree({
                   )
                 )}
               </span>
-              <span className="truncate flex-1 min-w-0 font-sans text-[12px]" style={{ color: memoryIndex ? t.textMuted : t.textPrimary }}>
-                {(() => {
-                  if (memoryIndex) return 'Memory Index';
-                  if (view.group === 'recent') return n.title;
-                  const projectMatch = /^Wiki\/Projects\/([^/]+)\//.exec(noteFolder(n) + '/');
-                  if (!projectMatch) return n.title;
-                  if (/\/index\.md$/i.test(n.relPath) && noteFolder(n) === `Wiki/Projects/${projectMatch[1]}`) return 'Overview';
-                  const proj = projectMatch[1];
-                  const escaped = proj.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                  const stripped = n.title
-                    .replace(new RegExp(`^${escaped}\\s*(?:·|\\s)\\s*`, 'i'), '')
-                    .replace(new RegExp(`\\s*·\\s*${escaped}$`, 'i'), '')
-                    .trim();
-                  return stripped ? stripped.charAt(0).toUpperCase() + stripped.slice(1) : n.title;
-                })()}
-                {view.group === 'recent' && noteFolder(n) && (
-                  <span className="ml-1.5 text-[10px]" style={{ color: t.textMuted }}>
-                    {secondaryText(n, noteFolder(n), false, false)}
+              <span className="flex-1 min-w-0 flex items-baseline gap-1.5 font-sans text-[12px]">
+                <span className="truncate" style={{ color: memoryIndex ? t.textMuted : t.textPrimary }}>
+                  {displayTitle}
+                </span>
+                {recentSubtitle && (
+                  <span className="shrink-0 max-w-[35%] truncate text-[10px]" style={{ color: t.textMuted }}>
+                    {recentSubtitle}
                   </span>
                 )}
               </span>
@@ -1329,7 +1337,7 @@ export function NotesTree({
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: t.yellow }}
                   title={stale} aria-label={stale} />
               )}
-              {n.memoryType && <MemoryTypeChip type={n.memoryType} t={t} />}
+              {view.group === 'recent' && n.memoryType && <MemoryTypeChip type={n.memoryType} t={t} />}
               {n.isProposal && <NoteStatusChip status={n.status} t={t} />}
               <span className="text-[10px] shrink-0" style={{ color: t.textMuted }}>
                 v{revisionKey(n)}

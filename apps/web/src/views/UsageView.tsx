@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -46,7 +46,10 @@ interface ProviderUsageLimitSnapshot {
   checkedAt: string;
 }
 
+type UsageScope = 'all' | 'hub';
+
 interface UsageApiResponse {
+  scope?: UsageScope;
   days: number;
   limits: ProviderUsageLimitSnapshot[];
   summary: {
@@ -124,9 +127,9 @@ function fmtResetCountdown(iso: string | null): string | null {
   return `Resets in ${mins}m`;
 }
 
-function readCachedUsage(days: '1' | '7' | '30' | 'all'): UsageApiResponse | null {
+function readCachedUsage(days: '1' | '7' | '30' | 'all', scope: UsageScope): UsageApiResponse | null {
   try {
-    const raw = localStorage.getItem(`niu:usageCache:${days}`);
+    const raw = localStorage.getItem(`niu:usageCache:${days}:${scope}`);
     if (!raw) return null;
     return JSON.parse(raw) as UsageApiResponse;
   } catch {
@@ -136,8 +139,16 @@ function readCachedUsage(days: '1' | '7' | '30' | 'all'): UsageApiResponse | nul
 
 export function UsageView({ isMobile = false, sessions = [], agents = [], skills = [], notes = [], t }: UsageViewProps) {
   const [windowDays, setWindowDays] = useState<'1' | '7' | '30' | 'all'>('7');
-  const [data, setData] = useState<UsageApiResponse | null>(() => readCachedUsage('7'));
-  const [loading, setLoading] = useState(() => !readCachedUsage('7'));
+  const [usageScope, setUsageScope] = useState<UsageScope>(() => {
+    try {
+      return localStorage.getItem('niu:usageScope') === 'hub' ? 'hub' : 'all';
+    } catch {
+      return 'all';
+    }
+  });
+  const activeSelection = useRef({ days: windowDays, scope: usageScope });
+  const [data, setData] = useState<UsageApiResponse | null>(() => readCachedUsage('7', usageScope));
+  const [loading, setLoading] = useState(!data);
   const [error, setError] = useState<string | null>(null);
   const [hiddenInBar, setHiddenInBar] = useState<string[]>(readHiddenStatusBarProviders);
 
@@ -150,45 +161,49 @@ export function UsageView({ isMobile = false, sessions = [], agents = [], skills
     return () => window.removeEventListener(USAGE_BAR_PREFS_EVENT, onPrefs);
   }, []);
 
-  const loadUsage = useCallback(async (days: '1' | '7' | '30' | 'all', refresh = false, silent = false) => {
+  const loadUsage = useCallback(async (days: '1' | '7' | '30' | 'all', scope: UsageScope, refresh = false, silent = false) => {
+    const selection = activeSelection.current;
     if (!silent) setLoading(true);
     setError(null);
     try {
       const qs = new URLSearchParams({ days });
+      qs.set('scope', scope);
       if (refresh) qs.set('refresh', '1');
       const res = await hubFetch<UsageApiResponse>(`/api/usage?${qs.toString()}`);
+      if (selection !== activeSelection.current) return;
       setData(res);
       try {
-        localStorage.setItem(`niu:usageCache:${days}`, JSON.stringify(res));
+        localStorage.setItem(`niu:usageCache:${days}:${scope}`, JSON.stringify(res));
       } catch {
         // Ignore storage quota errors
       }
     } catch (err: unknown) {
+      if (selection !== activeSelection.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && selection === activeSelection.current) setLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    const cached = readCachedUsage(windowDays);
-    if (cached) {
-      setData(cached);
-      setLoading(false);
-    }
-    void loadUsage(windowDays, false, Boolean(cached));
+  useLayoutEffect(() => {
+    activeSelection.current = { days: windowDays, scope: usageScope };
+    const cached = readCachedUsage(windowDays, usageScope);
+    setData(cached);
+    setLoading(!cached);
+    void loadUsage(windowDays, usageScope, false, Boolean(cached));
     const timer = window.setInterval(() => {
-      void loadUsage(windowDays, false, true);
+      void loadUsage(windowDays, usageScope, false, true);
     }, 60_000);
     return () => window.clearInterval(timer);
-  }, [windowDays, loadUsage]);
+  }, [windowDays, usageScope, loadUsage]);
 
   const [confirmClear, setConfirmClear] = useState(false);
   const handleResetUsage = async () => {
     setConfirmClear(false);
     try {
       await hubFetch('/api/usage/reset', { method: 'POST', body: JSON.stringify({}) });
-      await loadUsage(windowDays, false);
+      const { days, scope } = activeSelection.current;
+      await loadUsage(days, scope);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -251,10 +266,46 @@ export function UsageView({ isMobile = false, sessions = [], agents = [], skills
             ))}
           </div>
 
+          <div
+            role="group"
+            aria-label="Usage scope"
+            className="inline-flex flex-wrap rounded-lg p-0.5 text-[11px]"
+            style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
+          >
+            {(
+              [
+                { id: 'hub', label: 'Hub only', title: 'Only tokens from niu-heimar managed sessions and agents' },
+                { id: 'all', label: 'All (+ External CLI)', title: 'Includes hub sessions plus local ~/.codex/sessions CLI logs started outside niu-heimar' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                title={opt.title}
+                aria-pressed={usageScope === opt.id}
+                onClick={() => {
+                  setUsageScope(opt.id);
+                  try {
+                    localStorage.setItem('niu:usageScope', opt.id);
+                  } catch {
+                    // Keep the selection in memory when storage is unavailable.
+                  }
+                }}
+                className="px-2.5 py-1 rounded-md font-medium transition-colors"
+                style={{
+                  backgroundColor: usageScope === opt.id ? t.bgElevated : 'transparent',
+                  color: usageScope === opt.id ? t.textPrimary : t.textMuted,
+                }}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <button
             type="button"
             disabled={loading}
-            onClick={() => void loadUsage(windowDays, true)}
+            onClick={() => void loadUsage(windowDays, usageScope, true)}
             className="px-2.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50"
             style={{ backgroundColor: t.bgChrome, color: t.textPrimary, border: `1px solid ${t.border}` }}
             title="Force refresh live provider quotas"
@@ -500,10 +551,17 @@ export function UsageView({ isMobile = false, sessions = [], agents = [], skills
 
       {/* Token breakdowns, highest first */}
       {data && (
-        <div className={`grid gap-4 [&>div]:min-w-0 ${cardGrid}`}>
-          <BarList title="Tokens by Agent Type" rows={data.byRole ?? []} color={() => t.purple} t={t} />
-          <BarList title="Tokens by Model" rows={data.byModel ?? []} color={(r) => getProviderColor(r.provider ?? '', t)} t={t} />
-          <BarList title="Tokens by Session (top 8)" rows={data.bySession ?? []} color={() => t.cyan} t={t} />
+        <div className="space-y-2">
+          {usageScope === 'all' && (
+            <p className="text-[11px]" style={{ color: t.textMuted }}>
+              External CLI entries come from local ~/.codex/sessions logs started outside niu-heimar. Switch to Hub only to view strictly hub-managed agent usage.
+            </p>
+          )}
+          <div className={`grid gap-4 [&>div]:min-w-0 ${cardGrid}`}>
+            <BarList title="Tokens by Agent Type" rows={data.byRole ?? []} color={() => t.purple} t={t} />
+            <BarList title="Tokens by Model" rows={data.byModel ?? []} color={(r) => getProviderColor(r.provider ?? '', t)} t={t} />
+            <BarList title="Tokens by Session (top 8)" rows={data.bySession ?? []} color={() => t.cyan} t={t} />
+          </div>
         </div>
       )}
 

@@ -73,7 +73,7 @@
       "name": "systemd user manager for Midgard LiveSync",
       "category": "runtime",
       "required": false,
-      "checkCmd": "systemctl --user show-environment >/dev/null",
+      "checkCmd": "command -v journalctl >/dev/null && systemctl --user show-environment >/dev/null",
       "install": { "linux": "sudo apt-get install -y systemd libpam-systemd" },
       "authHint": "Use a systemd user session on Midgard. See docs/LIVESYNC.md for the user service."
     },

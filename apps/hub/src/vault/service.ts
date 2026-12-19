@@ -911,6 +911,10 @@ export class VaultService {
     return isDomain(domain) && (this.heartbeat.get(domain) ?? -Infinity) > this.now() - 90_000;
   }
 
+  public liveSyncStates() {
+    return VAULT_DOMAINS.map(domain => ({ domain, running: this.running(domain) }));
+  }
+
   /** The daemon adapter sends vault-relative paths. Silence never clears a conflict. */
   public reportLiveSync(domain: DomainName, running: boolean, conflicts: string[], resolved: string[] = []) {
     if (typeof running !== 'boolean' || !Array.isArray(conflicts) || !Array.isArray(resolved))

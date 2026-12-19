@@ -479,7 +479,7 @@ export function NoteReader({
           </button>
           <button
             type="button"
-            onClick={() => openNoteEditor(current.id)}
+            onClick={() => openNoteEditor(current.id, undefined, { preview: false })}
             className={button}
             style={{ backgroundColor: t.bgElevated, color: t.textPrimary }}
             disabled={archived}
@@ -722,7 +722,7 @@ export function NoteReader({
                   icon: <Pencil className="w-3.5 h-3.5" />,
                   onSelect: () => {
                     setDraftMenuPos(null);
-                    openNoteEditor(current.id);
+                    openNoteEditor(current.id, undefined, { preview: false });
                   },
                 },
                 {

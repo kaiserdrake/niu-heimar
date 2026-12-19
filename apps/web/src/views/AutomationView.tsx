@@ -430,10 +430,37 @@ export function AutomationView({
       scope: 'per_run',
       allowZeroTokenCleanup: true,
     };
-    let resolvedProjectId: string | null = tpl.projectId ?? null;
+    const knownProjectIds = new Set(projects.map((p) => p.id));
+    let resolvedProjectId: string | null = tpl.projectId && knownProjectIds.has(tpl.projectId) ? tpl.projectId : null;
     let resolvedTrigger: AutomationTrigger = tpl.trigger;
+    if (!resolvedTrigger || typeof resolvedTrigger !== 'object' || !['manual', 'cron', 'interval', 'event'].includes(resolvedTrigger.kind)) {
+      resolvedTrigger = { kind: 'manual' };
+    } else if (resolvedTrigger.kind === 'cron' && typeof resolvedTrigger.expression !== 'string') {
+      resolvedTrigger = { ...resolvedTrigger, expression: '' };
+    }
+    const name = typeof tpl.name === 'string' && tpl.name.trim() ? tpl.name : 'New Automation';
+    const description = typeof tpl.description === 'string' ? tpl.description : '';
+    let resolvedSteps = Array.isArray(tpl.steps) ? tpl.steps.filter((step) => !!step && typeof step === 'object') : [];
+    if (
+      resolvedTrigger.kind === 'event' &&
+      typeof resolvedTrigger.filter?.projectId === 'string' &&
+      !knownProjectIds.has(resolvedTrigger.filter.projectId)
+    ) {
+      const filter = { ...resolvedTrigger.filter };
+      delete filter.projectId;
+      resolvedTrigger = { ...resolvedTrigger, filter };
+    }
+    resolvedSteps = resolvedSteps.map((step) => {
+      if ((step.type === 'session.resume' || step.type === 'session.stop') && step.projectId && !knownProjectIds.has(step.projectId)) {
+        const clean = { ...step };
+        delete clean.projectId;
+        return clean;
+      }
+      return step;
+    });
+    const resolvedTemplate = { ...tpl, projectId: resolvedProjectId ?? undefined, trigger: resolvedTrigger, steps: resolvedSteps };
 
-    if (templateNeedsProjectId(tpl)) {
+    if (templateNeedsProjectId(resolvedTemplate)) {
       const matchingProject = projects[0] ?? null;
       if (matchingProject) {
         resolvedProjectId = matchingProject.id;
@@ -452,14 +479,14 @@ export function AutomationView({
         setSelectedId(null);
         setIsUnsavedDraft(true);
         setDraft({
-          name: tpl.name,
-          description: tpl.description,
+          name,
+          description,
           domain: tpl.domain,
           projectId: null,
           enabled: false,
           trigger: resolvedTrigger,
           limiter,
-          steps: tpl.steps,
+          steps: resolvedSteps,
           concurrencyPolicy: tpl.concurrencyPolicy || 'skip',
           onLockPolicy: tpl.onLockPolicy || 'run_non_agent',
           notifyPolicy: tpl.notifyPolicy || 'on_error',
@@ -479,14 +506,14 @@ export function AutomationView({
       const res = await hubFetch<{ automation?: Automation } & Automation>('/api/automations', {
         method: 'POST',
         body: JSON.stringify({
-          name: tpl.name,
-          description: tpl.description,
+          name,
+          description,
           ...(tpl.domain ? { domain: tpl.domain } : {}),
           projectId: resolvedProjectId,
           enabled: false,
           trigger: resolvedTrigger,
           limiter,
-          steps: tpl.steps,
+          steps: resolvedSteps,
           concurrencyPolicy: tpl.concurrencyPolicy || 'skip',
           onLockPolicy: tpl.onLockPolicy || 'run_non_agent',
           notifyPolicy: tpl.notifyPolicy || 'on_error',
@@ -503,7 +530,27 @@ export function AutomationView({
       }
       onNotify?.(`Created "${tpl.name}"`);
     } catch (err) {
-      onNotify?.(`Failed to create automation: ${errorMessage(err)}`, 'error');
+      const msg = `Failed to create automation: ${errorMessage(err)}`;
+      onNotify?.(msg, 'error');
+      setSelectedId(null);
+      setIsUnsavedDraft(true);
+      setDraft({
+          name,
+          description,
+        domain: tpl.domain,
+        projectId: resolvedProjectId,
+        enabled: false,
+        trigger: resolvedTrigger,
+        limiter,
+        steps: resolvedSteps,
+        concurrencyPolicy: tpl.concurrencyPolicy || 'skip',
+        onLockPolicy: tpl.onLockPolicy || 'run_non_agent',
+        notifyPolicy: tpl.notifyPolicy || 'on_error',
+      });
+      setDirty(true);
+      setSaveError(msg);
+      setLeftMode('workflows');
+      setDetailTab('builder');
     }
   };
 
