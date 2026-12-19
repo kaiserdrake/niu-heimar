@@ -6,6 +6,7 @@
  * `stopImmediatePropagation` here keeps every app shortcut silent while locked.
  */
 import { useSyncExternalStore } from 'react';
+import { getPairingState } from './pairing';
 
 export interface AuthState {
   pinSet: boolean;
@@ -85,6 +86,7 @@ export function useLock(): LockSnapshot {
 }
 
 export async function refreshAuth(): Promise<void> {
+  if (getPairingState().status !== 'paired') return;
   try {
     const res = await fetch('/api/auth/state', { cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -203,6 +205,7 @@ function installGuards(): void {
   window.addEventListener(
     'keydown',
     (e) => {
+      if (getPairingState().status !== 'paired') return;
       if (computeMode() !== 'open') {
         e.stopImmediatePropagation();
         keyHandler?.(e);
@@ -222,6 +225,7 @@ function installGuards(): void {
     window.addEventListener(
       type,
       (e) => {
+        if (getPairingState().status !== 'paired') return;
         if (computeMode() === 'open') return;
         e.stopImmediatePropagation();
         if (type !== 'keyup' && type !== 'keypress') e.preventDefault();
@@ -234,6 +238,7 @@ function installGuards(): void {
     window.addEventListener(
       type,
       (e) => {
+        if (getPairingState().status !== 'paired') return;
         if (activity()) e.stopImmediatePropagation();
       },
       { capture: true, passive: true }

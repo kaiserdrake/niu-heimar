@@ -177,8 +177,16 @@ async function runHealthcheck(opts) {
   if (webRes.res && webRes.res.ok) {
     addCheck('services', 'Web UI', 'ok', `${webUrl} (${webRes.ms}ms)`);
   } else {
-    const reason = webRes.res ? `HTTP ${webRes.res.status}` : webRes.error || 'unreachable';
-    addCheck('services', 'Web UI', 'warn', `${webUrl} not responding (${reason})`);
+    // In single-port production mode the Hub serves apps/web/dist directly on HUB_PORT.
+    const hubUiUrl = `http://${hubHost}:${hubPort}/`;
+    const hubUiRes = hubRes.res?.ok ? await fetchWithTimeout(hubUiUrl, opts.timeoutMs) : null;
+    const contentType = hubUiRes?.res?.headers.get('content-type') || '';
+    if (hubUiRes?.res?.ok && contentType.includes('text/html')) {
+      addCheck('services', 'Web UI', 'ok', `${hubUiUrl} (served by Hub, ${hubUiRes.ms}ms)`);
+    } else {
+      const reason = webRes.res ? `HTTP ${webRes.res.status}` : webRes.error || 'unreachable';
+      addCheck('services', 'Web UI', 'warn', `${webUrl} not responding (${reason})`);
+    }
   }
 
   if (process.platform === 'linux') {
