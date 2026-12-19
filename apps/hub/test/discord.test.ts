@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createDiscord, quotaDetail, isQuiet, quietWindow, validWebhook } from '../src/discord.js';
+import { briefEmbeds, createDiscord, quotaDetail, isQuiet, quietWindow, validWebhook } from '../src/discord.js';
 
 const fake = 'https://discord.com/api/webhooks/123/dummy';
 const date = (h: number, m = 0) => new Date(2026, 0, 1, h, m);
@@ -103,7 +103,7 @@ test('quiet queue survives restart, drops resolved agents and sends one summary 
   assert.equal(messages.length, 4);
   assert.match(messages[0], /need input: 1$/);
   assert.match(messages[1], /quota errors: 2$/);
-  assert.match(messages[2], /errors: 1$/);
+  assert.match(messages[2], /— alerts: 1$/);
   assert.match(messages[3], /research announcements: 1$/);
   const again = restart();
   again.blocked([work]);
@@ -114,14 +114,16 @@ test('quiet queue survives restart, drops resolved agents and sends one summary 
   assert.equal(messages.length, 4);
 });
 
-test('briefs use the dedicated webhook and redact before clipping', async () => {
+test('new topics go to alerts, updates to briefs, redacted before clipping', async () => {
   const messages: string[] = [];
-  const d = createDiscord('', { DISCORD_WEBHOOK_BRIEFS: fake }, async (url, init) => {
-    assert.equal(url, fake);
+  const alerts = fake + 'a';
+  const urls: string[] = [];
+  const d = createDiscord('', { DISCORD_WEBHOOK_BRIEFS: fake, DISCORD_WEBHOOK_ALERTS: alerts }, async (url, init) => {
+    urls.push(String(url));
     messages.push(JSON.parse(String(init?.body)).content);
     return new Response(null, { status: 204 });
   });
-  assert.deepEqual(d.configured, { needs_you: false, limits: false, alerts: false, briefs: true });
+  assert.deepEqual(d.configured, { needs_you: false, limits: false, alerts: true, briefs: true });
   const topic = { topicId: 'res-1', title: 'A `topic`' };
   d.brief({ ...topic, kind: 'topic_created' });
   d.brief({
@@ -133,14 +135,13 @@ test('briefs use the dedicated webhook and redact before clipping', async () => 
   const excerpt = messages[1].split('\n')[2];
   assert.match(excerpt, /^> `\[REDACTED\] x+…`$/);
   assert.equal(excerpt.length, 404);
-  assert.deepEqual((await d.test()).briefs, { ok: true, status: 204 });
-  assert.equal(messages[2], '9hub test — briefs');
+  assert.deepEqual(urls, [alerts, fake]);
 });
 
 test('postBrief sends immediately, redacts secrets, and reports missing configuration', async () => {
   const messages: string[] = [];
   const d = createDiscord('', { DISCORD_WEBHOOK_BRIEFS: fake, DISCORD_QUIET_HOURS: '00:00-23:59' }, async (_, init) => {
-    messages.push(JSON.parse(String(init?.body)).content);
+    messages.push(String(init?.body));
     return new Response(null, { status: 204 });
   });
   assert.deepEqual(await d.postBrief({ title: 'Findings', topicId: 'topic-1', source: 'Research', summary: 'token glpat-abcdefghijklmnopqrst' }), { ok: true, status: 204, configured: true });
@@ -148,6 +149,19 @@ test('postBrief sends immediately, redacts secrets, and reports missing configur
   assert.match(messages[0], /\[REDACTED\]/);
   const missing = createDiscord('', {}, async () => new Response(null, { status: 204 }));
   assert.deepEqual(await missing.postBrief({ summary: 'summary' }), { ok: false, status: 0, configured: false });
+});
+
+test('briefEmbeds gives each section a block and spaces out news items', () => {
+  const [embeds] = briefEmbeds('Intro\n\n---\n### 1. Models\n* **A:** one\n  * nested\n* **B:** two\n## Agents\nText');
+  assert.deepEqual(embeds.map(({ color, ...e }) => e), [
+    { description: 'Intro' },
+    { title: '1. Models', description: '**A:** one\n  * nested\n\n**B:** two' },
+    { title: 'Agents', description: 'Text' },
+  ]);
+  const long = briefEmbeds(Array.from({ length: 30 }, (_, i) => `- item-${i} ${'x'.repeat(300)}`).join('\n'));
+  assert.ok(long.length > 1);
+  for (const message of long) assert.ok(message.reduce((n, e) => n + e.description!.length, 0) <= 6000);
+  assert.equal(long.flat().map(e => e.description).join('\n').match(/item-/g)!.length, 30);
 });
 
 test('failed tests expose only status and continue across channels', async () => {

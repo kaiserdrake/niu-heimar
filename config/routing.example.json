@@ -21,12 +21,7 @@
       "description": "Summarize approved decisions and completed work for project wiki pages",
       "hubOnly": true,
       "default": { "provider": "claude", "model": "sonnet" },
-      "fallback": { "provider": "gemini-neon", "model": "claude-sonnet-5-5-high" },
-      "byComplexity": {
-        "low": { "provider": "claude", "model": "sonnet" },
-        "medium": { "provider": "claude", "model": "sonnet" },
-        "high": { "provider": "claude", "model": "opus" }
-      }
+      "fallback": { "provider": "gemini-neon", "model": "claude-sonnet-5-5-high" }
     },
     "planner": {
       "label": "Development Planner",

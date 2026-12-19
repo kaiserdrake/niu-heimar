@@ -21,15 +21,15 @@ const WEBHOOK_CHANNELS = [
   {
     key: 'alerts',
     envVar: 'DISCORD_WEBHOOK_ALERTS',
-    title: 'Hub Health Alerts',
-    desc: 'Reports unhealthy Hub status (failed checks only). Warnings and degraded status are not sent. Plugin title alerts stay in the browser.',
+    title: 'Hub Alerts',
+    desc: 'Reports newly saved Research Topics and unhealthy Hub status (failed checks only). Warnings and degraded status are not sent. Plugin title alerts stay in the browser.',
     icon: ShieldAlert,
   },
   {
     key: 'briefs',
     envVar: 'DISCORD_WEBHOOK_BRIEFS',
     title: 'Research & Brief Announcements',
-    desc: 'Announces newly saved Research Topics and updated Living Briefs.',
+    desc: 'Announces updated Living Briefs and /brief summaries.',
     icon: BookOpen,
   },
 ] as const;
