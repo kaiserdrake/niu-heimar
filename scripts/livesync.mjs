@@ -13,7 +13,8 @@ const vault = expand(config.vault);
 const settings = data + '/settings.json';
 const s = read(settings);
 assert.equal(statSync(settings).mode & 0o077, 0);
-assert(s.couchDB_DBNAME === 'obsidian-vault' && s.couchDB_USER === 'niu-midgard' &&
+assert(typeof s.couchDB_DBNAME === 'string' && s.couchDB_DBNAME.trim() &&
+  typeof s.couchDB_USER === 'string' && s.couchDB_USER.trim() &&
   s.couchDB_URI.startsWith('https://') && s.couchDB_PASSWORD && s.passphrase &&
   s.encrypt === true && s.E2EEAlgorithm === 'v2' && s.usePathObfuscation === true &&
   !s.acceptUnencryptedContent && !s.syncInternalFiles && !s.usePluginSync, 'Unsafe LiveSync settings');
@@ -38,13 +39,34 @@ async function report(running) {
     } catch { console.error('Hub heartbeat failed for ' + domain); }
   }
 }
-// Avoid sending filenames, connection strings or CLI diagnostics to the journal.
+// Avoid sending filenames, connection strings or raw CLI diagnostics to the journal;
+// only emit fixed, redacted error summaries for known failure patterns.
+const safeDiagnostics = [
+  [/\b401\b.*Unauthorized/i, 'LiveSync remote authentication failed (401 Unauthorized) — check CouchDB credentials in settings.json'],
+  [/\b403\b.*Forbidden/i, 'LiveSync remote access denied (403 Forbidden) — check CouchDB database permissions'],
+  [/\b404\b.*Not Found/i, 'LiveSync remote database not found (404 Not Found)'],
+  [/ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|fetch failed/i, 'LiveSync could not reach remote CouchDB server (network/DNS error)'],
+  [/(decrypt|passphrase).*(fail|error|invalid|mismatch)|invalid passphrase/i, 'LiveSync encryption/passphrase error — verify E2EE passphrase in settings.json'],
+  [/Initial replication failed/i, 'LiveSync initial replication failed'],
+];
+let lastError = '';
 for (const input of [child.stdout, child.stderr]) {
   createInterface({input}).on('line', line => {
     if (line.includes('[Daemon] LiveSync active')) {
       active = true;
+      lastError = '';
       console.log('LiveSync active');
       void report(true);
+      return;
+    }
+    for (const [pattern, message] of safeDiagnostics) {
+      if (pattern.test(line)) {
+        if (lastError !== message) {
+          lastError = message;
+          console.error(message);
+        }
+        break;
+      }
     }
   });
 }
@@ -52,6 +74,9 @@ const timer = setInterval(() => void report(active), 25000);
 process.on('SIGTERM', () => spawnSync('docker', ['stop', name], {stdio:'ignore'}));
 child.on('close', async code => {
   clearInterval(timer);
+  if (code && code !== 0 && !lastError) {
+    console.error(`LiveSync container exited with code ${code}`);
+  }
   await report(false);
   process.exitCode = code ?? 1;
 });

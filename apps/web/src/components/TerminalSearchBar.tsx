@@ -10,6 +10,7 @@ interface Props {
   inputRef: RefObject<HTMLInputElement>;
   /** Placeholder and accessible name of the field. */
   label?: string;
+  direction?: 'bottom-up' | 'top-down';
   query: string;
   results: TerminalSearchResults;
   caseSensitive: boolean;
@@ -29,6 +30,7 @@ interface Props {
 export function TerminalSearchBar({
   inputRef,
   label = 'Find in terminal',
+  direction = 'bottom-up',
   query,
   results,
   caseSensitive,
@@ -42,6 +44,7 @@ export function TerminalSearchBar({
   onNewer,
   onClose,
 }: Props) {
+  const topDown = direction === 'top-down';
   const status = !query
     ? ''
     : results.count === 0
@@ -62,7 +65,7 @@ export function TerminalSearchBar({
           role="search"
           onKeyDown={(e) => {
             const altSlash = e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'Slash';
-            if (e.key !== 'Escape' && !altSlash) return;
+            if (e.key !== 'Escape' && (topDown || !altSlash)) return;
             e.preventDefault();
             e.stopPropagation();
             onClose();
@@ -78,7 +81,7 @@ export function TerminalSearchBar({
               onKeyDown={(e) => {
                 if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
                 e.preventDefault();
-                if (e.shiftKey) onNewer();
+                if (topDown ? !e.shiftKey : e.shiftKey) onNewer();
                 else onOlder();
               }}
               placeholder={label}
@@ -99,10 +102,22 @@ export function TerminalSearchBar({
             >
               Aa
             </button>
-            <button type="button" onClick={onOlder} title="Older match (Enter)" aria-label="Older match" className={button}>
+            <button
+              type="button"
+              onClick={onOlder}
+              title={topDown ? 'Previous match (Shift+Enter)' : 'Older match (Enter)'}
+              aria-label={topDown ? 'Previous match' : 'Older match'}
+              className={button}
+            >
               <ChevronUp className="w-3.5 h-3.5" />
             </button>
-            <button type="button" onClick={onNewer} title="Newer match (Shift+Enter)" aria-label="Newer match" className={button}>
+            <button
+              type="button"
+              onClick={onNewer}
+              title={topDown ? 'Next match (Enter)' : 'Newer match (Shift+Enter)'}
+              aria-label={topDown ? 'Next match' : 'Newer match'}
+              className={button}
+            >
               <ChevronDown className="w-3.5 h-3.5" />
             </button>
             <button type="button" onClick={onClose} title="Close (Esc)" aria-label="Close search" className={button}>

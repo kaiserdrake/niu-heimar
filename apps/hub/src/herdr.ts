@@ -115,7 +115,10 @@ export function withPickedSkill(
   mcpServers: McpServerConfig[] = [],
 ) {
   if (slug === undefined) return message;
-  const skill = skills.find(sk => sk.slug === slug && sk.enabled !== 0);
+  if (typeof slug !== 'string' || !slug.trim()) return null;
+  const rawSlug = slug.trim();
+  const normalizedSlug = rawSlug.startsWith('/') ? rawSlug : '/' + rawSlug;
+  const skill = skills.find(sk => (sk.slug === rawSlug || sk.slug === normalizedSlug) && sk.enabled !== 0);
   if (!skill) return null;
   let domains: unknown;
   try { domains = JSON.parse(skill.domains_json); } catch { return null; }

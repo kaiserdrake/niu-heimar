@@ -422,6 +422,7 @@ export function ResearchView({
 
   const isTopicRefreshing = selectedTopicId ? selectedTopicId in refreshingTopicIds : false;
   const activeRefreshRunId = selectedTopicId ? refreshingTopicIds[selectedTopicId] ?? null : null;
+  const topicLoadSeqRef = useRef(0);
 
   useEffect(() => {
     setReplyTo(null);
@@ -430,6 +431,7 @@ export function ResearchView({
 
   const loadTopicDetail = useCallback(
     async (id: string, markRead = true) => {
+      const seq = ++topicLoadSeqRef.current;
       setLoadingTopic(true);
       setResearchError(null);
       try {
@@ -439,6 +441,7 @@ export function ResearchView({
           messages: ResearchMessageRecord[];
           runs: ResearchRunRecord[];
         }>(`/api/research/topics/${encodeURIComponent(id)}${qs}`);
+        if (seq !== topicLoadSeqRef.current) return;
         setTopicDetail(res.topic);
         setTopicMessages(res.messages || []);
         setTopicRuns(res.runs || []);
@@ -447,9 +450,10 @@ export function ResearchView({
           void onReloadTopics();
         }
       } catch (err: unknown) {
+        if (seq !== topicLoadSeqRef.current) return;
         setResearchError(`Failed to load topic: ${errorMessage(err)}`);
       } finally {
-        setLoadingTopic(false);
+        if (seq === topicLoadSeqRef.current) setLoadingTopic(false);
       }
     },
     [onReloadTopics]
@@ -462,6 +466,8 @@ export function ResearchView({
     setEditingTitle(false);
     setSelectedRunId('latest');
     if (!selectedTopicId) {
+      topicLoadSeqRef.current += 1;
+      setLoadingTopic(false);
       setTopicDetail(null);
       setTopicMessages([]);
       setTopicRuns([]);

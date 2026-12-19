@@ -42,6 +42,70 @@ export interface AutomationRouteDeps {
   broadcastEvent: <K extends keyof AutomationEventPayloads>(event: K, payload: AutomationEventPayloads[K]) => void;
 }
 
+function normalizeDraft(raw: unknown, requestedProjectId: string | null, deps: AutomationRouteDeps): AutomationDefinitionInput {
+  const draft = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
+  const name = typeof draft.name === 'string' && draft.name.trim() ? draft.name.trim() : 'New Automation';
+  draft.name = name;
+  draft.description = typeof draft.description === 'string' ? draft.description : '';
+  draft.enabled = false;
+  const draftId = typeof draft.projectId === 'string' ? draft.projectId.trim() : '';
+  draft.projectId = draftId && deps.sessions.getProject(draftId) ? draftId : requestedProjectId;
+
+  const trigger = draft.trigger && typeof draft.trigger === 'object' ? draft.trigger : {};
+  if (!trigger.kind && trigger.type) trigger.kind = trigger.type;
+  if (trigger.kind === 'cron') {
+    trigger.expression = typeof trigger.expression === 'string'
+      ? trigger.expression
+      : (typeof trigger.cron === 'string' ? trigger.cron : (typeof trigger.schedule === 'string' ? trigger.schedule : ''));
+    trigger.timezone = typeof trigger.timezone === 'string' && trigger.timezone ? trigger.timezone : 'local';
+    draft.trigger = trigger;
+  } else if (['manual', 'interval', 'event'].includes(trigger.kind)) {
+    draft.trigger = trigger;
+  } else {
+    draft.trigger = { kind: 'manual' };
+  }
+
+  if (draft.limiter && typeof draft.limiter === 'object') {
+    if (!['low', 'medium', 'high', 'custom'].includes(draft.limiter.preset)) draft.limiter.preset = 'medium';
+    if (!['per_run', 'daily', 'weekly'].includes(draft.limiter.scope)) draft.limiter.scope = 'per_run';
+  }
+  const validId = /^[a-z][a-z0-9_-]{0,39}$/;
+  const seen = new Set<string>();
+  draft.steps = (Array.isArray(draft.steps) ? draft.steps : []).filter((s: unknown) => !!s && typeof s === 'object' && !Array.isArray(s)).map((step: Record<string, any>, idx: number) => {
+    let id = typeof step.id === 'string' ? step.id.toLowerCase().replace(/[^a-z0-9_-]/g, '_') : '';
+    if (!validId.test(id) || seen.has(id)) id = `step_${idx + 1}`;
+    let suffix = 2;
+    const base = id;
+    while (seen.has(id)) id = `${base.slice(0, 36)}_${suffix++}`;
+    seen.add(id);
+    step.id = id;
+    step.name = typeof step.name === 'string' && step.name.trim() ? step.name.trim() : `Step ${idx + 1}`;
+    if (step.type === 'skill.invoke' && step.skillSlug === undefined && typeof step.skill === 'string') step.skillSlug = step.skill;
+    if ((step.type === 'skill.invoke' || step.type === 'session.resume') && typeof step.skillSlug === 'string' && step.skillSlug.trim()) {
+      const rawSlug = step.skillSlug.trim();
+      step.skillSlug = rawSlug.startsWith('/') ? rawSlug : '/' + rawSlug;
+    }
+    if (['agent.run', 'research.ask'].includes(step.type) && step.promptTemplate === undefined) step.promptTemplate = step.prompt;
+    if (['vault.write_note', 'notify.discord'].includes(step.type) && step.bodyTemplate === undefined) step.bodyTemplate = step.body ?? step.content ?? step.messageTemplate ?? step.message;
+    if (['notify.discord', 'vault.write_note'].includes(step.type) && step.titleTemplate === undefined) step.titleTemplate = step.title;
+    if (step.type === 'notify.discord') step.channel = step.channel === 'alerts' ? 'alerts' : 'briefs';
+    if (step.type === 'agent.run' && !step.execution) step.execution = 'headless_http';
+    if (step.type === 'vault.write_note') { step.folder ||= 'Notes'; step.targetMode ||= 'by_slug'; step.writeMode ||= 'upsert'; }
+    if (step.type === 'research.ask' && !step.mode) step.mode = 'create';
+    if ((step.type === 'session.resume' || step.type === 'session.stop') && typeof step.projectId === 'string' && step.projectId.trim() && !deps.sessions.getProject(step.projectId.trim())) {
+      if (draft.projectId) step.projectId = draft.projectId; else delete step.projectId;
+    }
+    return step;
+  });
+  if (draft.trigger?.kind === 'event' && draft.trigger.filter) {
+    const filterProjectId = draft.trigger.filter.projectId;
+    if (typeof filterProjectId === 'string' && filterProjectId.trim() && !deps.sessions.getProject(filterProjectId.trim())) {
+      if (draft.projectId) draft.trigger.filter.projectId = draft.projectId; else delete draft.trigger.filter.projectId;
+    }
+  }
+  return draft as AutomationDefinitionInput;
+}
+
 
 function computeWindowUsed(
   db: HubDatabase,
@@ -219,19 +283,22 @@ export function registerAutomationRoutes(app: FastifyInstance, deps: AutomationR
     const topics = db.listResearchTopics().map((t) => `${t.id}: ${t.title}`).slice(0, 30);
 
     const prompt = [
-      `Draft a 9hub Automation JSON definition${body.projectId ? ` for projectId "${body.projectId}"` : ''}.`,
+      `Draft a 9hub Automation JSON definition${body.projectId ? ` for projectId "${body.projectId}"; set projectId to exactly "${body.projectId}"` : '; set projectId to null and never invent a placeholder such as "default"'}.`,
       `Goal: ${goal}`,
       skills.length ? `Available skills: ${skills.join(', ')}` : '',
       topics.length ? `Available research topics: ${topics.join(', ')}` : '',
       `Return ONLY valid JSON with keys: name, description, projectId, enabled (false), trigger, limiter, concurrencyPolicy, onLockPolicy, notifyPolicy, steps.`,
-      `Valid step types: research.refresh, research.ask, skill.invoke, agent.run, vault.write_note, session.resume, session.stop, notify.discord.`,
+      `Exact schema: trigger is {"kind":"manual"}, {"kind":"cron","expression":"<5-field cron>","timezone":"local","catchUp":"latest"}, {"kind":"interval","everyMinutes":60,"catchUp":"none"} (integer 5..10080), or {"kind":"event","event":"research:topic:refreshed"|"vault:proposal:approved"|"session:archived","filter":{}}.`,
+      `limiter: {"enabled":true|false,"preset":"low"|"medium"|"high"|"custom","scope":"per_run"|"daily"|"weekly","allowZeroTokenCleanup":true}. Policies: concurrencyPolicy="skip"|"queue"|"cancel_previous"; onLockPolicy="skip"|"defer"|"run_non_agent"; notifyPolicy="never"|"on_error"|"on_change"|"always".`,
+      `Every step needs id matching ^[a-z][a-z0-9_-]{0,39}$, non-empty name, type, and required fields. research.refresh: allTracked:true or topicIds/matchTags, optional concurrency 1..3. research.ask: mode create|resume, promptTemplate, topicId if resume. skill.invoke: skillSlug (ONLY use a slug listed in Available skills, including its leading "/"), target headless|session_lead|session_worker. agent.run: execution headless_http|headless_cli|session_worker, promptTemplate, optional role. vault.write_note: folder (e.g. Notes, never Wiki/Projects/*), targetMode by_slug|by_note_id, slugTemplate, titleTemplate, writeMode upsert|create|append, bodyTemplate. session.resume targetMode by_id|latest_for_project|create_new. session.stop targetMode by_id|all_in_project|idle_older_than. notify.discord: channel ("briefs"|"alerts" — use "briefs" for the built-in /brief Discord webhook command; /brief is NOT a skill), titleTemplate, and bodyTemplate.`,
     ].filter(Boolean).join('\n');
 
     try {
       const res = await deps.researchService.completeOnce(prompt, undefined, { domain: 'PERSONAL' });
       const cleaned = res.text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-      const draft = JSON.parse(cleaned) as AutomationDefinitionInput;
-      draft.enabled = false;
+      const requestedId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+      const requestedProjectId = requestedId && deps.sessions.getProject(requestedId) ? requestedId : null;
+      const draft = normalizeDraft(JSON.parse(cleaned), requestedProjectId, deps);
       return { draft, provider: res.provider, model: res.model };
     } catch (err) {
       return reply.code(502).send({ error: err instanceof Error ? err.message : 'Failed to draft automation.' });

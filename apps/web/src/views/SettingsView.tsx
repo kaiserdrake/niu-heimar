@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Check,
+  Database,
   Activity,
   BookOpen,
   ExternalLink,
@@ -22,6 +23,7 @@ import {
 } from 'lucide-react';
 import { WorktreeUsage } from '../components/WorktreeUsage';
 import { SecuritySettings } from '../components/SecuritySettings';
+import { LiveSyncSettings } from '../components/LiveSyncSettings';
 import { HealthcheckPanel, type HealthcheckReport } from '../components/HealthcheckPanel';
 import { UpdatesSettings } from '../components/UpdatesSettings';
 import { DiscordNotificationsSection } from './NotificationsView';
@@ -46,7 +48,7 @@ export interface HealthcheckFixOptions {
   includeOptional: boolean;
 }
 
-export type SettingsTabId = 'look' | 'worktrees' | 'machines' | 'alerts' | 'health' | 'updates' | 'privacy' | 'security';
+export type SettingsTabId = 'look' | 'worktrees' | 'livesync' | 'machines' | 'alerts' | 'health' | 'updates' | 'privacy' | 'security';
 
 export interface SettingsViewProps {
   activeTab: SettingsTabId;
@@ -90,6 +92,7 @@ const SETTINGS_NAV: Array<{ id: SettingsTabId; label: string; icon: typeof Palet
   { id: 'look', label: 'Look', icon: Palette },
   { id: 'machines', label: 'Machines', icon: Server },
   { id: 'worktrees', label: 'Git Integration', icon: GitBranch },
+  { id: 'livesync', label: 'LiveSync', icon: Database },
   { id: 'alerts', label: 'Alerts', icon: Bell },
   { id: 'health', label: 'Health Check', icon: Activity },
   { id: 'updates', label: 'Updates', icon: RefreshCw },
@@ -1071,6 +1074,7 @@ export function SettingsView({
               </section>
             </div>
           )}
+          {activeTab === 'livesync' && <LiveSyncSettings t={t} onNotify={onNotify} />}
           {activeTab === 'security' && <SecuritySettings t={t} />}
 
           {/* ======================== PRIVACY TAB ======================== */}

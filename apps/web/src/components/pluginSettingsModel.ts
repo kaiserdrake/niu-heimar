@@ -2,7 +2,7 @@ import type { DomainName } from '@9hub/plugin-sdk';
 import type { SettingsTabId } from '../views/SettingsView';
 
 export const VALID_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set([
-  'look', 'machines', 'worktrees', 'alerts', 'health', 'updates', 'privacy', 'security',
+  'look', 'machines', 'worktrees', 'livesync', 'alerts', 'health', 'updates', 'privacy', 'security',
 ]);
 
 export function parseSettingsHash(hash: string, fallback: SettingsTabId = 'look') {

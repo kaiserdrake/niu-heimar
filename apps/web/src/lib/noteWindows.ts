@@ -16,6 +16,9 @@ export interface NoteWindowState {
   dirty: boolean;
   /** Bumped each time the note is opened again, so the layer can raise and focus it. */
   focusSeq: number;
+  /** Only explicit mode requests advance this sequence. */
+  preview?: boolean;
+  previewSeq?: number;
   /** Bumped to ask the editor to minimize. */
   minimizeSeq?: number;
   /** Text to load as an unsaved draft, used to restore an old revision. */
@@ -30,10 +33,20 @@ function set(next: NoteWindowState[]): void {
   for (const l of listeners) l();
 }
 
-export function openNoteEditor(id: string, restoreText?: string): void {
+export function openNoteEditor(id: string, restoreText?: string, options?: { preview?: boolean }): void {
   const open = windows.find((w) => w.id === id);
-  if (!open) set([...windows, { id, minimized: false, dirty: false, focusSeq: 1, restoreText }]);
-  else updateNoteWindow(id, { minimized: false, focusSeq: open.focusSeq + 1, restoreText });
+  const preview = options?.preview;
+  if (!open) {
+    set([...windows, {
+      id, minimized: false, dirty: false, focusSeq: 1, restoreText,
+      preview: Boolean(preview), previewSeq: preview !== undefined ? 1 : 0,
+    }]);
+  } else {
+    updateNoteWindow(id, {
+      minimized: false, focusSeq: open.focusSeq + 1, restoreText,
+      ...(preview !== undefined && { preview, previewSeq: (open.previewSeq ?? 0) + 1 }),
+    });
+  }
 }
 
 export function updateNoteWindow(id: string, patch: Partial<Omit<NoteWindowState, 'id'>>): void {
