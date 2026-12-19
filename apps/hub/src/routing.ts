@@ -122,13 +122,8 @@ const wikiCurator: RoleRoutingRule = {
   label: 'Project Wiki Curator',
   description: 'Summarize approved decisions and completed work for project wiki pages',
   hubOnly: true,
-  default: { provider: 'claude', model: 'sonnet' },
-  fallback: { provider: 'gemini-neon', model: 'claude-sonnet-5-5-high' },
-  byComplexity: {
-    low: { provider: 'claude', model: 'sonnet' },
-    medium: { provider: 'claude', model: 'sonnet' },
-    high: { provider: 'claude', model: 'opus' },
-  },
+  default: { provider: 'gemini-neon', model: 'gemini-4-neon-low' },
+  fallback: { provider: 'opencode', model: 'opencode/hy4-flash-free' },
 };
 
 function migrateRoles(config: RoutingConfigFile): RoutingConfigFile {

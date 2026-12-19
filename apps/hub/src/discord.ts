@@ -53,6 +53,61 @@ export function clipMarkdown(value: unknown, max: number) {
   return out;
 }
 
+/**
+ * Lays out a markdown brief as one embed per heading, with a blank line before each news item.
+ * Embeds are grouped into messages that fit Discord's limits (10 embeds, 6000 characters).
+ */
+export function briefEmbeds(markdown: string): DiscordEmbed[][] {
+  const sections: { title: string; lines: string[] }[] = [{ title: '', lines: [] }];
+  let fenced = false;
+  for (const line of markdown.replace(/\r\n?/g, '\n').split('\n')) {
+    if (line.trimStart().startsWith('```')) fenced = !fenced;
+    const section = sections.at(-1)!;
+    if (fenced) { section.lines.push(line); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) continue; // horizontal rule
+    const heading = /^#{1,6}\s+(.+?)[\s#]*$/.exec(line);
+    if (heading) { sections.push({ title: heading[1].replace(/\*\*/g, ''), lines: [] }); continue; }
+    // Top-level bullets read better as plain paragraphs; nested and numbered items keep their markers.
+    const item = /^(?:[-*+]|(\d+\.))\s+(.*)$/.exec(line);
+    if (item) section.lines.push('', item[1] ? line : item[2]);
+    else section.lines.push(line);
+  }
+
+  const max = 4000;
+  const embeds: DiscordEmbed[] = [];
+  for (const { title, lines } of sections) {
+    let rest = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    if (!title && !rest) continue;
+    let first = true;
+    do {
+      let cut = rest.length;
+      if (cut > max) {
+        cut = [rest.lastIndexOf('\n\n', max), rest.lastIndexOf('\n', max), rest.lastIndexOf(' ', max)].find(i => i > 0) ?? max;
+      }
+      embeds.push({
+        color: 0x5bb8f0,
+        ...(first && title ? { title: clip(title, 256) } : {}),
+        ...(rest ? { description: rest.slice(0, cut).trimEnd() } : {}),
+      });
+      rest = rest.slice(cut).replace(/^\n+/, '');
+      first = false;
+    } while (rest);
+  }
+
+  const messages: DiscordEmbed[][] = [];
+  let size = 0;
+  for (const embed of embeds) {
+    const length = (embed.title?.length ?? 0) + (embed.description?.length ?? 0);
+    if (!messages.length || messages.at(-1)!.length >= 10 || size + length > 6000) {
+      messages.push([]);
+      size = 0;
+    }
+    messages.at(-1)!.push(embed);
+    size += length;
+  }
+  return messages;
+}
+
 function duration(ms: number) {
   const m = Math.max(0, Math.round(ms / 60000));
   return m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ''}` : `${m}m`;
@@ -210,7 +265,7 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
       if ((retry.get(c) ?? 0) > now()) return;
       retry.set(c, now() + 60_000);
       const batch = [...keys];
-      const status = { needs_you: 'agents still need input', limits: 'provider quota errors', alerts: 'Hub health errors', briefs: 'research announcements' };
+      const status = { needs_you: 'agents still need input', limits: 'provider quota errors', alerts: 'alerts', briefs: 'research announcements' };
       const result = await send(c, `Quiet hours summary — ${status[c]}: ${batch.length}`);
       if (result.ok) {
         for (const key of batch) keys.delete(key);
@@ -231,12 +286,22 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
       const targetChannel: Channel = input.channel === 'alerts' ? 'alerts' : 'briefs';
       if (!hooks.has(targetChannel)) return { ok: false, status: 0, configured: false };
       const header = [input.title && `**${clip(input.title, 160)}**`, input.topicId && `Topic: ${clip(input.topicId, 100)}`, input.source && `Source: ${clip(input.source, 100)}`, input.domain && `Domain: ${clip(input.domain, 40)}`].filter(Boolean).join(' · ');
-      const body = clip(input.summary, 1600);
-      const result = await send(targetChannel, [header, body].filter(Boolean).join('\n'));
+      // Redact before splitting so a secret cannot be cut in half and slip through.
+      const [first = [], ...others] = briefEmbeds(redactSecrets(input.summary));
+      // Text before the first heading reads as the message itself, above the blocks.
+      const lead = first[0] && !first[0].title ? [header, first[0].description].filter(Boolean).join('\n\n') : '';
+      const fits = lead && lead.length <= 2000;
+      const content = fits ? lead : header;
+      let result = await send(targetChannel, { ...(content ? { content } : {}), embeds: fits ? first.slice(1) : first });
+      for (const embeds of others) {
+        if (!result.ok) break;
+        result = await send(targetChannel, { embeds });
+      }
       return { ...result, configured: true };
     },
     brief(input: BriefAnnouncement) {
-      if (!hooks.has('briefs')) return;
+      const channel: Channel = input.kind === 'topic_created' ? 'alerts' : 'briefs';
+      if (!hooks.has(channel)) return;
       const label = input.kind === 'topic_created' ? 'Research topic saved' : 'Research brief updated';
       const count = input.newSourcesCount ?? 0;
       const details = [
@@ -252,7 +317,7 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
         excerpt && `> ${code(excerpt, 400)}`,
       ].filter(Boolean).join('\n');
       const key = createHash('sha256').update(input.kind + ':' + input.topicId).digest('hex');
-      notify('briefs', key, message);
+      notify(channel, key, message);
     },
     /** Only an actual quota hit (work rerouted) is an error; "near the limit" is a warning and is not sent. */
     limit(provider: string, fallback = false, detail = '') {

@@ -667,9 +667,9 @@ async function buildLeadDelegationBrief(sessionId: string): Promise<string> {
   return [
     DELEGATION_BRIEF_OPEN,
     'You are the Main Lead orchestrator of a niu-heimar session. Do not do all the work yourself:',
-    '- Delegate self-contained subtasks (implementation, research, tests, code review, docs) to routed worker agents so they run in parallel and on the cheapest suitable model.',
-    '- Do small, trivial edits and coordination yourself. Break larger requests into independent subtasks, delegate them, then review and integrate the results.',
-    '- Always say which workers you spawned and summarize their results to the user.',
+    '- Delegate self-contained subtasks (implementation, research, tests, code review, docs) to routed worker agents so they run in parallel and on the cheapest suitable model. Break larger requests into independent subtasks, then review and integrate the results.',
+    '- Do minor work yourself when that costs fewer tokens than briefing a worker: small edits, quick lookups, short answers and coordination.',
+    '- If you spawn workers, say which ones and summarize their results to the user.',
     "- Do NOT run the project's test harness (full test suites, typecheck/build loops) after every change. Only when the user requests /git-stage, first suggest running the test harness and run it before staging if they agree.",
     '- When the user clearly approves or rejects a proposal in this chat, record it right away so the Notes and Proposals view matches:',
     `  curl -sS -X POST ${hubUrl}/api/vault/notes/<note id>/decision -H 'Content-Type: application/json' -d '{"sessionId":"${sessionId}","decision":"approved|rejected","baseVersion":<version the user saw>}'`,
