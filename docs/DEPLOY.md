@@ -17,10 +17,11 @@ Files: `deploy/niu-hub.service`, `scripts/start-prod.sh`, `scripts/update-prod.s
 
 ## Before the first deploy
 
-- [ ] Decide on access control. **The PIN only locks the web screen; the hub API has no
-      server-side authentication.** Anyone who can reach the port can run agents and
-      terminals. Keep `HUB_HOST=127.0.0.1` and publish only over the tailnet, and add API
-      authentication if others share the tailnet.
+- [x] **Browser pairing authentication**: new browsers and remote clients must redeem a
+      one-time host pairing code (`npm run pair`) before any `/api/*`, `/ws/*`, or `/mcp*`
+      request is accepted (paired clients receive an `HttpOnly` cookie stored in
+      `$NIU_STATE_DIR/pairing.json`). Keep `HUB_HOST=127.0.0.1` and publish only over the
+      tailnet. The 4-digit PIN remains an additional unattended-screen lock.
 - [ ] Retire `niu-dash.service`: its program no longer exists, it restarts in a loop, and it
       is set to port 8765.
 - [ ] Test running development and production together. They share one `hc` server, so each
@@ -40,18 +41,60 @@ npm run onboard                # creates .env and config/*.json
 #          NIU_STATE_DIR=~/.local/state/niu-heimar-prod, HERDR_BIN=hc
 # Copy your own config/*.json over from development if wanted.
 
-mkdir -p ~/.config/systemd/user
-cp deploy/niu-hub.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable niu-hub.service
-scripts/update-prod.sh         # builds, starts and checks the hub
-loginctl enable-linger "$USER" # start at boot without logging in
+# Install, enable, and configure linger via helper script:
+npm run prod:install-service -- --no-start
+scripts/update-prod.sh --force # builds, starts and checks the hub
+
+# (Equivalent manual steps:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/niu-hub.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable niu-hub.service
+#   loginctl enable-linger "$USER"
+# )
 ```
 
-Publish on the tailnet (already configured on `midgard`, port 8443):
+Publish on the tailnet at `https://<tailscale-hostname>:9082`:
 
 ```bash
-tailscale serve --bg --https=8443 http://127.0.0.1:8765
+scripts/setup-tailscale.sh
+# Or, with the default hub port:
+tailscale serve --bg --https=9082 http://127.0.0.1:8765
+# Inspect or remove the configured port:
+scripts/setup-tailscale.sh --status
+scripts/setup-tailscale.sh --remove
+```
+
+## Browser pairing and host cleanup
+
+### Browser pairing
+
+Every new browser or remote client connection requires a one-time pairing code generated on
+the host. Direct loopback CLI/agent calls from the host itself (e.g. `curl` to
+`127.0.0.1:<HUB_PORT>` without browser headers) continue to work without a cookie.
+
+```bash
+npm run pair                                    # generate a 10-minute one-time code
+npm run pair -- code --ttl 15 --label "Laptop"  # custom TTL and label
+npm run pair -- list                            # list paired browsers & pending codes
+npm run pair -- revoke <client-id|all>          # revoke one or all paired browsers
+npm run pair -- status                          # show state file path and mode
+```
+
+Optional `.env` settings:
+- `NIU_PAIRING_MODE=all` (default: require pairing for all browsers and remote clients; set `remote` to exempt localhost browsers in dev, or `off` to disable)
+- `NIU_PUBLIC_URL=https://<tailscale-hostname>:9082` (printed by `npm run pair` and allowed by CORS)
+- `TAILSCALE_SERVE_PORT=9082` (used by `scripts/setup-tailscale.sh` and `npm run pair`)
+
+### Host agent & task cleanup
+
+To stop all running agents, close session PTYs, cancel active automations, and clear stuck
+agent/automation rows from the host (works both when the hub is running and offline):
+
+```bash
+npm run cleanup                  # clean up all running agents & tasks
+npm run cleanup -- --dry-run     # preview what would be stopped/cleaned
+npm run cleanup -- --session <id> # scope cleanup to a single session
 ```
 
 ## Updating

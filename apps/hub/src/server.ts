@@ -18,6 +18,8 @@ import type { WebSocket } from 'ws';
 import { TraceImages, registerTraceImages, compactImages } from './traceImages.js';
 import { AttachmentStore, registerAttachmentDelete, formatPromptWithAttachments } from './attachments.js';
 import { registerAuthRoutes } from './auth.js';
+import { registerPairing } from './pairing.js';
+import { cleanupAllAgentsAndTasks } from './cleanup.js';
 import { registerFileRoutes } from './fileRoutes.js';
 import { registerWorktreeRoutes } from './worktreeRoutes.js';
 import { registerVcsRoutes } from './vcsRoutes.js';
@@ -975,10 +977,18 @@ const app = Fastify({
   // Vault note ids contain `/` and arrive URL-encoded in one segment.
   routerOptions: { maxParamLength: 1024 },
 });
+const publicOrigin = (() => {
+  try {
+    return process.env.NIU_PUBLIC_URL ? new URL(process.env.NIU_PUBLIC_URL).origin : null;
+  } catch {
+    return null;
+  }
+})();
 await app.register(cors, {
   origin: (origin, cb) => {
     if (
       !origin ||
+      (publicOrigin && origin === publicOrigin) ||
       /^https?:\/\/(127\.0\.0\.1|localhost|100\.99\.64\.19)(:\d+)?$/.test(origin) ||
       /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net(:\d+)?$/i.test(origin)
     ) {
@@ -989,6 +999,7 @@ await app.register(cors, {
   },
 });
 await app.register(websocket);
+registerPairing(app);
 registerAuthRoutes(app);
 
 // "Stop and block" from the lock screen: every agent terminal is killed and none can start until unlock.
@@ -1119,6 +1130,29 @@ app.delete('/api/lock/agents-blocked', async () => {
   automationService?.onUnlock();
   return { blocked: false };
 });
+
+app.post<{ Body?: { sessionId?: string; dryRun?: boolean; includeUnlabeled?: boolean } }>(
+  '/api/admin/cleanup-agents',
+  async (req, reply) => {
+    const body = req.body ?? {};
+    if (body.sessionId !== undefined && (typeof body.sessionId !== 'string' || !body.sessionId.trim())) {
+      return reply.code(400).send({ error: 'sessionId must be a non-empty string' });
+    }
+    const summary = await cleanupAllAgentsAndTasks(
+      { db, herdr, terminals, automationService: automationService ?? undefined, wikiJobs, emitEvent, log: app.log },
+      {
+        sessionId: body.sessionId?.trim(),
+        dryRun: Boolean(body.dryRun),
+        includeUnlabeled: body.includeUnlabeled ?? true,
+      }
+    );
+    if (!summary.dryRun) {
+      emitEvent('vault:wiki-jobs', {});
+      emitEvent('sessions:changed', { reason: 'host-cleanup' });
+    }
+    return { ok: summary.errors.length === 0, summary };
+  }
+);
 
 app.get('/api/notifications', async () => ({ quietHours: discord.quietHours, configured: discord.configured }));
 app.post('/api/notifications/brief', async (request, reply) => {

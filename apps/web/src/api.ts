@@ -1,4 +1,5 @@
 import type { RoutingConfig, RoutingProblem } from './types';
+import { notifyPairingRequired } from './lib/pairing';
 
 // Keep validation with the exact routing snapshot that the hub returned.
 let routingProblems = new WeakMap<RoutingConfig, RoutingProblem[]>();
@@ -38,7 +39,17 @@ export async function hubFetch<T>(url: string, init?: RequestInit): Promise<T> {
     if (body) {
       let code: string | undefined;
       let conflictWith: string | undefined;
-      if (res.status === 400 || res.status === 409) {
+      if (res.status === 401) {
+        try {
+          const parsed = JSON.parse(body) as { code?: unknown };
+          if (parsed?.code === 'pairing_required') {
+            code = 'pairing_required';
+            notifyPairingRequired();
+          }
+        } catch {
+          // Some endpoints return plain text.
+        }
+      } else if (res.status === 400 || res.status === 409) {
         try {
           const conflict = JSON.parse(body);
           const value = conflict?.code ?? conflict?.error;

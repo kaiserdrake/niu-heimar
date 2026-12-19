@@ -44,6 +44,19 @@
       "authHint": "Install the hub workspace dependencies from the repository root."
     },
     {
+      "id": "tailscale",
+      "name": "Tailscale (optional tailnet access)",
+      "category": "runtime",
+      "required": false,
+      "optional": true,
+      "checkCmd": "tailscale version",
+      "install": {
+        "linux": "curl -fsSL https://tailscale.com/install.sh | sh",
+        "darwin": "brew install --cask tailscale"
+      },
+      "authHint": "Connect the host to your tailnet with tailscale up and enable HTTPS for Tailscale Serve."
+    },
+    {
       "id": "docker",
       "name": "Docker Engine for LiveSync CLI",
       "category": "runtime",
