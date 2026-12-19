@@ -1,10 +1,11 @@
 import type { HubDatabase } from '../db.js';
+import { checkFilePathGuard, redactSecrets } from '../guard.js';
 import { inferProviderFromArgv, type HerdrCoreBridge } from '../herdr.js';
 import type { TranscriptResolver } from '../transcriptResolver.js';
 import type { AgentRunRecord, ProjectConfig, SessionRecord } from '../types.js';
 import type { WorkspaceService } from '../workspace.js';
 import type { WikiSessionEvent } from './wikiPage.js';
-import { captureWikiSession, wikiNoteEvidence, wikiTranscript, type WikiEvidence } from './wikiSnapshot.js';
+import { captureWikiSession, wikiNoteEvidence, wikiTranscript, type GitDelta, type WikiEvidence } from './wikiSnapshot.js';
 
 interface Dependencies {
   db: HubDatabase;
@@ -15,6 +16,9 @@ interface Dependencies {
 }
 
 const COMMIT_LIMIT = 200;
+const DIFF_EXCERPT_LIMIT = 24 * 1024;
+const DIFF_STAT_LIMIT = 4 * 1024;
+const LOCKFILE_RE = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|Gemfile\.lock)$/i;
 
 export function wikiWorkerEvidence(nodes: AgentRunRecord[]): WikiEvidence[] {
   return nodes.flatMap(node => {
@@ -127,28 +131,72 @@ export function copyWikiSession(deps: Dependencies, session: SessionRecord, proj
         if (!Number.isFinite(createdAt) || !Number.isFinite(endedAt)) throw new Error('Invalid session dates');
         // workspace.runCommand uses the configured local cwd or SSH target. Only metadata and file stats
         // are captured. A shared checkout can contain commits by other sessions in the same time window.
+        const sinceSec = Math.floor(createdAt / 1000);
+        const untilSec = Math.floor(endedAt / 1000);
         const command = [
           'git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0',
           'git branch --show-current',
+          'printf "\\n--NIU-HEAD--\\n"',
+          'git rev-parse HEAD 2>/dev/null || true',
           'printf "\\n--NIU-COMMITS--\\n"',
-          `if git rev-parse --verify HEAD >/dev/null 2>&1; then git log --reverse --format='%H %s' --since=@${Math.floor(createdAt / 1000)} --until=@${Math.floor(endedAt / 1000)} -n ${COMMIT_LIMIT + 1}; fi`,
+          `if git rev-parse --verify HEAD >/dev/null 2>&1; then git log --reverse --format='%H %s' --since=@${sinceSec} --until=@${untilSec} -n ${COMMIT_LIMIT + 1}; fi`,
+          'printf "\\n--NIU-TOUCHED--\\n"',
+          `if git rev-parse --verify HEAD >/dev/null 2>&1; then git log --name-only --pretty=format: --since=@${sinceSec} --until=@${untilSec}; git diff --name-only HEAD 2>/dev/null || true; else git diff --name-only 2>/dev/null || true; fi`,
           'printf "\\n--NIU-CHANGES--\\n"',
           'git status --short',
+          'printf "\\n--NIU-DIFFSTAT--\\n"',
           'git diff --stat HEAD 2>/dev/null || git diff --stat',
+          'printf "\\n--NIU-DIFF--\\n"',
+          `git diff HEAD -- . ':(exclude)*package-lock.json' ':(exclude)*pnpm-lock.yaml' ':(exclude)*yarn.lock' 2>/dev/null | head -c ${DIFF_EXCERPT_LIMIT + 8192} || true`,
         ].join(' && ');
         const result = await workspace.runCommand(project, command, session.worktree_path ?? undefined,
           { timeout: 3_500, maxBuffer: 512 * 1024 });
         if (result.exitCode !== 0) throw new Error('Git context could not be read');
         if (!result.stdout.trim()) return;
-        const [branch, rest] = result.stdout.split('--NIU-COMMITS--\n');
-        const [log, changes] = (rest ?? '').split('--NIU-CHANGES--\n');
-        const commits = log.trim().split('\n').filter(Boolean);
+        const [branch, afterHead] = result.stdout.split('--NIU-HEAD--\n');
+        const [headRaw, afterCommits] = (afterHead ?? '').split('--NIU-COMMITS--\n');
+        const [log, afterTouched] = (afterCommits ?? '').split('--NIU-TOUCHED--\n');
+        const [touchedRaw, afterChanges] = (afterTouched ?? '').split('--NIU-CHANGES--\n');
+        const [statusShort, afterDiffStat] = (afterChanges ?? '').split('--NIU-DIFFSTAT--\n');
+        const [diffStatRaw, diffRaw] = (afterDiffStat ?? '').split('--NIU-DIFF--\n');
+
+        const headCommit = /^[0-9a-f]{40}$/i.test((headRaw ?? '').trim()) ? (headRaw ?? '').trim() : '';
+        const commits = (log ?? '').trim().split('\n').filter(Boolean);
         const gitSource = session.worktree_enabled ? 'Git commit' : 'Git commit observed on shared checkout';
         publish(commits.slice(-COMMIT_LIMIT).map(text => ({ source: gitSource, text })),
           commits.length > COMMIT_LIMIT ? 'Commit list reached the capture limit' : undefined);
+
+        const touchedSet = new Set<string>();
+        const addTouched = (rawPath: string) => {
+          const cleaned = rawPath.trim().replace(/^"(.*)"$/, '$1').replace(/^\.\//, '');
+          if (!cleaned || cleaned.includes('\0')) return;
+          if (!checkFilePathGuard(cleaned).allowed) return;
+          touchedSet.add(cleaned);
+        };
+        for (const line of (touchedRaw ?? '').split('\n')) {
+          if (line.trim()) addTouched(line);
+        }
+        for (const line of (statusShort ?? '').split('\n')) {
+          if (!line.trim()) continue;
+          // git status --short format: "XY path" or "XY old -> new"
+          const pathPart = line.slice(3).trim();
+          const arrowIdx = pathPart.indexOf(' -> ');
+          addTouched(arrowIdx >= 0 ? pathPart.slice(arrowIdx + 4) : pathPart);
+        }
+
+        const diffStat = truncateUtf8(redactSecrets((diffStatRaw ?? '').trim()), DIFF_STAT_LIMIT);
+        const diffExcerpts = truncateUtf8(redactSecrets(filterLockfileDiff((diffRaw ?? '').trim())), DIFF_EXCERPT_LIMIT);
+        const gitDelta: GitDelta = {
+          headCommit,
+          touchedPaths: [...touchedSet],
+          diffStat,
+          diffExcerpts,
+        };
+
+        const changesCombined = [statusShort?.trim(), diffStatRaw?.trim()].filter(Boolean).join('\n');
         publish([{ source: 'Git branch and change summary',
-          text: [branch.trim() || session.worktree_branch || '(detached HEAD)', changes?.trim()].filter(Boolean).join('\n'),
-          contextOnly: true }]);
+          text: [branch.trim() || session.worktree_branch || '(detached HEAD)', changesCombined].filter(Boolean).join('\n'),
+          contextOnly: true }], undefined, gitDelta);
       },
     },
   ]);
@@ -156,4 +204,31 @@ export function copyWikiSession(deps: Dependencies, session: SessionRecord, proj
 
 function parseSessionTime(value: string): number {
   return Date.parse(/^\d{4}-\d\d-\d\d /.test(value) ? value.replace(' ', 'T') + 'Z' : value);
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const buf = Buffer.from(text, 'utf8').subarray(0, maxBytes);
+  let str = buf.toString('utf8');
+  // Avoid trailing broken UTF-8 replacement character or partial line
+  const lastNl = str.lastIndexOf('\n');
+  if (lastNl > 0) str = str.slice(0, lastNl);
+  return str;
+}
+
+function filterLockfileDiff(diff: string): string {
+  if (!diff) return '';
+  const chunks = diff.split(/(?=^diff --git )/m);
+  const kept: string[] = [];
+  for (const chunk of chunks) {
+    const header = /^diff --git a\/(.+?) b\/(.+?)$/m.exec(chunk);
+    if (header) {
+      const fileA = header[1];
+      const fileB = header[2];
+      if (LOCKFILE_RE.test(fileA) || LOCKFILE_RE.test(fileB)) continue;
+      if (!checkFilePathGuard(fileA).allowed || !checkFilePathGuard(fileB).allowed) continue;
+    }
+    kept.push(chunk);
+  }
+  return kept.join('');
 }

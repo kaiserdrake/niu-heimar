@@ -3,7 +3,16 @@ import type { DomainName, ProposalStatus } from '../types';
 
 export type NoteDomain = DomainName | 'UNASSIGNED';
 
+export type MemoryType = 'adr' | 'module' | 'gotcha' | 'invariant' | 'spec';
+export type MemoryStatus = 'active' | 'needs_review' | 'superseded';
+export type NoteStaleness = { stale: boolean | 'unknown'; commitsBehind: number | null };
+
 export interface NoteSummary {
+  memoryType?: MemoryType | null;
+  memoryStatus?: MemoryStatus | null;
+  paths?: string[];
+  summary?: string;
+  sourceCommit?: string | null;
   id: string;
   relPath: string;
   folder: string;
@@ -141,6 +150,19 @@ async function writeNote(url: string, method: 'POST' | 'PUT' | 'PATCH', body: un
 export const fetchNoteTree = (domain: DomainName, sessionId?: string) =>
   hubFetch<NoteTree>(`/api/vault/tree?${new URLSearchParams({ domain, ...(sessionId ? { sessionId } : {}) })}`);
 
+export async function fetchMemoryStaleness(
+  domain: DomainName, projectId: string, sessionId?: string,
+): Promise<Record<string, NoteStaleness>> {
+  const query = new URLSearchParams({ domain, projectId, ...(sessionId ? { sessionId } : {}) });
+  try {
+    const result = await hubFetch<{ staleness: Record<string, NoteStaleness> }>(`/api/vault/memory/staleness?${query}`);
+    return result.staleness ?? {};
+  } catch {
+    // Older or unavailable hubs should never block reading notes.
+    return {};
+  }
+}
+
 export interface WikiJobNotice {
   id: string;
   projectId: string | null;
@@ -223,6 +245,33 @@ export const createNote = (input: {
   hubFetch<{ note: NoteDetail }>('/api/vault/notes', { method: 'POST', body: JSON.stringify(input) }).then(
     (r) => r.note
   );
+
+export async function uploadNoteFile(input: {
+  domain: DomainName;
+  folder: string;
+  file: File;
+  sessionId?: string;
+  projectId?: string;
+}): Promise<NoteDetail> {
+  const { file } = input;
+  if (file.size > 5 * 1024 * 1024) throw new Error('File exceeds 5 MB');
+  if (!/\.(md|markdown|txt)$/i.test(file.name)) {
+    throw new Error('Only Markdown (.md, .markdown) and text (.txt) files are supported');
+  }
+  const content = await file.text();
+  const r = await hubFetch<{ note: NoteDetail }>('/api/vault/notes/upload', {
+    method: 'POST',
+    body: JSON.stringify({
+      domain: input.domain,
+      folder: input.folder,
+      fileName: input.file.name,
+      content,
+      sessionId: input.sessionId,
+      projectId: input.projectId,
+    }),
+  });
+  return r.note;
+}
 
 export const saveNote = (
   id: string,

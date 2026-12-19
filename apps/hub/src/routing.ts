@@ -534,6 +534,7 @@ export class AgentRouter {
       `  -H 'Content-Type: application/json' \\`,
       `  -d '{"role":"<route-key-or-auto>","complexity":"low|medium|high","task":"<clear task description>"}'`,
       '```',
+      'Optionally include `"activePaths":["path/to/file.ts"]` in the request body for role-scoped gotchas matching the target files.',
       'Then monitor or steer workers with `hc wait <herdr_id>`, `hc read <herdr_id>`, and `hc send <herdr_id> "<msg>"`.',
       'Check `resolved.warnings` for fallback details. A 422 `model-disabled` response identifies the route that needs an enabled model.',
       ...(this.config.allowAgentOverride

@@ -50,6 +50,13 @@ export interface WikiEvidence {
   contextOnly?: boolean;
 }
 
+export interface GitDelta {
+  headCommit: string;
+  touchedPaths: string[];
+  diffStat: string;
+  diffExcerpts: string;
+}
+
 export interface WorkSnapshot {
   domain: DomainName;
   projectId: string;
@@ -57,6 +64,7 @@ export interface WorkSnapshot {
   description?: string;
   evidence: WikiEvidence[];
   partial: string[];
+  gitDelta?: GitDelta;
 }
 
 export const SNAPSHOT_LIMIT = 2 * 1024 * 1024;
@@ -138,7 +146,7 @@ export interface SessionCapture {
 
 type CaptureSource = {
   label: string;
-  read(publish: (evidence: WikiEvidence[], partial?: string) => void, signal: AbortSignal): Promise<void>;
+  read(publish: (evidence: WikiEvidence[], partial?: string, gitDelta?: GitDelta) => void, signal: AbortSignal): Promise<void>;
 };
 
 /** Each reader can publish completed work before a different source reaches the deadline. */
@@ -150,16 +158,18 @@ export async function captureWikiSession(
   const partial = new Set<string>();
   const pending = new Set(sources);
   let failed = false;
+  let gitDelta: GitDelta | undefined;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
     await Promise.race([
       Promise.all(sources.map(async source => {
         try {
-          await source.read((items, reason) => {
+          await source.read((items, reason, delta) => {
             if (controller.signal.aborted) return;
             evidence.push(...items);
             if (reason) partial.add(reason);
+            if (delta) gitDelta = delta;
           }, controller.signal);
         } catch {
           if (!controller.signal.aborted) {
@@ -185,6 +195,7 @@ export async function captureWikiSession(
       event: { ...event, title: redactSecrets(session.title) },
       description: redactSecrets(session.description),
       evidence: limitWikiEvidence(cleanWikiEvidence(ordered), reasons), partial: [...new Set(reasons)],
+      ...(gitDelta ? { gitDelta } : {}),
     },
   };
 }

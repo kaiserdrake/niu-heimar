@@ -1,17 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { DomainName } from '../types';
 import { subscribeNoteEvents } from './noteWindows';
 import { fetchNoteGraph, type NoteGraphEntry } from './vaultApi';
 
-export function useGraphEntries(active: boolean, domain: DomainName, sessionId: string, domainsKey: string) {
+export function useGraphEntries(enabled: boolean, domain: DomainName, sessionId: string, domainsKey: string) {
   const key = JSON.stringify([domain, sessionId, domainsKey]);
   const [result, setResult] = useState<{
     key: string;
     entries: Map<DomainName, NoteGraphEntry[]>;
     failed: DomainName[];
   }>();
+  // Keep listening while hidden so edits invalidate the cache without starting requests.
+  const freshKey = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!active) return;
     const domains = domainsKey.split(',') as DomainName[];
     let request: AbortController | undefined;
     let timer: number | undefined;
@@ -29,11 +30,15 @@ export function useGraphEntries(active: boolean, domain: DomainName, sessionId: 
           if (item.status === 'fulfilled') entries.set(domains[i], item.value);
           else failed.push(domains[i]);
         });
+        freshKey.current = failed.length ? undefined : key;
         setResult({ key, entries, failed });
       });
     };
-    reload();
+    if (enabled && freshKey.current !== key) reload();
     const unsubscribe = subscribeNoteEvents(() => {
+      freshKey.current = undefined;
+      if (!enabled) return;
+      request?.abort();
       window.clearTimeout(timer);
       timer = window.setTimeout(reload, 1000);
     });
@@ -42,6 +47,6 @@ export function useGraphEntries(active: boolean, domain: DomainName, sessionId: 
       request?.abort();
       unsubscribe();
     };
-  }, [active, domain, sessionId, domainsKey, key]);
+  }, [enabled, domain, sessionId, domainsKey, key]);
   return result?.key === key ? result : undefined;
 }

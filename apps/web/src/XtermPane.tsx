@@ -89,6 +89,8 @@ interface Props {
   /** Whether the pane is currently visible (e.g. false when hidden behind Stream view). */
   visible?: boolean;
   wsPath: string;
+  /** One-shot PTYs acknowledge input readiness after their first resize. */
+  initialCommand?: string | null;
   background?: string;
   foreground?: string;
   cursor?: string;
@@ -152,6 +154,7 @@ export function XtermPane({
   fontFamily = '"JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font Mono", "JetBrainsMono NF", "JetBrainsMono NFM", "JetBrains Mono", monospace',
   visible = true,
   wsPath,
+  initialCommand,
   background,
   foreground,
   cursor,
@@ -325,6 +328,7 @@ export function XtermPane({
       });
     };
 
+    let commandSent = false;
     const connect = () => {
       if (disposed) return;
       setConn(hasConnected ? 'reconnecting' : 'connecting');
@@ -338,19 +342,26 @@ export function XtermPane({
         if (hasConnected) term.reset();
         hasConnected = true;
         retryMs = 1000;
-        setConn('open');
+        if (!initialCommand) setConn('open');
         sendResize();
       };
 
       sock.onmessage = (ev) => {
+        if (disposed || ws !== sock) return;
         try {
           const msg = JSON.parse(String(ev.data)) as { type?: string; data?: string; exitCode?: number | null };
-          if (msg.type === 'data' && typeof msg.data === 'string') {
+          if (msg.type === 'ready' && initialCommand && !commandSent) {
+            commandSent = true;
+            sock.send(JSON.stringify({ type: 'start', data: initialCommand + '\n' }));
+            setConn('open');
+            term.focus();
+          } else if (msg.type === 'data' && typeof msg.data === 'string') {
             term.write(msg.data, () => {
               scrollToBottomIfStuck();
             });
           } else if (msg.type === 'exit') {
             exited = true;
+            if (initialCommand) term.write(`\r\n[Exit ${msg.exitCode}. Click Recheck in Settings → Updates.]\r\n`);
             setConn('exited');
             onExitRef.current?.(typeof msg.exitCode === 'number' ? msg.exitCode : null);
           }
@@ -361,6 +372,12 @@ export function XtermPane({
 
       sock.onclose = () => {
         if (disposed || exited || ws !== sock) return;
+        if (initialCommand) {
+          // A new connection would create a new shell and could repeat an install.
+          term.write('\r\n[Terminal disconnected. Recheck dependencies before retrying.]\r\n');
+          setConn('exited');
+          return;
+        }
         setConn('reconnecting');
         retryTimer = window.setTimeout(connect, retryMs);
         retryMs = Math.min(retryMs * 2, 10000);
@@ -375,7 +392,7 @@ export function XtermPane({
     };
 
     reconnectRef.current = () => {
-      if (disposed) return;
+      if (disposed || initialCommand) return;
       if (retryTimer !== null) {
         window.clearTimeout(retryTimer);
         retryTimer = null;
@@ -635,7 +652,7 @@ export function XtermPane({
       scrollToBottomRef.current = null;
     };
     // theme/readOnly/font are read via refs and applied live by the effects below, so they are not deps here.
-  }, [herdrId, wsPath]);
+  }, [herdrId, wsPath, initialCommand]);
 
   // Live theme updates (no reconnect, scrollback kept).
   useEffect(() => {

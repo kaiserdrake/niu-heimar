@@ -90,10 +90,6 @@ export function NoteGraph({
     : fullGraph,
   [active, data.tree, result, resolved, scope, type, statusesKey, domainsKey, filters, graphDepth, localId, openNote, fullGraph,
     useLocalFallback]);
-  const topConnected = useMemo(() => new Set([...graph.nodes.values()]
-    .filter(node => node.neighbours.size >= 2)
-    .sort((a, b) => b.neighbours.size - a.neighbours.size)
-    .slice(0, 40).map(node => node.id)), [graph]);
 
   const tagOptions = useMemo(() => resolved ? [...graphTags(resolved).values()]
     .sort((a, b) => a.label.localeCompare(b.label) || a.group.localeCompare(b.group)) : [], [resolved]);
@@ -236,11 +232,13 @@ export function NoteGraph({
       ctx.textAlign = 'center';
       ctx.font = `${12 / scale}px sans-serif`;
       const clusterTop = new Map<DomainName, number>();
+      const hoverLabels: Array<{ x: number; y: number; label: string; desc?: string; found: boolean }> = [];
       for (const node of layout.nodes.values()) {
         const detail = graph.nodes.get(node.id);
         if (!detail) continue;
         clusterTop.set(node.cluster, Math.min(clusterTop.get(node.cluster) ?? Infinity, node.y - node.radius));
         const isHovered = node.id === hover?.id;
+        const isAdjacent = Boolean(hover && hover.neighbours.has(node.id));
         const found = matches.has(node.id);
         const note = 'note' in detail ? detail.note : undefined;
         const isSelected = Boolean(note && note.id === (localId ?? selectedId));
@@ -248,13 +246,9 @@ export function NoteGraph({
         const margin = node.radius + (highlighted ? 4 : 1) / scale;
         const visible = node.x + margin >= left && node.x - margin <= right &&
           node.y + margin >= top && node.y - margin <= bottom;
-        const labelY = node.y + node.radius + 15 / scale;
-        const showLabel = scale >= 0.9 && (highlighted || topConnected.has(node.id)) &&
-          node.x + 110 / scale >= left && node.x - 110 / scale <= right &&
-          labelY + 3 / scale >= top && labelY - 12 / scale <= bottom;
-        if (!visible && !showLabel) continue;
+        if (!visible) continue;
         ctx.globalAlpha = note?.archived ? 0.58 : 1;
-        if (!found && hover && !isHovered && !hover.neighbours.has(node.id)) ctx.globalAlpha *= 0.23;
+        if (!found && hover && !isHovered && !isAdjacent) ctx.globalAlpha *= 0.23;
         if (visible) {
           const { kind } = detail;
           const outline = kind === 'adr' || kind === 'architecture' || kind === 'runbook' || kind === 'log';
@@ -275,11 +269,45 @@ export function NoteGraph({
             ctx.strokeStyle = isSelected || isHovered ? t.textPrimary : t.yellow;
             ctx.stroke();
           }
+          if (isAdjacent) {
+            const rawDesc = note?.summary?.trim();
+            const desc = rawDesc ? (rawDesc.length > 56 ? `${rawDesc.slice(0, 55)}…` : rawDesc) : undefined;
+            hoverLabels.push({ x: node.x, y: node.y + node.radius + 13 / scale, label: detail.label, desc, found });
+          }
         }
-        if (showLabel) {
-          ctx.fillStyle = found ? t.yellow : t.textSecondary;
-          ctx.fillText(detail.label, node.x, labelY, 220 / scale);
+      }
+      if (hoverLabels.length) {
+        const titleSize = 11 / scale;
+        const descSize = 9.5 / scale;
+        const padX = 5 / scale;
+        const padY = 3 / scale;
+        const maxWidth = 200 / scale;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        for (const item of hoverLabels) {
+          ctx.font = `500 ${titleSize}px sans-serif`;
+          const titleW = Math.min(ctx.measureText(item.label).width, maxWidth);
+          let descW = 0;
+          if (item.desc) {
+            ctx.font = `${descSize}px sans-serif`;
+            descW = Math.min(ctx.measureText(item.desc).width, maxWidth);
+          }
+          const boxW = Math.max(titleW, descW) + padX * 2;
+          const boxH = (item.desc ? titleSize + descSize + 2 / scale : titleSize) + padY * 2;
+          ctx.globalAlpha = 0.88;
+          ctx.fillStyle = t.bgChrome;
+          ctx.fillRect(item.x - boxW / 2, item.y - padY, boxW, boxH);
+          ctx.globalAlpha = 1;
+          ctx.font = `500 ${titleSize}px sans-serif`;
+          ctx.fillStyle = item.found ? t.yellow : t.textPrimary;
+          ctx.fillText(item.label, item.x, item.y, maxWidth);
+          if (item.desc) {
+            ctx.font = `${descSize}px sans-serif`;
+            ctx.fillStyle = t.textMuted;
+            ctx.fillText(item.desc, item.x, item.y + titleSize + 2 / scale, maxWidth);
+          }
         }
+        ctx.textBaseline = 'alphabetic';
       }
       if (clusterTop.size > 1) {
         ctx.globalAlpha = 0.7;
@@ -292,7 +320,7 @@ export function NoteGraph({
       ctx.globalAlpha = 1;
     };
     if (active) redraw();
-  }, [active, graph, hover, layout, redraw, selectedId, localId, matches, topConnected, arrows, t]);
+  }, [active, graph, hover, layout, redraw, selectedId, localId, matches, arrows, t]);
 
   useLayoutEffect(() => () => layout.dispose(), [layout]);
 

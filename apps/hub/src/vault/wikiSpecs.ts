@@ -46,8 +46,8 @@ export function wikiSpecMatches(projectName: string, page: WikiSpecPath, title: 
   return { duplicates, contained };
 }
 
-export function wikiSpecTitle(projectName: string, subject: string): string {
-  return `${redactSecrets(projectName).replace(/\s+/g, ' ').trim()} · ${subject}`;
+export function wikiSpecTitle(_projectName: string, subject: string): string {
+  return redactSecrets(subject).replace(/\s+/g, ' ').trim();
 }
 
 export function wikiSpecSummary(markdown: string): string {

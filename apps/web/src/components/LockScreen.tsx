@@ -234,15 +234,21 @@ function UnlockForm({ lock }: { lock: LockSnapshot }) {
         Enter your PIN. Agents and terminals keep running.
       </p>
       <PinPad value={pin} onChange={change} disabled={disabled} />
-      <Message
-        text={
-          hardLocked
-            ? 'Too many wrong attempts. Run `npm run pin -- unlock` (or `reset`) on the host.'
-            : waitSeconds > 0
-              ? `Too many wrong attempts. Try again in ${waitSeconds}s.`
-              : error || (!lock.auth && lock.error ? `Cannot reach the hub (${lock.error}). Retrying…` : '')
-        }
-      />
+      {busy ? (
+        <div role="status" className="min-h-10 text-xs leading-relaxed" style={hint}>
+          Unlocking…
+        </div>
+      ) : (
+        <Message
+          text={
+            hardLocked
+              ? 'Too many wrong attempts. Run `npm run pin -- unlock` (or `reset`) on the host.'
+              : waitSeconds > 0
+                ? `Too many wrong attempts. Try again in ${waitSeconds}s.`
+                : error || (!lock.auth && lock.error ? `Cannot reach the hub (${lock.error}). Retrying…` : '')
+          }
+        />
+      )}
       <p className="text-[11px]" style={hint}>
         Forgot your PIN? Run <code>npm run pin -- reset</code> on the host.
       </p>

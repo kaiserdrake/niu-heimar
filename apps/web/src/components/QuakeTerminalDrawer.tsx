@@ -9,6 +9,7 @@ export interface QuakeTerminalDrawerProps {
   open: boolean;
   onClose: () => void;
   sessionId: string;
+  initialCommand?: string | null;
   branchName?: string | null;
   worktreePath?: string | null;
   fontSize: number;
@@ -44,6 +45,7 @@ export function QuakeTerminalDrawer({
   open,
   onClose,
   sessionId,
+  initialCommand,
   branchName,
   worktreePath,
   fontSize,
@@ -300,6 +302,7 @@ export function QuakeTerminalDrawer({
 
             <button
               type="button"
+              disabled={Boolean(initialCommand)}
               onClick={() => actionsRef.current?.reconnect()}
               className="p-1 rounded niu-hover-surface transition-colors"
               style={{ color: conn === 'exited' || conn === 'reconnecting' ? t.yellow : t.textSecondary }}
@@ -353,7 +356,8 @@ export function QuakeTerminalDrawer({
           {mountedSessionId ? (
             <XtermPane
               key={mountedSessionId}
-              wsPath={`/ws/terminal/${encodeURIComponent(mountedSessionId)}`}
+              initialCommand={initialCommand}
+              wsPath={initialCommand ? '/ws/deps-terminal' : `/ws/terminal/${encodeURIComponent(mountedSessionId)}`}
               visible={open}
               autoFocus={open}
               focusSeq={focusSeq + internalFocusSeq}

@@ -407,7 +407,7 @@ export function wikiAdr(projectName: string, number: number, event: WikiApproval
   context?: string, consequences?: string):
   { title: string; markdown: string } {
   const subject = redactSecrets(event.title).replace(/[\r\n]+/g, ' ').trim();
-  const title = `ADR ${String(number).padStart(3, '0')}: ${subject} · ${projectName.replace(/[\r\n]+/g, ' ').trim()}`;
+  const title = `ADR ${String(number).padStart(3, '0')}: ${subject}`;
   const link = wikiLinkTo(event.noteId, subject || event.noteId);
   const copiedDecision = decision?.trim() ? `## Decision\n\n${decision}${decision.endsWith('\n') ? '\n' : '\n\n'}` : '';
   return { title, markdown: `# ${title}\n\n- Status: Accepted\n- Date: ${event.decidedAt.slice(0, 10)}\n- Proposal: ${link} v${event.version}\n`

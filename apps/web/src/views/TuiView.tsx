@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Loader2, Play, Plus, X } from 'lucide-react';
+import { WorkspaceSkeleton, type LeadLoadState } from '../HerdrPtyGrid';
 import { NiuStatusGlyph, ProviderIcon } from '../HerdrChat';
 import { getProviderColor, type ThemeTokens } from '../theme';
 import type { AgentNode, TuiLayoutId, TuiSessionPaneState } from '../types';
@@ -9,6 +10,7 @@ import { TuiPane } from '../components/TuiPane';
 export interface TuiViewProps {
   agents: AgentNode[];
   loadingLead?: boolean;
+  leadLoadState?: LeadLoadState;
   layout: TuiLayoutId;
   onLayoutChange: (next: TuiLayoutId) => void;
   paneState: TuiSessionPaneState;
@@ -30,6 +32,7 @@ const LAYOUT_CYCLE: TuiLayoutId[] = ['single', 'split-h', 'split-v', 'lead-stack
 export function TuiView({
   agents,
   loadingLead = false,
+  leadLoadState = loadingLead ? 'starting' : 'idle',
   layout,
   onLayoutChange,
   paneState,
@@ -256,7 +259,9 @@ export function TuiView({
         className="flex-1 min-h-0 flex flex-col items-center justify-center p-6 gap-3 text-xs font-mono"
         style={{ backgroundColor: t.bgChrome, color: t.textSecondary }}
       >
-        {loadingLead ? (
+        {leadLoadState === 'restoring' ? (
+          <WorkspaceSkeleton />
+        ) : leadLoadState === 'starting' ? (
           <div className="flex items-center gap-2">
             <Loader2 className="w-4 h-4 animate-spin" style={{ color: t.blue }} />
             <span>Starting agent session…</span>

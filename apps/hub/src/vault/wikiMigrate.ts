@@ -143,7 +143,7 @@ export function migrateWiki(db: HubDatabase, vault: VaultService, project: WikiP
   const logText = log?.markdown ?? '';
   const savedLines = new Set(logText.split('\n'));
   const entries = plan.entries.filter(entry => !savedLines.has(entry.marker));
-  const nextLog = appendWikiLog(logText, `${project.name} log`, entries.map(entry => entry.text));
+  const nextLog = appendWikiLog(logText, 'Log', entries.map(entry => entry.text));
   const adrs: Array<{ page: WikiPath; title: string; markdown: string; event: WikiApprovalEvent; prior?: WikiPageLink }> = [];
   let number = vault.nextWikiAdr(project);
   for (const { event, decision, history } of plan.adrs) {
@@ -159,7 +159,7 @@ export function migrateWiki(db: HubDatabase, vault: VaultService, project: WikiP
   const buildIndex = (links: WikiPageLink[]) => indexHead + wikiPagesSection(links) + proposals + '## Manual notes\n' + plan.manual;
   const pages = vault.wikiPageLinks(project, folder);
   const preview = buildIndex([...pages, ...adrs.filter(adr => !adr.prior).map(adr => ({ ...adr, id: base.note!.id + '/' + adr.page })),
-    ...(entries.length && !log ? [{ id: base.note.id + '/log', title: project.name + ' log', page: 'log' as const, markdown: nextLog }] : [])]);
+    ...(entries.length && !log ? [{ id: base.note.id + '/log', title: 'Log', page: 'log' as const, markdown: nextLog }] : [])]);
   if ([nextLog, preview, ...adrs.map(adr => adr.markdown)].some(body => Buffer.byteLength(body) > MAX_NOTE_BYTES)) {
     throw new VaultError(422, 'Wiki migration would exceed the note size limit');
   }

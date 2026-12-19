@@ -42,6 +42,8 @@ export interface DependencyStatusItem {
   canLogin: boolean;
   canInstall: boolean;
   canUpdate: boolean;
+  requiresSudo: boolean;
+  terminalCmd?: string;
   updateAvailable: boolean | null;
   latestVersion?: string;
 }
@@ -98,6 +100,19 @@ export async function checkUpdate(
   }
 }
 
+function needsSudo(dep: DependencySpec, upgrade: boolean) {
+  const platform = process.platform === 'darwin' ? 'darwin' : 'linux';
+  const command = upgrade ? dep.update ?? dep.install : dep.install;
+  return /\bsudo\b/.test(command?.[platform] || command?.any || '');
+}
+
+// The dependency PTY always starts in rootDir. Only accept manifest IDs that
+// are single shell words so batches can be checked before starting bash.
+function terminalCommand(id: string, upgrade: boolean) {
+  if (!/^[a-zA-Z0-9._-]+$/.test(id)) return undefined;
+  return `bash scripts/setup-deps.sh --only ${id}${upgrade ? ' --upgrade' : ''}`;
+}
+
 export class DependencyManager {
   private readonly rootDir: string;
   private readonly manifestPath: string;
@@ -124,6 +139,18 @@ export class DependencyManager {
       }
     }
     return base;
+  }
+
+  terminalCommands(): Set<string> {
+    const commands = new Set<string>();
+    for (const dep of this.loadManifest().dependencies) {
+      for (const upgrade of [false, true]) {
+        if (!needsSudo(dep, upgrade)) continue;
+        const command = terminalCommand(dep.id, upgrade);
+        if (command) commands.add(command);
+      }
+    }
+    return commands;
   }
 
   private buildEnv(manifest: DependencyManifest): NodeJS.ProcessEnv {
@@ -162,6 +189,7 @@ export class DependencyManager {
         const check = dep.updateCheck?.[plat] ?? dep.updateCheck?.any;
         const canInstall = Boolean(dep.install?.[plat] || dep.install?.any);
         const action = dep.update ?? dep.install;
+        const requiresSudo = needsSudo(dep, installed);
         const canUpdate = check !== false && Boolean(action?.[plat] || action?.any);
         const availability = checkUpdates && installed && canUpdate && check
           ? checkUpdate(check, version, env)
@@ -190,6 +218,8 @@ export class DependencyManager {
           canLogin: installed && Boolean(dep.loginCmd),
           canInstall,
           canUpdate,
+          requiresSudo,
+          terminalCmd: requiresSudo ? terminalCommand(dep.id, installed) : undefined,
           ...await availability,
         };
       })

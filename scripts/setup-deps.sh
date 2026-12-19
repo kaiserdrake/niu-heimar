@@ -9,6 +9,7 @@
 #   ./scripts/setup-deps.sh --upgrade        # Install missing & update installed deps
 #   ./scripts/setup-deps.sh --include-optional  # Also install optional CLIs (claude, opencode, gh, glab, tmux)
 #   ./scripts/setup-deps.sh --only agy       # Install/update a single dependency ID
+#   ./scripts/setup-deps.sh --yes            # Run dependency commands without stdin or sudo prompts
 #   ./scripts/setup-deps.sh --self-update    # git pull --ff-only + sync configs + upgrade deps + npm install + build + restart service
 # ==============================================================================
 
@@ -82,6 +83,7 @@ const path = require('node:path');
 const mode = process.env.NIU_MODE || 'install';
 const includeOptional = process.env.NIU_INCLUDE_OPTIONAL === '1';
 const upgrade = process.env.NIU_UPGRADE === '1';
+const unattended = process.env.NIU_AUTO_YES === '1';
 const onlyId = (process.env.NIU_ONLY_ID || '').trim();
 const platform = process.platform === 'darwin' ? 'darwin' : 'linux';
 
@@ -108,6 +110,24 @@ const env = {
 
 function runShell(cmd) {
   return spawnSync('bash', ['-lc', cmd], { env, encoding: 'utf8' });
+}
+
+function runDependency(cmd) {
+  // Settings has no terminal for sudo. Fail the whole command on sudo failure
+  // so an authentication error cannot trigger a fallback installer (e.g. glab).
+  const prelude = unattended ? `
+    sudo() {
+      command sudo -n "$@" || {
+        local code=$?
+        echo "Unattended sudo failed. Retry from the project directory in a terminal without --yes." >&2
+        exit "$code"
+      }
+    }
+  ` : '';
+  return spawnSync('bash', ['-lc', prelude + cmd], {
+    env,
+    stdio: [unattended ? 'ignore' : 'inherit', 'inherit', 'inherit'],
+  });
 }
 
 function parseSemver(text) {
@@ -178,7 +198,7 @@ for (const dep of deps) {
     const cmd = map?.[platform] || map?.any;
     if (cmd) {
       console.log(`==> ${shouldUpgrade ? 'Updating' : 'Installing'} ${dep.id}: ${dep.name}`);
-      const res = spawnSync('bash', ['-lc', cmd], { env, stdio: 'inherit' });
+      const res = runDependency(cmd);
       if (onlyId) statusLabel = 'FAILED';
       if (res.status === 0) {
         const rechk = runShell(dep.checkCmd);
@@ -190,6 +210,9 @@ for (const dep of deps) {
       } else {
         statusLabel = 'FAILED';
         info = `exit code ${res.status}`;
+        if (unattended && /^[a-zA-Z0-9_-]+$/.test(dep.id)) {
+          console.error(`Terminal retry: bash scripts/setup-deps.sh --only ${dep.id}${shouldUpgrade ? ' --upgrade' : ''}`);
+        }
       }
     }
   }

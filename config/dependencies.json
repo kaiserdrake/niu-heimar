@@ -32,6 +32,18 @@
       "authHint": "Install the hub workspace dependencies from the repository root."
     },
     {
+      "id": "hub-picomatch",
+      "name": "Hub glob matcher",
+      "category": "runtime",
+      "required": true,
+      "checkCmd": "node -e \"require('picomatch')('src/**')\"",
+      "install": {
+        "linux": "npm install --workspace apps/hub",
+        "darwin": "npm install --workspace apps/hub"
+      },
+      "authHint": "Install the hub workspace dependencies from the repository root."
+    },
+    {
       "id": "docker",
       "name": "Docker Engine for LiveSync CLI",
       "category": "runtime",

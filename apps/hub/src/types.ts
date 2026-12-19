@@ -334,7 +334,18 @@ export interface AgentEdgeRecord {
 /** `UNASSIGNED`: a file outside the domain folders; never synced. */
 export type NoteDomain = DomainName | 'UNASSIGNED';
 
+export type MemoryType = 'adr' | 'module' | 'gotcha' | 'invariant' | 'spec';
+export type MemoryStatus = 'active' | 'needs_review' | 'superseded';
+
 export interface VaultNoteRecord {
+  memory_type?: MemoryType | null;
+  memory_status?: MemoryStatus | null;
+  paths_json?: string;
+  summary?: string;
+  source_commit?: string | null;
+  header_hash?: string | null;
+  hit_count?: number;
+  last_accessed_at?: string | null;
   id: string;
   folder: string;
   title: string;
@@ -367,6 +378,29 @@ export interface VaultNoteRecord {
   returned_sha?: string | null;
   /** Where the hub moved the file when it soft-deleted the note (vault-relative, under .trash). */
   trash_path?: string | null;
+}
+
+export interface VaultNoteSection {
+  note_id: string;
+  ordinal: number;
+  level: 2 | 3;
+  heading: string;
+  parent_heading: string | null;
+  heading_path: string;
+  /** Half-open UTF-8 byte range in VaultNoteRecord.markdown. */
+  byte_start: number;
+  byte_end: number;
+  token_est: number;
+}
+
+export interface VaultNoteEmbedding {
+  note_id: string;
+  header_hash: string;
+  model: string;
+  dims: number;
+  /** Raw bytes of the normalized Float32Array stored as a SQLite BLOB. */
+  vector: Uint8Array;
+  updated_at: string;
 }
 
 export interface SkillRecord {

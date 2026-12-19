@@ -6,7 +6,8 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import type { HubDatabase } from '../db.js';
-import type { DomainName, NoteDomain, ProposalStatus, VaultNoteRecord } from '../types.js';
+import type { DomainName, MemoryStatus, MemoryType, NoteDomain, ProposalStatus, VaultNoteRecord } from '../types.js';
+import { redactSecrets } from '../guard.js';
 import {
   ARCHIVE_FOLDER,
   MAX_NOTE_BYTES,
@@ -32,6 +33,8 @@ import { WIKI_CURATOR_ROLE } from '../routing.js';
 import { refreshWikiProposals, wikiSections, type WikiPageLink } from './wikiPage.js';
 import { WIKI_FOLDER, isProjectProposalFolder, isProposalFolder, isProtectedWikiFolder, isWikiFolder, wikiAdrNumber, wikiIdentity, wikiPageGeneration, wikiPageId,
   isWikiSpec, validWikiSpecPath, wikiMigrationMove, wikiPaths, wikiProjectFolder, type WikiPath } from './wikiLayout.js';
+import { backfillMemoryIndex, removeNoteMemoryIndex, syncNoteMemoryIndex } from './memoryIndexer.js';
+import { compileMemoryIndex } from './memoryIndex.js';
 
 import type { AutomationNoteInput, RevisionSource } from './types.js';
 
@@ -83,6 +86,14 @@ export type VaultEvent =
     }
   | { type: 'deleted'; id: string };
 
+export interface MemoryMetaInput {
+  memory_type?: MemoryType | null;
+  memory_status?: MemoryStatus | null;
+  paths?: string[];
+  summary?: string;
+  source_commit?: string | null;
+}
+
 export interface NoteSummary {
   aliases: string[];
   headerError?: string;
@@ -104,6 +115,11 @@ export interface NoteSummary {
   statusWarning?: boolean;
   syncRunning?: boolean;
   archived: boolean;
+  memoryType?: MemoryType | null;
+  memoryStatus?: MemoryStatus | null;
+  paths?: string[];
+  summary?: string;
+  sourceCommit?: string | null;
 }
 
 export interface NoteDetail extends NoteSummary {
@@ -136,6 +152,179 @@ export const VALID_STATUSES = new Set<ProposalStatus>([
   'rejected',
   'evergreen',
 ]);
+
+const VALID_MEMORY_TYPES = new Set<MemoryType>(['adr', 'module', 'gotcha', 'invariant', 'spec']);
+const VALID_MEMORY_STATUSES = new Set<MemoryStatus>(['active', 'needs_review', 'superseded']);
+const MAX_MEMORY_PATHS = 15;
+const MAX_MEMORY_PATH_LEN = 120;
+const MAX_MEMORY_SUMMARY_LEN = 220;
+const MAX_SOURCE_COMMIT_LEN = 64;
+
+function validMemoryType(value: unknown): MemoryType | null {
+  return typeof value === 'string' && VALID_MEMORY_TYPES.has(value as MemoryType)
+    ? (value as MemoryType)
+    : null;
+}
+
+function validMemoryStatus(value: unknown): MemoryStatus | null {
+  return typeof value === 'string' && VALID_MEMORY_STATUSES.has(value as MemoryStatus)
+    ? (value as MemoryStatus)
+    : null;
+}
+
+function normalizeMemoryPaths(value: unknown): string[] {
+  const raw = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.trim();
+    if (!cleaned || cleaned.length > MAX_MEMORY_PATH_LEN) continue;
+    if (!out.includes(cleaned)) out.push(cleaned);
+    if (out.length >= MAX_MEMORY_PATHS) break;
+  }
+  return out;
+}
+
+function sanitizeSummary(value: string): string {
+  const singleLine = redactSecrets(value).replace(/\s*\r?\n\s*/g, ' ').trim();
+  return singleLine.length > MAX_MEMORY_SUMMARY_LEN
+    ? singleLine.slice(0, MAX_MEMORY_SUMMARY_LEN).trimEnd()
+    : singleLine;
+}
+
+const METADATA_LINE_RE =
+  /^(?:\*\*)?(?:status|scope|source of truth|author|updated|date|supersedes|superseded by|proposal|project|wiki|related)(?:\*\*)?\s*:/i;
+const SUMMARY_SECTION_HEADING_RE = /^##\s+(?:summary|overview|context)\s*$/i;
+
+function extractFirstSubstantiveSentence(lines: string[]): string {
+  let fence: string | undefined;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const delimiter = /^(`{3,}|~{3,})(.*)$/.exec(line);
+    if (delimiter) {
+      if (!fence) fence = delimiter[1];
+      else if (delimiter[1].startsWith(fence) && !delimiter[2].trim()) fence = undefined;
+      continue;
+    }
+    if (fence || !line) continue;
+    if (/^#{1,6}\s/.test(line)) continue;
+    if (/^<!--.*-->$/.test(line) || /^(?:---+|\*\*\*+|___+)$/.test(line)) continue;
+    if (/^\|/.test(line) || /^\|?[\s:|-]+\|?$/.test(line)) continue;
+    const withoutBullet = line.replace(/^(?:[-*+]|\d+\.)\s+/, '').trim();
+    if (!withoutBullet || METADATA_LINE_RE.test(withoutBullet)) continue;
+    const cleaned = withoutBullet.replace(/\*\*/g, '').trim();
+    if (!cleaned || METADATA_LINE_RE.test(cleaned)) continue;
+    const sentenceMatch = /^(.+?[.!?])(?:\s|$)/.exec(cleaned);
+    const candidate = sentenceMatch ? sentenceMatch[1] : cleaned;
+    const sanitized = sanitizeSummary(candidate);
+    if (sanitized) return sanitized;
+  }
+  return '';
+}
+
+function extractSummaryFallback(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+
+  // Pass 1: Prefer the first substantive sentence from ## Summary / ## Overview / ## Context.
+  let fence: string | undefined;
+  let inTargetSection = false;
+  const sectionLines: string[] = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const delimiter = /^(`{3,}|~{3,})(.*)$/.exec(line);
+    if (delimiter) {
+      if (!fence) fence = delimiter[1];
+      else if (delimiter[1].startsWith(fence) && !delimiter[2].trim()) fence = undefined;
+      if (inTargetSection) sectionLines.push(rawLine);
+      continue;
+    }
+    if (!fence) {
+      if (!inTargetSection) {
+        if (SUMMARY_SECTION_HEADING_RE.test(line)) {
+          inTargetSection = true;
+        }
+        continue;
+      }
+      if (/^#{1,2}\s/.test(line)) {
+        break;
+      }
+    }
+    if (inTargetSection) sectionLines.push(rawLine);
+  }
+  if (sectionLines.length > 0) {
+    const fromSection = extractFirstSubstantiveSentence(sectionLines);
+    if (fromSection) return fromSection;
+  }
+
+  // Pass 2: Fall back to the first substantive sentence anywhere in the document.
+  return extractFirstSubstantiveSentence(lines);
+}
+
+function extractMemoryMeta(
+  relPath: string | null | undefined,
+  meta: Record<string, unknown>,
+  markdown: string,
+): {
+  memory_type: MemoryType | null;
+  memory_status: MemoryStatus | null;
+  paths_json: string;
+  summary: string;
+  source_commit: string | null;
+} {
+  let memoryType = validMemoryType(meta.memory_type);
+  let memoryStatus = validMemoryStatus(meta.memory_status);
+  const paths = normalizeMemoryPaths(meta.paths);
+  let summary = typeof meta.summary === 'string' && meta.summary.trim() ? sanitizeSummary(meta.summary) : '';
+  const rawCommit = typeof meta.source_commit === 'string' ? meta.source_commit.trim() : '';
+  const sourceCommit = rawCommit ? rawCommit.slice(0, MAX_SOURCE_COMMIT_LEN) : null;
+
+  const normalizedRel = relPath?.replace(/\\/g, '/') ?? '';
+  const archived = isArchivedPath(normalizedRel);
+
+  if (!memoryType && normalizedRel && !archived) {
+    const wikiMatch = /^(?:[^/]+\/)?Wiki\/Projects\/[^/]+\/(.+)$/i.exec(normalizedRel);
+    if (wikiMatch) {
+      const sub = wikiMatch[1];
+      if (/^(?:log|_index|index)\.md$/i.test(sub) || /^proposals\//i.test(sub)) {
+        memoryType = null;
+        memoryStatus = null;
+      } else if (/^decisions\/\d{3}-.+\.md$/i.test(sub)) {
+        memoryType = 'adr';
+        if (!memoryStatus) {
+          memoryStatus = /^[-*]?\s*(?:Status:\s*)?Superseded by\b/im.test(markdown) ? 'superseded' : 'active';
+        }
+      } else if (/^modules\/[^/]+\.md$/i.test(sub)) {
+        memoryType = 'module';
+      } else if (/^gotchas\/[^/]+\.md$/i.test(sub)) {
+        memoryType = 'gotcha';
+      } else if (/^specs\/[^/]+\.md$/i.test(sub)) {
+        memoryType = 'spec';
+      } else if (/^architecture\.md$/i.test(sub)) {
+        memoryType = 'invariant';
+      } else if (/^runbook\.md$/i.test(sub)) {
+        memoryType = 'module';
+      }
+    }
+  } else if (archived && !memoryType) {
+    memoryType = null;
+    memoryStatus = null;
+  }
+
+  if (memoryType && !memoryStatus) {
+    memoryStatus = 'active';
+  }
+  if (memoryType && !summary) {
+    summary = extractSummaryFallback(markdown);
+  }
+
+  return {
+    memory_type: memoryType,
+    memory_status: memoryStatus,
+    paths_json: JSON.stringify(paths),
+    summary,
+    source_commit: sourceCommit,
+  };
+}
 
 const UI_AUTHOR = 'kaiserdrake';
 const COALESCE_MS = 10_000;
@@ -210,6 +399,10 @@ function parseTags(json: string): string[] {
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function noteSlug(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'note';
 }
 
 function validStatus(value: unknown): ProposalStatus | null {
@@ -326,6 +519,9 @@ export class VaultService {
 
   public start(): void {
     if (this.watcher) return;
+    if (this.db.countNoteFts() === 0 && this.db.listVaultNotes().length > 0) {
+      this.guard(() => backfillMemoryIndex(this.db));
+    }
     this.watcher = new VaultWatcher(this.store, (rels, dirs) => this.ingestChanged(rels, dirs));
     this.watcher.start();
     const every = (ms: number, task: () => void) => {
@@ -779,6 +975,7 @@ export class VaultService {
     this.db.db
       .prepare('UPDATE vault_notes SET deleted_at = ?, delete_pending = NULL, repair_at = NULL WHERE id = ?')
       .run(new Date(this.now()).toISOString(), id);
+    removeNoteMemoryIndex(this.db, id);
     this.emit({ type: 'deleted', id });
   }
 
@@ -837,6 +1034,7 @@ export class VaultService {
           throw Error('Approved proposal needs decision migration: ' + row.id);
       }
       // Keep tombstones and pending returns. Their Markdown is no longer live.
+      this.db.clearMemoryDerivedIndex();
       this.db.db.exec('DELETE FROM vault_notes WHERE deleted_at IS NULL');
       for (const rel of files) {
         const note = indexer.ingest(rel, { rebuilding: true });
@@ -1133,6 +1331,7 @@ export class VaultService {
       generationOf(note) > 0 && generationOf(note) < incomingWiki.generation) : [];
     const arrivedAfterReplacement = incomingWiki && siblings.some(note => generationOf(note) > incomingWiki.generation);
     let revisionSource = source as RevisionSource;
+    const memoryMeta = extractMemoryMeta(rel, meta, body);
     const persist = () => {
       if (!context.rebuilding && this.reported(rel)) this.db.db.prepare(
         'UPDATE vault_sync_conflicts SET note_id = ? WHERE rel_path = ? AND note_id IS NULL'
@@ -1171,7 +1370,18 @@ export class VaultService {
         delete_pending: null,
         returned_path: null,
         returned_sha: null,
-    });
+        memory_type: memoryMeta.memory_type,
+        memory_status: memoryMeta.memory_status,
+        paths_json: memoryMeta.paths_json,
+        summary: memoryMeta.summary,
+        source_commit: memoryMeta.source_commit,
+      });
+      const { headerHash } = syncNoteMemoryIndex(
+        this.db,
+        { id, rel_path: rel, title, summary: memoryMeta.summary, markdown: body, deleted_at: null },
+        { bodyChanged: !prior || bodyChanged },
+      );
+      this.db.db.prepare('UPDATE vault_notes SET header_hash = ? WHERE id = ?').run(headerHash, id);
 
     if (arrivedAfterReplacement) {
       this.retireWikiPages([this.row(id)!], updatedAt);
@@ -1286,10 +1496,11 @@ export class VaultService {
 
   private upsert(note: VaultNoteRecord): void {
     const columns = Object.keys(note) as Array<keyof VaultNoteRecord>;
+    const updateCols = columns.filter((c) => c !== 'id' && c !== 'hit_count' && c !== 'last_accessed_at');
     this.db.db
       .prepare(
         `INSERT INTO vault_notes (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})
-         ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${c} = excluded.${c}`).join(', ')}`
+         ON CONFLICT(id) DO UPDATE SET ${updateCols.map((c) => `${c} = excluded.${c}`).join(', ')}`
       )
       .run(...columns.map((c) => note[c] ?? null));
   }
@@ -1355,33 +1566,54 @@ export class VaultService {
     return candidate;
   }
 
-  private compose(note: VaultNoteRecord, previous?: ParsedNote): string {
+  private compose(note: VaultNoteRecord, previous?: ParsedNote, memoryMeta?: MemoryMetaInput): string {
     const keepTitle = !previous || previous.entries.has('title');
-    return buildNote(
-      [
-        ['id', wikiFileId(note)],
-        ['title', keepTitle ? note.title : undefined],
-        ['aliases', aliasesOf(parseTags(note.aliases_json ?? '[]'), note.title)],
-        ['folder', undefined],
-        ['is_proposal', Boolean(note.is_proposal)],
-        ['domain', note.domain === 'UNASSIGNED' ? undefined : note.domain],
-        ['project_id', note.project_id ?? undefined],
-        ['session_id', note.origin_session_id ?? undefined],
-        ['author', note.author],
-        ['status', note.status],
-        ['version', note.version],
-        ['autosave_stamp', undefined],
-        ['tags', parseTags(note.tags_json)],
-        ['updated_at', note.updated_at],
-      ],
-      note.markdown,
-      previous
-    );
+    const fields: Array<[string, unknown]> = [
+      ['id', wikiFileId(note)],
+      ['title', keepTitle ? note.title : undefined],
+      ['aliases', aliasesOf(parseTags(note.aliases_json ?? '[]'), note.title)],
+      ['folder', undefined],
+      ['is_proposal', Boolean(note.is_proposal)],
+      ['domain', note.domain === 'UNASSIGNED' ? undefined : note.domain],
+      ['project_id', note.project_id ?? undefined],
+      ['session_id', note.origin_session_id ?? undefined],
+      ['author', note.author],
+      ['status', note.status],
+      ['version', note.version],
+      ['autosave_stamp', undefined],
+      ['tags', parseTags(note.tags_json)],
+      ['updated_at', note.updated_at],
+    ];
+    if (memoryMeta) {
+      if (Object.hasOwn(memoryMeta, 'memory_type')) {
+        fields.push(['memory_type', memoryMeta.memory_type ?? undefined]);
+      } else if (note.memory_type) {
+        fields.push(['memory_type', note.memory_type]);
+      }
+      if (Object.hasOwn(memoryMeta, 'memory_status')) {
+        fields.push(['memory_status', memoryMeta.memory_status ?? undefined]);
+      } else if (note.memory_status) {
+        fields.push(['memory_status', note.memory_status]);
+      }
+      if (Object.hasOwn(memoryMeta, 'paths')) {
+        const paths = normalizeMemoryPaths(memoryMeta.paths);
+        fields.push(['paths', paths.length ? paths : undefined]);
+      }
+      if (Object.hasOwn(memoryMeta, 'summary')) {
+        const summary = memoryMeta.summary ? sanitizeSummary(memoryMeta.summary) : '';
+        fields.push(['summary', summary || undefined]);
+      }
+      if (Object.hasOwn(memoryMeta, 'source_commit')) {
+        const commit = memoryMeta.source_commit ? memoryMeta.source_commit.trim().slice(0, MAX_SOURCE_COMMIT_LEN) : '';
+        fields.push(['source_commit', commit || undefined]);
+      }
+    }
+    return buildNote(fields, note.markdown, previous);
   }
 
   /** Writes `next` over the note's file and records it. Throws a conflict if the file moved on. */
   private commit(next: VaultNoteRecord, source: RevisionSource, author: string, replaces: VaultNoteRecord[] = [],
-    options?: { aliases?: string[]; rawBody?: string; previous?: ParsedNote; sessionId?: string }): VaultNoteRecord {
+    options?: { aliases?: string[]; rawBody?: string; previous?: ParsedNote; sessionId?: string; memoryMeta?: MemoryMetaInput }): VaultNoteRecord {
     if (next.deleted_at) this.assertWikiRestorable(next);
     if (this.detached()) throw new VaultError(503, 'The vault folder is not available');
     let rel = next.rel_path!;
@@ -1425,7 +1657,24 @@ export class VaultService {
       for (const alias of options?.aliases ?? []) if (!aliases.includes(alias)) aliases.push(alias);
     }
     next = { ...next, aliases_json: JSON.stringify(aliases), header_error: null };
-    let content = this.compose(next, previous);
+    const mergedMeta: Record<string, unknown> = { ...(previous?.meta ?? {}) };
+    if (options?.memoryMeta) {
+      if (Object.hasOwn(options.memoryMeta, 'memory_type')) mergedMeta.memory_type = options.memoryMeta.memory_type;
+      if (Object.hasOwn(options.memoryMeta, 'memory_status')) mergedMeta.memory_status = options.memoryMeta.memory_status;
+      if (Object.hasOwn(options.memoryMeta, 'paths')) mergedMeta.paths = options.memoryMeta.paths;
+      if (Object.hasOwn(options.memoryMeta, 'summary')) mergedMeta.summary = options.memoryMeta.summary;
+      if (Object.hasOwn(options.memoryMeta, 'source_commit')) mergedMeta.source_commit = options.memoryMeta.source_commit;
+    }
+    const resolvedMemory = extractMemoryMeta(rel, mergedMeta, next.markdown);
+    next = {
+      ...next,
+      memory_type: resolvedMemory.memory_type,
+      memory_status: resolvedMemory.memory_status,
+      paths_json: resolvedMemory.paths_json,
+      summary: resolvedMemory.summary,
+      source_commit: resolvedMemory.source_commit,
+    };
+    let content = this.compose(next, previous, options?.memoryMeta);
     if (options?.rawBody !== undefined) {
       const composed = parseNote(content);
       content = content.slice(0, content.length - composed.tail.length) + composed.newline + options.rawBody;
@@ -1449,11 +1698,30 @@ export class VaultService {
         this.recordDecision(next, source === 'status' ? author : 'hub', source);
       this.upsert({ ...next, written_version: next.version, repair_at: null, delete_pending: null,
         returned_path: null, returned_sha: null, status_warning: null, disk_sha: sha256(content), file_status: next.status, deleted_at: null });
+      const { headerHash } = syncNoteMemoryIndex(
+        this.db,
+        { id: next.id, rel_path: rel, title: next.title, summary: next.summary, markdown: next.markdown, deleted_at: null },
+        { bodyChanged: !before || before.markdown !== next.markdown },
+      );
+      this.db.db.prepare('UPDATE vault_notes SET header_hash = ? WHERE id = ?').run(headerHash, next.id);
       this.addRevision(this.row(next.id)!, source, author, options?.sessionId);
       this.retireWikiPages(replaces, next.updated_at);
     });
+    const retiredMemoryProjects = new Map<string, { domain: DomainName; projectId: string }>();
     for (const previousPage of replaces) {
       if (!previousPage.deleted_at) this.emit({ type: 'deleted', id: previousPage.id });
+      if (previousPage.memory_type && previousPage.project_id && isDomain(previousPage.domain)) {
+        retiredMemoryProjects.set(`${previousPage.domain}:${previousPage.project_id}`, {
+          domain: previousPage.domain,
+          projectId: previousPage.project_id,
+        });
+      }
+    }
+    const isIndexPage = /(?:^|\/)_index\.md$/i.test(rel);
+    if (!isIndexPage) {
+      for (const { domain: d, projectId: pid } of retiredMemoryProjects.values()) {
+        this.guard(() => void this.rebuildProjectMemoryIndex(d, pid));
+      }
     }
     const note = this.fileProjectProposal(this.row(next.id)!);
     this.emitUpdated(note.id, source);
@@ -1491,6 +1759,11 @@ export class VaultService {
       syncRunning: this.running(note.domain),
       ...(note.status_warning ? { statusWarning: true } : {}),
       archived: isArchivedPath(note.rel_path),
+      ...(note.memory_type ? { memoryType: note.memory_type } : {}),
+      ...(note.memory_status ? { memoryStatus: note.memory_status } : {}),
+      ...(note.paths_json && note.paths_json !== '[]' ? { paths: parseTags(note.paths_json) } : {}),
+      ...(note.summary ? { summary: note.summary } : {}),
+      ...(note.source_commit ? { sourceCommit: note.source_commit } : {}),
     };
   }
 
@@ -1664,6 +1937,39 @@ export class VaultService {
 
   // ---- hub-side writes ----
 
+  public uploadFile(input: {
+    domain: DomainName;
+    folder: string;
+    fileName: string;
+    content: string;
+    sessionId?: string;
+    projectId?: string;
+  }): VaultNoteRecord {
+    const { content, fileName } = input;
+    if (typeof content !== 'string') throw new VaultError(400, 'content is required');
+    if (Buffer.byteLength(content, 'utf8') > 5 * 1024 * 1024) throw new VaultError(413, 'File exceeds 5 MB');
+    if (content.includes('\x00')) throw new VaultError(415, 'Binary files are not supported');
+    const extension = typeof fileName === 'string' && fileName.match(/\.(md|markdown|txt)$/i);
+    if (!extension) throw new VaultError(415, 'Only Markdown (.md, .markdown) and text (.txt) files are supported');
+
+    const baseName = path.win32.basename(fileName).slice(0, -extension[0].length);
+    const parsed = parseNote(content);
+    const meta = !parsed.error && parsed.header !== undefined ? parsed.meta : undefined;
+    const isProposal = meta?.is_proposal === true;
+    return this.create({
+      domain: input.domain,
+      folder: input.folder,
+      sessionId: input.sessionId,
+      projectId: input.projectId,
+      fileName: noteSlug(baseName),
+      title: (typeof meta?.title === 'string' && meta.title.trim()) || baseName.trim() || 'Untitled',
+      isProposal,
+      tags: meta?.tags !== undefined ? tagsOf(meta.tags) : undefined,
+      status: !isProposal && typeof meta?.status === 'string' ? validStatus(meta.status) ?? undefined : undefined,
+      markdown: meta ? parsed.body : content,
+    });
+  }
+
   public create(input: {
     title: string;
     folder: string;
@@ -1680,6 +1986,7 @@ export class VaultService {
     agent?: boolean;
     wikiReplaces?: VaultNoteRecord[];
     wikiPath?: string;
+    memoryMeta?: MemoryMetaInput;
   }): VaultNoteRecord {
     const title = input.title.trim().replace(/\s*\n\s*/g, ' ');
     if (!title) throw new VaultError(400, 'title is required');
@@ -1691,14 +1998,7 @@ export class VaultService {
     if (session && session.domain !== input.domain) {
       throw new VaultError(400, 'The session belongs to another domain');
     }
-    const slug =
-      input.fileName || input.id ||
-      title
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 80) ||
-      'note';
+    const slug = input.fileName || input.id || noteSlug(title);
     const automation = input.author === 'automation';
     if (automation && (input.wikiPath || input.wikiReplaces)) throw new VaultError(403, WIKI_WRITE_PROTECTED);
     const rel = input.wikiPath ?? this.unusedPath(input.domain, folder, slug);
@@ -1736,7 +2036,8 @@ export class VaultService {
       conflict: 0,
     };
     if (input.agent || automation) assertAgentWritable(draft);
-    const note = this.commit(draft, automation ? 'automation' : 'ui', author, input.wikiReplaces);
+    const note = this.commit(draft, automation ? 'automation' : 'ui', author, input.wikiReplaces,
+      input.memoryMeta ? { memoryMeta: input.memoryMeta } : undefined);
     if (input.sessionId && this.link(note.id, input.sessionId, 'created')) this.emitUpdated(note.id, 'link');
     return this.row(note.id)!;
   }
@@ -1820,6 +2121,7 @@ export class VaultService {
         delete_pending = NULL, repair_at = NULL, returned_path = COALESCE(?, returned_path),
         returned_sha = COALESCE(?, returned_sha) WHERE id = ?`)
         .run(updatedAt, returned ? page.rel_path : null, returned ? returned.sha : null, page.id);
+      removeNoteMemoryIndex(this.db, page.id);
     }
   }
 
@@ -2012,13 +2314,20 @@ export class VaultService {
 
   public saveWiki(project: WikiProject, base: NoteDetail | null, markdown: string, options: {
     page?: WikiPath; folder?: string; title?: string; aliases?: string[]; rawBody?: string; hubOnly?: boolean;
+    memoryMeta?: MemoryMetaInput;
   } = {}): NoteDetail {
     const page = options.page ?? 'index';
     if (!base && isWikiSpec(page) && !validWikiSpecPath(page)) throw new VaultError(400, 'Invalid wiki spec slug');
     this.assertWikiBase(project, base, page, options.hubOnly);
     const { dir, file, tag } = wikiPaths(page);
     const projectTitle = project.name.trim().replace(/\s*\n\s*/g, ' ');
-    const title = options.title ?? (page === 'index' ? projectTitle : `${projectTitle} ${file}`);
+    const defaultPageTitle = page === 'index'
+      ? projectTitle
+      : page === '_index'
+        ? 'Memory Index'
+        : file.charAt(0).toUpperCase() + file.slice(1);
+    const title = options.title ?? defaultPageTitle;
+    let saved: NoteDetail;
     if (!base) {
       const logicalId = wikiPageId(project.id, page);
       const scopedId = wikiPageId(project.id, page, project.domain);
@@ -2043,16 +2352,58 @@ export class VaultService {
       if (older.some(note => !note.deleted_at && note.rel_path && this.store.exists(note.rel_path))) {
         throw new VaultError(409, 'Wiki page returned while the curator was running');
       }
-      return this.detail(this.create({ id, domain: project.domain, projectId: project.id, folder,
+      saved = this.detail(this.create({ id, domain: project.domain, projectId: project.id, folder,
         title, fileName: file, markdown, isProposal: false, tags: ['wiki', tag], author: WIKI_CURATOR_ROLE,
-        wikiReplaces: older, wikiPath: rel }).id);
+        wikiReplaces: older, wikiPath: rel, memoryMeta: options.memoryMeta }).id);
+    } else {
+      const note = this.row(base.id)!;
+      const body = normalizeBody(markdown);
+      if (body === note.markdown && title === note.title && !options.aliases?.length &&
+          options.rawBody === undefined && !options.memoryMeta) return base;
+      saved = this.detail(this.commit({ ...note, title, markdown: body, version: note.version + 1, autosave_stamp: null,
+        updated_at: new Date(Math.max(this.now(), Date.parse(note.updated_at) + 1)).toISOString() },
+        'ui', WIKI_CURATOR_ROLE, [], options).id);
     }
-    const note = this.row(base.id)!;
-    const body = normalizeBody(markdown);
-    if (body === note.markdown && title === note.title && !options.aliases?.length && options.rawBody === undefined) return base;
-    return this.detail(this.commit({ ...note, title, markdown: body, version: note.version + 1, autosave_stamp: null,
-      updated_at: new Date(Math.max(this.now(), Date.parse(note.updated_at) + 1)).toISOString() },
-      'ui', WIKI_CURATOR_ROLE, [], options).id);
+    if (page !== '_index' && (saved.memoryType || base?.memoryType)) {
+      this.guard(() => void this.rebuildProjectMemoryIndex(project.domain, project.id));
+    }
+    return saved;
+  }
+
+  public rebuildProjectMemoryIndex(domain: DomainName, projectId: string): VaultNoteRecord | null {
+    if (!this.wikiAvailable()) return null;
+    const configured = this.options.project?.(projectId);
+    const project: WikiProject = configured && configured.domain === domain
+      ? configured
+      : { id: projectId, domain, name: configured?.name ?? projectId, machineId: configured?.machineId ?? '' };
+    const rows = this.db.db.prepare(
+      `SELECT id, title, memory_type, memory_status, paths_json, summary, updated_at, rel_path, hit_count, last_accessed_at
+       FROM vault_notes
+       WHERE domain = ? AND project_id = ? AND deleted_at IS NULL
+         AND memory_status = 'active' AND memory_type IS NOT NULL`
+    ).all(domain, projectId) as Array<{
+      id: string;
+      title: string;
+      memory_type: MemoryType;
+      memory_status: MemoryStatus;
+      paths_json: string;
+      summary: string;
+      updated_at: string;
+      rel_path: string | null;
+      hit_count: number;
+      last_accessed_at: string | null;
+    }>;
+    const compiled = compileMemoryIndex(project.name, rows);
+    const base = this.wikiBase(project, '_index').note;
+    if (base && normalizeBody(compiled.markdown) === normalizeBody(base.markdown)) {
+      return this.row(base.id) ?? null;
+    }
+    const saved = this.saveWiki(project, base, compiled.markdown, {
+      page: '_index',
+      title: 'Memory Index',
+      hubOnly: true,
+    });
+    return this.row(saved.id) ?? null;
   }
 
   public finishWikiMove(project: WikiProject, base: NoteDetail, folder: string): void {
@@ -2510,6 +2861,7 @@ export class VaultService {
         run('DELETE FROM vault_identity WHERE note_id = ?');
       }
       run('DELETE FROM vault_notes WHERE id = ?');
+      removeNoteMemoryIndex(this.db, id);
     });
     for (const rel of assets) this.store.removeAttachment(rel);
     const trash = this.dropTrashCopies(n);

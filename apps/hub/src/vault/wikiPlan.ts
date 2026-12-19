@@ -1,8 +1,9 @@
-import { redactSecrets } from '../guard.js';
+import { checkFilePathGuard, redactSecrets } from '../guard.js';
 import { MAX_NOTE_BYTES, sha256 } from '../vaultfs.js';
 import { normalizeBody } from './frontmatter.js';
-import type { NoteDetail } from './service.js';
-import { isWikiSpec, validWikiSpecPath, wikiAdrNumber, type WikiSpecPath } from './wikiLayout.js';
+import type { MemoryMetaInput, NoteDetail } from './service.js';
+import { isWikiSpec, validWikiGotchaPath, validWikiModulePath, validWikiSpecPath, wikiAdrNumber,
+  type WikiGotchaPath, type WikiModulePath, type WikiSpecPath } from './wikiLayout.js';
 import { checkLinks, curatorMarkdown, linkedIds, mergeWikiSections, wikiCuratedEdits, wikiSections, withoutWikiPages,
   type WikiPageLink } from './wikiPage.js';
 import { CuratorError, curatorJson } from './wikiResponse.js';
@@ -43,13 +44,35 @@ export interface WikiDraft {
   done?: boolean;
 }
 
+export type WikiMemoryPage = WikiModulePath | WikiGotchaPath;
+
+export interface MemoryCuratorDraft {
+  page: WikiMemoryPage;
+  base: Pick<NoteDetail, 'id' | 'version' | 'textHash'> | null;
+  title: string;
+  markdown: string;
+  memoryMeta: MemoryMetaInput;
+  writeHash?: string;
+  writeBaseVersion?: number;
+  done?: boolean;
+}
+
+export interface SupersededAdrDraft {
+  page: `decisions/${string}`;
+  successorId: string;
+  done?: boolean;
+}
+
 export interface WikiPlan {
-  format: 1;
+  format: 1 | 2;
   eventKey: string;
   projectId: string;
   domain: string;
   source: { text: string; quotes?: string[] };
   pages: Partial<Record<WikiCuratedPage, WikiDraft>>;
+  memoryPages?: Partial<Record<WikiMemoryPage, MemoryCuratorDraft>>;
+  supersededAdrs?: SupersededAdrDraft[];
+  consumedCandidateIds?: number[];
   logEntry?: string;
   logDone?: boolean;
   logLarge?: boolean;
@@ -347,4 +370,295 @@ export function buildWikiDrafts(raw: string, input: {
 
 export function wikiLinkedIds(bases: Partial<Record<WikiCuratedPage, WikiPageBase>>): Set<string> {
   return new Set(Object.values(bases).flatMap(base => linkedIds(base?.note?.markdown ?? '')));
+}
+
+export const MEMORY_NOTE_LINE_LIMIT = 150;
+export const MEMORY_MAX_PATHS = 15;
+export const MEMORY_MAX_PATH_LEN = 120;
+export const MEMORY_PROJECT_CAP = 40;
+
+export interface MemoryCandidateNote {
+  page: WikiMemoryPage | `decisions/${string}`;
+  id: string;
+  title: string;
+  memoryType: 'module' | 'gotcha' | 'adr';
+  memoryStatus: 'active' | 'needs_review' | 'superseded';
+  summary: string;
+  paths: string[];
+  markdown: string;
+}
+
+export interface MemoryCurationPromptInput {
+  projectName: string;
+  headCommit: string;
+  touchedPaths: string[];
+  diffStat: string;
+  diffExcerpts: string;
+  workerSummaries: Array<{ source: string; text: string }>;
+  linkedNotes: Array<{ source: string; text: string }>;
+  sessionCandidates?: Array<{ memoryType: string; title: string; summary: string; paths: string[]; detail: string }>;
+  candidates: MemoryCandidateNote[];
+  newNoteLimit: number;
+  activeModuleCount: number;
+  activeGotchaCount: number;
+  allowedNotes: Array<{ id: string; title: string }>;
+  condenseRetry?: Array<{ page: WikiMemoryPage; lineCount: number; limit: number }>;
+}
+
+export function buildMemoryCurationPrompt(input: MemoryCurationPromptInput): string {
+  const payload = {
+    project: redactSecrets(input.projectName),
+    headCommit: input.headCommit ? input.headCommit.slice(0, 12) : '',
+    touchedPaths: input.touchedPaths.slice(0, 100).map(redactSecrets),
+    diffStat: redactSecrets(input.diffStat).slice(0, 4000),
+    diffExcerpts: redactSecrets(input.diffExcerpts).slice(0, 24_000),
+    workerSummaries: input.workerSummaries.slice(0, 20).map(item => ({
+      source: redactSecrets(item.source),
+      text: redactSecrets(item.text).slice(0, 2000),
+    })),
+    linkedNotes: input.linkedNotes.slice(0, 15).map(item => ({
+      source: redactSecrets(item.source),
+      text: redactSecrets(item.text).slice(0, 2000),
+    })),
+    candidates: input.candidates.slice(0, 12).map(note => ({
+      page: note.page,
+      id: note.id,
+      title: redactSecrets(note.title),
+      memoryType: note.memoryType,
+      summary: redactSecrets(note.summary),
+      paths: note.paths,
+      markdown: redactSecrets(note.markdown).slice(0, 6000),
+    })),
+    limits: {
+      maxLinesPerNote: MEMORY_NOTE_LINE_LIMIT,
+      maxNewNotes: input.newNoteLimit,
+      activeModuleCount: input.activeModuleCount,
+      activeGotchaCount: input.activeGotchaCount,
+      maxActivePerType: MEMORY_PROJECT_CAP,
+      maxPathsPerNote: MEMORY_MAX_PATHS,
+    },
+    allowedNotes: input.allowedNotes.slice(0, 100),
+    ...(input.condenseRetry?.length ? { condenseRetry: input.condenseRetry } : {}),
+  };
+  return [
+    'Curate project memory notes (modules/ and gotchas/) strictly from the provided git delta, worker summaries, linked notes, and mid-session candidates.',
+    'Return JSON with optional keys: "modules" (object keyed by slug), "gotchas" (object keyed by slug), and "supersededAdrs" (array of { "page": "decisions/NNN-...", "successorId": "note-id" }).',
+    'Each entry in "modules" or "gotchas" must be: { "action": "update" | "create" | "supersede", "title": "...", "summary": "<=220 chars", "paths": ["repo/relative/glob"], "supersededBy"?: "note-id", "sections": { "Heading": "Markdown body" } }.',
+    'Rules:',
+    `- Merge into existing candidate notes whenever they cover the same subsystem or gotcha. Create at most ${input.newNoteLimit} new memory notes in this pass.`,
+    `- Every note body MUST stay at or under ${MEMORY_NOTE_LINE_LIMIT} lines total after merging H2 sections. Keep content concise and high-signal.`,
+    '- Preserve "## Manual notes" (never include "Manual notes" in sections).',
+    '- Use lowercase kebab-case slugs (3-50 chars) for module and gotcha keys.',
+    '- Only reference file paths and behaviors present in the delta, worker summaries, or mid-session candidates. Omit unchanged notes; return {} if no memory updates are warranted.',
+    ...(input.condenseRetry?.length
+      ? [`CONDENSE RETRY: The following notes exceeded ${MEMORY_NOTE_LINE_LIMIT} lines. Condense their sections strictly under ${MEMORY_NOTE_LINE_LIMIT} lines while preserving key invariants: ${input.condenseRetry.map(r => `${r.page} (${r.lineCount} lines)`).join(', ')}.`]
+      : []),
+    ...(input.sessionCandidates?.length ? [
+      'Mid-session discovered candidates (high-signal; merge into existing notes or create concise modules/gotchas)',
+      JSON.stringify(input.sessionCandidates.slice(0, 20).map(c => ({
+        memoryType: redactSecrets(c.memoryType),
+        title: redactSecrets(c.title),
+        summary: redactSecrets(c.summary),
+        paths: c.paths.map(redactSecrets),
+        detail: redactSecrets(c.detail).slice(0, 2000),
+      }))),
+    ] : []),
+    JSON.stringify(payload),
+  ].join('\n');
+}
+
+export interface MemoryValidationContext {
+  projectName: string;
+  headCommit: string;
+  bases: Partial<Record<WikiMemoryPage, WikiPageBase>>;
+  allowedIds: ReadonlySet<string>;
+  newNoteLimit: number;
+  activeModuleCount: number;
+  activeGotchaCount: number;
+  existingAdrPages?: ReadonlySet<string>;
+}
+
+export interface MemoryValidationResult {
+  drafts: Partial<Record<WikiMemoryPage, MemoryCuratorDraft>>;
+  supersededAdrs: SupersededAdrDraft[];
+  rejectedOverLimit: Array<{ page: WikiMemoryPage; lineCount: number; limit: number }>;
+  notices: string[];
+}
+
+function validateMemoryPaths(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const glob = item.trim().replace(/^\.\//, '');
+    if (!glob || glob.length > MEMORY_MAX_PATH_LEN || glob.includes('\0') || /[\r\n]/.test(glob)) continue;
+    if (redactSecrets(glob) !== glob) continue;
+    // Strip glob wildcards to check the base path against file path guards
+    const probe = glob.replace(/[*?[\]{}]/g, 'a');
+    if (!checkFilePathGuard(glob).allowed || !checkFilePathGuard(probe).allowed) continue;
+    if (!seen.has(glob)) {
+      seen.add(glob);
+      valid.push(glob);
+      if (valid.length >= MEMORY_MAX_PATHS) break;
+    }
+  }
+  return valid;
+}
+
+function countBodyLines(markdown: string): number {
+  const normalized = normalizeBody(markdown);
+  if (!normalized) return 0;
+  return normalized.split('\n').length;
+}
+
+function applySupersessionMarker(markdown: string, successorId: string): string {
+  const line = `- Status: Superseded by [[${successorId}]]`;
+  if (/^- Status: Superseded by \[\[/m.test(markdown)) {
+    return markdown.replace(/^- Status: Superseded by \[\[[^\]]+\]\].*$/m, line);
+  }
+  const headingMatch = /^(# .+\n+)/.exec(markdown);
+  if (headingMatch) {
+    return `${headingMatch[1]}${line}\n\n${markdown.slice(headingMatch[0].length)}`;
+  }
+  return `${line}\n\n${markdown}`;
+}
+
+export function parseAndValidateMemoryDrafts(rawJson: string, context: MemoryValidationContext): MemoryValidationResult {
+  const parsed = curatorJson(rawJson);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CuratorError('Expected a JSON object from memory curator');
+  }
+  const root = parsed as Record<string, unknown>;
+  const drafts: Partial<Record<WikiMemoryPage, MemoryCuratorDraft>> = {};
+  const supersededAdrs: SupersededAdrDraft[] = [];
+  const rejectedOverLimit: Array<{ page: WikiMemoryPage; lineCount: number; limit: number }> = [];
+  const notices: string[] = [];
+
+  const sourceCommit = context.headCommit ? context.headCommit.slice(0, 12) : null;
+  let newCreated = 0;
+  let moduleCount = context.activeModuleCount;
+  let gotchaCount = context.activeGotchaCount;
+
+  const processGroup = (kind: 'module' | 'gotcha', group: unknown) => {
+    if (group === undefined || group === null) return;
+    if (typeof group !== 'object' || Array.isArray(group)) {
+      throw new CuratorError(`Expected ${kind}s map from memory curator`);
+    }
+    const prefix = kind === 'module' ? 'modules/' : 'gotchas/';
+    for (const [rawSlug, rawEntry] of Object.entries(group as Record<string, unknown>)) {
+      const slug = rawSlug.startsWith(prefix) ? rawSlug.slice(prefix.length) : rawSlug;
+      const page = `${prefix}${slug}` as WikiMemoryPage;
+      const valid = kind === 'module' ? validWikiModulePath(page) : validWikiGotchaPath(page);
+      if (!valid || redactSecrets(page) !== page) {
+        notices.push(`Skipped invalid memory slug ${redactSecrets(rawSlug)}`);
+        continue;
+      }
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        notices.push(`Skipped ${page}: invalid entry`);
+        continue;
+      }
+      const entry = rawEntry as Record<string, unknown>;
+      const action = entry.action;
+      if (action !== 'update' && action !== 'create' && action !== 'supersede') {
+        notices.push(`Skipped ${page}: invalid action`);
+        continue;
+      }
+
+      const base = context.bases[page]?.note ?? null;
+      const isNew = !base;
+      if (isNew) {
+        if (action === 'supersede') {
+          notices.push(`Skipped ${page}: cannot supersede nonexistent note`);
+          continue;
+        }
+        const typeCap = kind === 'module' ? moduleCount : gotchaCount;
+        if (typeCap >= MEMORY_PROJECT_CAP) {
+          notices.push(`Skipped ${page}: project ${kind} cap (${MEMORY_PROJECT_CAP}) reached`);
+          continue;
+        }
+        if (newCreated >= context.newNoteLimit) {
+          notices.push(`Skipped ${page}: per-event new memory note limit (${context.newNoteLimit}) reached`);
+          continue;
+        }
+      }
+
+      const rawSections = entry.sections;
+      const replacements: Record<string, string> = {};
+      if (rawSections && typeof rawSections === 'object' && !Array.isArray(rawSections)) {
+        for (const [heading, body] of Object.entries(rawSections as Record<string, unknown>)) {
+          const cleanHeading = heading.trim();
+          if (!cleanHeading || cleanHeading.toLowerCase() === 'manual notes') continue;
+          const text = curatorMarkdown(body, 12_000);
+          if (text) replacements[cleanHeading] = text;
+        }
+      }
+
+      if (action !== 'supersede' && !Object.keys(replacements).length) continue;
+
+      const rawTitle = typeof entry.title === 'string' ? redactSecrets(entry.title).replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+      const title = base?.title || rawTitle || `${context.projectName} ${slug}`;
+      const rawSummary = typeof entry.summary === 'string' ? redactSecrets(entry.summary).replace(/\s+/g, ' ').trim().slice(0, 220) : '';
+      const paths = validateMemoryPaths(entry.paths);
+
+      let markdown = Object.keys(replacements).length
+        ? mergeWikiSections(base?.markdown ?? '', title, replacements, context.allowedIds)
+        : (base?.markdown ?? `# ${title}\n`);
+
+      let memoryStatus: 'active' | 'superseded' = 'active';
+      if (action === 'supersede') {
+        memoryStatus = 'superseded';
+        const successorId = typeof entry.supersededBy === 'string' ? redactSecrets(entry.supersededBy).trim() : '';
+        if (successorId) {
+          markdown = applySupersessionMarker(markdown, successorId);
+        }
+      }
+
+      const lineCount = countBodyLines(markdown);
+      if (lineCount > MEMORY_NOTE_LINE_LIMIT) {
+        rejectedOverLimit.push({ page, lineCount, limit: MEMORY_NOTE_LINE_LIMIT });
+        continue;
+      }
+      if (Buffer.byteLength(markdown, 'utf8') > MAX_NOTE_BYTES) {
+        notices.push(`Skipped ${page}: exceeds max note bytes`);
+        continue;
+      }
+
+      drafts[page] = {
+        page,
+        base: base && { id: base.id, version: base.version, textHash: base.textHash },
+        title,
+        markdown,
+        memoryMeta: {
+          memory_type: kind,
+          memory_status: memoryStatus,
+          paths,
+          summary: rawSummary,
+          source_commit: sourceCommit,
+        },
+      };
+      if (isNew) {
+        newCreated++;
+        if (kind === 'module') moduleCount++;
+        else gotchaCount++;
+      }
+    }
+  };
+
+  processGroup('module', root.modules);
+  processGroup('gotcha', root.gotchas);
+
+  if (Array.isArray(root.supersededAdrs)) {
+    for (const item of root.supersededAdrs) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const page = typeof rec.page === 'string' ? rec.page.trim() : '';
+      const successorId = typeof rec.successorId === 'string' ? redactSecrets(rec.successorId).trim() : '';
+      if (!page.startsWith('decisions/') || !successorId) continue;
+      if (context.existingAdrPages && !context.existingAdrPages.has(page)) continue;
+      supersededAdrs.push({ page: page as `decisions/${string}`, successorId });
+    }
+  }
+
+  return { drafts, supersededAdrs, rejectedOverLimit, notices };
 }
