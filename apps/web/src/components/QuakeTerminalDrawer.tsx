@@ -16,7 +16,7 @@ export interface QuakeTerminalDrawerProps {
   fontFamily: string;
   focusSeq: number;
   onSendSelectionToChat?: (text: string) => void;
-  onOpenInTmux?: () => void;
+  onOpenPtyPage?: () => void;
   onNotify?: (msg: string, kind?: 'info' | 'success' | 'error') => void;
   onConnChange?: (conn: QuakeConnState) => void;
   t: ThemeTokens;
@@ -52,7 +52,7 @@ export function QuakeTerminalDrawer({
   fontFamily,
   focusSeq,
   onSendSelectionToChat,
-  onOpenInTmux,
+  onOpenPtyPage,
   onNotify,
   onConnChange,
   t,
@@ -367,7 +367,7 @@ export function QuakeTerminalDrawer({
               actionsRef={actionsRef}
               searchButton={false}
               onSendSelectionToChat={onSendSelectionToChat}
-              onOpenInTmux={onOpenInTmux}
+              onOpenPtyPage={onOpenPtyPage}
               onNotify={onNotify}
               onConnChange={(next) => {
                 setConn(next);

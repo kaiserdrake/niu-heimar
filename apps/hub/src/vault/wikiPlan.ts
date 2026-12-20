@@ -233,6 +233,10 @@ export function wikiPromptPages(bases: Partial<Record<WikiCuratedPage, WikiPageB
   return pages;
 }
 
+// Smaller models often return a section as a list of lines instead of one Markdown string.
+const joinLines = (value: unknown) =>
+  Array.isArray(value) && value.every(line => typeof line === 'string') ? value.join('\n') : value;
+
 export function wikiSectionContract(pages: readonly WikiCuratedPage[]) {
   return Object.fromEntries(pages.map(page => [page, pageContract(page)]));
 }
@@ -265,7 +269,7 @@ export function buildWikiDrafts(raw: string, input: {
       : page === 'index' ? ['sections'] : ['sections', 'evidence']);
     const { sections: headings, targetCharacters: target } = pageContract(page);
     const replacements = Object.fromEntries(Object.entries(object(change.sections, headings))
-      .map(([heading, value]) => [heading, curatorMarkdown(value, 2 * target)]));
+      .map(([heading, value]) => [heading, curatorMarkdown(joinLines(value), 2 * target)]));
     if (!Object.keys(replacements).length) continue;
     const base = bases[page]?.note ?? null;
     let specTitle: string | undefined;

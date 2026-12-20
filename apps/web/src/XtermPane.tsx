@@ -78,6 +78,8 @@ export interface XtermPaneActions {
 }
 
 interface Props {
+  /** Optional key interceptor. Return true to consume the event. */
+  onKey?: (event: KeyboardEvent) => boolean;
   /** herdr-core terminal id. When set, files pasted or dropped on the pane are staged and typed into it. */
   herdrId?: string;
   /** View-only: keystrokes are not sent to the agent. */
@@ -107,8 +109,8 @@ interface Props {
   contextMenu?: boolean;
   /** Optional: send selected terminal text back to ADE prompt composer. */
   onSendSelectionToChat?: (text: string) => void;
-  /** Optional: jump to global tmux view. */
-  onOpenInTmux?: () => void;
+  /** Optional: jump to the PTY page. */
+  onOpenPtyPage?: () => void;
   /** Optional: toast notification callback for clipboard / action feedback. */
   onNotify?: (msg: string, kind?: 'info' | 'success' | 'error') => void;
   /** Optional: report live connection state to parent. */
@@ -148,6 +150,7 @@ const DEFAULT_ANSI_THEME: ITheme = {
 };
 
 export function XtermPane({
+  onKey,
   herdrId,
   readOnly = false,
   fontSize = 12,
@@ -166,7 +169,7 @@ export function XtermPane({
   passthroughAltShortcuts = false,
   contextMenu = true,
   onSendSelectionToChat,
-  onOpenInTmux,
+  onOpenPtyPage,
   onNotify,
   onConnChange,
   onEscapeNormalBuffer,
@@ -186,6 +189,7 @@ export function XtermPane({
   const searchOpenRef = useRef(false);
   const openSearchRef = useRef<(() => void) | null>(null);
   const sendRawInputRef = useRef<((data: string) => boolean) | null>(null);
+  const onKeyRef = useRef(onKey);
   const onFocusRef = useRef(onFocus);
   const onExitRef = useRef(onExit);
   const onNotifyRef = useRef(onNotify);
@@ -195,6 +199,7 @@ export function XtermPane({
   const readOnlyRef = useRef(readOnly);
   const fontSizeRef = useRef(fontSize);
   const fontFamilyRef = useRef(fontFamily);
+  onKeyRef.current = onKey;
   onFocusRef.current = onFocus;
   onExitRef.current = onExit;
   onNotifyRef.current = onNotify;
@@ -485,6 +490,7 @@ export function XtermPane({
     // - Ctrl+Shift+V: paste from clipboard without sending ^V
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (ev.type !== 'keydown') return true;
+      if (onKeyRef.current?.(ev)) { ev.preventDefault(); return false; }
       const isYenKey =
         ev.code === 'IntlYen' || ev.code === 'Backslash' || ev.key === '¥' || ev.key === '\\';
       // Always let Ctrl+¥ bubble to window for Quake terminal toggle (and never emit SIGQUIT ^\)
@@ -566,7 +572,9 @@ export function XtermPane({
           method: 'POST',
           body: JSON.stringify({ files: payload }),
         });
-        const staged = await hubFetch<{ paths: string[] }>(`/api/hc/${encodeURIComponent(herdrId)}/stage`, {
+        // Keep the PTY guard even if the target lost its membership since attach.
+        const stage = wsPath.startsWith('/ws/pty/') ? 'stage?pty=1' : 'stage';
+        const staged = await hubFetch<{ paths: string[] }>(`/api/hc/${encodeURIComponent(herdrId)}/${stage}`, {
           method: 'POST',
           body: JSON.stringify({ attachments: uploaded.attachments }),
         });
@@ -1099,21 +1107,21 @@ export function XtermPane({
     };
 
     const groups: TerminalContextMenuGroup[] = [group1, group2, group3];
-    if (onOpenInTmux) {
+    if (onOpenPtyPage) {
       groups.push({
         id: 'workspace',
         items: [
           {
-            id: 'open-tmux',
-            label: 'Open Global tmux',
+            id: 'open-pty-page',
+            label: 'Open PTY page',
             icon: <LayoutGrid className="w-3.5 h-3.5" />,
-            onSelect: onOpenInTmux,
+            onSelect: onOpenPtyPage,
           },
         ],
       });
     }
     return groups;
-  }, [ctxMenu, readOnly, conn, capturing, onSendSelectionToChat, onOpenInTmux]);
+  }, [ctxMenu, readOnly, conn, capturing, onSendSelectionToChat, onOpenPtyPage]);
 
   return (
     <div className="group/term relative h-full w-full">

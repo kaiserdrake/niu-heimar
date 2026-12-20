@@ -508,48 +508,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
           <h1 className="text-lg font-semibold" style={{ color: t.textPrimary }}>
             Agent Routing &amp; Delegation Policy
           </h1>
-          <div className="flex items-center gap-2 flex-wrap">
-            <span role="status" aria-live="polite" className="text-xs inline-flex items-center gap-1"
-              style={{ color: saving ? t.textMuted : dirty ? t.yellow : t.green }}>
-              {saving ? (
-                <><Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> Saving…</>
-              ) : dirty ? 'Unsaved changes' : savedOk ? (
-                <><CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> Saved</>
-              ) : null}
-            </span>
-            <button type="button" disabled={!dirty || saving} onClick={discard}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium niu-hover-surface disabled:opacity-50"
-              style={{ color: t.textSecondary, border: `1px solid ${t.border}` }}>
-              Discard changes
-            </button>
-            <button type="button" disabled={!dirty || saving} onClick={() => void save()}
-              className="px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50"
-              style={{ backgroundColor: t.blue, color: '#fff' }}>
-              Save Changes
-            </button>
-          </div>
         </div>
-
-        {changedElsewhere && (
-          <div role="status" className="flex items-center gap-2 text-xs" style={{ color: t.textSecondary }}>
-            Routing changed elsewhere. Saving will overwrite those changes.
-            <button type="button" disabled={saving} onClick={discard} className="underline"
-              title="Discard your draft and reload the latest routing" style={{ color: t.blue }}>
-              Reload
-            </button>
-          </div>
-        )}
-
-        {saveError && (
-          <div
-            role="alert"
-            className="rounded-xl p-3 font-mono text-xs flex items-start gap-2"
-            style={{ backgroundColor: `${t.red}18`, border: `1px solid ${t.red}55`, color: t.red }}
-          >
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{saveError}</span>
-          </div>
-        )}
 
         {errorCount > 0 && (
           <div
@@ -1030,6 +989,52 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
             </table>
           </div>
         </fieldset>
+
+        {/* Save bar: stays at the bottom of the viewport while the page scrolls */}
+        <div
+          className="sticky -bottom-6 z-20 -mx-2 px-2 py-3 space-y-2"
+          style={{ backgroundColor: t.bgMain, borderTop: `1px solid ${t.border}` }}
+        >
+          {changedElsewhere && (
+            <div role="status" className="flex items-center gap-2 text-xs" style={{ color: t.textSecondary }}>
+              Routing changed elsewhere. Saving will overwrite those changes.
+              <button type="button" disabled={saving} onClick={discard} className="underline"
+                title="Discard your draft and reload the latest routing" style={{ color: t.blue }}>
+                Reload
+              </button>
+            </div>
+          )}
+          {saveError && (
+            <div
+              role="alert"
+              className="rounded-xl p-3 font-mono text-xs flex items-start gap-2"
+              style={{ backgroundColor: `${t.red}18`, border: `1px solid ${t.red}55`, color: t.red }}
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{saveError}</span>
+            </div>
+          )}
+          <div className="flex items-center justify-end gap-2 flex-wrap">
+            <span role="status" aria-live="polite" className="text-xs inline-flex items-center gap-1"
+              style={{ color: saving ? t.textMuted : dirty ? t.yellow : t.green }}>
+              {saving ? (
+                <><Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> Saving…</>
+              ) : dirty ? 'Unsaved changes' : savedOk ? (
+                <><CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> Saved</>
+              ) : null}
+            </span>
+            <button type="button" disabled={!dirty || saving} onClick={discard}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium niu-hover-surface disabled:opacity-50"
+              style={{ color: t.textSecondary, border: `1px solid ${t.border}` }}>
+              Discard changes
+            </button>
+            <button type="button" disabled={!dirty || saving} onClick={() => void save()}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50"
+              style={{ backgroundColor: t.blue, color: '#fff' }}>
+              Save Changes
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );

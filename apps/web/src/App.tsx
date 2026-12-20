@@ -119,6 +119,10 @@ import {
 import { LAYOUT_CAPACITY } from './components/TuiLayoutIcons';
 import { ProjectBadge } from './components/ProjectBadge';
 import { SubAgentsContextPanel } from './panes/SubAgentsContextPanel';
+import { NotesSidebar } from './components/notes/NotesSidebar';
+import { PtySidebar } from './components/PtySidebar';
+import { PtyView, type PtyCommandAction, type PtyCommandHandle } from './views/PtyView';
+import { emitPtyChanged, usePtySessions, type PtyChangedPayload } from './hooks/usePtySessions';
 import { workspaceRoute } from './lib/workspaceRoute';
 import { TuiView } from './views/TuiView';
 import { useIsMobile, useMobileViewportHeight, useVirtualKeyboardOpen } from './hooks/useIsMobile';
@@ -203,6 +207,7 @@ const NOTES_TOAST_DURATION_MS = 3000;
 
 const VALID_NAV_IDS: ReadonlySet<NavId> = new Set([
   'workspace',
+  'pty',
   'tmux',
   'notes',
   'skills',
@@ -254,8 +259,9 @@ function loadInitialRoute(): {
   let settingsTab: SettingsTabId = savedTabRaw && VALID_SETTINGS_TABS.has(savedTabRaw) ? savedTabRaw : 'look';
 
   const hash = window.location.hash.replace(/^#\/?/, '').trim();
-  if (!hash && new URLSearchParams(window.location.search).get('view') === 'tmux') {
-    activeNav = 'tmux';
+  const queryView = new URLSearchParams(window.location.search).get('view');
+  if (!hash && (queryView === 'pty' || queryView === 'tmux')) {
+    activeNav = queryView;
     settingsOpen = false;
   } else if (hash) {
     const [head, sub] = hash.split('/');
@@ -447,6 +453,7 @@ export default function App() {
     localStorage.getItem('niu:layout') === 'focus' ? 'focus' : 'default'
   );
   const [rightOpen, setRightOpen] = useState(true);
+  const [pageNotesOpen, setPageNotesOpen] = useState(() => window.innerWidth >= 1280);
   const [panelMode, setPanelMode] = useState('agents');
 
   const [machines, setMachines] = useState<WorkspaceMachine[]>([]);
@@ -489,6 +496,12 @@ export default function App() {
     function onHashChange() {
       const hash = window.location.hash.replace(/^#\/?/, '').trim();
       const [head, sub] = hash.split('/');
+      const terminalPage = head === 'workspace' ? sub : head;
+      if (terminalPage === 'pty' || terminalPage === 'tmux') {
+        setSettingsOpen(false);
+        setActiveNav(terminalPage);
+        return;
+      }
       if (head === 'notifications') {
         setSettingsTab('alerts');
         setSettingsOpen(true);
@@ -737,6 +750,7 @@ export default function App() {
   const [editSummaryDraft, setEditSummaryDraft] = useState('');
   const [summaryBusy, setSummaryBusy] = useState(false);
   const [sessionMenu, setSessionMenu] = useState<{ sessionId: string; top: number; left: number } | null>(null);
+  const [spaceMenu, setSpaceMenu] = useState<{ projectId: string; top: number; left: number } | null>(null);
   const [collapsedMachines, setCollapsedMachines] = useState<Record<string, boolean>>({});
   const [settingsOpenAddMachine, setSettingsOpenAddMachine] = useState(false);
   const [projectPickerMachine, setProjectPickerMachine] = useState<WorkspaceMachine | null>(null);
@@ -1429,12 +1443,13 @@ export default function App() {
       if (e.key === 'Escape') {
         // Floating windows handle their own Escape; it must not also close the Quake terminal.
         if (e.target instanceof Element && inFloatingWindow(e.target)) return;
-        if (quakeModalBlockedRef.current || mcpMenuOpen || sessionMenu) {
+        if (quakeModalBlockedRef.current || mcpMenuOpen || sessionMenu || spaceMenu) {
           setPaletteOpen(false);
           setSpawnModalOpen(false);
           setSettingsOpen(false);
           setMcpMenuOpen(false);
           setSessionMenu(null);
+          setSpaceMenu(null);
         } else if (!(e.target instanceof HTMLElement && e.target.closest('.xterm'))) {
           setQuakeOpen(false);
         }
@@ -1442,7 +1457,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [mcpMenuOpen, sessionMenu, pluginDialog]);
+  }, [mcpMenuOpen, sessionMenu, spaceMenu, pluginDialog]);
 
   // 1-second live elapsed timer while any agent is running
   const hasAnyActiveRun = Object.keys(activeRunsByKey).length > 0;
@@ -1472,7 +1487,9 @@ export default function App() {
         setFilesDirtySeq((n) => n + 1);
         if (inDiffView && event === 'agent:run:done' && p.herdrId === diffLead?.herdr_id) setDiffStaleHint(true);
       }
-      if (event === 'skills:updated') {
+      if (event === 'pty:changed') {
+        emitPtyChanged(p as PtyChangedPayload);
+      } else if (event === 'skills:updated') {
         void loadSkills();
       } else if (event === 'skills:sync') {
         setSkillsSync(p as unknown as SkillsSyncStatus);
@@ -1807,6 +1824,7 @@ export default function App() {
       void loadResearchTopics();
       void loadAutomations();
       setFilesDirtySeq((n) => n + 1);
+      emitPtyChanged();
       publishNoteEvent({ type: 'resync' });
       publishWikiJobsChanged();
       scheduleVaultReload();
@@ -1819,11 +1837,14 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!sessionMenu && !mcpMenuOpen) return;
+    if (!sessionMenu && !spaceMenu && !mcpMenuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       if (sessionMenu && !target?.closest('[data-session-tab-menu]')) {
         setSessionMenu(null);
+      }
+      if (spaceMenu && !target?.closest('[data-space-context-menu]')) {
+        setSpaceMenu(null);
       }
       if (mcpMenuOpen && !target?.closest('[data-mcp-quick-menu]')) {
         setMcpMenuOpen(false);
@@ -1831,7 +1852,7 @@ export default function App() {
     };
     window.addEventListener('mousedown', onPointerDown);
     return () => window.removeEventListener('mousedown', onPointerDown);
-  }, [sessionMenu, mcpMenuOpen]);
+  }, [sessionMenu, spaceMenu, mcpMenuOpen]);
 
   const activeSessions = useMemo(() => sessions.filter((s) => s.status !== 'archived'), [sessions]);
   const archivedSessions = useMemo(
@@ -1896,12 +1917,29 @@ export default function App() {
   const selectedSession = sessions.find((s) => s.id === activeSessionId);
   const activeSession = selectedSession || activeSessions[0] || sessions[0];
   // Going back to the main window (ADE, Chat, Diff…) returns to the active session's workspace.
-  useEffect(() => { setWorkspaceProjectId(''); }, [activeNav, activeView]);
+  useEffect(() => {
+    if (activeNav !== 'pty') setWorkspaceProjectId('');
+  }, [activeNav, activeView]);
   const workspaceProject = workspaceProjectId ? projects.find((p) => p.id === workspaceProjectId) : undefined;
   const activeProject = workspaceProject || projects.find((p) => p.id === activeSession?.project_id) || projects[0];
   // With a workspace selected and no session, the right sidebar browses the workspace itself.
   const panelSessionId = workspaceProject ? `project:${workspaceProject.id}` : activeSessionId;
   const activeDomain = activeProject?.domain || 'PERSONAL';
+  // Off-page, load names once when the palette opens.
+  const pty = usePtySessions({
+    enabled: activeNav === 'pty' || (paletteOpen && paletteMode === 'commands'),
+    live: activeNav === 'pty',
+    onNotify: notify,
+  });
+  const ptyCommandsRef = useRef<PtyCommandHandle | null>(null);
+  const ptyCommandSeq = useRef(0);
+  const [pendingPtyCommand, setPendingPtyCommand] = useState<{
+    action: PtyCommandAction;
+    seq: number;
+  } | null>(null);
+  useEffect(() => {
+    if (activeNav !== 'pty') setPendingPtyCommand(null);
+  }, [activeNav]);
   activeDomainRef.current = activeDomain;
   const skillsForActiveDomain = useMemo(() => {
     // Mirror the hub's isMcpAllowedInDomain guard, including personal-only servers.
@@ -2014,6 +2052,7 @@ export default function App() {
     }
   }, []);
 
+  const hasPageNotes = ['pty', 'tmux', 'skills', 'automation', 'providers', 'routing', 'plugins'].includes(activeNav);
   const inChatDiffDrawer = activeNav === 'workspace' && activeView === 'chat' && chatDiffOpen;
   useEffect(() => {
     if (inDiffView || inChatDiffDrawer) void loadDiff(activeSessionId, inDiffView);
@@ -2262,6 +2301,7 @@ export default function App() {
   const openSessionContextMenu = (e: React.MouseEvent, sessionId: string) => {
     e.preventDefault();
     e.stopPropagation();
+    setSpaceMenu(null);
     const zoom = Number(getComputedStyle(document.documentElement).zoom) || 1;
     const vw = window.innerWidth / zoom;
     const vh = window.innerHeight / zoom;
@@ -2270,6 +2310,20 @@ export default function App() {
     const left = Math.max(8, Math.min(e.clientX / zoom, vw - menuWidth - 8));
     const top = Math.max(8, Math.min(e.clientY / zoom, vh - menuHeight - 8));
     setSessionMenu({ sessionId, top, left });
+  };
+
+  const openSpaceContextMenu = (e: React.MouseEvent, projectId: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSessionMenu(null);
+    const zoom = Number(getComputedStyle(document.documentElement).zoom) || 1;
+    const vw = window.innerWidth / zoom;
+    const vh = window.innerHeight / zoom;
+    const menuWidth = 192;
+    const menuHeight = 96;
+    const left = Math.max(8, Math.min(e.clientX / zoom, vw - menuWidth - 8));
+    const top = Math.max(8, Math.min(e.clientY / zoom, vh - menuHeight - 8));
+    setSpaceMenu({ projectId, top, left });
   };
 
   const openNewSessionModal = (projectId?: string) => {
@@ -3469,6 +3523,26 @@ export default function App() {
     setPtyFocusRequest((prev) => ({ herdrId, seq: (prev?.seq ?? 0) + 1 }));
   };
 
+  const openPtyPage = () => {
+    setSettingsOpen(false);
+    setQuakeOpen(false);
+    setActiveNav('pty');
+  };
+
+  const ptyCommand = (name: string, desc: string, action: PtyCommandAction): PaletteCommand => ({
+    id: action.type === 'open-session' ? `pty-open-${action.sessionId}` : `pty-${name}`,
+    label: `/pty ${name}`,
+    desc,
+    run: () => {
+      openPtyPage();
+      if (activeNav === 'pty' && ptyCommandsRef.current) {
+        ptyCommandsRef.current.run(action);
+      } else {
+        setPendingPtyCommand({ action, seq: ++ptyCommandSeq.current });
+      }
+    },
+  });
+
   const allPaletteCommands: PaletteCommand[] = [
     { id: 'sys-brief', label: '/brief', desc: 'Report a summary to the Discord Briefs webhook (DISCORD_WEBHOOK_BRIEFS)', run: () => { setActiveNav('workspace'); setActiveView('chat'); setPromptValue('/brief '); } },
     { id: 'wiki-update', label: WIKI_UPDATE_COMMAND, desc: 'Queue a wiki update for this session’s project', run: runWikiUpdate },
@@ -3538,7 +3612,29 @@ export default function App() {
     },
     { id: 'v-diff', label: '/view diff', desc: 'Live git diff of active worktree', run: () => switchView('diff') },
     { id: 'v-git', label: '/view git', desc: 'GitHub / GitLab Commit, Push & Merge', run: () => switchView('git') },
-    { id: 'v-tmux', label: '/view tmux', desc: 'Global persistent tmux terminal', run: () => setActiveNav('tmux') },
+    { id: 'v-pty', label: '/view pty', desc: 'PTY sessions (replaces the global tmux terminal)', run: openPtyPage },
+    ptyCommand('new', 'Create a PTY session', { type: 'new-session' }),
+    ...pty.sessions.map((session) =>
+      ptyCommand(`open ${session.name}`, 'Open PTY session', { type: 'open-session', sessionId: session.id })
+    ),
+    ptyCommand('tab', 'New PTY tab', { type: 'new-tab' }),
+    ptyCommand('split-right', 'Split terminal to the right', { type: 'split-right' }),
+    ptyCommand('split-down', 'Split terminal below', { type: 'split-down' }),
+    ...(['single', 'split-h', 'split-v', 'lead-stack', '2x2'] as const).map((preset) =>
+      ptyCommand(`layout ${preset}`, 'Apply layout to the current PTY tab', { type: 'layout', preset })
+    ),
+    ptyCommand('zoom', 'Toggle terminal zoom', { type: 'zoom' }),
+    ptyCommand('next', 'Focus next terminal', { type: 'next-pane' }),
+    ptyCommand('prev', 'Focus previous terminal', { type: 'prev-pane' }),
+    ptyCommand('rename', 'Rename PTY tab', { type: 'rename-tab' }),
+    ptyCommand('rename-session', 'Rename PTY session', { type: 'rename-session' }),
+    ptyCommand('copy-attach', 'Copy hc attach command', { type: 'copy-attach' }),
+    ptyCommand('copy-tmux', 'Copy tmux command for this tab', { type: 'copy-tmux' }),
+    ptyCommand('adopt', 'Add an existing hc shell', { type: 'adopt' }),
+    ptyCommand('kill', 'Confirm ending this terminal', { type: 'kill-terminal' }),
+    ptyCommand('kill-tab', 'Confirm ending this tab', { type: 'kill-tab' }),
+    ptyCommand('kill-session', 'Confirm ending this session', { type: 'kill-session' }),
+    ptyCommand('keys', 'Show PTY key bindings', { type: 'keys' }),
     { id: 'v-notes', label: '/view notes', desc: 'Notes & proposals vault', run: () => openNotesView() },
     {
       id: 'n-search',
@@ -4362,7 +4458,7 @@ export default function App() {
             { id: 'workspace' as const, icon: Code2, label: 'Workspace' },
             { id: 'research' as const, icon: FlaskConical, label: 'Research' },
             { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
-            { id: 'tmux' as const, icon: LayoutGrid, label: 'Global tmux terminal' },
+            { id: 'pty' as const, icon: LayoutGrid, label: 'PTY' },
             { id: 'skills' as const, icon: Sparkles, label: 'Skills' },
             {
               id: 'automation' as const,
@@ -4768,6 +4864,36 @@ export default function App() {
       )}
       </Suspense>
 
+      {activeNav === 'pty' && (
+        <div className="flex-1 flex min-w-0 min-h-0 overflow-hidden">
+          {leftOpen && (
+            <PtySidebar
+              pty={pty}
+              onCollapse={() => setLeftOpen(false)}
+              onRequestNewSession={() => ptyCommandsRef.current?.newSession()}
+              onNotify={notify}
+              t={t}
+            />
+          )}
+          <PtyView
+            pty={pty}
+            fontSize={fontSize}
+            fontFamily={activeFontStack}
+            paneGaps={paneGaps}
+            leftOpen={leftOpen}
+            onOpenSidebar={() => setLeftOpen(true)}
+            onLeavePage={() => setActiveNav('workspace')}
+            onNotify={notify}
+            commandRef={ptyCommandsRef}
+            pendingCommand={pendingPtyCommand}
+            onPendingCommandHandled={() => setPendingPtyCommand(null)}
+            paletteOpen={paletteOpen}
+            quakeOpen={quakeOpen}
+            t={t}
+          />
+        </div>
+      )}
+
       {activeNav === 'tmux' && (
         <div className="flex-1 min-w-0 min-h-0 overflow-hidden px-3 py-2" style={{ backgroundColor: t.bgPty }}>
           <XtermPane
@@ -5072,8 +5198,18 @@ export default function App() {
                               {m.domains.map((dom) => {
                                 const domainColor =
                                   dom.name === 'WORK' ? t.yellow : dom.name === 'EXTRAS' ? t.purple : t.cyan;
-                                return dom.projects.map((p) => (
-                                  <div key={p.id} className="group flex items-center justify-between gap-1">
+                                return dom.projects.map((p) => {
+                                  const isSpaceMenuTarget = spaceMenu?.projectId === p.id;
+                                  return (
+                                  <div
+                                    key={p.id}
+                                    onContextMenu={(e) => openSpaceContextMenu(e, p.id)}
+                                    className="group flex items-center justify-between gap-1 rounded-md"
+                                    style={{
+                                      outline: isSpaceMenuTarget ? `1.5px dotted ${t.blue}` : undefined,
+                                      outlineOffset: isSpaceMenuTarget ? -1 : undefined,
+                                    }}
+                                  >
                                     <button
                                       type="button"
                                       onClick={() => {
@@ -5105,7 +5241,8 @@ export default function App() {
                                       <Plus className="w-3 h-3" />
                                     </button>
                                   </div>
-                                ));
+                                  );
+                                });
                               })}
                             </div>
                           )}
@@ -5440,6 +5577,64 @@ export default function App() {
               </div>
             </aside>
           )}
+
+          {spaceMenu && (() => {
+            const target = projects.find((x) => x.id === spaceMenu.projectId);
+            if (!target) return null;
+            const existingSession = activeSessions.find((x) => x.project_id === target.id);
+            return (
+              <div
+                data-space-context-menu
+                role="menu"
+                className="fixed w-48 rounded-lg shadow-2xl py-1 z-50 text-[11.5px]"
+                style={{
+                  top: spaceMenu.top,
+                  left: spaceMenu.left,
+                  backgroundColor: t.bgElevated,
+                  border: `1px solid ${t.border}`,
+                }}
+              >
+                <div
+                  className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider truncate"
+                  style={{ color: t.textMuted }}
+                >
+                  {target.name}
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setSpaceMenu(null);
+                    openNewSessionModal(target.id);
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center gap-2 niu-hover-surface"
+                  style={{ color: t.textPrimary }}
+                >
+                  <Plus className="w-3.5 h-3.5 shrink-0" style={{ color: t.blue }} />
+                  <span>New Session</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setSpaceMenu(null);
+                    if (existingSession) {
+                      selectSession(existingSession.id, { source: 'user' });
+                    } else {
+                      setWorkspaceProjectId(target.id);
+                      setActiveNav('workspace');
+                      setRightOpen(true);
+                    }
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center gap-2 niu-hover-surface"
+                  style={{ color: t.textSecondary }}
+                >
+                  <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: t.cyan }} />
+                  <span>{existingSession ? 'Open latest session' : 'Browse files & notes'}</span>
+                </button>
+              </div>
+            );
+          })()}
 
           {activeNav === 'research' && (
             <Suspense fallback={<ViewLoading t={t} />}>
@@ -6028,6 +6223,18 @@ export default function App() {
         </div>
       )}
 
+      {hasPageNotes && pageNotesOpen && (
+        <NotesSidebar
+          domain={activeDomain}
+          sessionId={notesSessionId || undefined}
+          onClose={() => setPageNotesOpen(false)}
+          onOpenNote={(noteId) => openNotesView({ noteId })}
+          onInsertReference={insertIntoPrompt}
+          notify={flashPill}
+          t={t}
+        />
+      )}
+
       <NoteWindowLayer activeDomain={activeDomain} sessionId={activeSessionId || undefined} notifyError={notifyError} t={t} fontSize={fontSize} fontFamily={activeFontStack} />
       <PluginWindowLayer domain={activeDomain} sessionId={activeSessionId || undefined} t={t} />
       {proposalToast && (
@@ -6434,10 +6641,7 @@ export default function App() {
           void switchView('chat');
           flashPill('Sent selection to ADE prompt');
         }}
-        onOpenInTmux={() => {
-          setQuakeOpen(false);
-          setActiveNav('tmux');
-        }}
+        onOpenPtyPage={openPtyPage}
         onNotify={(msg, kind) => notify(msg, kind)}
         onConnChange={setQuakeConn}
         t={t}
@@ -6535,6 +6739,20 @@ export default function App() {
                 ^¥
               </kbd>
             </button>
+
+            {hasPageNotes && (
+              <button
+                type="button"
+                onClick={() => setPageNotesOpen((o) => !o)}
+                className="p-1 rounded shrink-0 niu-hover-surface transition-colors"
+                style={{ color: pageNotesOpen ? t.textPrimary : t.textSecondary }}
+                title={pageNotesOpen ? 'Hide Notes sidebar' : 'Show Notes sidebar'}
+                aria-label={pageNotesOpen ? 'Hide Notes sidebar' : 'Show Notes sidebar'}
+                aria-pressed={pageNotesOpen}
+              >
+                <PanelRight className="w-3.5 h-3.5" />
+              </button>
+            )}
 
             {activeNav === 'workspace' && (
               <>

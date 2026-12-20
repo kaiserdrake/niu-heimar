@@ -33,7 +33,7 @@ import { errorMessage, hubFetch } from '../api';
 import { ProviderIcon } from '../HerdrChat';
 import { AttachmentList } from '../components/AttachmentList';
 import { HerdrTerminalPromptBar, type PromptSlashCommand } from '../components/HerdrTerminalPromptBar';
-import { NotesTree, useNoteTree } from '../components/notes/NotesTree';
+import { NotesSidebar } from '../components/notes/NotesSidebar';
 import { Markdown } from '../components/notes/Markdown';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { formatRelativeShort } from '../lib/format';
@@ -354,8 +354,6 @@ export function ResearchView({
   t,
 }: ResearchViewProps) {
   const [notesOpen, setNotesOpen] = useState(() => window.innerWidth >= 1280);
-  const noteTree = useNoteTree(domain, undefined, 'sidebar');
-  const [selectedNoteId, setSelectedNoteId] = useState('');
   const openNote = (id: string) => onOpenVaultNote?.(id);
   const [activeTab, setActiveTab] = useState<ResearchTab>('thread');
   const [topicDetail, setTopicDetail] = useState<ResearchTopicRecord | null>(null);
@@ -2123,63 +2121,14 @@ export function ResearchView({
     <div className="flex flex-1 min-w-0 min-h-0 overflow-hidden">
       {chat}
       {!isMobile && notesOpen && (
-        <aside className="w-[360px] shrink-0 overflow-hidden">
-          <div
-            className="h-full flex flex-col overflow-hidden"
-            style={{ backgroundColor: t.bgChrome, borderLeft: `1px solid ${t.border}` }}
-          >
-            <div
-              className="h-11 px-2.5 flex items-center justify-between gap-1.5 shrink-0"
-              style={{ borderBottom: `1px solid ${t.border}` }}
-            >
-              <div
-                className="flex items-center rounded-lg p-0.5 text-[10.5px] overflow-x-auto"
-                style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}` }}
-              >
-                <span
-                  className="px-2 py-0.5 rounded-md font-medium shrink-0 flex items-center gap-1"
-                  style={{
-                    backgroundColor: t.bgElevated,
-                    color: t.textPrimary,
-                  }}
-                >
-                  Notes
-                  {noteTree.unseenIds.size > 0 && (
-                    <span
-                      className="w-1.5 h-1.5 rounded-full"
-                      style={{ backgroundColor: t.blue }}
-                      aria-label="Unseen notes"
-                    />
-                  )}
-                </span>
-              </div>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  aria-label="Close Notes"
-                  onClick={() => setNotesOpen(false)}
-                  className="p-1 rounded hover:opacity-80"
-                  style={{ color: t.textSecondary }}
-                  title="Hide panel"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-            <NotesTree
-              data={noteTree}
-              surface="sidebar"
-              domain={domain}
-              selectedId={selectedNoteId}
-              onSelect={setSelectedNoteId}
-              onRead={openNote}
-              onOpenInNotes={openNote}
-              onInsertReference={(text) => setPromptInput((value) => value ? `${value} ${text}` : text)}
-              notify={(message) => onNotify?.(message)}
-              t={t}
-            />
-          </div>
-        </aside>
+        <NotesSidebar
+          domain={domain}
+          onClose={() => setNotesOpen(false)}
+          onOpenNote={openNote}
+          onInsertReference={(text) => setPromptInput((value) => value ? `${value} ${text}` : text)}
+          notify={(message) => onNotify?.(message)}
+          t={t}
+        />
       )}
     </div>
   );

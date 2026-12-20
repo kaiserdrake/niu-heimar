@@ -8,12 +8,36 @@ interface Options {
   sessionId?: string;
   dryRun?: boolean;
   includeUnlabeled?: boolean;
+  includePtys?: boolean;
+}
+
+type CleanupTerminal = Pick<HcTerminalInfo, 'address' | 'labels' | 'state' | 'parent'>;
+
+// Build the whole tree before selecting targets. Children can precede their parents.
+function protectedPtys(snapshot: CleanupTerminal[]) {
+  const protectedIds = new Set<string>();
+  const children = new Map<string, string[]>();
+  for (const { address, labels, parent } of snapshot) {
+    if (labels && ('niu.pty' in labels || ('herdr.space' in labels && !labels.session))) {
+      protectedIds.add(address);
+    }
+    if (parent) {
+      const siblings = children.get(parent) ?? [];
+      siblings.push(address);
+      children.set(parent, siblings);
+    }
+  }
+  // Set iteration visits newly added descendants once, even with cyclic parent links.
+  for (const id of protectedIds) {
+    for (const child of children.get(id) ?? []) protectedIds.add(child);
+  }
+  return protectedIds;
 }
 
 interface Dependencies {
   db: Pick<HubDatabase, 'db'>;
   herdr: {
-    listTerminals(all: boolean, strict: boolean): Promise<Pick<HcTerminalInfo, 'address' | 'labels' | 'state'>[]>;
+    listTerminals(all: boolean, strict: boolean): Promise<CleanupTerminal[]>;
     killTerminal(address: string): Promise<boolean>;
     removeTerminal(address: string): Promise<boolean>;
   };
@@ -37,7 +61,7 @@ export function cleanupOffline(deps: Pick<Dependencies, 'herdr'> & Partial<Pick<
 
 async function cleanup<M extends 'hub' | 'offline'>(
   mode: M, deps: Partial<Dependencies> & Pick<Dependencies, 'herdr'>,
-  { sessionId, dryRun = false, includeUnlabeled = true }: Options,
+  { sessionId, dryRun = false, includeUnlabeled = true, includePtys = false }: Options,
 ) {
   if (sessionId !== undefined && !sessionId?.trim()) throw new Error('Invalid session ID');
   const { herdr, terminals, automationService: service, wikiJobs } = deps;
@@ -90,10 +114,17 @@ async function cleanup<M extends 'hub' | 'offline'>(
     }
   }
 
-  const snapshot = await attempt('List terminals', () => herdr.listTerminals(true, true)) ?? [];
+  const snapshot = await attempt('List terminals', async () => {
+    const terms = await herdr.listTerminals(true, true);
+    // Compact hc ls rows have no labels and must never count as unowned terminals.
+    if (terms.some(t => !t.labels || typeof t.labels !== 'object')) throw new Error('Missing hc terminal labels');
+    return terms;
+  }) ?? [];
+  const exempt = includePtys === true ? undefined : protectedPtys(snapshot);
   const tracked = (sessionId || !includeUnlabeled) && db ? await attempt('Find tracked terminals', () =>
     db.prepare('SELECT session_id FROM agent_runs WHERE herdr_id = ? ORDER BY updated_at DESC LIMIT 1')) : undefined;
   for (const { address, labels, state } of snapshot) {
+    if (exempt?.has(address)) continue;
     const owner = labels?.session || tracked?.get(address)?.session_id;
     if (sessionId ? owner !== sessionId : !includeUnlabeled && !owner) continue;
     if (state !== 'finished' && (dryRun || await attempt(`Kill ${address}`, () => herdr.killTerminal(address)))) {

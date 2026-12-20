@@ -14,6 +14,7 @@ async function offline(options) {
   const { DatabaseSync } = await import('node:sqlite');
   const { tsImport } = await import('tsx/esm/api');
   const { cleanupOffline } = await tsImport('../apps/hub/src/cleanup.ts', import.meta.url);
+  const { HcRpc } = await tsImport('../apps/hub/src/hcRpc.ts', import.meta.url);
   const dir = process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide';
   const file = path.join(dir.replace(/^~(?=\/|$)/, os.homedir()), 'hub.db');
   const hc = async (...args) => {
@@ -21,12 +22,7 @@ async function offline(options) {
     return stdout;
   };
   const herdr = {
-    async listTerminals() {
-      const snapshot = JSON.parse(await hc('ls', '--all', '--json'));
-      const terminals = snapshot.terminals ?? snapshot;
-      if (!Array.isArray(terminals)) throw new Error('Invalid hc terminal snapshot');
-      return terminals;
-    },
+    listTerminals: () => new HcRpc().terminalList(),
     async killTerminal(address) {
       await hc('kill', address);
       return true;
@@ -63,15 +59,15 @@ async function cleanup(options) {
 
 try {
   const { values } = parseArgs({ options: {
-    'dry-run': { type: 'boolean' }, session: { type: 'string' },
+    'dry-run': { type: 'boolean' }, 'include-ptys': { type: 'boolean' }, session: { type: 'string' },
     offline: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log('Usage: node scripts/cleanup-agents.mjs [--dry-run] [--session <id>] [--offline] [--json] [--help]');
-    console.log('Defaults to all hc terminals, including unlabeled ones. Offline mode cannot close hub PTYs or pause jobs.');
+    console.log('Usage: node scripts/cleanup-agents.mjs [--dry-run] [--session <id>] [--include-ptys] [--offline] [--json] [--help]');
+    console.log('Unlabeled terminals are included. PTYs, sessionless Herdr spaces and their descendants are spared unless --include-ptys is set. Offline mode cannot close hub PTYs or pause jobs.');
   } else {
     if (values.session !== undefined && !values.session.trim()) throw new Error('Expected a session ID');
-    const options = { dryRun: !!values['dry-run'], sessionId: values.session };
+    const options = { dryRun: !!values['dry-run'], sessionId: values.session, includePtys: !!values['include-ptys'] };
     const result = await (values.offline ? offline(options) : cleanup(options));
     if (values.json) console.log(JSON.stringify(result));
     else {

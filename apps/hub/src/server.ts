@@ -18,6 +18,9 @@ import type { WebSocket } from 'ws';
 import { TraceImages, registerTraceImages, compactImages } from './traceImages.js';
 import { AttachmentStore, registerAttachmentDelete, formatPromptWithAttachments } from './attachments.js';
 import { registerAuthRoutes } from './auth.js';
+import { allowedOrigin, registerPtyRoutes, requireSessionAgent } from './ptyRoutes.js';
+import { isPty } from './ptySessions.js';
+import { HcRpc } from './hcRpc.js';
 import { registerPairing } from './pairing.js';
 import { cleanupAllAgentsAndTasks } from './cleanup.js';
 import { registerFileRoutes } from './fileRoutes.js';
@@ -214,6 +217,7 @@ const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSess
 });
 const createRouter = () => new AgentRouter(ROOT_DIR, provider => discord.limit(provider, true), providerRegistry);
 let router = createRouter();
+const hcRpc = new HcRpc();
 const herdr = new HerdrCoreBridge(undefined, providerRegistry.getProbedEffortLaunch.bind(providerRegistry));
 const workspace = new WorkspaceService();
 const terminals = new TerminalManager();
@@ -397,6 +401,18 @@ const leadPtyStreamPoller = setInterval(() => {
                 sessionId: lead.session_id,
                 herdrId: lead.herdr_id,
                 blocks: rich.blocks,
+              });
+            }
+            // A screen-tracked run opened before the transcript was found would never be closed.
+            const stray = activePtyStreamRuns.get(key);
+            if (stray) {
+              activePtyStreamRuns.delete(key);
+              emitEvent('agent:run:done', {
+                sessionId: lead.session_id,
+                herdrId: lead.herdr_id,
+                runId: stray.runId,
+                status: 'done',
+                durationMs: Date.now() - stray.startedAt,
               });
             }
             continue;
@@ -907,6 +923,7 @@ async function ensureSessionLeadTerminal(
       effort: lead?.effort ?? undefined,
       cwd: sess.worktree_path || project.path,
       sessionId,
+      sessionTitle: sess.title,
       role: 'orchestrator',
       name: lead?.name || 'Main Lead',
       bypassPermissions: Boolean(opts?.bypassPermissions),
@@ -977,21 +994,9 @@ const app = Fastify({
   // Vault note ids contain `/` and arrive URL-encoded in one segment.
   routerOptions: { maxParamLength: 1024 },
 });
-const publicOrigin = (() => {
-  try {
-    return process.env.NIU_PUBLIC_URL ? new URL(process.env.NIU_PUBLIC_URL).origin : null;
-  } catch {
-    return null;
-  }
-})();
 await app.register(cors, {
   origin: (origin, cb) => {
-    if (
-      !origin ||
-      (publicOrigin && origin === publicOrigin) ||
-      /^https?:\/\/(127\.0\.0\.1|localhost|100\.99\.64\.19)(:\d+)?$/.test(origin) ||
-      /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net(:\d+)?$/i.test(origin)
-    ) {
+    if (allowedOrigin(origin)) {
       cb(null, true);
       return;
     }
@@ -1004,6 +1009,12 @@ registerAuthRoutes(app);
 
 // "Stop and block" from the lock screen: every agent terminal is killed and none can start until unlock.
 let agentsBlocked = false;
+const onPtyEvent = registerPtyRoutes(app, {
+  isAgent: address => !!db.findAgentByHerdrId(address),
+  bridge: herdr,
+  blocked: () => agentsBlocked,
+  changed: () => emitEvent('pty:changed', {}),
+});
 const wikiJobs = new WikiJobs(db, vault, {
   runRemote,
   semanticDedup: (domain, projectId, summary) => vaultEmbeddings.findDuplicateSummary(domain, projectId, summary),
@@ -1131,7 +1142,7 @@ app.delete('/api/lock/agents-blocked', async () => {
   return { blocked: false };
 });
 
-app.post<{ Body?: { sessionId?: string; dryRun?: boolean; includeUnlabeled?: boolean } }>(
+app.post<{ Body?: { sessionId?: string; dryRun?: boolean; includeUnlabeled?: boolean; includePtys?: boolean } }>(
   '/api/admin/cleanup-agents',
   async (req, reply) => {
     const body = req.body ?? {};
@@ -1139,11 +1150,19 @@ app.post<{ Body?: { sessionId?: string; dryRun?: boolean; includeUnlabeled?: boo
       return reply.code(400).send({ error: 'sessionId must be a non-empty string' });
     }
     const summary = await cleanupAllAgentsAndTasks(
-      { db, herdr, terminals, automationService: automationService ?? undefined, wikiJobs, emitEvent, log: app.log },
+      {
+        db, terminals, automationService: automationService ?? undefined, wikiJobs, emitEvent, log: app.log,
+        herdr: {
+          listTerminals: () => hcRpc.terminalList(),
+          killTerminal: address => herdr.killTerminal(address),
+          removeTerminal: address => herdr.removeTerminal(address),
+        },
+      },
       {
         sessionId: body.sessionId?.trim(),
         dryRun: Boolean(body.dryRun),
         includeUnlabeled: body.includeUnlabeled ?? true,
+        includePtys: body.includePtys === true,
       }
     );
     if (!summary.dryRun) {
@@ -2235,9 +2254,12 @@ app.delete<{
   return { ok: true, id: sess.id, worktreeRemoved, worktreeError };
 }));
 
-app.get('/api/hc/terminals', async () => ({
-  terminals: await herdr.listTerminals(true),
-}));
+app.get('/api/hc/terminals', async () => {
+  // Keep the CLI's compact response, but only for known non-PTY addresses.
+  const [summary, snapshot] = await Promise.all([herdr.listTerminals(true), hcRpc.terminalList()]);
+  const visible = new Set(snapshot.filter(t => !isPty(t)).map(t => t.address));
+  return { terminals: summary.filter(t => visible.has(t.address)) };
+});
 
 app.route<{ Params: { id: string; herdrId: string } }>({
   method: ['POST', 'DELETE'],
@@ -2398,6 +2420,7 @@ app.post<{
     effort: resolved.effort,
     cwd: sess.worktree_path || project.path,
     sessionId: sess.id,
+    sessionTitle: sess.title,
     role: resolved.normalizedRole,
     name: resolved.normalizedRole,
     parentHerdrId,
@@ -2414,6 +2437,7 @@ app.post<{
       ...fallback,
       cwd: sess.worktree_path || project.path,
       sessionId: sess.id,
+      sessionTitle: sess.title,
       role: resolved.normalizedRole,
       name: resolved.normalizedRole,
       parentHerdrId,
@@ -2860,6 +2884,7 @@ app.patch<{
       model: targetModel,
       cwd,
       sessionId: sess.id,
+      sessionTitle: sess.title,
       role: 'orchestrator',
       name: 'Main Lead',
       task: handoffTask ? `${await buildLeadDelegationBrief(sess.id)}\n\n${handoffTask}` : handoffTask,
@@ -2914,6 +2939,7 @@ app.post<{
       effort: agent.effort ?? undefined,
       cwd: sess.worktree_path || project.path,
       sessionId: sess.id,
+      sessionTitle: sess.title,
       role: agent.role,
       name: agent.name,
       parentHerdrId: parentNode?.herdr_id,
@@ -3333,13 +3359,13 @@ app.get<{ Params: { id: string; herdrId: string } }>(
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    const { nodes } = db.listSessionAgents(sess.id);
+    const ag = requireSessionAgent(nodes, req.params.herdrId);
     const term = await herdr.getTerminal(req.params.herdrId);
     const st = term ? mapHcTerminalStatus(term) : 'idle';
     if (st !== 'blocked') {
       return { blocked: false, prompt: null };
     }
-    const { nodes } = db.listSessionAgents(sess.id);
-    const ag = nodes.find((n) => n.herdr_id === req.params.herdrId);
     const summary = extractTerminalStatusSummary(term);
     let raw = '';
     try {
@@ -3353,9 +3379,9 @@ app.get<{ Params: { id: string; herdrId: string } }>(
       prompt: {
         sessionId: sess.id,
         herdrId: req.params.herdrId,
-        agentName: ag?.name || ag?.role || req.params.herdrId,
-        provider: ag?.provider || 'claude',
-        model: ag?.model || '',
+        agentName: ag.name || ag.role || req.params.herdrId,
+        provider: ag.provider || 'claude',
+        model: ag.model || '',
         ...parsed,
       },
     };
@@ -4375,7 +4401,10 @@ app.post<{
 
 app.get('/ws/events', { websocket: true }, (socket) => {
   eventClients.add(socket);
-  lastAttention = undefined; // Send a fresh snapshot on the next poll, even for unchanged transcripts.
+  // Send fresh snapshots on the next poll. A client that missed the sync closing a lead's turn would
+  // otherwise show it as "Working..." for good, since an unchanged transcript is not sent again.
+  lastAttention = undefined;
+  lastTranscriptSync.clear();
   socket.send(JSON.stringify({ event: 'connected', ts: Date.now() }));
   socket.on('close', () => eventClients.delete(socket));
 });
@@ -4460,6 +4489,7 @@ if (fs.existsSync(WEB_DIST_DIR)) {
 }
 
 const stopHcEvents = herdr.startEventStream((ev) => {
+  onPtyEvent(ev);
   if (ev.type === 'snapshot' && ev.terminals) {
     for (const term of ev.terminals) {
       void syncHcTerminalToSession(term);

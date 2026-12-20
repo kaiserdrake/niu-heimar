@@ -988,6 +988,7 @@ export class HerdrCoreBridge {
     effort?: string;
     cwd: string;
     sessionId: string;
+    sessionTitle: string;
     role: string;
     name: string;
     parentHerdrId?: string;
@@ -1022,6 +1023,8 @@ export class HerdrCoreBridge {
       cwd,
       '--label',
       `session=${params.sessionId}`,
+      '--label',
+      `where=${params.sessionTitle} / ${params.role}`,
       '--label',
       `role=${params.role}`,
       '--label',

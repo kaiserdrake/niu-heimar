@@ -665,7 +665,7 @@ export class WikiJobs {
           const contractPages = Object.keys(pageBases) as WikiCuratedPage[];
           if (!specOptions.newPaths && newCapacity) contractPages.push('specs/<slug>');
           const output = await run([
-            'Return JSON with pages keyed by page path. Each page object contains sections keyed by the supplied headings. Omit unchanged pages and sections.',
+            'Return JSON with pages keyed by page path. Each page object contains sections keyed by the supplied headings. Each section value is one Markdown string, not an array or object. Omit unchanged pages and sections.',
             retry ? 'Reconsider the rejected specs once. Return pages only. Put changes in a matching writable spec when it fits. For a containment check only, repeat the proposed spec with confirmSeparate set to true if it genuinely covers a separate feature.'
               : conflict ? 'Revise only the supplied page using the latest text and user edits. Return pages only.'
                 : approval ? 'Return adr with Decision and optional Context and Consequences. Aim for 3000 characters. The hub writes the approval log.'
