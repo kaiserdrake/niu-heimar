@@ -1617,7 +1617,7 @@ async function getExhaustedProviders(): Promise<Set<ProviderId>> {
   try {
     const snapshots = await usageLimits.getLimits(false);
     for (const snap of snapshots) {
-      if (nearQuota(snap)) {
+      if (!snap.cached && nearQuota(snap)) {
         exhausted.add(snap.provider);
       }
     }

@@ -17,6 +17,9 @@ import { hubFetch } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { BarList, type BreakdownRow } from '../components/UsageBreakdown';
 import {
+  markClaudeCached,
+  type QuotaSnapshot,
+  useCurrentLimits,
   readHiddenStatusBarProviders,
   setStatusBarProviderVisible,
   USAGE_BAR_PREFS_EVENT,
@@ -24,34 +27,12 @@ import {
 import { getProviderColor, type ThemeTokens } from '../theme';
 import type { AgentNode, DomainName, ProviderId, SessionRecord, SkillRecord, VaultNoteRecord } from '../types';
 
-interface ProviderQuotaLimit {
-  id: string;
-  label: string;
-  window: '5h' | 'weekly' | 'monthly' | 'other';
-  usedPct: number;
-  remainingPct: number;
-  resetsAt: string | null;
-  severity: 'normal' | 'warning' | 'critical';
-  note?: string;
-}
-
-interface ProviderUsageLimitSnapshot {
-  provider: ProviderId;
-  displayName: string;
-  planLabel?: string;
-  available: boolean;
-  limits: ProviderQuotaLimit[];
-  note?: string;
-  error?: string;
-  checkedAt: string;
-}
-
 type UsageScope = 'all' | 'hub';
 
 interface UsageApiResponse {
   scope?: UsageScope;
   days: number;
-  limits: ProviderUsageLimitSnapshot[];
+  limits: QuotaSnapshot[];
   summary: {
     totalRequests: number;
     totalInputTokens: number;
@@ -131,7 +112,8 @@ function readCachedUsage(days: '1' | '7' | '30' | 'all', scope: UsageScope): Usa
   try {
     const raw = localStorage.getItem(`niu:usageCache:${days}:${scope}`);
     if (!raw) return null;
-    return JSON.parse(raw) as UsageApiResponse;
+    const data = JSON.parse(raw) as UsageApiResponse;
+    return { ...data, limits: markClaudeCached(data.limits) };
   } catch {
     return null;
   }
@@ -148,6 +130,7 @@ export function UsageView({ isMobile = false, sessions = [], agents = [], skills
   });
   const activeSelection = useRef({ days: windowDays, scope: usageScope });
   const [data, setData] = useState<UsageApiResponse | null>(() => readCachedUsage('7', usageScope));
+  const limits = useCurrentLimits(data?.limits ?? []);
   const [loading, setLoading] = useState(!data);
   const [error, setError] = useState<string | null>(null);
   const [hiddenInBar, setHiddenInBar] = useState<string[]>(readHiddenStatusBarProviders);
@@ -334,7 +317,7 @@ export function UsageView({ isMobile = false, sessions = [], agents = [], skills
         </div>
 
         <div className={`grid gap-4 [&>div]:min-w-0 ${cardGrid}`}>
-          {(data?.limits || []).map((snap) => {
+          {limits.map((snap) => {
             const accent = getProviderColor(snap.provider, t);
             return (
               <div
@@ -385,9 +368,9 @@ export function UsageView({ isMobile = false, sessions = [], agents = [], skills
                     })()}
                     <span
                       className="text-[10px] font-mono font-medium"
-                      style={{ color: snap.available ? t.green : t.textMuted }}
+                      style={{ color: snap.available && !snap.cached ? t.green : t.textMuted }}
                     >
-                      {snap.available ? 'Live' : 'Unavailable'}
+                      {!snap.available ? 'Unavailable' : snap.cached ? `Cached · ${new Date(snap.checkedAt).toLocaleString()}` : 'Live'}
                     </span>
                   </div>
                 </div>

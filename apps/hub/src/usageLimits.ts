@@ -368,6 +368,22 @@ async function fetchOpenCodeSummary(): Promise<ProviderUsageLimitSnapshot> {
   }
 }
 
+// A poll timestamp is not a measurement timestamp. Never extend a window on retry.
+function currentClaude(snapshot: ProviderUsageLimitSnapshot, now: number): ProviderUsageLimitSnapshot {
+  const checked = Date.parse(snapshot.checkedAt);
+  const limits = snapshot.available && Array.isArray(snapshot.limits) ? snapshot.limits.filter(limit => {
+    if (!Number.isFinite(limit?.usedPct) || !(checked <= now)) return false;
+    const duration = limit.window === '5h' ? 5 * 3_600_000 : 7 * 86_400_000;
+    const reset = Date.parse(limit.resetsAt ?? '');
+    return now < (Number.isFinite(reset) ? reset : checked + duration);
+  }) : [];
+  return { ...snapshot, limits, available: limits.length > 0 };
+}
+
+function hasClaudeMeter(snapshot: ProviderUsageLimitSnapshot): boolean {
+  return snapshot.limits.some(limit => limit.window === '5h' || limit.window === 'weekly');
+}
+
 export class UsageLimitsMonitor {
   onRefresh?: (snapshots: ProviderUsageLimitSnapshot[]) => void;
   private cache: { fetchedAt: number; snapshots: ProviderUsageLimitSnapshot[] } | null = null;
@@ -391,7 +407,8 @@ export class UsageLimitsMonitor {
         snapshots?: ProviderUsageLimitSnapshot[];
       };
       if (typeof parsed.fetchedAt === 'number' && Array.isArray(parsed.snapshots) && parsed.snapshots.length > 0) {
-        this.cache = { fetchedAt: parsed.fetchedAt, snapshots: parsed.snapshots };
+        const snapshots = parsed.snapshots.map(s => s.provider === 'claude' ? { ...s, cached: true } : s);
+        this.cache = { fetchedAt: parsed.fetchedAt, snapshots };
       }
     } catch {
       // Ignore corrupt cache file
@@ -401,7 +418,9 @@ export class UsageLimitsMonitor {
   private saveDiskCache(entry: { fetchedAt: number; snapshots: ProviderUsageLimitSnapshot[] }): void {
     try {
       fs.mkdirSync(path.dirname(this.cacheFile), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(this.cacheFile, JSON.stringify(entry), { encoding: 'utf8', mode: 0o600 });
+      const temp = `${this.cacheFile}.${process.pid}.tmp`;
+      fs.writeFileSync(temp, JSON.stringify(entry), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(temp, this.cacheFile);
     } catch {
       // Best-effort disk cache
     }
@@ -411,13 +430,25 @@ export class UsageLimitsMonitor {
     if (this.inflight) return this.inflight;
     this.inflight = (async () => {
       try {
-        const snapshots: ProviderUsageLimitSnapshot[] = await Promise.all([
+        const [claude, ...others] = await Promise.all([
           fetchClaudeUsageLimits(),
           fetchAgyUsageLimits(),
           fetchOpenCodeSummary(),
           fetchCodexUsageLimits(),
         ]);
-        const entry = { fetchedAt: Date.now(), snapshots };
+        const fetchedAt = Date.now();
+        const fresh = currentClaude(claude, fetchedAt);
+        let reading = fresh;
+        // An empty or extra-credits-only response cannot populate the status bar.
+        if (!hasClaudeMeter(fresh)) {
+          const previous = this.cache?.snapshots.find(s => s.provider === 'claude');
+          const fallback = previous && currentClaude(previous, fetchedAt);
+          if (fallback && hasClaudeMeter(fallback)) {
+            reading = { ...fallback, cached: true, error: fresh.error };
+          }
+        }
+        const snapshots = [reading, ...others];
+        const entry = { fetchedAt, snapshots };
         this.cache = entry;
         this.saveDiskCache(entry);
         this.onRefresh?.(snapshots);
@@ -452,10 +483,16 @@ export class UsageLimitsMonitor {
     }
     if (this.cache) {
       // Stale-while-revalidate: return cached limits immediately, refresh in background if stale
-      if (Date.now() - this.cache.fetchedAt >= this.ttlMs) {
+      const now = Date.now();
+      const stale = now - this.cache.fetchedAt >= this.ttlMs;
+      if (stale) {
         void this.refresh().catch(() => {});
       }
-      return this.cache.snapshots;
+      return this.cache.snapshots.map(s => {
+        if (s.provider !== 'claude') return s;
+        const current = currentClaude(s, now);
+        return stale ? { ...current, cached: true } : current;
+      });
     }
     return this.refresh();
   }

@@ -43,6 +43,7 @@ import type { PluginCardRecord } from './plugins/pluginCards';
 import { isLightTheme, type ThemePalette } from './theme';
 import { isSearchHotkey } from './XtermPane';
 import { copyTextToClipboard } from './lib/clipboard';
+import { parseUnifiedDiffFiles, type RunActivityDiff } from './lib/diffParser';
 
 // ============================================================================
 // Shared Types (subset matching App.tsx & apps/hub/src/types.ts)
@@ -51,20 +52,8 @@ import { copyTextToClipboard } from './lib/clipboard';
 /** Alias kept for existing imports; the palette lives in ./theme. */
 export type HerdrThemeTokens = ThemePalette;
 
-export interface RunActivityDiffLine {
-  kind: 'add' | 'del' | 'ctx' | 'hunk';
-  oldLine?: number;
-  newLine?: number;
-  text: string;
-}
-
-export interface RunActivityDiff {
-  filePath: string;
-  additions: number;
-  removals: number;
-  lines: RunActivityDiffLine[];
-  truncated?: boolean;
-}
+export { parseUnifiedDiffFiles } from './lib/diffParser';
+export type { RunActivityDiff, RunActivityDiffLine, ParsedDiffFile, ParsedDiffLine } from './lib/diffParser';
 
 export interface HerdrActivityItem {
   id: string;
@@ -529,65 +518,6 @@ function formatDurationShort(ms: number): string {
 // ============================================================================
 // Unified Diff Parser & Inline Diff Renderer
 // ============================================================================
-
-export function parseUnifiedDiffFiles(rawDiff: string): RunActivityDiff[] {
-  if (!rawDiff || !rawDiff.trim()) return [];
-  const lines = rawDiff.replace(/\r\n/g, '\n').split('\n');
-  const files: RunActivityDiff[] = [];
-  let current: RunActivityDiff | null = null;
-  let oldLine = 1;
-  let newLine = 1;
-
-  const ensureCurrent = (name = 'changes.diff') => {
-    if (!current) {
-      current = { filePath: name, additions: 0, removals: 0, lines: [] };
-      files.push(current);
-    }
-    return current;
-  };
-
-  for (const line of lines) {
-    if (line.startsWith('diff --git ')) {
-      const m = /b\/(.+)$/.exec(line);
-      current = { filePath: m ? m[1] : 'file', additions: 0, removals: 0, lines: [] };
-      files.push(current);
-      oldLine = 1;
-      newLine = 1;
-      continue;
-    }
-    if (line.startsWith('+++ b/')) {
-      const target = ensureCurrent(line.slice(6).trim());
-      target.filePath = line.slice(6).trim() || target.filePath;
-      continue;
-    }
-    if (line.startsWith('--- ') || line.startsWith('index ') || line.startsWith('new file') || line.startsWith('deleted file')) {
-      continue;
-    }
-    if (line.startsWith('@@')) {
-      const target = ensureCurrent();
-      const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      if (m) {
-        oldLine = Number(m[1]);
-        newLine = Number(m[2]);
-      }
-      target.lines.push({ kind: 'hunk', text: line });
-      continue;
-    }
-    if (line.startsWith('+') && !line.startsWith('+++')) {
-      const target = ensureCurrent();
-      target.additions++;
-      target.lines.push({ kind: 'add', newLine: newLine++, text: line.slice(1) });
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
-      const target = ensureCurrent();
-      target.removals++;
-      target.lines.push({ kind: 'del', oldLine: oldLine++, text: line.slice(1) });
-    } else if (current && (line.startsWith(' ') || line === '')) {
-      current.lines.push({ kind: 'ctx', oldLine: oldLine++, newLine: newLine++, text: line.startsWith(' ') ? line.slice(1) : '' });
-    }
-  }
-
-  return files.filter((f) => f.lines.length > 0);
-}
 
 export function InlineDiffBlock({
   diff,

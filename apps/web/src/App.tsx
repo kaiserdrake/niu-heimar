@@ -96,6 +96,8 @@ import { OnboardingModal } from './components/OnboardingModal';
 import { parseSettingsHash, settingsHash, VALID_SETTINGS_TABS } from './components/pluginSettingsModel';
 import { QuakeTerminalDrawer, type QuakeConnState } from './components/QuakeTerminalDrawer';
 import { SpawnModal } from './components/SpawnModal';
+import { deriveDiffLeadState } from './components/diff/DiffReviewBar';
+import { pruneOrphanDiffComments } from './lib/diffComments';
 import { ToastStack, type ToastItem } from './components/Toast';
 import { NoteWindowLayer } from './components/notes/NoteWindowLayer';
 import { openNoteEditor, publishNoteEvent, useNoteWindows } from './lib/noteWindows';
@@ -590,7 +592,19 @@ export default function App() {
   const [vaultNotes, setVaultNotes] = useState<VaultNoteRecord[]>([]);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [skillsSync, setSkillsSync] = useState<SkillsSyncStatus | null>(null);
-  const [promptValue, setPromptValue] = useState('');
+  const [promptDraft, setPromptDraft] = useState({ text: '', diffDrafts: new Map<string, string>() });
+  const diffPrompt = promptDraft.diffDrafts.get(activeSessionId);
+  const promptValue = diffPrompt ?? promptDraft.text;
+  const setPromptValue = useCallback((value: string | ((prev: string) => string)) => {
+    setPromptDraft((prev) => {
+      const scoped = prev.diffDrafts.get(activeSessionId);
+      const text = typeof value === 'function' ? value(scoped ?? prev.text) : value;
+      if (scoped === undefined) return { ...prev, text };
+      const diffDrafts = new Map(prev.diffDrafts);
+      diffDrafts.set(activeSessionId, text);
+      return { ...prev, diffDrafts };
+    });
+  }, [activeSessionId]);
   const [researchTopics, setResearchTopics] = useState<ResearchTopicSummary[]>([]);
   const [selectedResearchTopicId, setSelectedResearchTopicId] = useState<string | null>(null);
   // In-memory only ephemeral draft (never localStorage, never DB).
@@ -659,9 +673,14 @@ export default function App() {
   const [providerFetchingById, setProviderFetchingById] = useState<Record<string, boolean>>({});
   const [providerFetchErrorById, setProviderFetchErrorById] = useState<Record<string, string | null>>({});
   const [providerInstallingById, setProviderInstallingById] = useState<Record<string, boolean>>({});
+  const inDiffView = activeNav === 'workspace' && activeView === 'diff';
+  const diffRequestRef = useRef<AbortController | null>(null);
+  const diffSendsRef = useRef(new Set<string>());
+  const [diffSends, setDiffSends] = useState<ReadonlySet<string>>(() => new Set());
+  const [diffStaleHint, setDiffStaleHint] = useState(false);
   const [fullDiffLoading, setFullDiffLoading] = useState(false);
   const [fullDiffError, setFullDiffError] = useState<string | null>(null);
-  const [diffReveal, setDiffReveal] = useState<string | null>(null);
+  const [diffReveal, setDiffReveal] = useState<{ sessionId: string; path: string } | null>(null);
   const clearDiffReveal = useCallback(() => setDiffReveal(null), []);
   const [permissionMode, setPermissionMode] = useState<'ask' | 'accept-edits' | 'plan' | 'auto'>(() => {
     try {
@@ -676,7 +695,8 @@ export default function App() {
   const autoApprove = permissionMode === 'auto';
   const permissionModeRef = useRef(permissionMode);
   permissionModeRef.current = permissionMode;
-  const [diffText, setDiffText] = useState('');
+  const [diffSnapshot, setDiffSnapshot] = useState<{ sessionId: string; text: string } | null>(null);
+  const diffText = diffSnapshot?.sessionId === activeSessionId ? diffSnapshot.text : '';
   const [gitStatus, setGitStatus] = useState<{
     staged: number;
     modified: number;
@@ -947,7 +967,7 @@ export default function App() {
     if (sid !== activeSessionId) {
       setAgents([]);
       setEdges([]);
-      setDiffText('');
+      setDiffSnapshot(null);
       setAdeSuggestion(null);
       if (
         opts?.source === 'user' &&
@@ -1109,7 +1129,10 @@ export default function App() {
       setMachines(ws.value.machines);
       setProjects(ws.value.projects);
     }
-    if (sess.status === 'fulfilled') setSessions(sess.value.sessions);
+    if (sess.status === 'fulfilled') {
+      setSessions(sess.value.sessions);
+      pruneOrphanDiffComments(sess.value.sessions.map((session) => session.id));
+    }
     if (rt.status === 'fulfilled') {
       setRouting(rt.value.routing);
       const rd = rt.value.routing.researchDefault;
@@ -1235,7 +1258,7 @@ export default function App() {
     agents, skills, theme: { tokens: t, fontSize, viewScale },
     notify: (message, kind) => notify(message, kind === 'warning' ? 'info' : kind),
     async send(id, input) {
-      if (!await handleSteerAgent(id, input.message, false, input.attachments, { skillSlug: input.skillSlug })) {
+      if (!await handleSteerAgent(id, input.message, false, input.attachments, { skillSlug: input.skillSlug, bypassSlashCommands: true })) {
         throw new Error('Could not send. Check the agent and retry.');
       }
     },
@@ -1430,6 +1453,15 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [hasAnyActiveRun]);
 
+  const sessionLeads = agents.filter((agent) =>
+    agent.session_id === activeSessionId && agent.role !== 'orchestrator-parked' && isLeadNode(agent)
+  );
+  const diffLead = sessionLeads.find((agent) => agent.role === 'orchestrator') ?? sessionLeads[0];
+  const diffLeadBusy = !!diffLead && (
+    !!activeRunsByKey[`${activeSessionId}:${diffLead.herdr_id}`] || diffLead.status === 'working'
+  );
+  const diffLeadState = deriveDiffLeadState(diffLead, diffLeadBusy, leadLoadState);
+
   // Live agent execution details from the Hub (/ws/events). Reconnects with backoff and resyncs on reconnect.
   const hubStatus = useHubEvents(
     (event, p) => {
@@ -1438,6 +1470,7 @@ export default function App() {
         p.sessionId === activeSessionIdRef.current
       ) {
         setFilesDirtySeq((n) => n + 1);
+        if (inDiffView && event === 'agent:run:done' && p.herdrId === diffLead?.herdr_id) setDiffStaleHint(true);
       }
       if (event === 'skills:updated') {
         void loadSkills();
@@ -1680,7 +1713,7 @@ export default function App() {
               setSelectedNodeId('');
               setActiveHerdrId('');
               localStorage.removeItem('niu:activeSessionId');
-              setDiffText('');
+              setDiffSnapshot(null);
             }
             return next;
           });
@@ -1953,24 +1986,39 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [sessions.length, refreshVcsBadges]);
 
-  const refreshChatDiff = async (sid = activeSessionId) => {
-    if (!sid) return;
-    setChatDiffLoading(true);
+  // The drawer and full view share diffText, so only the newest request may update it.
+  const loadDiff = useCallback(async (sid: string, full: boolean) => {
+    if (sid !== activeSessionIdRef.current) return;
+    diffRequestRef.current?.abort();
+    const request = new AbortController();
+    diffRequestRef.current = request;
+    const current = () => !request.signal.aborted && sid === activeSessionIdRef.current;
+    setFullDiffLoading(full && !!sid);
+    setChatDiffLoading(!full && !!sid);
+    setFullDiffError(null);
+    setDiffStaleHint(false);
+    if (!sid) {
+      setDiffSnapshot(null);
+      return;
+    }
     try {
-      const res = await hubFetch<{ diff: string }>(`/api/sessions/${encodeURIComponent(sid)}/diff`);
-      setDiffText(res.diff || '');
-    } catch {
-      // ignore diff fetch errors
+      const res = await hubFetch<{ diff: string }>(`/api/sessions/${encodeURIComponent(sid)}/diff`, { signal: request.signal });
+      if (current()) setDiffSnapshot({ sessionId: sid, text: res.diff || '' });
+    } catch (err) {
+      if (full && current()) setFullDiffError(errorMessage(err));
     } finally {
-      setChatDiffLoading(false);
+      if (current()) {
+        setFullDiffLoading(false);
+        setChatDiffLoading(false);
+      }
     }
-  };
+  }, []);
 
+  const inChatDiffDrawer = activeNav === 'workspace' && activeView === 'chat' && chatDiffOpen;
   useEffect(() => {
-    if (chatDiffOpen && activeSessionId) {
-      void refreshChatDiff(activeSessionId);
-    }
-  }, [chatDiffOpen, activeSessionId]);
+    if (inDiffView || inChatDiffDrawer) void loadDiff(activeSessionId, inDiffView);
+    return () => diffRequestRef.current?.abort();
+  }, [inDiffView, inChatDiffDrawer, activeSessionId, loadDiff]);
 
   // Tab icon: a colored dot for the most urgent state, so it reads from another tab.
   const anyRunning = isSessionRunning || Object.keys(activeRunsByKey).length > 0;
@@ -2360,7 +2408,7 @@ export default function App() {
         setSelectedNodeId('');
         setActiveHerdrId('');
         localStorage.removeItem('niu:activeSessionId');
-        setDiffText('');
+        setDiffSnapshot(null);
       }
       setDeleteSessionTarget(null);
       if (deleteRemoveWorktree && res.worktreeError) {
@@ -2980,9 +3028,10 @@ export default function App() {
     message: string,
     isRetryApproval = false,
     attached: ChatAttachment[] = [],
-    pluginInput?: { skillSlug?: string }
+    steerOpts?: { skillSlug?: string; btw?: boolean; bypassSlashCommands?: boolean }
   ): Promise<boolean> => {
-    const briefMatch = !pluginInput && !isRetryApproval ? /^\/brief(?:\s+([\s\S]*))?$/i.exec(message.trim()) : null;
+    const parseCommands = !isRetryApproval && !steerOpts?.bypassSlashCommands && !steerOpts?.btw && !steerOpts?.skillSlug;
+    const briefMatch = parseCommands ? /^\/brief(?:\s+([\s\S]*))?$/i.exec(message.trim()) : null;
     if (briefMatch) {
       const arg = (briefMatch[1] || '').trim();
       if (arg) {
@@ -2996,16 +3045,16 @@ export default function App() {
       }
       message = 'Summarize the current session progress, then POST the summary to http://127.0.0.1:8766/api/notifications/brief with JSON {"title": "' + (activeSession?.title || activeProject?.name || 'Workspace Brief') + '", "summary": "<your summary>"}. Report whether it was sent.';
     }
-    if (!pluginInput && !isRetryApproval && message.trim().toLowerCase() === WIKI_UPDATE_COMMAND) {
+    if (parseCommands && message.trim().toLowerCase() === WIKI_UPDATE_COMMAND) {
       void runWikiUpdate();
       return true;
     }
-    if (!pluginInput && !isRetryApproval && message.trim().toLowerCase() === WIKI_BOOTSTRAP_COMMAND) {
+    if (parseCommands && message.trim().toLowerCase() === WIKI_BOOTSTRAP_COMMAND) {
       void runWikiBootstrap();
       return true;
     }
     const researchCmdMatch =
-      !pluginInput && !isRetryApproval ? /^\/research(?:\s+([\s\S]+))?$/i.exec(message.trim()) : null;
+      parseCommands ? /^\/research(?:\s+([\s\S]+))?$/i.exec(message.trim()) : null;
     if (researchCmdMatch) {
       dispatchResearchCommand(researchCmdMatch[1] || '');
       return true;
@@ -3016,9 +3065,9 @@ export default function App() {
     const startedAt = Date.now();
 
     // Handle /btw <message>: send additional context without interrupting the active run
-    const btwMatch = !pluginInput && !isRetryApproval ? /^\/btw(?:\s+([\s\S]+))?$/i.exec(message.trim()) : null;
-    if (btwMatch) {
-      const btwNote = (btwMatch[1] || '').trim();
+    const btwMatch = parseCommands ? /^\/btw(?:\s+([\s\S]+))?$/i.exec(message.trim()) : null;
+    if (steerOpts?.btw || btwMatch) {
+      const btwNote = btwMatch ? (btwMatch[1] || '').trim() : message;
       if (!btwNote && attached.length === 0) {
         flashPill('Usage: /btw <additional note for Lead>');
         return false;
@@ -3047,7 +3096,7 @@ export default function App() {
               }),
             }
           );
-          flashPill(`Added /btw context to ${herdrId}`);
+          if (!steerOpts?.btw) flashPill(`Added /btw context to ${herdrId}`);
           return true;
         } catch (err) {
           notifyError(`/btw failed: ${errorMessage(err)}`);
@@ -3062,7 +3111,7 @@ export default function App() {
 
     // The hub validates, expands and records one skill per send.
     let matchedSkill: SkillRecord | undefined;
-    if (!isRetryApproval && !pluginInput) {
+    if (parseCommands) {
       const slugRegex = /(?:^|[\s(])(\/[a-z0-9-]+)(?=$|[\s),.;:!?])/gi;
       let match: RegExpExecArray | null;
       while ((match = slugRegex.exec(message)) !== null) {
@@ -3109,7 +3158,7 @@ export default function App() {
           method: 'POST',
           body: JSON.stringify({
             message,
-            skillSlug: pluginInput?.skillSlug ?? matchedSkill?.slug,
+            skillSlug: steerOpts?.skillSlug ?? matchedSkill?.slug,
             approveOnce: allowPermissions,
             attachments: attached.length > 0 ? attached : undefined,
             runId,
@@ -3186,6 +3235,52 @@ export default function App() {
       notifyError(`${herdrId}: ${msg}`);
       return false;
     }
+  };
+
+  const jumpToDiffLead = () => {
+    if (activeSessionIdRef.current !== activeSessionId) return;
+    void switchView('chat');
+    const herdrId = diffLead?.herdr_id;
+    if (!herdrId) return;
+    setActiveHerdrId(herdrId);
+    setSelectedNodeId(herdrId);
+    setPtyFocusRequest((prev) => ({ herdrId, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
+  const sendDiffFeedback = async (message: string, sid: string) => {
+    if (!sid || sid !== activeSessionId || sid !== activeSessionIdRef.current) {
+      notifyError('Session changed. Feedback was not sent.');
+      return false;
+    }
+    if (!diffLead?.herdr_id || (diffLeadState !== 'ready' && diffLeadState !== 'working')) {
+      notifyError('Lead is unavailable. Check Chat and retry.');
+      return false;
+    }
+    if (diffSendsRef.current.has(sid)) return false;
+    diffSendsRef.current.add(sid);
+    setDiffSends(new Set(diffSendsRef.current));
+    try {
+      const sent = await handleSteerAgent(diffLead.herdr_id, message, false, [], {
+        btw: diffLeadState === 'working',
+        bypassSlashCommands: true,
+      });
+      if (!sent) return false;
+    } finally {
+      diffSendsRef.current.delete(sid);
+      setDiffSends(new Set(diffSendsRef.current));
+    }
+    notify(`Sent diff feedback to Lead (${diffLead.herdr_id})`, 'success',
+      sid === activeSessionIdRef.current ? { label: 'Follow in Chat', run: jumpToDiffLead } : undefined,
+    );
+    return true;
+  };
+
+  const sendPanePrompt = (herdrId: string, message: string, attachments: ChatAttachment[]) => {
+    const hasDiffFeedback = diffPrompt?.trim() === message.trim()
+      && message.includes('[Diff Review Feedback]');
+    return handleSteerAgent(herdrId, message, false, attachments,
+      hasDiffFeedback ? { bypassSlashCommands: true, btw: herdrId === diffLead?.herdr_id && diffLeadBusy } : undefined,
+    );
   };
 
   /** Git view shortcut: send /git-stage to the Main Lead and follow it in ADE. */
@@ -3286,7 +3381,6 @@ export default function App() {
   }, [layout]);
 
   // The Diff view borrows the sidepanel for Files, and hands it back as it was on leaving.
-  const inDiffView = activeNav === 'workspace' && activeView === 'diff';
   const panelRef = useRef({ mode: panelMode, open: rightOpen });
   panelRef.current = { mode: panelMode, open: rightOpen };
   useEffect(() => {
@@ -3304,18 +3398,7 @@ export default function App() {
     setWorkspaceProjectId('');
     setActiveNav('workspace');
     setActiveView(next);
-    if (next === 'diff' && activeSessionId) {
-      setFullDiffLoading(true);
-      setFullDiffError(null);
-      try {
-        const res = await hubFetch<{ diff: string }>(`/api/sessions/${encodeURIComponent(activeSessionId)}/diff`);
-        setDiffText(res.diff);
-      } catch (err) {
-        setFullDiffError(errorMessage(err));
-      } finally {
-        setFullDiffLoading(false);
-      }
-    }
+    if (next === 'diff' && inDiffView) await loadDiff(activeSessionId, true);
   };
 
   const defaultTuiStateForAgents = (sessionAgents: AgentNode[], layoutId: TuiLayoutId): TuiSessionPaneState => {
@@ -3675,7 +3758,7 @@ export default function App() {
   useLayoutEffect(() => {
     if (!sessionDomain) return;
     if (isMobile && previousSessionDomain.current && previousSessionDomain.current !== sessionDomain) {
-      setPromptValue('');
+      setPromptDraft((prev) => ({ ...prev, text: '' }));
     }
     previousSessionDomain.current = sessionDomain;
   }, [isMobile, sessionDomain]);
@@ -3911,7 +3994,7 @@ export default function App() {
                   nowTick={nowTick}
                   leadPromptValue={promptValue}
                   onLeadPromptChange={setPromptValue}
-                  onSendToAgent={(hid, text, atts) => handleSteerAgent(hid, text, false, atts)}
+                  onSendToAgent={sendPanePrompt}
                   onInterruptAgent={handleInterruptAgent}
                   skills={skillsForActiveDomain}
                   routing={routing}
@@ -5545,7 +5628,7 @@ export default function App() {
                   nowTick={nowTick}
                   leadPromptValue={promptValue}
                   onLeadPromptChange={setPromptValue}
-                  onSendToAgent={(hid, text, atts) => handleSteerAgent(hid, text, false, atts)}
+                  onSendToAgent={sendPanePrompt}
                   onInterruptAgent={handleInterruptAgent}
                   onOpenPalette={() => {
                     setPaletteOpen(true);
@@ -5759,7 +5842,7 @@ export default function App() {
                     <LiveSessionDiffDrawer
                       diffText={diffText}
                       loading={chatDiffLoading}
-                      onRefresh={() => void refreshChatDiff(activeSessionId)}
+                      onRefresh={() => void loadDiff(activeSessionId, false)}
                       onOpenFullDiff={() => {
                         setChatDiffOpen(false);
                         void switchView('diff');
@@ -5802,14 +5885,37 @@ export default function App() {
             <Suspense fallback={<ViewLoading t={t} />}>
             {activeView === 'diff' && (
               <DiffView
+                key={activeSessionId}
                 diffText={diffText}
-                onRefresh={() => switchView('diff')}
+                sessionId={activeSessionId}
+                worktreeBranch={activeSession?.worktree_branch}
+                leadAgent={diffLead}
+                leadBusy={diffLeadBusy}
+                leadLoadState={leadLoadState}
+                diffStaleHint={diffStaleHint}
+                isMobile={isMobile}
+                feedbackPending={diffSends.has(activeSessionId)}
+                onSendFeedback={sendDiffFeedback}
+                onAttachToPrompt={activeSessionId ? (text) => {
+                  if (activeSessionId !== activeSessionIdRef.current) return;
+                  setPromptDraft((prev) => {
+                    const existing = prev.diffDrafts.get(activeSessionId) ?? prev.text;
+                    const diffDrafts = new Map(prev.diffDrafts);
+                    diffDrafts.set(activeSessionId, existing ? `${existing}\n\n${text}` : text);
+                    return { text: prev.diffDrafts.has(activeSessionId) ? prev.text : '', diffDrafts };
+                  });
+                  setPtyFocusRequest(null);
+                  void switchView('chat');
+                  setFocusAdePrompt(true);
+                } : undefined}
+                onJumpToLead={jumpToDiffLead}
+                onRefresh={() => loadDiff(activeSessionId, true)}
                 loading={fullDiffLoading}
                 error={fullDiffError}
                 hasWorktree={Boolean(
                   activeSession?.worktree_path && activeSession.worktree_path !== activeProject?.path
                 )}
-                revealPath={diffReveal}
+                revealPath={diffReveal?.sessionId === activeSessionId ? diffReveal.path : null}
                 onRevealed={clearDiffReveal}
                 t={t}
               />
@@ -5833,7 +5939,9 @@ export default function App() {
               positionClassName={
                 activeView === 'chat'
                   ? 'absolute bottom-40 right-8'
-                  : 'absolute bottom-14 right-8'
+                  : activeView === 'diff'
+                    ? 'absolute bottom-28 right-8'
+                    : 'absolute bottom-14 right-8'
               }
               t={t}
             />
@@ -5901,7 +6009,7 @@ export default function App() {
                   onInsertReference={insertIntoPrompt}
                   onOpenProposalSession={openProposalSession}
                   onOpenFile={(path) => {
-                    if (activeNav === 'workspace' && activeView === 'diff') setDiffReveal(path);
+                    if (activeNav === 'workspace' && activeView === 'diff') setDiffReveal({ sessionId: activeSessionId, path });
                   }}
                   onInsertPath={(path) => {
                     // "@./" marks a file reference, and keeps it distinct from an "@model" mention.

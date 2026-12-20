@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Folder, GitBranch, Plus, Search, X } from 'lucide-react';
+import { Archive, ChevronDown, ChevronRight, Folder, GitBranch, Plus, Search, X } from 'lucide-react';
 import type { ThemeTokens } from '../../theme';
 import type { DomainName, ProjectConfig, SessionRecord } from '../../types';
 
@@ -27,6 +27,12 @@ function getSessionTimestamp(session: SessionRecord): number {
   if (!raw) return 0;
   const parsed = Date.parse(raw);
   return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function getSessionDescription(session: SessionRecord): string {
+  // Match desktop getSessionBrief: ignore older auto-generated summaries (description_locked === 0).
+  if (session.description_locked === 0) return '';
+  return (session.description || '').trim();
 }
 
 function formatRelativeTime(session: SessionRecord): string {
@@ -111,7 +117,7 @@ export function MobileSessionsList({
         ? projectSessions
         : projectSessions.filter((s) => {
             const title = (s.title || '').toLowerCase();
-            const desc = (s.description || '').toLowerCase();
+            const desc = getSessionDescription(s).toLowerCase();
             const branch = (s.worktree_branch || '').toLowerCase();
             return (
               title.includes(normalizedQuery) ||
@@ -293,7 +299,9 @@ export function MobileSessionsList({
                     ) : (
                       projectSessions.map((session) => {
                         const active = session.id === activeSessionId;
+                        const isArchived = session.status === 'archived';
                         const dot = resolveStatusDot(sessionAttention[session.id], t);
+                        const description = getSessionDescription(session);
                         const relTime = formatRelativeTime(session);
 
                         return (
@@ -302,18 +310,28 @@ export function MobileSessionsList({
                             type="button"
                             onClick={() => onSelectSession(session.id)}
                             aria-current={active ? 'true' : undefined}
-                            className="w-full min-h-[44px] pl-4 pr-3 py-2 rounded-lg flex items-center gap-2.5 text-left transition-colors active:opacity-80"
+                            className={`w-full min-h-[44px] pl-3.5 pr-3 py-2 rounded-lg flex items-center gap-2.5 text-left transition-colors active:opacity-80 ${
+                              isArchived && !active ? 'opacity-75' : ''
+                            }`}
                             style={{
                               backgroundColor: active ? t.bgElevated : 'transparent',
                               borderLeft: `2px solid ${active ? t.blue : 'transparent'}`,
                             }}
                           >
                             <span
-                              title={dot.label}
-                              aria-label={dot.label}
-                              className={`w-2 h-2 rounded-full shrink-0 ${dot.pulse ? 'animate-pulse' : ''}`}
-                              style={{ backgroundColor: dot.color }}
-                            />
+                              title={isArchived ? 'Archived' : dot.label}
+                              aria-label={isArchived ? 'Archived session' : dot.label}
+                              className="w-3.5 shrink-0 flex items-center justify-center"
+                            >
+                              {isArchived ? (
+                                <Archive size={13} style={{ color: t.textMuted }} />
+                              ) : (
+                                <span
+                                  className={`w-2 h-2 rounded-full ${dot.pulse ? 'animate-pulse' : ''}`}
+                                  style={{ backgroundColor: dot.color }}
+                                />
+                              )}
+                            </span>
                             <div className="min-w-0 flex-1">
                               <div
                                 className="truncate text-[12px] leading-snug"
@@ -324,6 +342,15 @@ export function MobileSessionsList({
                               >
                                 {session.title || 'Untitled session'}
                               </div>
+                              {description && (
+                                <div
+                                  className="mt-0.5 truncate text-[11px] leading-snug italic"
+                                  style={{ color: t.textMuted }}
+                                  title={description}
+                                >
+                                  {description}
+                                </div>
+                              )}
                               {session.worktree_branch && (
                                 <div
                                   className="mt-0.5 flex items-center gap-1 text-[10px] truncate"

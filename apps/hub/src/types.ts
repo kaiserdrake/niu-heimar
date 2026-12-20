@@ -600,6 +600,7 @@ export interface ProviderQuotaLimit {
 }
 
 export interface ProviderUsageLimitSnapshot {
+  cached?: boolean;
   provider: ProviderId;
   displayName: string;
   planLabel?: string;

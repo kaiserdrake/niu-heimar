@@ -6,6 +6,7 @@ import type { ThemeTokens } from '../theme';
 import type { ProviderId } from '../types';
 
 interface QuotaLimitItem {
+  note?: string;
   id: string;
   label: string;
   window: '5h' | 'weekly' | 'monthly' | 'other';
@@ -15,7 +16,9 @@ interface QuotaLimitItem {
   severity: 'normal' | 'warning' | 'critical';
 }
 
-interface QuotaSnapshot {
+export interface QuotaSnapshot {
+  cached?: boolean;
+  error?: string;
   provider: ProviderId;
   displayName: string;
   planLabel?: string;
@@ -77,12 +80,45 @@ export function setStatusBarProviderVisible(provider: string, visible: boolean):
   return next;
 }
 
+export function markClaudeCached(snapshots: QuotaSnapshot[]): QuotaSnapshot[] {
+  return snapshots.map(s => s.provider === 'claude' ? { ...s, cached: true } : s);
+}
+
+// Browser storage and an open tab can both outlive the hub's last response.
+export function useCurrentLimits(snapshots: QuotaSnapshot[]): QuotaSnapshot[] {
+  const [, tick] = useState(0);
+  const now = Date.now();
+  let nextChange = Infinity;
+  const current = snapshots.map(s => {
+    if (s.provider !== 'claude' || !s.available) return s;
+    const checked = Date.parse(s.checkedAt);
+    const staleAt = checked + 120_000;
+    if (!s.cached && staleAt > now) nextChange = staleAt;
+    const limits = (s.limits ?? []).filter(limit => {
+      if (!Number.isFinite(limit?.usedPct) || !Number.isFinite(checked)) return false;
+      const reset = Date.parse(limit.resetsAt ?? '');
+      const duration = limit.window === '5h' ? 5 * 3_600_000 : 7 * 86_400_000;
+      const expiry = Number.isFinite(reset) ? reset : checked + duration;
+      if (expiry <= now) return false;
+      nextChange = Math.min(nextChange, expiry);
+      return true;
+    });
+    return { ...s, limits, available: limits.length > 0, cached: s.cached || now >= staleAt };
+  });
+  useEffect(() => {
+    if (!Number.isFinite(nextChange)) return;
+    const timer = window.setTimeout(() => tick(n => n + 1), Math.min(nextChange - Date.now(), 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [nextChange]);
+  return current;
+}
+
 function readCached(): QuotaSnapshot[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as QuotaSnapshot[]) : [];
+    return Array.isArray(parsed) ? markClaudeCached(parsed as QuotaSnapshot[]) : [];
   } catch {
     return [];
   }
@@ -169,6 +205,7 @@ function toCompactPills(snapshots: QuotaSnapshot[]): CompactUsagePill[] {
       continue;
     }
 
+    const cached = snap.cached ? `\nCached · ${new Date(snap.checkedAt).toLocaleString()}` : '';
     const l5 = snap.limits.find((l) => l.window === '5h');
     const lw = snap.limits.find((l) => l.window === 'weekly');
     if (!l5 && !lw) continue;
@@ -179,7 +216,7 @@ function toCompactPills(snapshots: QuotaSnapshot[]): CompactUsagePill[] {
     pills.push({
       id: snap.provider,
       provider: snap.provider,
-      title: `${snap.planLabel || snap.displayName}${limitLines(l5, lw)}`,
+      title: `${snap.planLabel || snap.displayName}${cached}${limitLines(l5, lw)}`,
       pct5h: p5,
       pctWk: pw,
       barPct,
@@ -228,6 +265,14 @@ export function UsageLimitBar({
     };
   }, []);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshots));
+    } catch {
+      // In-memory readings still work without browser storage.
+    }
+  }, [snapshots]);
+
   const loadLimits = useCallback(async (force = false) => {
     if (force) setRefreshing(true);
     try {
@@ -235,15 +280,16 @@ export function UsageLimitBar({
         `/api/usage/limits${force ? '?refresh=1' : ''}`
       );
       if (Array.isArray(res.limits)) {
-        setSnapshots(res.limits);
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(res.limits));
-        } catch {
-          // ignore
-        }
+        // A browser may still have a reading if the hub lost its disk cache.
+        // Respect omitted (disabled) providers by only replacing explicit failures.
+        setSnapshots(previous => res.limits.map(s => {
+          if (s.provider !== 'claude' || s.available) return s;
+          const last = previous.find(item => item.provider === 'claude' && item.available);
+          return last ? { ...last, cached: true } : s;
+        }));
       }
     } catch {
-      // keep cached values
+      setSnapshots(markClaudeCached);
     } finally {
       if (force) setRefreshing(false);
     }
@@ -256,7 +302,7 @@ export function UsageLimitBar({
   }, [loadLimits]);
 
   const hiddenSet = new Set([...hiddenProviders, ...disabledProviders]);
-  const pills = toCompactPills(snapshots.filter((s) => !hiddenSet.has(s.provider)));
+  const pills = toCompactPills(useCurrentLimits(snapshots).filter((s) => !hiddenSet.has(s.provider)));
   const activeActivities = backgroundActivities.filter((activity) => activity.active);
 
   return (
