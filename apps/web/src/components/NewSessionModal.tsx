@@ -66,6 +66,7 @@ export function NewSessionModal({
 
   const [lead, setLead] = useState<RouteTarget | null>(null);
   const [selectedMcpIds, setSelectedMcpIds] = useState<string[]>([]);
+  const [tab, setTab] = useState<'session' | 'mcp'>('session');
 
   useEffect(() => {
     setWorktree(worktreeByDefault);
@@ -195,6 +196,44 @@ export function NewSessionModal({
           </div>
         )}
 
+        <div role="tablist" aria-label="New session settings" className="flex gap-1" style={{ borderBottom: `1px solid ${t.border}` }}>
+          {(['session', 'mcp'] as const).map((id) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              id={`niu-new-session-tab-${id}`}
+              aria-selected={tab === id}
+              aria-controls={`niu-new-session-panel-${id}`}
+              onClick={() => setTab(id)}
+              className="px-3 py-1.5 -mb-px text-[11px] font-semibold inline-flex items-center gap-1.5"
+              style={{
+                color: tab === id ? t.textPrimary : t.textMuted,
+                borderBottom: `2px solid ${tab === id ? t.blue : 'transparent'}`,
+              }}
+            >
+              {id === 'mcp' && <Plug className="w-3 h-3 shrink-0" />}
+              {id === 'mcp' ? 'MCP' : 'Session'}
+              {id === 'mcp' && selectedMcpIds.length > 0 && (
+                <span
+                  className="px-1.5 rounded text-[10px]"
+                  style={{ backgroundColor: `${t.blue}22`, color: t.blue }}
+                >
+                  {selectedMcpIds.length}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+
+        {/* Both panels share one cell, so the Session panel sets the height for both tabs. */}
+        <div className="grid">
+        <div
+          role="tabpanel"
+          id="niu-new-session-panel-session"
+          aria-labelledby="niu-new-session-tab-session"
+          className={`col-start-1 row-start-1 min-w-0 space-y-4 ${tab === 'session' ? '' : 'invisible'}`}
+        >
         {/* Session Details summary */}
         {selectedProject && (
           <div
@@ -301,23 +340,62 @@ export function NewSessionModal({
           </div>
         )}
 
+        {/* Optional Brief Description */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <label
+              htmlFor="niu-new-session-description"
+              className="block text-[11px] font-semibold"
+              style={{ color: t.textSecondary }}
+            >
+              Brief Description{' '}
+              <span className="font-normal" style={{ color: t.textMuted }}>
+                (optional)
+              </span>
+            </label>
+            <span className="text-[10px]" style={{ color: t.textMuted }}>
+              Ctrl+Enter to create
+            </span>
+          </div>
+          <textarea
+            id="niu-new-session-description"
+            autoFocus
+            rows={4}
+            disabled={busy}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                submit();
+              }
+            }}
+            placeholder="What will this session be about? (e.g. Fix auth token refresh, refactor sidebar layout...)"
+            className="w-full rounded-lg px-3 py-2.5 text-sm leading-relaxed font-sans outline-none resize-y disabled:opacity-50 niu-composer-textarea"
+            style={{
+              backgroundColor: t.bgMain,
+              border: `1px solid ${t.border}`,
+              color: t.textPrimary,
+            }}
+          />
+        </div>
+
+        </div>
+
+        <div
+          role="tabpanel"
+          id="niu-new-session-panel-mcp"
+          aria-labelledby="niu-new-session-tab-mcp"
+          className={`col-start-1 row-start-1 min-w-0 relative ${tab === 'mcp' ? '' : 'invisible'}`}
+        >
+          {/* Out of flow, so a long list scrolls instead of growing the modal. */}
+          <div className="absolute inset-0 flex flex-col">
         {/* Optional MCP Connections */}
         {selectedProject && (
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span
-                className="flex items-center gap-1.5 text-[11px] font-semibold"
-                style={{ color: t.textSecondary }}
-              >
-                <Plug className="w-3 h-3 shrink-0" />
-                MCP Connections
-              </span>
-              <span className="text-[10px]" style={{ color: t.textMuted }}>
-                {selectedMcpIds.length > 0
-                  ? `${selectedMcpIds.length} selected`
-                  : 'None selected by default'}
-              </span>
-            </div>
+          <div className="flex-1 min-h-0 flex flex-col gap-1.5">
+            <p className="text-[10px]" style={{ color: t.textMuted }}>
+              Optional. None are selected by default.
+            </p>
             {eligibleMcps.length === 0 ? (
               <div
                 className="rounded-lg px-3 py-2 text-[11px]"
@@ -333,7 +411,7 @@ export function NewSessionModal({
               <div
                 role="group"
                 aria-label="MCP Connections"
-                className="rounded-lg p-1.5 space-y-1 max-h-36 overflow-y-auto"
+                className="rounded-lg p-1.5 space-y-1 min-h-0 overflow-y-auto"
                 style={{
                   backgroundColor: t.bgMain,
                   border: `1px solid ${t.border}`,
@@ -401,45 +479,8 @@ export function NewSessionModal({
             )}
           </div>
         )}
-
-        {/* Optional Brief Description */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
-            <label
-              htmlFor="niu-new-session-description"
-              className="block text-[11px] font-semibold"
-              style={{ color: t.textSecondary }}
-            >
-              Brief Description{' '}
-              <span className="font-normal" style={{ color: t.textMuted }}>
-                (optional)
-              </span>
-            </label>
-            <span className="text-[10px]" style={{ color: t.textMuted }}>
-              Ctrl+Enter to create
-            </span>
           </div>
-          <textarea
-            id="niu-new-session-description"
-            autoFocus
-            rows={4}
-            disabled={busy}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                e.preventDefault();
-                submit();
-              }
-            }}
-            placeholder="What will this session be about? (e.g. Fix auth token refresh, refactor sidebar layout...)"
-            className="w-full rounded-lg px-3 py-2.5 text-sm leading-relaxed font-sans outline-none resize-y disabled:opacity-50 niu-composer-textarea"
-            style={{
-              backgroundColor: t.bgMain,
-              border: `1px solid ${t.border}`,
-              color: t.textPrimary,
-            }}
-          />
+        </div>
         </div>
 
         {error && (

@@ -726,6 +726,7 @@ async function buildLeadHandoffPrompt(params: {
   project: ProjectConfig;
   cwd: string;
   workers: AgentRunRecord[];
+  workersStopped?: boolean;
 }): Promise<string | undefined> {
   const sections: string[] = [];
 
@@ -756,7 +757,10 @@ async function buildLeadHandoffPrompt(params: {
           `- ${w.herdr_id} (${w.role}, ${w.provider}/${w.model}, ${w.status}): ${(w.summary || '').slice(0, 120)}`
       )
       .join('\n');
-    sections.push(`Active worker agents in this session:\n${workerLines}`);
+    const heading = params.workersStopped
+      ? 'Worker agents stopped when the session was archived (no longer running; delegate again if needed)'
+      : 'Active worker agents in this session';
+    sections.push(`${heading}:\n${workerLines}`);
   }
 
   if (params.oldLead?.herdr_id) {
@@ -784,6 +788,45 @@ async function buildLeadHandoffPrompt(params: {
   ]
     .join('\n')
     .trim();
+}
+
+/** Saves the lead's context. Call while its terminal still exists, so the output can be read. */
+async function captureSessionHandoff(sess: SessionRecord): Promise<void> {
+  const project = projectsById.get(sess.project_id);
+  if (!project) return;
+  try {
+    const { nodes } = db.listSessionAgents(sess.id, { includeParked: true });
+    const oldLead = nodes.find((n) => n.role === 'orchestrator');
+    // Addresses can be placeholders or reused, so read only a terminal labelled as this session's.
+    // `hc get` is used because `hc ls` can omit labels.
+    const found = oldLead
+      ? await herdr.getTerminal(oldLead.herdr_id, { timeout: 2000, inspectPrompt: false })
+      : null;
+    const terminal = found?.labels?.session === sess.id &&
+      (found.labels.domain === undefined || found.labels.domain === project.domain) ? found : undefined;
+    // A dead lead has no output to read, so do not replace context saved earlier.
+    if (db.getSessionHandoff(sess.id) && terminal?.state !== 'live') return;
+    const prompt = await buildLeadHandoffPrompt({
+      sessionTitle: sess.title,
+      oldLead: terminal ? oldLead : undefined,
+      project,
+      cwd: sess.worktree_path || project.path,
+      workers: nodes.filter((n) => n.role !== 'orchestrator' && n.role !== 'orchestrator-parked'),
+      workersStopped: true,
+    });
+    if (prompt) db.saveSessionHandoff(sess.id, prompt);
+  } catch (err) {
+    app.log.warn({ err, sessionId: sess.id }, 'Could not save the lead context');
+  }
+}
+
+/** Archiving killed every agent, so drop their records. The lead's record stays to be respawned. */
+async function resetStoppedAgents(sess: SessionRecord): Promise<void> {
+  // Sessions archived before contexts were saved still have their agent records to describe.
+  if (!db.getSessionHandoff(sess.id)) await captureSessionHandoff(sess);
+  for (const node of db.listSessionAgents(sess.id, { includeParked: true }).nodes) {
+    if (node.role !== 'orchestrator') db.deleteAgentRun(node.id);
+  }
 }
 
 async function cleanupSessionProcesses(sessionId: string): Promise<void> {
@@ -939,7 +982,9 @@ async function ensureSessionLeadTerminal(
     const defOrch = router.getConfig().defaultOrchestrator;
     const provider = lead?.provider || defOrch.provider;
     const model = lead?.model || defOrch.model;
+    const handoff = db.getSessionHandoff(sessionId);
     const spawned = await herdr.spawnInteractiveAgent({
+      task: handoff ? `${await buildLeadDelegationBrief(sessionId)}\n\n${handoff}` : undefined,
       provider,
       model,
       effort: lead?.effort ?? undefined,
@@ -972,6 +1017,10 @@ async function ensureSessionLeadTerminal(
     });
     spawned.mcp?.bind(node);
     briefedAgents.delete(node.id);
+    if (handoff && !spawned.simulated) {
+      briefedAgents.add(node.id);
+      db.deleteSessionHandoff(sessionId);
+    }
     emitEvent('session:agents:refresh', { sessionId, lead: node });
     return spawned.herdrId;
   })().finally(() => {
@@ -2283,7 +2332,10 @@ app.patch<{ Params: { id: string }; Body: { archived?: boolean } }>(
           app.log.warn({ sessionId: sess.id }, 'Could not queue a partial wiki copy');
         }
       }
+      await captureSessionHandoff(sess);
       await cleanupSessionProcesses(sess.id);
+    } else {
+      await resetStoppedAgents(sess);
     }
     const updated = db.updateSessionStatus(sess.id, archived ? 'archived' : 'active', event?.capturedAt);
     if (!updated) return reply.code(404).send({ error: 'Session not found' });
@@ -4118,6 +4170,7 @@ const sessionControlFacade: SessionControlFacade = {
     return withSessionTransition(sessionId, async () => {
       const sess = db.getSession(sessionId);
       if (!sess) throw new Error(`Session "${sessionId}" not found.`);
+      if (sess.status === 'archived') await resetStoppedAgents(sess);
       db.updateSessionStatus(sessionId, 'active');
       emitEvent('session:updated', { sessionId, status: 'active' });
       return db.getSession(sessionId)!;
@@ -4127,6 +4180,7 @@ const sessionControlFacade: SessionControlFacade = {
     await withSessionTransition(sessionId, async () => {
       const sess = db.getSession(sessionId);
       if (!sess) return;
+      await captureSessionHandoff(sess);
       await cleanupSessionProcesses(sessionId);
       db.updateSessionStatus(sessionId, 'archived');
       emitEvent('session:updated', { sessionId, status: 'archived', projectId: sess.project_id, domain: sess.project_domain });

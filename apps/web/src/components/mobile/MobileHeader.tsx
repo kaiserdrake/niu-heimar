@@ -55,9 +55,15 @@ export function MobileHeader({
     </div>
   );
 
+  // iOS 26+ blurs the top of a Home Screen app unless an opaque, full-width fixed bar sits there.
+  // The spacer keeps the header's place in the layout.
   return (
+    <>
+    <div aria-hidden="true" className="niu-safe-top shrink-0 border-b border-transparent">
+      <div className="h-12" />
+    </div>
     <header
-      className="niu-safe-top shrink-0 border-b select-none"
+      className="niu-safe-top fixed top-0 inset-x-0 z-20 border-b select-none"
       style={{
         backgroundColor: t.bgChrome,
         borderColor: t.border,
@@ -103,5 +109,6 @@ export function MobileHeader({
         )}
       </div>
     </header>
+    </>
   );
 }

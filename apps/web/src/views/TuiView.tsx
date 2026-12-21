@@ -11,6 +11,7 @@ export interface TuiViewProps {
   agents: AgentNode[];
   loadingLead?: boolean;
   leadLoadState?: LeadLoadState;
+  hasSession: boolean;
   layout: TuiLayoutId;
   onLayoutChange: (next: TuiLayoutId) => void;
   paneState: TuiSessionPaneState;
@@ -33,6 +34,7 @@ export function TuiView({
   agents,
   loadingLead = false,
   leadLoadState = loadingLead ? 'starting' : 'idle',
+  hasSession,
   layout,
   onLayoutChange,
   paneState,
@@ -266,6 +268,8 @@ export function TuiView({
             <Loader2 className="w-4 h-4 animate-spin" style={{ color: t.blue }} />
             <span>Starting agent session…</span>
           </div>
+        ) : !hasSession ? (
+          <div>Waiting for session.</div>
         ) : (
           <>
             <div>No active agents in this session yet.</div>

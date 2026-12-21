@@ -408,6 +408,11 @@ export class HubDatabase {
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
+      CREATE TABLE IF NOT EXISTS session_handoffs (
+        session_id TEXT PRIMARY KEY,
+        prompt TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS agent_runs (
         id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -1018,6 +1023,7 @@ export class HubDatabase {
   deleteSession(id: string): boolean {
     this.onMcpCleanup?.(id);
     this.onMcpSessionInvalidated?.(id);
+    this.deleteSessionHandoff(id);
     const info = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
     return Number(info.changes) > 0;
   }
@@ -1155,6 +1161,20 @@ export class HubDatabase {
     return this.db
       .prepare('SELECT * FROM agent_runs WHERE herdr_id = ? ORDER BY updated_at DESC LIMIT 1')
       .get(herdrId) as unknown as AgentRunRecord | undefined;
+  }
+
+  /** Context of a stopped lead, kept until a replacement lead has received it. */
+  saveSessionHandoff(sessionId: string, prompt: string): void {
+    this.db.prepare('INSERT OR REPLACE INTO session_handoffs (session_id, prompt) VALUES (?, ?)').run(sessionId, prompt);
+  }
+
+  getSessionHandoff(sessionId: string): string | undefined {
+    const row = this.db.prepare('SELECT prompt FROM session_handoffs WHERE session_id = ?').get(sessionId);
+    return row ? String(row.prompt) : undefined;
+  }
+
+  deleteSessionHandoff(sessionId: string): void {
+    this.db.prepare('DELETE FROM session_handoffs WHERE session_id = ?').run(sessionId);
   }
 
   deleteAgentRun(id: string): void {

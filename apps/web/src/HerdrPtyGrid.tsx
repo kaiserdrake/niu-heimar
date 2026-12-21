@@ -758,11 +758,13 @@ export function HerdrPtyGrid({
       >
         {leadLoadState === 'restoring' ? (
           <WorkspaceSkeleton />
-        ) : (
+        ) : leadLoadState === 'starting' ? (
           <>
             <Loader2 className="w-4 h-4 animate-spin" style={{ color: t.yellow }} />
-            <span>{leadLoadState === 'starting' ? 'Starting agent session…' : 'Waiting for active session...'}</span>
+            <span>Starting agent session…</span>
           </>
+        ) : (
+          <span>Waiting for session.</span>
         )}
       </div>
     );

@@ -41,6 +41,8 @@ export interface SessionMcpBarProps {
   onRefresh: () => Promise<void>;
   notify: (message: string, kind?: 'info' | 'success' | 'error') => void;
   t: ThemeTokens;
+  /** Show only what needs a response: pending requests and errors. */
+  pendingOnly?: boolean;
 }
 
 export function SessionMcpBar({
@@ -52,6 +54,7 @@ export function SessionMcpBar({
   onRefresh,
   notify,
   t,
+  pendingOnly = false,
 }: SessionMcpBarProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<{ message: string; pairing: boolean } | null>(null);
@@ -160,6 +163,8 @@ export function SessionMcpBar({
     }
   };
 
+  if (pendingOnly && state.pending.length === 0 && !error) return null;
+
   return (
     <div
       className="shrink-0 font-mono text-[11px]"
@@ -169,7 +174,7 @@ export function SessionMcpBar({
       }}
     >
       {/* Connection chips + Add connection */}
-      <div className="px-3 py-1.5 flex items-center flex-wrap gap-1.5">
+      {!pendingOnly && <div className="px-3 py-1.5 flex items-center flex-wrap gap-1.5">
         <span
           className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider shrink-0 mr-0.5"
           style={{ color: t.textMuted }}
@@ -240,7 +245,7 @@ export function SessionMcpBar({
           <Plus className="w-3 h-3" />
           Add connection
         </button>
-      </div>
+      </div>}
 
       {/* Pending requests */}
       {state.pending.length > 0 && (

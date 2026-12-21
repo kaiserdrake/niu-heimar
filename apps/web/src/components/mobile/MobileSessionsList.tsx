@@ -80,6 +80,8 @@ export function MobileSessionsList({
   const [query, setQuery] = useState('');
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
 
+  const [showArchived, setShowArchived] = useState(false);
+
   const normalizedQuery = query.trim().toLowerCase();
 
   const domainProjects = useMemo(() => {
@@ -89,9 +91,16 @@ export function MobileSessionsList({
       : projects;
   }, [projects, activeDomain]);
 
+  const archivedCount = useMemo(() => {
+    const ids = new Set(domainProjects.map((p) => p.id));
+    return sessions.filter((s) => s.status === 'archived' && ids.has(s.project_id)).length;
+  }, [sessions, domainProjects]);
+
   const projectGroups = useMemo(() => {
     const sessionsByProject = new Map<string, SessionRecord[]>();
     for (const session of sessions) {
+      // The open session stays listed, so the current selection is never missing.
+      if (session.status === 'archived' && !showArchived && session.id !== activeSessionId) continue;
       const list = sessionsByProject.get(session.project_id);
       if (list) {
         list.push(session);
@@ -132,7 +141,7 @@ export function MobileSessionsList({
     }
 
     return groups;
-  }, [domainProjects, sessions, normalizedQuery]);
+  }, [domainProjects, sessions, normalizedQuery, showArchived, activeSessionId]);
 
   const toggleProject = (projectId: string) => {
     setCollapsedProjects((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
@@ -378,6 +387,21 @@ export function MobileSessionsList({
               </section>
             );
           })
+        )}
+
+        {archivedCount > 0 && (
+          <div className="px-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setShowArchived((v) => !v)}
+              aria-pressed={showArchived}
+              className="w-full min-h-[44px] px-2 rounded-md flex items-center gap-2 text-left text-[11px] niu-hover-surface active:opacity-80"
+              style={{ color: t.textMuted }}
+            >
+              <Archive size={13} className="shrink-0" />
+              {showArchived ? 'Hide archived' : 'Show archived'} ({archivedCount})
+            </button>
+          </div>
         )}
       </div>
     </div>

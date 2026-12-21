@@ -1253,10 +1253,9 @@ export default function App() {
     setBootState('ready');
 
     const list = sess.status === 'fulfilled' ? sess.value.sessions : [];
-    const current =
-      list.find((x) => x.id === activeSessionIdRef.current) ||
-      list.find((x) => x.status !== 'archived') ||
-      list[0];
+    // Archived sessions have no running agents, so never open one on its own.
+    const open = list.filter((x) => x.status !== 'archived');
+    const current = open.find((x) => x.id === activeSessionIdRef.current) || open[0];
     if (current) selectSession(current.id);
     else if (sess.status === 'fulfilled' && activeSessionIdRef.current) {
       activeSessionIdRef.current = '';
@@ -1990,7 +1989,7 @@ export default function App() {
     return items;
   }, [agents, blockedAgentsByKey, transcriptsByKey]);
   const selectedSession = sessions.find((s) => s.id === activeSessionId);
-  const activeSession = selectedSession || activeSessions[0] || sessions[0];
+  const activeSession = selectedSession || activeSessions[0];
   // Going back to the main window (ADE, Chat, Diff…) returns to the active session's workspace.
   useEffect(() => {
     if (activeNav !== 'pty') setWorkspaceProjectId('');
@@ -2483,7 +2482,9 @@ export default function App() {
         }
         flashPill(`Archived "${sess.title}"`);
       } else {
-        selectSession(updated.id, { source: 'user' });
+        // Viewing the archived session leaves it selected, and selectSession would skip the reload.
+        if (updated.id === activeSessionIdRef.current) void loadSessionAgents(updated.id);
+        else selectSession(updated.id, { source: 'user' });
         flashPill(`Restored "${sess.title}"`);
       }
     } catch (err) {
@@ -4241,6 +4242,7 @@ export default function App() {
               <div className="flex-1 min-h-0 flex flex-col" style={{ backgroundColor: t.bgChrome }}>
                 {activeSessionId && (
                   <SessionMcpBar
+                    pendingOnly
                     sessionId={activeSessionId}
                     domain={activeDomain}
                     state={sessionMcpState}
@@ -6275,6 +6277,7 @@ export default function App() {
             {activeView === 'tui' && bootState !== 'error' && (
               <TuiView
                 agents={agents}
+                hasSession={Boolean(activeSessionId)}
                 leadLoadState={activeSessionId ? leadLoadState : 'idle'}
                 layout={tuiLayout}
                 onLayoutChange={setTuiLayout}
