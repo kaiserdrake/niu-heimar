@@ -172,6 +172,22 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
     }
   }
 
+  /** The /brief layout: a header line, then one embed per markdown heading. */
+  async function sendBrief(channel: Channel, header: string, markdown: string) {
+    // Redact before splitting so a secret cannot be cut in half and slip through.
+    const [first = [], ...others] = briefEmbeds(redactSecrets(markdown));
+    // Text before the first heading reads as the message itself, above the blocks.
+    const lead = first[0] && !first[0].title ? [header, first[0].description].filter(Boolean).join('\n\n') : '';
+    const fits = lead && lead.length <= 2000;
+    const content = fits ? lead : header;
+    let result = await send(channel, { ...(content ? { content } : {}), embeds: fits ? first.slice(1) : first });
+    for (const embeds of others) {
+      if (!result.ok) break;
+      result = await send(channel, { embeds });
+    }
+    return result;
+  }
+
   // Only opaque episode keys and fixed status codes survive a restart.
   const file = path.join(dir, 'discord-held.json');
   const held = { needs_you: new Set<string>(), limits: new Set<string>(), alerts: new Set<string>(), briefs: new Set<string>() };
@@ -286,18 +302,7 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
       const targetChannel: Channel = input.channel === 'alerts' ? 'alerts' : 'briefs';
       if (!hooks.has(targetChannel)) return { ok: false, status: 0, configured: false };
       const header = [input.title && `**${clip(input.title, 160)}**`, input.topicId && `Topic: ${clip(input.topicId, 100)}`, input.source && `Source: ${clip(input.source, 100)}`, input.domain && `Domain: ${clip(input.domain, 40)}`].filter(Boolean).join(' · ');
-      // Redact before splitting so a secret cannot be cut in half and slip through.
-      const [first = [], ...others] = briefEmbeds(redactSecrets(input.summary));
-      // Text before the first heading reads as the message itself, above the blocks.
-      const lead = first[0] && !first[0].title ? [header, first[0].description].filter(Boolean).join('\n\n') : '';
-      const fits = lead && lead.length <= 2000;
-      const content = fits ? lead : header;
-      let result = await send(targetChannel, { ...(content ? { content } : {}), embeds: fits ? first.slice(1) : first });
-      for (const embeds of others) {
-        if (!result.ok) break;
-        result = await send(targetChannel, { embeds });
-      }
-      return { ...result, configured: true };
+      return { ...await sendBrief(targetChannel, header, input.summary), configured: true };
     },
     brief(input: BriefAnnouncement) {
       const channel: Channel = input.kind === 'topic_created' ? 'alerts' : 'briefs';
@@ -317,6 +322,10 @@ export function createDiscord(dir: string, env = process.env, post = fetch, now 
         excerpt && `> ${code(excerpt, 400)}`,
       ].filter(Boolean).join('\n');
       const key = createHash('sha256').update(input.kind + ':' + input.topicId).digest('hex');
+      // Quiet hours only keep the key, so the held path stays with notify().
+      if (input.kind === 'topic_refreshed' && excerpt && !isQuiet(window, new Date(now()))) {
+        return void sendBrief(channel, [`🔬 **${label}** — ${code(redactSecrets(input.title), 160)}`, details].join('\n'), excerpt);
+      }
       notify(channel, key, message);
     },
     /** Only an actual quota hit (work rerouted) is an error; "near the limit" is a warning and is not sent. */

@@ -77,7 +77,7 @@ export function useWikiJobs(domain: DomainName, projectId?: string, sessionId?: 
 
 export function useWikiUpdateActive(jobs: readonly WikiJobNotice[]): boolean {
   const [, checkDeadline] = useReducer((revision: number) => revision + 1, 0);
-  const nextDue = jobs.reduce((due, job) => job.state === 'queued' ? Math.min(due, job.availableAt) : due, Infinity);
+  const nextDue = jobs.reduce((due, job) => job.state === 'queued' && !job.blocked ? Math.min(due, job.availableAt) : due, Infinity);
   const active = jobs.some(job => job.state === 'running') || nextDue <= Date.now();
 
   useEffect(() => {

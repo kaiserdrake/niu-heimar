@@ -266,6 +266,12 @@ export function registerVaultRoutes(
         });
       }
     );
+    app.get<{ Querystring: { domain?: string; sessionId?: string; projectId?: string } }>(
+      '/api/vault/wiki/jobs/log', async ({ query }, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        return run(reply, () => ({ lines: wiki.jobs.logs(domainOf(query.domain), str(query.projectId, 'projectId')) }));
+      }
+    );
     app.patch<{ Params: { jobId: string }; Body: Record<string, unknown> | undefined }>(
       '/api/vault/wiki/jobs/:jobId', async ({ params, body }, reply) => run(reply, () => {
         const domain = domainOf(body?.domain);

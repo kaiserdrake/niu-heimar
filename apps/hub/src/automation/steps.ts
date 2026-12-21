@@ -582,7 +582,7 @@ export async function executeStep(
       await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, topics.length)) }, () => worker()));
 
       const combinedDeltaMarkdown = results
-        .filter((r) => r.deltaSummary.trim())
+        .filter((r) => r.hasNewInfo && r.deltaSummary.trim())
         .map((r) => `## ${r.title}\n\n${r.deltaSummary}`)
         .join('\n\n');
       const combinedBriefMarkdown = results

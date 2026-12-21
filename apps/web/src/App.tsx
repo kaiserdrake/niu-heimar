@@ -51,6 +51,7 @@ import { MachineProjectsModal } from './components/MachineProjectsModal';
 import { McpAddForm } from './components/McpAddForm';
 import { HcPillOverlay, type HcFlightEvent } from './components/HcPillOverlay';
 import { UsageLimitBar, type BackgroundActivity } from './components/UsageLimitBar';
+import { WikiLogWindow, type WikiLogTarget } from './components/WikiLogWindow';
 import type { ActiveBlockedPrompt } from './components/StreamPromptCard';
 import { errorMessage, hubFetch, HubHttpError } from './api';
 import { useHubEvents } from './hooks/useHubEvents';
@@ -105,6 +106,7 @@ import { getPrimaryBookmarkedNote } from './lib/noteBookmark';
 import { doubleEscapeDetector } from './lib/doubleEscape';
 import { fetchNote, publishWikiJobsChanged, queueWikiUpdate, readSession } from './lib/vaultApi';
 import { useWikiJobs, useWikiUpdateActive, WikiJobsContext } from './lib/useWikiJobs';
+import { floatInsetRef } from './lib/floatInsets';
 import type { NotesTarget } from './views/NotesVaultView';
 import { AdeSuggestionPill } from './components/AdeSuggestionPill';
 import {
@@ -1965,12 +1967,17 @@ export default function App() {
   const notesSessionId = !workspaceProject && sessionProject?.domain === activeDomain ? selectedSession?.id || '' : '';
   const sessionWikiJobs = useWikiJobs(activeDomain, activityProject?.id, notesSessionId || undefined);
   const wikiUpdateActive = useWikiUpdateActive(sessionWikiJobs.jobs);
+  const [wikiLog, setWikiLog] = useState<WikiLogTarget | null>(null);
   const backgroundActivities: BackgroundActivity[] = [
     {
       id: 'wiki-update',
       label: 'Wiki updating',
       active: wikiUpdateActive,
       detail: activityProject ? `Wiki updating for ${activityProject.name}` : undefined,
+      onOpen: activityProject ? () => setWikiLog({
+        domain: activeDomain, projectId: activityProject.id, projectName: activityProject.name,
+        sessionId: notesSessionId || undefined,
+      }) : undefined,
     },
   ];
   const currentAgent = agents.find((a) => a.herdr_id === activeHerdrId) || agents[0];
@@ -4450,6 +4457,7 @@ export default function App() {
       <div className="flex-1 min-h-0 w-full flex overflow-hidden relative">
       {/* Far-Left Activity Bar */}
       <aside
+        ref={floatInsetRef.left}
         className="w-12 shrink-0 flex flex-col items-center justify-between py-2.5 z-50 overflow-y-auto [scrollbar-width:none]"
         style={{ backgroundColor: t.bgChrome, borderRight: `1px solid ${t.border}` }}
       >
@@ -6162,7 +6170,7 @@ export default function App() {
               resolvedSlots.find((s) => s.slotIndex === 1)?.worker.herdr_id || null,
             ];
             return (
-              <aside className="w-[360px] shrink-0 overflow-hidden">
+              <aside ref={floatInsetRef.right} className="w-[360px] shrink-0 overflow-hidden">
                 <SubAgentsContextPanel
                   sessions={sessionsWithDomain}
                   leadWaiting={sessionAttention[activeSessionId]?.waiting}
@@ -6649,6 +6657,9 @@ export default function App() {
 
       <ModernTooltip />
       </div>
+      {wikiLog && wikiLog.domain === activeDomain && (
+        <WikiLogWindow target={wikiLog} onClose={() => setWikiLog(null)} t={t} />
+      )}
       <UsageLimitBar
         backgroundActivities={backgroundActivities}
         disabledProviders={providers.filter((p) => !p.enabled).map((p) => p.id)}

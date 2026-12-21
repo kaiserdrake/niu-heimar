@@ -142,9 +142,9 @@ export function ProvidersManager({
             onClick={() => setShowRegister((s) => !s)}
             className="px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium inline-flex items-center gap-1.5 transition-colors"
             style={{
-              backgroundColor: showRegister ? `${t.blue}22` : t.bgElevated,
-              color: showRegister ? t.blue : t.textPrimary,
-              border: `1px solid ${showRegister ? `${t.blue}55` : t.borderSubtle}`,
+              backgroundColor: showRegister ? `${t.blue}30` : `${t.blue}18`,
+              color: t.blue,
+              border: `1px solid ${showRegister ? `${t.blue}80` : `${t.blue}40`}`,
             }}
           >
             <Plus className="w-3.5 h-3.5" />
@@ -211,7 +211,7 @@ export function ProvidersManager({
         >
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <span>
-            No AI CLIs or HTTP endpoints were detected yet. You can install a CLI below, configure a remote Ollama URL, or skip to explore the workspace.
+            No AI CLIs or HTTP endpoints were detected yet. You can install a CLI below, register an HTTP endpoint, or skip to explore the workspace.
           </span>
         </div>
       )}

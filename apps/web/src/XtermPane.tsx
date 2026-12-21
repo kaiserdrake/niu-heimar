@@ -20,6 +20,8 @@ import {
 } from 'lucide-react';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
+import { addLeftRightMargins } from './lib/xtermMargins';
+import { addClipboardWrites } from './lib/xtermClipboard';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import { hubFetch, readFileAsBase64 } from './api';
 import {
@@ -61,6 +63,22 @@ function getViewScaleFactor(): number {
   const raw = getComputedStyle(document.documentElement).getPropertyValue('--niu-view-scale').trim();
   const parsed = Number.parseFloat(raw);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
+/** Images on a clipboard that holds no text. Empty when the browser cannot say. */
+async function readClipboardImages(): Promise<File[]> {
+  if (typeof navigator.clipboard.read !== 'function') return [];
+  try {
+    const items = await navigator.clipboard.read();
+    if (items.some(item => item.types.includes('text/plain'))) return [];
+    return await Promise.all(items.flatMap(item => {
+      const type = item.types.find(candidate => candidate.startsWith('image/'));
+      if (!type) return [];
+      return [item.getType(type).then(blob => new File([blob], `pasted-${Date.now()}.${type.slice(6)}`, { type }))];
+    }));
+  } catch {
+    return [];
+  }
 }
 
 /** Copy text reliably on both HTTPS/localhost and non-HTTPS LAN/Tailscale HTTP origins. */
@@ -197,6 +215,8 @@ export function XtermPane({
   const onEscapeNormalBufferRef = useRef(onEscapeNormalBuffer);
   const passthroughAltRef = useRef(passthroughAltShortcuts);
   const readOnlyRef = useRef(readOnly);
+  // Set by the terminal effect. Returns null when this pane cannot take files.
+  const stageFilesRef = useRef<((files: File[]) => Promise<void> | null) | null>(null);
   const fontSizeRef = useRef(fontSize);
   const fontFamilyRef = useRef(fontFamily);
   onKeyRef.current = onKey;
@@ -258,6 +278,11 @@ export function XtermPane({
       allowProposedApi: true,
     });
     termRef.current = term;
+    addLeftRightMargins(term);
+    addClipboardWrites(term, () => el.contains(document.activeElement), text => {
+      void copyTextToClipboard(text).then(ok => onNotifyRef.current?.(
+        ok ? 'Copied to clipboard' : 'The browser blocked a clipboard copy from the terminal', ok ? 'info' : 'error'));
+    });
 
     const fit = new FitAddon();
     fitRef.current = fit;
@@ -538,20 +563,8 @@ export function XtermPane({
           return false;
         }
       }
-      if (isCtrlShift && (ev.key === 'V' || ev.key === 'v')) {
-        if (!readOnlyRef.current && navigator.clipboard?.readText) {
-          ev.preventDefault();
-          void navigator.clipboard
-            .readText()
-            .then((text) => {
-              if (!disposed && text) term.paste(text);
-            })
-            .catch(() => {
-              // Clipboard permission denied — ignore
-            });
-          return false;
-        }
-      }
+      // Leave the key to the browser: its own paste event needs no clipboard permission.
+      if (isCtrlShift && (ev.key === 'V' || ev.key === 'v')) return false;
       return true;
     });
 
@@ -588,6 +601,8 @@ export function XtermPane({
         if (!disposed) setAttachError(err instanceof Error ? err.message : String(err));
       }
     };
+
+    stageFilesRef.current = (files) => (acceptsFiles() ? stageAndType(files) : null);
 
     const onPaste = (e: ClipboardEvent) => {
       const files = e.clipboardData?.files;
@@ -788,21 +803,25 @@ export function XtermPane({
     return true;
   };
 
+  /** Used by the Paste menu item, which gets no paste event and so needs clipboard permission. */
   const pasteFromClipboardAction = async () => {
     const term = termRef.current;
     if (!term || readOnlyRef.current) return;
-    if (!navigator.clipboard?.readText) {
-      onNotifyRef.current?.('Clipboard read blocked — use Ctrl+Shift+V or browser paste', 'error');
-      return;
-    }
+    const fail = (reason: string) => onNotifyRef.current?.(`Paste failed: ${reason}`, 'error');
+    if (!navigator.clipboard?.readText) return fail('the browser only allows clipboard reads over HTTPS');
     try {
+      const images = await readClipboardImages();
+      const staged = images.length ? stageFilesRef.current?.(images) : null;
+      if (staged) return await staged;
       const text = await navigator.clipboard.readText();
-      if (text) {
-        term.paste(text);
-        term.focus();
+      if (!text) return fail('the clipboard has no text or image');
+      term.paste(text);
+      term.focus();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'NotAllowedError') {
+        return fail('the browser blocks clipboard access for this site. Use Ctrl+Shift+V, or allow Clipboard in site settings');
       }
-    } catch {
-      onNotifyRef.current?.('Clipboard read blocked — use Ctrl+Shift+V or browser paste', 'error');
+      fail(err instanceof Error ? err.message : 'clipboard read blocked');
     }
   };
 

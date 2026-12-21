@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  EyeOff,
   MoreHorizontal,
   PanelLeft,
   Pencil,
@@ -813,6 +814,16 @@ export function PtySidebar({
                                           style={{ backgroundColor: dotColor }}
                                         />
                                         <span className="text-[11.5px] truncate flex-1">{label}</span>
+                                        {pty.zoomedByTab[tab.id] && pty.zoomedByTab[tab.id] !== leaf.terminal && (
+                                          <span
+                                            className="shrink-0"
+                                            role="img"
+                                            aria-label="Not visible in this layout"
+                                            title="Not visible in this layout"
+                                          >
+                                            <EyeOff className="w-3 h-3" style={{ color: t.textMuted }} />
+                                          </span>
+                                        )}
                                         <span
                                           className="text-[10px] font-mono shrink-0"
                                           style={{ color: t.cyan }}

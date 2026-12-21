@@ -46,6 +46,8 @@ export interface BackgroundActivity {
   label: string;
   active: boolean;
   detail?: string;
+  /** Double-click (or Enter) on the indicator. */
+  onOpen?: () => void;
 }
 
 const STORAGE_KEY = 'niu:usageLimitsBar';
@@ -387,9 +389,13 @@ export function UsageLimitBar({
         <div className="ml-auto flex min-w-0 items-center gap-3">
           {activeActivities.length > 0 && (
             <div className="flex min-w-0 items-center gap-3 overflow-hidden">
-              {activeActivities.map(({ id, label, detail }) => (
-                <span key={id} data-tooltip={detail || label} aria-hidden="true"
-                  className="flex min-w-0 items-center gap-1.5"
+              {activeActivities.map(({ id, label, detail, onOpen }) => (
+                <span key={id} data-tooltip={onOpen ? `${detail || label} · double-click for logs` : detail || label}
+                  {...(onOpen ? {
+                    role: 'button', tabIndex: 0, onDoubleClick: onOpen,
+                    onKeyDown: (e: { key: string }) => { if (e.key === 'Enter') onOpen(); },
+                  } : { 'aria-hidden': true })}
+                  className={`flex min-w-0 items-center gap-1.5${onOpen ? ' cursor-pointer select-none' : ''}`}
                   style={{ color: t.textSecondary }}>
                   <Loader2 className="h-3 w-3 shrink-0 motion-safe:animate-spin" style={{ color: t.cyan }} />
                   <span className="truncate">{label}</span>

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { AttachmentStore } from './attachments.js';
 import { redactSecrets } from './guard.js';
+import { openAiUrl } from './openaiUrl.js';
 import type {
   ChatAttachment,
   ProviderConfig,
@@ -534,9 +535,7 @@ export class OpenAiHttpAdapter implements ResearchProviderAdapter {
     if (!baseUrl) {
       throw new ResearchHttpError(`Provider "${input.provider.id}" is missing baseUrl.`, 400);
     }
-    const url = baseUrl.endsWith('/v1')
-      ? `${baseUrl}/chat/completions`
-      : `${baseUrl}/v1/chat/completions`;
+    const url = openAiUrl(baseUrl, 'chat/completions');
 
     const messages: Array<Record<string, unknown>> = [];
     const systemParts: string[] = [];

@@ -112,8 +112,9 @@ function curatorProse(text: string): string {
     .trim();
 }
 
-export function curatorMarkdown(value: unknown, limit: number): string {
-  if (typeof value !== 'string') throw new CuratorError('Expected section text');
+/** `field` must be a hub-defined name, never model text: it is shown in job errors. */
+export function curatorMarkdown(value: unknown, limit: number, field = 'section'): string {
+  if (typeof value !== 'string') throw new CuratorError(`Expected ${field} text`);
   const text = redactSecrets(value).replace(/\r\n?|[\u2028\u2029]/g, '\n').trim();
   if (text.length > limit) throw new CuratorError('Curator text exceeds its size limit');
   const prose = curatorProse(text);

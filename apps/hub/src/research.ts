@@ -829,6 +829,13 @@ export class ResearchService {
         .slice(-40)
         .map((s) => `- ${s.title} (${s.url}) [first seen ${s.firstSeenAt.slice(0, 10)}]`)
         .join('\n');
+      // The Living Brief gets rewritten over time, so also show what recent updates actually reported.
+      const reported = this.deps.db
+        .listResearchRuns(topic.id)
+        .filter((r) => r.status === 'done' && r.delta_summary?.trim())
+        .slice(0, 5)
+        .map((r) => r.delta_summary!.slice(0, 3000))
+        .join('\n\n');
       userPrompt = [
         `Today's date (UTC): ${todayIso}`,
         `Previous refresh date (since_at): ${sinceDate}`,
@@ -836,8 +843,14 @@ export class ResearchService {
         `Standing Research Query: ${queryPrompt}`,
         `\nPrior Living Brief:\n${topic.brief_markdown}`,
         knownSources ? `\nAlready Covered Sources (do NOT re-report these as new):\n${knownSources}` : '',
+        reported ? `\nRecent updates already sent to the reader:\n${reported}` : '',
         `\nTask: Search for NEW developments after ${sinceDate}.`,
-        'Compare against the Prior Living Brief and Already Covered Sources.',
+        'Compare against the Prior Living Brief, the recent updates and Already Covered Sources.',
+        'The reader has already read all of those. deltaMarkdown must contain only what is absent from them:',
+        '- A new story or agenda item: summarize it in full.',
+        '- A development in a known story: name the story, then state only what changed. Do not recap earlier facts or background.',
+        '- A known fact from a different or newer article is not new. Leave it out.',
+        'Write deltaMarkdown as Markdown bullets, one per item, each starting with a short bold label.',
         'If there is meaningful new information, set hasNewInfo=true, write a concise "What\'s New Since ' +
           sinceDate +
           '" in deltaMarkdown, and produce a merged updatedBriefMarkdown that retains valid prior knowledge while updating or marking superseded points.',

@@ -557,11 +557,23 @@ const stalenessCache = new GitStalenessCache({
   runRemote,
 });
 const vaultRetrieval = new VaultRetrievalService({ db, vault, staleness: stalenessCache });
-const vaultEmbeddings = new VaultEmbeddingService({ db, vault });
+const vaultEmbeddings = new VaultEmbeddingService({
+  db,
+  vault,
+  provider(id, domain) {
+    const provider = providerRegistry.getProvider(id);
+    const openAi = provider?.transport === 'openai-http';
+    if (!provider?.enabled || (!openAi && provider.transport !== 'ollama-http') || !provider.baseUrl ||
+        (domain === 'WORK' && !provider.allowInWorkDomain)) return null;
+    return { baseUrl: provider.baseUrl, apiKey: providerSecrets.getKey(id), openAi };
+  },
+  selected: () => router.getConfig().embeddingDefault,
+});
 vaultRetrieval.setSemanticFallback(vaultEmbeddings.semanticFallback);
 const unsubscribeEmbeddings = vault.subscribe(e => {
   if (e.type === 'updated') vaultEmbeddings.enqueueNote(e.note.id);
 });
+vaultEmbeddings.backfill();
 forwardVaultEvents(vault, emitEvent);
 
 const researchService = new ResearchService({
@@ -1020,9 +1032,10 @@ const wikiJobs = new WikiJobs(db, vault, {
   semanticDedup: (domain, projectId, summary) => vaultEmbeddings.findDuplicateSummary(domain, projectId, summary),
   project: id => projectsById.get(id),
   blocked: () => agentsBlocked,
-  route(complexity, domain) {
+  // The curator's provider and model choice is the same in every domain.
+  route(complexity) {
     try {
-      const resolved = router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity, domain });
+      const resolved = router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity });
       for (const warning of resolved.warnings) app.log.warn(redactSecrets(warning));
       return resolved;
     } catch (err) {
@@ -1034,11 +1047,13 @@ const wikiJobs = new WikiJobs(db, vault, {
   },
   async run(target, prompt, domain, signal) {
     const provider = providerRegistry.getProvider(target.provider);
-    if (!provider?.enabled || (domain === 'WORK' && !provider.allowInWorkDomain)) {
-      throw new CuratorError('Curator provider is unavailable in this domain');
-    }
+    if (!provider?.enabled) throw new CuratorError('Curator provider is unavailable');
+    const openAi = provider.transport === 'openai-http'
+      ? { baseUrl: provider.baseUrl ?? '', apiKey: providerSecrets.getKey(provider.id) }
+      : undefined;
     const started = Date.now();
-    const output = await runWikiCurator(target, `${INTERNAL_PROMPT_MARKER}\n${prompt}`, signal, buildHcEnv().PATH ?? '');
+    const output = await runWikiCurator(target, `${INTERNAL_PROMPT_MARKER}\n${prompt}`, signal, buildHcEnv().PATH ?? '',
+      provider.baseUrl || undefined, openAi);
     try {
       db.recordUsageEvent({
         role: WIKI_CURATOR_ROLE, provider: target.provider, model: target.model, domain,
@@ -1972,7 +1987,8 @@ app.get<{ Querystring: { days?: string; refresh?: string; scope?: string } }>('/
       return pid === 'other' ? 'External CLI · other dir' : `External CLI · ${projectsById.get(pid)?.name ?? pid}`;
     }
     if (key === 'none') return 'External CLI · other dir';
-    return db.getSession(key)?.title || key;
+    const session = db.getSession(key);
+    return session?.description?.replace(/\s+/g, ' ').trim() || session?.title || key;
   };
 
   return {
@@ -2007,6 +2023,8 @@ app.get<{ Querystring: { days?: string; refresh?: string; scope?: string } }>('/
     bySession: report.bySession.map(row => ({
       ...row,
       label: sessionLabel(row.key),
+      // The session's name, for the tooltip when the label is its description.
+      detail: db.getSession(row.key)?.title,
     })),
   };
 });
@@ -2023,6 +2041,8 @@ app.post('/api/usage/reset', async () => {
 });
 app.put<{ Body: RoutingConfigFile; Querystring: { domain?: DomainName } }>('/api/routing', async (req) => {
   const routing = router.updateConfig(providerRegistry.normalizeRoutingModels(req.body));
+  // Re-embed notes if the embedding model changed.
+  vaultEmbeddings.backfill();
   return {
     routing,
     problems: providerRegistry.getRoutingProblems(routing, req.query.domain),
@@ -4257,7 +4277,8 @@ app.patch<{
   if (previousBrief !== undefined && updated.brief_markdown.trim() && updated.brief_markdown !== previousBrief) {
     discord.brief({
       kind: 'topic_refreshed', topicId: updated.id, title: updated.title,
-      summary: updated.brief_markdown, provider: updated.provider, model: updated.model,
+      // No body: the whole brief has mostly been read already.
+      provider: updated.provider, model: updated.model,
     });
   }
   emitEvent('research:topic:updated', { topicId: updated.id, action: 'updated' });

@@ -10,6 +10,7 @@ import { redactSecrets } from './guard.js';
 import { buildHcEnv, resolveOpencodeBin } from './herdr.js';
 import { applyLatestOnly, parseModelFamily } from './modelFamily.js';
 import { ProviderSecretStore } from './providerSecrets.js';
+import { openAiUrl } from './openaiUrl.js';
 import type {
   DomainName,
   ModelVariant,
@@ -420,9 +421,11 @@ export function bearer(key: string): Record<string, string> {
 }
 
 /** A refused key, told apart from an endpoint that cannot be reached at all. */
-function keyProblem(status: number, key: string): string | null {
+function keyProblem(status: number, key: string, transport: ProviderTransport): string | null {
   if (status !== 401 && status !== 403) return null;
-  return key ? `API key rejected (HTTP ${status})` : `API key required: set OLLAMA_API_KEY in .env (HTTP ${status})`;
+  if (key) return `API key rejected (HTTP ${status})`;
+  const fix = transport === 'ollama-http' ? 'set OLLAMA_API_KEY in .env' : 'add one on the provider card';
+  return `API key required: ${fix} (HTTP ${status})`;
 }
 
 function* routingTargets(routing: RoutingConfigFile): Generator<[string, { provider: string; model: string; effort?: string }]> {
@@ -947,14 +950,14 @@ export class ProviderRegistry {
           const base = normalizeBaseUrl(prov.baseUrl);
           if (base) {
             const probeUrl =
-              prov.transport === 'ollama-http' ? `${base}/api/tags` : `${base}/v1/models`;
+              prov.transport === 'ollama-http' ? `${base}/api/tags` : openAiUrl(base, 'models');
             try {
               const key = this.getProviderKey(prov.id);
               const res = await fetch(probeUrl, { headers: bearer(key), signal: AbortSignal.timeout(3_000) });
               endpointReachable = res.ok;
               if (!res.ok) {
                 error = redactSecrets(
-                  (prov.transport === 'ollama-http' && keyProblem(res.status, key)) ||
+                  keyProblem(res.status, key, prov.transport) ||
                   `HTTP ${res.status} from ${probeUrl}`,
                 );
               }
@@ -1347,7 +1350,7 @@ export class ProviderRegistry {
             });
             if (!res.ok) {
               // Listing the local daemon instead would hide that this endpoint refused us.
-              refused = keyProblem(res.status, ollamaKey);
+              refused = keyProblem(res.status, ollamaKey, prov.transport);
               fetchError = redactSecrets(refused ?? `HTTP ${res.status} from ${base}/api/tags`);
             } else {
               httpOk = true;
@@ -1436,11 +1439,12 @@ export class ProviderRegistry {
         const base = normalizeBaseUrl(prov.baseUrl);
         if (base) {
           const key = this.getProviderKey(prov.id);
-          const res = await fetch(`${base}/v1/models`, {
+          const url = openAiUrl(base, 'models');
+          const res = await fetch(url, {
             headers: bearer(key),
             signal: AbortSignal.timeout(5_000),
           });
-          if (!res.ok) throw new Error(`HTTP ${res.status} from ${base}/v1/models`);
+          if (!res.ok) throw new Error(keyProblem(res.status, key, prov.transport) ?? `HTTP ${res.status} from ${url}`);
           const data = (await res.json()) as { data?: Array<{ id?: string; created?: number }> };
           for (const item of data.data || []) {
             if (!item.id) continue;
@@ -1780,7 +1784,9 @@ export class ProviderRegistry {
       const provider = this.config.providers.find((p) => p.id === target.provider);
       const isResearch = location === 'researchDefault' || location === 'researchDefault.fallback';
       let result: RouteValidation;
-      if (!provider?.enabled || (domain === 'WORK' && !provider.allowInWorkDomain)) {
+      // The wiki curator ignores domains, so WORK restrictions don't apply to its targets.
+      const restricted = domain === 'WORK' && !location.includes('.wiki-curator.');
+      if (!provider?.enabled || (restricted && !provider.allowInWorkDomain)) {
         result = { reason: 'provider-disabled' };
       } else if (isResearch && !this.getProviderCapabilities(provider).includes('research')) {
         result = { reason: 'research-unsupported' };

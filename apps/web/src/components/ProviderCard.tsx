@@ -11,11 +11,13 @@ import {
   KeyRound,
   Loader2,
   LogIn,
+  Pencil,
   RefreshCw,
   Search,
   Settings2,
   Star,
   Trash2,
+  X,
 } from 'lucide-react';
 import { ProviderIcon } from '../HerdrChat';
 import { errorMessage, HubHttpError, hubFetch } from '../api';
@@ -104,6 +106,22 @@ export function ProviderCard({
   useEffect(() => {
     setLatestOnly(provider.latestOnly ?? false);
   }, [provider.latestOnly]);
+
+  const [nameDraft, setNameDraft] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState(false);
+
+  // Only the display name changes; routes and the saved API key refer to the ID.
+  const handleRename = async () => {
+    const name = nameDraft?.trim();
+    if (!name || renaming) return;
+    setRenaming(true);
+    try {
+      if (name !== provider.name) await onUpdate({ name });
+      setNameDraft(null);
+    } finally {
+      setRenaming(false);
+    }
+  };
 
   const status = provider.status;
   const models = allProviderModels(provider);
@@ -238,9 +256,63 @@ export function ProviderCard({
 
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-semibold text-[13px]" style={{ color: t.textPrimary }}>
-                {provider.name}
-              </span>
+              {nameDraft === null ? (
+                <span className="font-semibold text-[13px]" style={{ color: t.textPrimary }}>
+                  {provider.name}
+                </span>
+              ) : (
+                <form
+                  className="inline-flex items-center gap-1"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleRename();
+                  }}
+                >
+                  <input
+                    autoFocus
+                    value={nameDraft}
+                    disabled={renaming}
+                    aria-label="Provider name"
+                    onChange={(e) => setNameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') setNameDraft(null);
+                    }}
+                    className="rounded-md px-2 py-0.5 text-[12px] outline-none"
+                    style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
+                  />
+                  <button
+                    type="submit"
+                    disabled={renaming || !nameDraft.trim()}
+                    className="p-1 rounded-md niu-hover-surface disabled:opacity-40"
+                    style={{ color: t.green }}
+                    aria-label="Save name"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={renaming}
+                    onClick={() => setNameDraft(null)}
+                    className="p-1 rounded-md niu-hover-surface disabled:opacity-40"
+                    style={{ color: t.textSecondary }}
+                    aria-label="Cancel rename"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </form>
+              )}
+              {!provider.builtIn && nameDraft === null && (
+                <button
+                  type="button"
+                  onClick={() => setNameDraft(provider.name)}
+                  className="p-1 rounded-md niu-hover-surface"
+                  style={{ color: t.textSecondary }}
+                  title="Rename provider"
+                  aria-label={`Rename ${provider.name}`}
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+              )}
               {!provider.builtIn && (
                 <span
                   className="px-1.5 py-0.5 rounded text-[10px] font-mono"
@@ -294,7 +366,7 @@ export function ProviderCard({
                         border: `1px solid ${provider.enabled ? `${t.red}55` : t.borderSubtle}`,
                       }}
                     >
-                      {!isHttp ? 'Not installed' : 'Unreachable'}
+                      {!isHttp ? 'Not installed' : status.error?.startsWith('API key') ? 'Check API key' : 'Unreachable'}
                     </span>
                   )}
 

@@ -236,6 +236,8 @@ export function wikiPromptPages(bases: Partial<Record<WikiCuratedPage, WikiPageB
 // Smaller models often return a section as a list of lines instead of one Markdown string.
 const joinLines = (value: unknown) =>
   Array.isArray(value) && value.every(line => typeof line === 'string') ? value.join('\n') : value;
+// Models often send null for a heading they mean to leave unchanged.
+const present = (value: Record<string, unknown>) => Object.entries(value).filter(([, text]) => text !== null);
 
 export function wikiSectionContract(pages: readonly WikiCuratedPage[]) {
   return Object.fromEntries(pages.map(page => [page, pageContract(page)]));
@@ -268,8 +270,8 @@ export function buildWikiDrafts(raw: string, input: {
     const change = object(updates[page], spec ? ['title', 'sections', 'evidence', 'confirmSeparate']
       : page === 'index' ? ['sections'] : ['sections', 'evidence']);
     const { sections: headings, targetCharacters: target } = pageContract(page);
-    const replacements = Object.fromEntries(Object.entries(object(change.sections, headings))
-      .map(([heading, value]) => [heading, curatorMarkdown(joinLines(value), 2 * target)]));
+    const replacements = Object.fromEntries(present(object(change.sections, headings))
+      .map(([heading, value]) => [heading, curatorMarkdown(joinLines(value), 2 * target, `"${heading}" section`)]));
     if (!Object.keys(replacements).length) continue;
     const base = bases[page]?.note ?? null;
     let specTitle: string | undefined;
@@ -297,7 +299,7 @@ export function buildWikiDrafts(raw: string, input: {
           dropped.push(page);
           continue;
         }
-        const subject = curatorMarkdown(change.title, target);
+        const subject = curatorMarkdown(change.title, target, 'spec title');
         if (!subject || /[\u0000-\u001f\u007f\u2028\u2029]|\[\[/.test(subject)) {
           throw new CuratorError('Expected a one-line spec title');
         }
@@ -348,9 +350,11 @@ export function buildWikiDrafts(raw: string, input: {
       inventory.push({ page, title, markdown, id: page });
     }
   }
-  const log = output.log === undefined && mode !== 'work' ? undefined : object(output.log, ['outcome', 'details']);
+  // The hub writes the approval log itself, so a log sent with an approval is ignored.
+  const log = mode === 'approval' || output.log === undefined && mode !== 'work'
+    ? undefined : object(output.log, ['outcome', 'details']);
   const line = (value: unknown) => {
-    const text = checkLinks(curatorMarkdown(value, 1500), allowedIds)
+    const text = checkLinks(curatorMarkdown(value, 1500, 'log'), allowedIds)
       .replace(/^#{1,6}[ \t]+(?=[^\s#~`])/, '')
       .replace(/^(?=[#>]|[-*+]\s|\d+[.)]\s)/, '\\');
     if (!text || /[\r\n]/.test(text)) throw new CuratorError('Expected one line of log text');
@@ -364,8 +368,8 @@ export function buildWikiDrafts(raw: string, input: {
   if ((outcome?.length ?? 0) + details.reduce((size, detail) => size + detail.length + 3, 0) > 1500) {
     throw new CuratorError('Curated log entry exceeds its size limit');
   }
-  const adr = mode === 'approval' ? Object.fromEntries(Object.entries(object(output.adr, adrSections))
-    .map(([heading, value]) => [heading, checkLinks(curatorMarkdown(value, 6000), allowedIds)])) : undefined;
+  const adr = mode === 'approval' ? Object.fromEntries(present(object(output.adr, adrSections))
+    .map(([heading, value]) => [heading, checkLinks(curatorMarkdown(joinLines(value), 6000, `ADR ${heading}`), allowedIds)])) : undefined;
   if (adr && (!adr.Decision || Object.values(adr).join('\n').length > 6000)) {
     throw new CuratorError('Expected ADR Decision within the size limit');
   }

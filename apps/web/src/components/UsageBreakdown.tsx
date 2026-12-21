@@ -3,6 +3,8 @@ import { getProviderColor, type ThemeTokens } from '../theme';
 export interface BreakdownRow {
   key: string;
   label: string;
+  /** Extra name shown in the tooltip. */
+  detail?: string;
   provider?: string;
   requests: number;
   inputTokens: number;
@@ -44,7 +46,7 @@ export function BarList({ title, rows, color, t }: {
             const tok = rowTokens(r);
             const c = color(r);
             return (
-              <li key={r.key} title={`${r.label}: ${tok.toLocaleString()} tokens (in ${r.inputTokens.toLocaleString()} / out ${r.outputTokens.toLocaleString()}), ${r.requests} turns`}>
+              <li key={r.key} title={`${r.detail && r.detail !== r.label ? `${r.detail} — ` : ''}${r.label}: ${tok.toLocaleString()} tokens (in ${r.inputTokens.toLocaleString()} / out ${r.outputTokens.toLocaleString()}), ${r.requests} turns`}>
                 <div className="flex justify-between gap-2 text-xs font-mono">
                   <span className="truncate" style={{ color: t.textPrimary }}>{r.label}</span>
                   <span className="shrink-0" style={{ color: t.textSecondary }}>

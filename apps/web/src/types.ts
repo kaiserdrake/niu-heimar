@@ -151,6 +151,13 @@ export interface ResearchDefaultConfig extends ResearchRouteTarget {
   autoDeleteDays?: number;
 }
 
+export interface EmbeddingRoute {
+  provider: ProviderId;
+  model: string;
+  searchThreshold?: number;
+  duplicateThreshold?: number;
+}
+
 export interface RoutingConfig {
   version: number;
   allowAgentOverride: boolean;
@@ -158,6 +165,8 @@ export interface RoutingConfig {
   defaultOrchestrator: RouteTarget;
   defaultOrchestratorFallback?: RouteTarget;
   researchDefault: ResearchDefaultConfig;
+  /** Model for vault embeddings; unset means `config/ollama.json` decides. */
+  embeddingDefault?: EmbeddingRoute;
   roles: Record<string, RoleRoutingRule>;
   taskRoutes?: Record<string, RoleRoutingRule>;
   /** Saved copies of `roles` + `taskRoutes`; the active one mirrors the live tables above. */

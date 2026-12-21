@@ -172,6 +172,8 @@ export interface WikiJobNotice {
   availableAt: number;
   finishedAt: number | null;
   partial: boolean;
+  /** Queued behind a failed or paused job of the same project. */
+  blocked?: boolean;
 }
 
 const wikiJobsPath = '/api/vault/wiki/jobs';
@@ -191,6 +193,12 @@ export const fetchWikiJobs = (domain: DomainName, projectId: string, sessionId?:
     `${wikiJobsPath}?${new URLSearchParams({ domain, projectId, ...(sessionId ? { sessionId } : {}) })}`,
     { signal, cache: 'no-store' },
   ).then(result => result.jobs);
+
+export const fetchWikiLog = (domain: DomainName, projectId: string, sessionId?: string, signal?: AbortSignal) =>
+  hubFetch<{ lines: Array<{ at: number; text: string }> }>(
+    `${wikiJobsPath}/log?${new URLSearchParams({ domain, projectId, ...(sessionId ? { sessionId } : {}) })}`,
+    { signal, cache: 'no-store' },
+  ).then(result => result.lines);
 
 export const changeWikiJob = (domain: DomainName, id: string, action: 'retry' | 'dismiss', sessionId?: string) =>
   hubFetch<{ ok: true }>(`${wikiJobsPath}/${encodeURIComponent(id)}`, {

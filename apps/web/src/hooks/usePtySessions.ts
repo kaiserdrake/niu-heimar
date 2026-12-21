@@ -55,14 +55,22 @@ interface PersistedPtyUiState {
   selectedSessionId: string | null;
   selectedTabId: string | null;
   focusedTerminal: string | null;
-  zoomedTerminal: string | null;
+  /** The zoomed ("single" layout) pane of each tab, keyed by tab id. */
+  zoomed: Record<string, string>;
+}
+
+function withZoom(zoomed: Record<string, string>, tabId: string, address: string | null): Record<string, string> {
+  const next = { ...zoomed };
+  if (address) next[tabId] = address;
+  else delete next[tabId];
+  return next;
 }
 
 const EMPTY_UI: PersistedPtyUiState = {
   selectedSessionId: null,
   selectedTabId: null,
   focusedTerminal: null,
-  zoomedTerminal: null,
+  zoomed: {},
 };
 
 const uiStorageKey = 'niu:ptyUi';
@@ -104,7 +112,7 @@ function readPersistedUi(): PersistedPtyUiState {
       selectedSessionId: typeof parsed.selectedSessionId === 'string' ? parsed.selectedSessionId : null,
       selectedTabId: typeof parsed.selectedTabId === 'string' ? parsed.selectedTabId : null,
       focusedTerminal: typeof parsed.focusedTerminal === 'string' ? parsed.focusedTerminal : null,
-      zoomedTerminal: typeof parsed.zoomedTerminal === 'string' ? parsed.zoomedTerminal : null,
+      zoomed: Object.fromEntries(Object.entries(parsed.zoomed ?? {}).filter(([, address]) => typeof address === 'string')),
     };
   } catch {
     return EMPTY_UI;
@@ -147,6 +155,7 @@ export interface PtySessionsState {
   selectedTabId: string | null;
   focusedTerminal: string | null;
   zoomedTerminal: string | null;
+  zoomedByTab: Record<string, string>;
   focusSeq: number;
   /** Terminal addresses whose PID changed on the same address (recovered after reboot/crash). */
   recoveredAddresses: ReadonlySet<string>;
@@ -226,7 +235,6 @@ export function usePtySessions(options: UsePtySessionsOptions = {}): PtySessions
       let nextSessionId = prev.selectedSessionId;
       let nextTabId = prev.selectedTabId;
       let nextFocused = prev.focusedTerminal;
-      let nextZoomed = prev.zoomedTerminal;
 
       // Honour newly created targets returned by a mutation.
       if (next.sessionId && next.sessions.some((s) => s.id === next.sessionId)) {
@@ -243,7 +251,7 @@ export function usePtySessions(options: UsePtySessionsOptions = {}): PtySessions
           selectedSessionId: null,
           selectedTabId: null,
           focusedTerminal: null,
-          zoomedTerminal: null,
+          zoomed: {},
         };
       }
 
@@ -259,23 +267,23 @@ export function usePtySessions(options: UsePtySessionsOptions = {}): PtySessions
       const tabLeaves = tab ? collectLeaves(tab.root).map((l) => l.terminal) : [];
       if (next.address && tabLeaves.includes(next.address)) {
         nextFocused = next.address;
-        // Unzoom when a new pane is created in the current tab so the user sees it.
-        if (nextZoomed && nextZoomed !== next.address) {
-          nextZoomed = null;
-        }
       } else if (!nextFocused || !tabLeaves.includes(nextFocused)) {
         nextFocused = tabLeaves[0] ?? null;
       }
 
-      if (nextZoomed && !tabLeaves.includes(nextZoomed)) {
-        nextZoomed = null;
-      }
+      // Drop zooms whose pane left its tab, and unzoom a tab that gained a new pane so it shows.
+      const kept = Object.entries(prev.zoomed).filter(([tabId, address]) => {
+        const owner = next.sessions.flatMap((s) => s.tabs).find((t) => t.id === tabId);
+        if (!owner || !collectLeaves(owner.root).some((l) => l.terminal === address)) return false;
+        return !(tabId === nextTabId && next.address && next.address !== address && tabLeaves.includes(next.address));
+      });
+      const zoomed = kept.length === Object.keys(prev.zoomed).length ? prev.zoomed : Object.fromEntries(kept);
 
       if (
         nextSessionId === prev.selectedSessionId &&
         nextTabId === prev.selectedTabId &&
         nextFocused === prev.focusedTerminal &&
-        nextZoomed === prev.zoomedTerminal
+        zoomed === prev.zoomed
       ) {
         return prev;
       }
@@ -283,7 +291,7 @@ export function usePtySessions(options: UsePtySessionsOptions = {}): PtySessions
         selectedSessionId: nextSessionId,
         selectedTabId: nextTabId,
         focusedTerminal: nextFocused,
-        zoomedTerminal: nextZoomed,
+        zoomed,
       };
     });
   }, []);
@@ -481,12 +489,12 @@ export function usePtySessions(options: UsePtySessionsOptions = {}): PtySessions
       if (!target) return;
       const firstTab = target.tabs[0] ?? null;
       const firstLeaf = firstTab ? collectLeaves(firstTab.root)[0]?.terminal ?? null : null;
-      setUi({
+      setUi((prev) => ({
+        ...prev,
         selectedSessionId: target.id,
         selectedTabId: firstTab?.id ?? null,
-        focusedTerminal: firstLeaf,
-        zoomedTerminal: null,
-      });
+        focusedTerminal: (firstTab && prev.zoomed[firstTab.id]) || firstLeaf,
+      }));
       if (firstLeaf) setFocusSeq((n) => n + 1);
     },
     [snapshot.sessions]
@@ -503,12 +511,12 @@ export function usePtySessions(options: UsePtySessionsOptions = {}): PtySessions
       if (!tab) return;
       const leaves = collectLeaves(tab.root).map((l) => l.terminal);
       setUi((prev) => ({
+        ...prev,
         selectedSessionId: session.id,
         selectedTabId: tab.id,
-        focusedTerminal: prev.focusedTerminal && leaves.includes(prev.focusedTerminal)
+        focusedTerminal: prev.zoomed[tab.id] ?? (prev.focusedTerminal && leaves.includes(prev.focusedTerminal)
           ? prev.focusedTerminal
-          : leaves[0] ?? null,
-        zoomedTerminal: null,
+          : leaves[0] ?? null),
       }));
       setFocusSeq((n) => n + 1);
     },
@@ -533,12 +541,13 @@ export function usePtySessions(options: UsePtySessionsOptions = {}): PtySessions
           }
         }
 
-        const nextZoomed = prev.zoomedTerminal && prev.zoomedTerminal !== address ? null : prev.zoomedTerminal;
+        // Unzoom the target tab if the zoom would hide the terminal being focused.
+        const hidden = nextTabId !== null && prev.zoomed[nextTabId] !== undefined && prev.zoomed[nextTabId] !== address;
         return {
           selectedSessionId: nextSessionId,
           selectedTabId: nextTabId,
           focusedTerminal: address,
-          zoomedTerminal: nextZoomed,
+          zoomed: hidden ? withZoom(prev.zoomed, nextTabId!, null) : prev.zoomed,
         };
       });
       if (opts?.bumpFocus !== false) {
@@ -548,23 +557,27 @@ export function usePtySessions(options: UsePtySessionsOptions = {}): PtySessions
     [snapshot.sessions]
   );
 
+  const selectedTabId = selectedTab?.id ?? null;
+  const zoomedTerminal = (selectedTabId && ui.zoomed[selectedTabId]) || null;
+
   const setZoomedTerminal = useCallback((address: string | null) => {
-    setUi((prev) => ({ ...prev, zoomedTerminal: address }));
+    if (!selectedTabId) return;
+    setUi((prev) => ({ ...prev, zoomed: withZoom(prev.zoomed, selectedTabId, address) }));
     if (address) setFocusSeq((n) => n + 1);
-  }, []);
+  }, [selectedTabId]);
 
   const toggleZoom = useCallback(
     (address?: string | null) => {
       const target = address ?? ui.focusedTerminal ?? (selectedTab ? collectLeaves(selectedTab.root)[0]?.terminal ?? null : null);
-      if (!target) return;
+      if (!target || !selectedTabId) return;
       setUi((prev) => ({
         ...prev,
         focusedTerminal: target,
-        zoomedTerminal: prev.zoomedTerminal === target ? null : target,
+        zoomed: withZoom(prev.zoomed, selectedTabId, prev.zoomed[selectedTabId] === target ? null : target),
       }));
       setFocusSeq((n) => n + 1);
     },
-    [ui.focusedTerminal, selectedTab]
+    [ui.focusedTerminal, selectedTab, selectedTabId]
   );
 
   const createSession = useCallback(
@@ -634,12 +647,12 @@ export function usePtySessions(options: UsePtySessionsOptions = {}): PtySessions
           ui.focusedTerminal ??
           (selectedTab ? collectLeaves(selectedTab.root)[0]?.terminal ?? null : null);
         if (target) {
-          setUi((prev) => ({ ...prev, focusedTerminal: target, zoomedTerminal: target }));
+          setUi((prev) => ({ ...prev, focusedTerminal: target, zoomed: withZoom(prev.zoomed, tabId, target) }));
           setFocusSeq((n) => n + 1);
         }
         return null;
       }
-      setUi((prev) => (prev.zoomedTerminal ? { ...prev, zoomedTerminal: null } : prev));
+      setUi((prev) => (prev.zoomed[tabId] ? { ...prev, zoomed: withZoom(prev.zoomed, tabId, null) } : prev));
       return runMutation((version) => updatePtyTab(tabId, { preset, version }));
     },
     [runMutation, ui.focusedTerminal, selectedTab]
@@ -675,7 +688,8 @@ export function usePtySessions(options: UsePtySessionsOptions = {}): PtySessions
     selectedSessionId: selectedSession?.id ?? null,
     selectedTabId: selectedTab?.id ?? null,
     focusedTerminal: ui.focusedTerminal,
-    zoomedTerminal: ui.zoomedTerminal,
+    zoomedTerminal,
+    zoomedByTab: ui.zoomed,
     focusSeq,
     recoveredAddresses,
     dismissRecovered,

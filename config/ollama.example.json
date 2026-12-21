@@ -1,4 +1,5 @@
 {
+  "_openAiExample": "For an OpenAI-compatible provider, put this first in endpoints: { \"providerId\": \"my-gateway\", \"embeddingModel\": \"qwen3-embedding:0.6b\", \"searchThreshold\": 0.55, \"allowDomains\": [\"PERSONAL\"] }",
   "endpoints": [
     {
       "name": "gpu-box",

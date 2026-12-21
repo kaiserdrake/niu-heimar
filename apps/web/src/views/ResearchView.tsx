@@ -1534,8 +1534,8 @@ export function ResearchView({
             <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: t.yellow }} />
             <span className="text-[11.5px]">
               {isLegacyDefault
-                ? 'Research now uses direct API-key providers (e.g. Google Gemini API or Ollama). Select a Research provider in Agent Routing.'
-                : 'No research-capable provider with a configured API key is enabled. Configure Google Gemini API or Ollama to start researching.'}
+                ? 'Research now uses direct API-key providers (e.g. Google Gemini API or an OpenAI-compatible provider). Select a Research provider in Agent Routing.'
+                : 'No research-capable provider with a configured API key is enabled. Configure Google Gemini API or an OpenAI-compatible provider to start researching.'}
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">

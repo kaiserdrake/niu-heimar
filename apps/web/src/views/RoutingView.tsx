@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, AlertTriangle, ArrowLeftRight, CheckCircle2, Globe, Info, Layers, Loader2, Play, ShieldCheck, Sparkles, Wrench, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, ArrowLeftRight, CheckCircle2, Database, Globe, Info, Layers, Loader2, Play, ShieldCheck, Sparkles, Wrench, X } from 'lucide-react';
 import { getRoutingProblems, hubFetch } from '../api';
 import { applyModelPreferences, displayModelName, getLeadProviderPreset, providerRoutingModels } from '../lib/providers';
 import {
   buildModelCatalog, formatRouteTarget, resolveCatalogTarget, routeProblemLabel, routingTargets, selectableRoutingModels,
+  supportsTextTask,
+  isEmbeddingModel,
   validateRouteTarget, type ModelCatalog, type RoutingModels,
 } from '../lib/routingTable';
 import { ModelAliasSection } from '../components/ModelAliasSection';
@@ -96,6 +98,7 @@ function TargetSelector({
   validation,
   notLatest,
   allowVariants = true,
+  modelFilter = supportsTextTask,
   onChange,
   t,
 }: {
@@ -106,6 +109,7 @@ function TargetSelector({
   validation: TargetValidation;
   notLatest?: boolean;
   allowVariants?: boolean;
+  modelFilter?: (model: string) => boolean;
   onChange: (next: RouteTarget) => void;
   t: ThemeTokens;
 }) {
@@ -116,7 +120,8 @@ function TargetSelector({
     validation.reason === 'api-key-missing' ||
     validation.reason === 'research-unsupported';
   const provColor = provHasError ? t.red : getProviderColor(target.provider, t);
-  const options = selectableRoutingModels(target.provider, catalog).filter((item) => allowVariants || !item.variantId);
+  const taskModels = (id: string) => selectableRoutingModels(id, catalog).filter((item) => modelFilter(item.value));
+  const options = taskModels(target.provider).filter((item) => allowVariants || !item.variantId);
   const { model, variant, effort } = resolveCatalogTarget(provider?.models ?? [], target.model ?? '', target.effort);
   const modelId = model?.value ?? target.model;
   const selected = modelId ? modelOptionKey(modelId, effort) : '';
@@ -129,7 +134,9 @@ function TargetSelector({
     id,
     label: providers.find((p) => p.id === id)?.name ?? getLeadProviderPreset(id)?.label ?? id,
     enabled: entry?.enabled ?? false,
-  })).sort((a, b) => Number(b.enabled) - Number(a.enabled));
+  }))
+    // Offer only providers that can take this route; keep the current one so a problem stays visible.
+    .filter((p) => p.id === target.provider || (p.enabled && taskModels(p.id).length > 0));
 
   return (
     <div className="flex items-center gap-1.5 min-w-0 w-full">
@@ -138,7 +145,7 @@ function TargetSelector({
         value={target.provider}
         onChange={(e) => {
           const nextProv = e.target.value as ProviderId;
-          const nextOptions = selectableRoutingModels(nextProv, catalog);
+          const nextOptions = taskModels(nextProv);
           const nextModel = nextOptions.find((model) => !model.variantId && model.value === modelId) ?? nextOptions[0];
           onChange({ provider: nextProv, model: nextModel?.value ?? 'default' });
         }}
@@ -341,6 +348,11 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
 
   const catalog = buildModelCatalog(providers, liveModels);
   const agentCatalog = filterCatalogByCapability(catalog, providers, 'agent');
+  // The wiki curator only needs a plain completion, so OpenAI-compatible endpoints qualify too.
+  // The hub can only run it on these CLIs and on plain completion endpoints.
+  const curatorCatalog: ModelCatalog = Object.fromEntries(Object.entries(catalog).filter(([id]) =>
+    id === 'claude' || id === 'gemini-neon' || id === 'ollama' ||
+    providers.some((p) => p.id === id && p.transport === 'openai-http')));
   const researchCatalog = filterCatalogByCapability(catalog, providers, 'research');
   const providersById = useMemo(() => new Map(providers.map((p) => [p.id, p])), [providers]);
   const savedProblems = getRoutingProblems(saved);
@@ -451,7 +463,14 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
     researchProviders.find((p) => p.enabled && p.id !== routing.researchDefault.provider)?.id ??
     researchProviders.find((p) => p.enabled)?.id ??
     researchProviders[0]?.id ??
-    'ollama';
+    'gemini-api';
+  const embeddingCatalog: ModelCatalog = Object.fromEntries(Object.entries(catalog).filter(([id]) =>
+    providers.some((p) => p.id === id && (p.transport === 'openai-http' || p.transport === 'ollama-http'))));
+  const embeddingTarget: RouteTarget = {
+    provider: routing.embeddingDefault?.provider ?? providers.find((p) => p.enabled &&
+      embeddingCatalog[p.id]?.models.some((m) => isEmbeddingModel(m.value)))?.id ?? 'ollama',
+    model: routing.embeddingDefault?.model ?? '',
+  };
   const researchFallbackTarget: RouteTarget = routing.researchDefault.fallback ?? {
     provider: fallbackResearchProviderId,
     model: '',
@@ -653,7 +672,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
               >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>
-                  Research now uses direct API-key providers (e.g. Google Gemini API or Ollama) instead of Antigravity CLI. Select a Research provider below or configure one in <strong>Providers</strong>.
+                  Research now uses direct API-key providers (e.g. Google Gemini API or an OpenAI-compatible provider) instead of Antigravity CLI. Select a Research provider below or configure one in <strong>Providers</strong>.
                 </span>
               </div>
             ) : researchPrimaryValidation.reason === 'api-key-missing' ? (
@@ -675,7 +694,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
               >
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>
-                  The selected Research provider does not support direct Research HTTP calls. Choose a Research-capable provider (such as Google Gemini API or Ollama) below.
+                  The selected Research provider does not support direct Research HTTP calls. Choose a Research-capable provider (such as Google Gemini API or an OpenAI-compatible provider) below.
                 </span>
               </div>
             ) : providers.length > 0 && !hasReadyResearchProvider ? (
@@ -686,7 +705,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
               >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>
-                  No Research-capable provider is enabled and ready yet. Enable <strong>Google Gemini API</strong> (with <code className="font-mono">GEMINI_API_KEY</code>), <strong>Ollama</strong>, or a custom HTTP provider in <strong>Providers</strong>, then select it here in <strong>Agent Routing</strong>.
+                  No Research-capable provider is enabled and ready yet. Enable <strong>Google Gemini API</strong> (with <code className="font-mono">GEMINI_API_KEY</code>), or a custom HTTP provider in <strong>Providers</strong>, then select it here in <strong>Agent Routing</strong>.
                 </span>
               </div>
             ) : null}
@@ -780,6 +799,83 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                   }
                   t={t}
                 />
+              </div>
+            </div>
+          </div>
+
+          {/* Vault Embeddings */}
+          <div className="pt-3 mt-1 space-y-2.5" style={{ borderTop: `1px solid ${t.borderSubtle}` }}>
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: t.textPrimary }}>
+                <Database className="w-4 h-4" style={{ color: t.cyan }} />
+                <span>Vault Embeddings</span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-[1fr_auto_1fr] items-end gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] uppercase tracking-wider" style={{ color: t.textMuted }}>
+                    Embedding model
+                  </span>
+                  {routing.embeddingDefault && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const { embeddingDefault: _removed, ...rest } = routing;
+                        edit(rest);
+                      }}
+                      className="inline-flex items-center gap-0.5 text-[10px] hover:underline"
+                      style={{ color: t.textMuted }}
+                      title="Clear embedding model"
+                    >
+                      <X className="w-3 h-3" aria-hidden="true" />
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <TargetSelector
+                  ariaPrefix="Embeddings"
+                  allowVariants={false}
+                  modelFilter={isEmbeddingModel}
+                  target={embeddingTarget}
+                  validation={{ reason: 'ok' }}
+                  catalog={embeddingCatalog}
+                  providers={providers}
+                  onChange={(next) =>
+                    // Cut-offs belong to a model, so a new model starts from the defaults.
+                    edit({ ...routing, embeddingDefault: { provider: next.provider, model: next.model } })
+                  }
+                  t={t}
+                />
+              </div>
+              {/* Holds the swap button's column so both sides line up with the rows above. */}
+              <span className="hidden lg:block w-[28px]" aria-hidden="true" />
+              <div className="grid grid-cols-2 gap-3">
+                {([
+                  ['searchThreshold', 'Search cut-off', 0.72],
+                  ['duplicateThreshold', 'Duplicate cut-off', 0.82],
+                ] as const).map(([key, label, fallback]) => (
+                  <label key={key} className="min-w-0 space-y-1 text-[10px] uppercase tracking-wider" style={{ color: t.textMuted }}>
+                    <span className="block">{label}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      disabled={!routing.embeddingDefault}
+                      placeholder={String(fallback)}
+                      value={routing.embeddingDefault?.[key] ?? ''}
+                      onChange={(e) => {
+                        if (!routing.embeddingDefault) return;
+                        const value = e.target.value === '' ? undefined : Math.min(1, Math.max(0, Number(e.target.value)));
+                        edit({ ...routing, embeddingDefault: { ...routing.embeddingDefault, [key]: value } });
+                      }}
+                      className="block w-full rounded-lg px-2 py-1.5 text-[11.5px] font-mono outline-none disabled:opacity-50"
+                      style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
+                    />
+                  </label>
+                ))}
               </div>
             </div>
           </div>
@@ -958,7 +1054,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                           ariaPrefix={`${key} primary`}
                           target={rule.default}
                           validation={primaryValidation}
-                          catalog={agentCatalog}
+                          catalog={key === 'wiki-curator' ? curatorCatalog : agentCatalog}
                           providers={providers}
                           onChange={(next) => onUpdate(key, { ...rule, default: next })}
                           t={t}
@@ -976,7 +1072,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                           ariaPrefix={`${key} fallback`}
                           target={rule.fallback ?? { ...fallback, model: '' }}
                           validation={fallbackValidation}
-                          catalog={agentCatalog}
+                          catalog={key === 'wiki-curator' ? curatorCatalog : agentCatalog}
                           providers={providers}
                           onChange={(next) => onUpdate(key, { ...rule, fallback: next })}
                           t={t}

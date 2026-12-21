@@ -114,7 +114,7 @@ test('quiet queue survives restart, drops resolved agents and sends one summary 
   assert.equal(messages.length, 4);
 });
 
-test('new topics go to alerts, updates to briefs, redacted before clipping', async () => {
+test('new topics go to alerts, updates to briefs, redacted before posting', async () => {
   const messages: string[] = [];
   const alerts = fake + 'a';
   const urls: string[] = [];
@@ -132,9 +132,8 @@ test('new topics go to alerts, updates to briefs, redacted before clipping', asy
   });
   assert.match(messages[0], /Research topic saved.*`A 'topic'`\n`res-1`$/);
   assert.match(messages[1], /Research brief updated.*\n`res-1` · \+2 new sources · `gemini-api` · `flash`/);
-  const excerpt = messages[1].split('\n')[2];
-  assert.match(excerpt, /^> `\[REDACTED\] x+…`$/);
-  assert.equal(excerpt.length, 404);
+  // Same layout as /brief: header, then the whole update without clipping.
+  assert.ok(messages[1].endsWith('\n\n[REDACTED]\n' + 'x'.repeat(500)));
   assert.deepEqual(urls, [alerts, fake]);
 });
 

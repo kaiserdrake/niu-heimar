@@ -1184,6 +1184,12 @@ export class HubDatabase {
     return Number(this.db.prepare('SELECT COUNT(*) AS count FROM vault_notes_fts').get()!.count);
   }
 
+  listEmbeddableNoteIds(): string[] {
+    return (this.db.prepare(
+      `SELECT id FROM vault_notes WHERE deleted_at IS NULL AND memory_status = 'active' AND memory_type IS NOT NULL`
+    ).all() as Array<{ id: string }>).map((row) => row.id);
+  }
+
   getNoteEmbedding(noteId: string): NoteEmbedding | undefined {
     return this.db.prepare('SELECT * FROM vault_note_embeddings WHERE note_id = ?')
       .get(noteId) as unknown as NoteEmbedding | undefined;

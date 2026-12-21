@@ -18,6 +18,8 @@ interface Dependencies {
 const COMMIT_LIMIT = 200;
 const DIFF_EXCERPT_LIMIT = 24 * 1024;
 const DIFF_STAT_LIMIT = 4 * 1024;
+// Fixed prefixes keep the path guard working whatever the user's diff config says.
+const PATCH_ARGS = "--no-ext-diff --src-prefix=a/ --dst-prefix=b/ -- . ':(exclude)*package-lock.json' ':(exclude)*pnpm-lock.yaml' ':(exclude)*yarn.lock'";
 const LOCKFILE_RE = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|Gemfile\.lock)$/i;
 
 export function wikiWorkerEvidence(nodes: AgentRunRecord[]): WikiEvidence[] {
@@ -147,7 +149,11 @@ export function copyWikiSession(deps: Dependencies, session: SessionRecord, proj
           'printf "\\n--NIU-DIFFSTAT--\\n"',
           'git diff --stat HEAD 2>/dev/null || git diff --stat',
           'printf "\\n--NIU-DIFF--\\n"',
-          `git diff HEAD -- . ':(exclude)*package-lock.json' ':(exclude)*pnpm-lock.yaml' ':(exclude)*yarn.lock' 2>/dev/null | head -c ${DIFF_EXCERPT_LIMIT + 8192} || true`,
+          // Newest first, so the excerpt cap drops the oldest changes: uncommitted work, then each commit.
+          // Committed patches keep the excerpts useful after the session has committed, pushed or merged.
+          `git diff HEAD ${PATCH_ARGS} 2>/dev/null | head -c ${DIFF_EXCERPT_LIMIT + 8192} || true`,
+          'printf "\\n"',
+          `if git rev-parse --verify HEAD >/dev/null 2>&1; then git log -p --no-merges --format='commit %h %s' --since=@${sinceSec} --until=@${untilSec} ${PATCH_ARGS} | head -c ${DIFF_EXCERPT_LIMIT + 8192}; fi`,
         ].join(' && ');
         const result = await workspace.runCommand(project, command, session.worktree_path ?? undefined,
           { timeout: 3_500, maxBuffer: 512 * 1024 });
@@ -218,7 +224,7 @@ function truncateUtf8(text: string, maxBytes: number): string {
 
 function filterLockfileDiff(diff: string): string {
   if (!diff) return '';
-  const chunks = diff.split(/(?=^diff --git )/m);
+  const chunks = diff.split(/(?=^(?:diff --git |commit ))/m);
   const kept: string[] = [];
   for (const chunk of chunks) {
     const header = /^diff --git a\/(.+?) b\/(.+?)$/m.exec(chunk);

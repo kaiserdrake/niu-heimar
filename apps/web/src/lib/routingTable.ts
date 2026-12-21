@@ -48,6 +48,19 @@ export function resolveCatalogTarget(models: RoutingModelInfo[], input: string, 
   return { model, variant, effort };
 }
 
+// Providers don't report what a model can do, so go by the names of embedding, speech, media and
+// code-completion models.
+const NON_TEXT_TASK_MODEL =
+  /embed|lyria|genie|nano-banana|robotics|computer-use|(^|[-/_])(tts|transcribe|image|live|omni|fim)($|[-/_:.])/i;
+
+export function supportsTextTask(model: string): boolean {
+  return !NON_TEXT_TASK_MODEL.test(model);
+}
+
+export function isEmbeddingModel(model: string): boolean {
+  return /embed|bge-|minilm|(^|\/)e5-/i.test(model);
+}
+
 export function selectableRoutingModels(provider: string, catalog: ModelCatalog): RoutingModelInfo[] {
   const entry = Object.hasOwn(catalog, provider) ? catalog[provider] : undefined;
   if (!entry?.enabled) return [];

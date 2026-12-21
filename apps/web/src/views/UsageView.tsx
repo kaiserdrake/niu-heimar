@@ -123,9 +123,9 @@ export function UsageView({ isMobile = false, sessions = [], agents = [], skills
   const [windowDays, setWindowDays] = useState<'1' | '7' | '30' | 'all'>('7');
   const [usageScope, setUsageScope] = useState<UsageScope>(() => {
     try {
-      return localStorage.getItem('niu:usageScope') === 'hub' ? 'hub' : 'all';
+      return localStorage.getItem('niu:usageScope') === 'all' ? 'all' : 'hub';
     } catch {
-      return 'all';
+      return 'hub';
     }
   });
   const activeSelection = useRef({ days: windowDays, scope: usageScope });

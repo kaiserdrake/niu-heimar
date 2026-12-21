@@ -416,12 +416,20 @@ export class WikiJobs {
   list(domain: DomainName | 'UNASSIGNED', projectId?: string) {
     const waiting = this.options.blocked() ? 'Waiting for agents to be unlocked' :
       this.vault.wikiAvailable() ? null : 'Waiting for the vault folder';
+    // Jobs run in order per project, so a failed or paused one holds back everything queued after it.
     return this.db.db.prepare(`SELECT CAST(rowid AS TEXT) AS id, project_id AS projectId,
-      state, attempts, last_error AS reason, available_at AS availableAt, finished_at AS finishedAt, partial
-      FROM wiki_jobs WHERE domain = ? AND (? IS NULL OR project_id = ?)
+      state, attempts, last_error AS reason, available_at AS availableAt, finished_at AS finishedAt, partial,
+      (SELECT MIN(earlier.rowid) FROM wiki_jobs earlier WHERE j.state = 'queued' AND earlier.domain = j.domain
+        AND earlier.project_id = j.project_id AND earlier.rowid < j.rowid
+        AND earlier.state IN ('failed', 'paused')) AS blockedBy
+      FROM wiki_jobs j WHERE domain = ? AND (? IS NULL OR project_id = ?)
         AND state NOT IN ('captured', 'interrupted', 'dismissed')
       ORDER BY rowid DESC`).all(domain, projectId ?? null, projectId ?? null)
-      .map(row => ({ ...row, reason: row.state === 'queued' && waiting ? waiting : row.reason, partial: Boolean(row.partial) }));
+      .map(({ blockedBy, ...row }) => ({ ...row, partial: Boolean(row.partial),
+        ...(blockedBy ? { blocked: true, reason: `Waiting on job #${blockedBy}: retry or dismiss it` }
+          : row.state === 'queued' && waiting ? { reason: waiting } : {}) }) as typeof row & {
+            id: string; state: string; reason: string | null; blocked?: boolean; partial: boolean;
+          });
   }
 
   change(domain: DomainName, id: string, action: 'retry' | 'dismiss'): void {
@@ -552,7 +560,48 @@ export class WikiJobs {
     return plan;
   }
 
+  /** Recent curator steps per project, kept in memory for the log window. Never prompts or replies. */
+  private readonly traces = new Map<string, Array<{ at: number; text: string }>>();
+
+  private trace(domain: string, projectId: string | null, text: string): void {
+    const key = JSON.stringify([domain, projectId]);
+    const lines = this.traces.get(key) ?? [];
+    const line = { at: this.now(), text: redactSecrets(text) };
+    // A job that keeps waiting for the same reason moves its line forward instead of repeating it.
+    if (lines.at(-1)?.text === line.text) lines[lines.length - 1] = line;
+    else lines.push(line);
+    this.traces.set(key, lines.slice(-500));
+  }
+
+  logs(domain: DomainName, projectId: string): Array<{ at: number; text: string }> {
+    const lines = this.traces.get(JSON.stringify([domain, projectId]));
+    if (lines) return [...lines];
+    // Nothing has run since the hub started, so show where the unfinished jobs stand.
+    return this.list(domain, projectId).reverse()
+      .filter(job => ['queued', 'running', 'paused', 'failed'].includes(job.state))
+      .map(job => ({ at: this.now(), text: `${job.state === 'failed' ? '! ' : ''}job #${job.id} ${job.state}${
+        job.reason ? `: ${job.reason}` : ''}` }));
+  }
+
+  private async call(job: WikiJob, target: RouteTarget, stage: string, prompt: string, signal: AbortSignal): Promise<string> {
+    const name = `${target.provider}/${target.model}`;
+    const started = this.now();
+    const took = () => `${((this.now() - started) / 1000).toFixed(1)}s`;
+    this.trace(job.domain, job.project_id, `> ${stage}: sent ${prompt.length} chars to ${name}`);
+    try {
+      const output = await this.options.run(target, prompt, job.domain, signal);
+      this.trace(job.domain, job.project_id, `< ${stage}: ${output.length} chars in ${took()}`);
+      return output;
+    } catch (err) {
+      // Only curator errors are written to be shown; anything else may quote its input.
+      const detail = err instanceof CuratorError ? err.message : 'request failed';
+      this.trace(job.domain, job.project_id, `! ${stage}: ${detail} after ${took()}`);
+      throw err;
+    }
+  }
+
   private setState(job: WikiJob, state: JobState, error: string | null = null, at = 0, attempts = job.attempts): void {
+    this.trace(job.domain, job.project_id, `job ${state}${error ? `: ${error}` : ''}`);
     this.db.db.prepare(`UPDATE wiki_jobs SET state = ?, last_error = ?, available_at = ?, attempts = ?, finished_at = ?
       WHERE event_key = ?`).run(state, error, at, attempts, state === 'succeeded' ? this.now() : null, job.event_key);
     this.options.changed?.();
@@ -606,7 +655,7 @@ export class WikiJobs {
       try {
         const run = (prompt: string) => {
           this.assertActive(job, signal);
-          return this.options.run(target, prompt, job.domain, signal);
+          return this.call(job, target, stage, prompt, signal);
         };
         const source = conflict?.source ?? await this.sourceFor(snapshot, run);
         const metadata = approval ? { ...snapshot.event, noteId: redactSecrets(snapshot.event.noteId) }
@@ -755,6 +804,7 @@ export class WikiJobs {
         const failure = `${target.provider}/${model} (${stage}) ${detail}`;
         failures.push(failure);
         this.options.log?.(`Wiki curator attempt ${job.attempts + 1}: ${failure}`);
+        this.trace(job.domain, job.project_id, `! attempt ${job.attempts + 1}: ${failure}`);
       }
     }
     throw new CuratorError(failures.join(' | ') || 'No curator route available');
@@ -889,7 +939,7 @@ export class WikiJobs {
       try {
         const run = (prompt: string) => {
           this.assertActive(job, signal);
-          return this.options.run(target, prompt, job.domain, signal);
+          return this.call(job, target, 'memory', prompt, signal);
         };
         const basePromptInput = {
           projectName: project.name,
@@ -977,6 +1027,7 @@ export class WikiJobs {
       } catch (err) {
         if (signal.aborted || this.options.blocked() || err instanceof VaultError) throw err;
         this.options.log?.(`Wiki memory curator attempt ${job.attempts + 1} failed on ${target.provider}`);
+        this.trace(job.domain, job.project_id, `! memory attempt ${job.attempts + 1} failed on ${target.provider}`);
       }
     }
     return { memoryPages: {}, supersededAdrs: [], notices: [], consumedCandidateIds: [] };

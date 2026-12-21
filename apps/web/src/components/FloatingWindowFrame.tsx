@@ -33,6 +33,7 @@ import {
   useFloatingDockOrder,
   useFloatingWindowStack,
 } from '../lib/floatingWindows';
+import { useFloatInsets } from '../lib/floatInsets';
 
 const HANDLES: Array<[string, CSSProperties]> = [
   ['n', { top: -3, left: 8, right: 8, height: 6, cursor: 'ns-resize' }],
@@ -125,6 +126,7 @@ export function FloatingWindowFrame({
   const stack = useFloatingWindowStack();
   const dock = useFloatingDock();
   const dockOrder = useFloatingDockOrder();
+  const insets = useFloatInsets();
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
   const [geom, setGeom] = useState<Geom>(() => {
@@ -156,7 +158,11 @@ export function FloatingWindowFrame({
 
   const fullscreen = vp.w < FULLSCREEN_BELOW;
   const filled = fullscreen || geom.max;
-  const shown = filled ? { ...geom, x: 0, y: 0, w: vp.w, h: vp.h } : clampGeom(geom, vp, bounds);
+  // A filled window stops at the side bars. Narrow screens have no room to spare for the right panel.
+  const right = !fullscreen && vp.w - insets.left - insets.right >= bounds.minW ? insets.right : 0;
+  const shown = filled
+    ? { ...geom, x: insets.left, y: 0, w: vp.w - insets.left - right, h: vp.h }
+    : clampGeom(geom, vp, bounds);
   const z = stack.indexOf(windowKey) + 1;
   const dockIndex = dockOrder.indexOf(windowKey);
 
@@ -298,10 +304,13 @@ export function FloatingWindowFrame({
             type="button"
             data-floating-window={windowKey}
             data-note-window={dataNoteWindowId}
-            className="pointer-events-auto flex items-center gap-1.5 max-w-[15rem] px-2.5 py-1 rounded-lg shadow-xl font-mono text-[11px] niu-hover-surface"
+            className="pointer-events-auto flex items-center gap-1.5 max-w-[15rem] px-2.5 py-1 rounded-lg shadow-xl font-mono text-[11px] hover:brightness-125"
             style={{
-              backgroundColor: t.bgChrome,
-              border: `1px solid ${t.border}`,
+              // Quick Edit note chips get an accent border and tint over the opaque chrome colour.
+              background: dataNoteWindowId === undefined
+                ? t.bgChrome
+                : `linear-gradient(${t.blue}2e, ${t.blue}2e), ${t.bgChrome}`,
+              border: `1px solid ${dataNoteWindowId === undefined ? t.border : t.blue}`,
               color: t.textPrimary,
               order: dockIndex >= 0 ? dockIndex : dockOrder.length,
             }}
