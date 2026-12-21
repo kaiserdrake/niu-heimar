@@ -2,37 +2,47 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { HubDatabase } from '../src/db.js';
 import { migrationPreview } from '../src/vault/maintenance.js';
-import { VaultService } from '../src/vault/service.js';
+import { VaultService, WIKI_WRITE_PROTECTED } from '../src/vault/service.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import Fastify from 'fastify';
-import { checkCommandGuard } from '../src/guard.js';
-import type { McpServerConfig, ProjectConfig } from '../src/types.js';
+import { McpAccess } from '../src/mcp/access.js';
+import { buildMcpLaunch, McpLaunchManager } from '../src/mcp/launch.js';
+import { resolveMcpName } from '../src/mcp/builtins.js';
+import { checkCommandGuard, isMcpAllowedInDomain } from '../src/guard.js';
+import type { ProjectConfig } from '../src/types.js';
 import { registerSessionMcps } from '../src/vault/mcp.js';
 import { doc, setup, PROJECTS, SESSIONS } from './vaultHelpers.js';
 
-test('MCP discovery replaces legacy commands and binds every tool to the stored domain', async t => {
+test('Built-in vault MCP binds every tool to the stored domain', async t => {
   const e = setup({ project: id => PROJECTS[id] });
-  const app = Fastify();
+  const logs: string[] = [];
+  const app = Fastify({ logger: { stream: { write(line: string) { logs.push(line); } } } });
   t.after(async () => { await app.close(); e.cleanup(); });
-  const servers = ['github', 'notebooklm-mcp', 'obsidian-vault-mcp'].map(id => ({
-    id, name: id, enabled: true, workAllowed: true, transport: 'stdio', scope: 'workspace',
-    command: id + ' --vault /shared', description: '',
-  } as McpServerConfig));
   const sessions = { ...SESSIONS, x1: { id: 'x1', domain: 'EXTRAS' as const, projectId: 'px' } };
-  registerSessionMcps(app, e.vault, id => sessions[id as keyof typeof sessions], () => servers, 'http://localhost');
-  assert.ok(!(await app.inject('/api/mcps')).body.includes('obsidian-vault-mcp --vault'));
-  assert.equal((await app.inject('/api/mcps?sessionId=unknown')).statusCode, 404);
+  const scoped = registerSessionMcps(app, e.vault, id => sessions[id as keyof typeof sessions], 'http://localhost');
+  assert.equal(scoped('unknown'), null);
+  const github = resolveMcpName('github')!;
+  const notebook = { id: 'notebooklm-mcp', name: 'Notebook', description: '', createdAt: '',
+    transport: 'stdio' as const, enabled: true, workAllowed: true };
+  const candidates = [github, notebook, resolveMcpName('obsidian-vault-mcp')!];
+  assert.deepEqual(candidates.filter(m => isMcpAllowedInDomain(m, 'WORK')).map(m => m.id), ['obsidian-vault-mcp']);
+  assert.ok(isMcpAllowedInDomain(github, 'PERSONAL'));
+  assert.ok(isMcpAllowedInDomain(github, 'EXTRAS'));
   assert.equal(checkCommandGuard('gh auth status', { domain: 'WORK' } as ProjectConfig).allowed, false);
   const notes = Object.values(sessions).map(s => e.vault.create({
     title: s.id, domain: s.domain, markdown: 'secret ' + s.id, isProposal: false, folder: '',
   }));
   for (const session of Object.values(sessions)) {
-    const configs = (await app.inject('/api/mcps?sessionId=' + session.id)).json().servers;
-    if (session.domain === 'WORK') assert.deepEqual(configs.map((m: McpServerConfig) => m.id), ['obsidian-vault-mcp']);
-    const config = configs.find((m: McpServerConfig) => m.id === 'obsidian-vault-mcp');
-    assert.equal(config.command, undefined);
+    const config = scoped(session.id);
+    assert.ok(config && config.transport === 'http');
+    for (const method of ['GET', 'HEAD', 'DELETE'] as const) {
+      const response = await app.inject({ method, url: new URL(config.url).pathname });
+      assert.equal(response.statusCode, 405);
+      assert.equal(response.headers.allow, 'POST');
+    }
+    assert.ok(!logs.join('').includes(new URL(config.url).pathname));
     const call = async (name: string, args = {}) => (await app.inject({
       method: 'POST', url: new URL(config.url).pathname,
       payload: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
@@ -58,7 +68,11 @@ test('MCP discovery replaces legacy commands and binds every tool to the stored 
       assert.equal(proposal.relPath, 'WORK/Wiki/Projects/Work Project/proposals/work-plan.md');
       const edited = await call('save_note', { id: 'Proposals/work-plan.md', baseHash: proposal.textHash,
         baseVersion: 1, markdown: 'updated plan' });
-      assert.equal(JSON.parse(edited.content[0].text).markdown, 'updated plan');
+      // A former path resolves the filed proposal but cannot bypass Wiki protection.
+      assert.equal(edited.isError, true);
+      assert.equal(edited.content[0].text, WIKI_WRITE_PROTECTED);
+      const read = await call('read_note', { id: 'Proposals/work-plan.md' });
+      assert.equal(JSON.parse(read.content[0].text).markdown, 'plan');
     }
   }
 });
@@ -128,4 +142,57 @@ test('dry-run previews legacy fields and decisions without writing files or data
   assert.equal(item.decision.decision, 'approved');
   for (const field of ['aliases', 'autosave_stamp', 'project_id', 'folder', 'status', 'version'])
     assert.ok(item.changes.includes(field), field);
+});
+
+test('agent vault URL survives route and database reopen until the agent is removed', async t => {
+  const e = setup();
+  t.after(e.cleanup);
+  const db = e.db;
+  db.createSession({ id: 'w1', title: 'Vault', projectId: 'pw', projectDomain: 'WORK',
+    worktreeEnabled: false, worktreeBranch: null, worktreePath: null });
+  const run = db.upsertAgentRun({ id: 'w1:t3', sessionId: 'w1', herdrId: 't3', parentAgentId: 'w1:t1',
+    name: 'Worker', role: 'developer', provider: 'claude', model: 'default', status: 'idle', summary: '' });
+  function open(hub: HubDatabase) {
+    const app = Fastify();
+    const lookup = (id: string) => SESSIONS[id];
+    const access = new McpAccess(hub, [], lookup, () => {});
+    const scoped = registerSessionMcps(app, e.vault, lookup, 'http://localhost', undefined, hub);
+    const manager = new McpLaunchManager(hub, access, scoped, [], 'http://localhost', '', () => {});
+    return { app, manager, access };
+  }
+  const first = open(db);
+  const launch = buildMcpLaunch({ provider: run.provider, role: run.role, sessionId: run.session_id }, first.manager);
+  launch.bind(run);
+  const config = launch.args[launch.args.indexOf('--mcp-config') + 1];
+  const url = new URL(JSON.parse(fs.readFileSync(config, 'utf8')).mcpServers['obsidian-vault-mcp'].url);
+  const ping = { method: 'POST' as const, url: url.pathname, payload: { id: 1, method: 'ping' } };
+  assert.equal((await first.app.inject(ping)).statusCode, 200);
+  const token = fs.readFileSync(path.join(path.dirname(config), 'agent.header'), 'utf8').trim().split(' ')[1];
+  const inflight = buildMcpLaunch({ provider: run.provider, sessionId: 'w1' }, first.manager);
+  const pendingConfig = inflight.args[inflight.args.indexOf('--mcp-config') + 1];
+  await first.app.close();
+  const reopened = new HubDatabase(path.dirname(db.dbPath));
+  const second = open(reopened);
+  try {
+    assert.ok(fs.existsSync(pendingConfig), 'constructor must leave live launches intact');
+    second.manager.cleanupUnbound();
+    assert.equal(fs.existsSync(pendingConfig), false);
+    inflight.cleanup();
+    await assert.rejects(second.manager.reconcile(async () => { throw new Error('hc unavailable'); }));
+    assert.equal((await second.app.inject(ping)).statusCode, 503);
+    assert.throws(() => second.access.authenticate(token));
+    await second.manager.reconcile(async () => [{ address: 't3', labels: { session: 'w1' }, state: 'live' }]);
+    assert.equal(second.access.authenticate(token).run_id, run.id);
+    assert.equal((await second.app.inject(ping)).statusCode, 200);
+    assert.ok(second.manager.status(run).mcpBuiltins.includes('obsidian-vault-mcp'));
+    await second.manager.reconcile(async () => []);
+    assert.throws(() => second.access.authenticate(token));
+    assert.equal((await second.app.inject(ping)).statusCode, 404);
+    reopened.deleteAgentRun(run.id);
+    assert.equal((await second.app.inject(ping)).statusCode, 404);
+    assert.equal(fs.existsSync(config), false);
+  } finally {
+    await second.app.close();
+    reopened.db.close();
+  }
 });

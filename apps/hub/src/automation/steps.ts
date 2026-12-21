@@ -346,7 +346,8 @@ export function validateAutomationDefinition(
           errors.push({ stepId: step.id, field: 'skillSlug', message: 'skillSlug is required.', code: 'validation' });
         } else {
           const domain = step.target === 'headless' ? 'PERSONAL' : staticSessionDomain(deps.sessions, step.sessionId);
-          const picked = withPickedSkill('', step.skillSlug, domain, deps.skillsService.listSkills(domain), mcpServers);
+          const picked = withPickedSkill('', step.skillSlug, domain, deps.skillsService.listSkills(domain),
+            mcpServers, undefined, step.target === 'headless');
           if (picked === null) {
             errors.push({
               stepId: step.id,
@@ -706,7 +707,15 @@ export async function executeStep(
       const skills = deps.skillsService.listSkills(domain);
       const mcpServers = deps.getMcpServers();
       const basePrompt = step.promptTemplate ? render(step.promptTemplate, ctx, logs) : '';
-      const composed = withPickedSkill(basePrompt, step.skillSlug, domain, skills, mcpServers);
+      const composed = withPickedSkill(basePrompt, step.skillSlug, domain, skills, mcpServers, (_slug, ids) => {
+        // Headless automations have no session selection and cannot prompt.
+        const session = sessionId ? deps.sessions.getSession(sessionId) : null;
+        const selected: unknown = JSON.parse(session?.mcp_connections_json ?? '[]');
+        if (!session || session.status !== 'active' || !Array.isArray(selected) ||
+            ids.some(id => !selected.includes(id))) {
+          throw new Error('Automation skill requires an MCP connection outside the active session selection.');
+        }
+      }, step.target === 'headless');
       if (composed === null) {
         throw new Error(`Skill "${step.skillSlug}" is unavailable, unverified, or blocked in domain "${domain}".`);
       }

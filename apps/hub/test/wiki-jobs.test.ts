@@ -570,13 +570,11 @@ test('wiki pages follow the project within a domain and use domain-local content
 
 test('the vault MCP can write to Wiki user folders and read protected project pages', async (t) => {
   const e = env(t);
-  registerSessionMcps(e.app, e.vault, id => SESSIONS[id], () => [{
-    id: 'obsidian-vault-mcp', name: 'obsidian-vault-mcp', transport: 'http',
-    scope: 'hub', enabled: true, workAllowed: true, description: '',
-  }], 'http://localhost');
+  const scoped = registerSessionMcps(e.app, e.vault, id => SESSIONS[id], 'http://localhost');
   e.vault.saveWiki(p1, null, '# Protected');
   const wiki = e.vault.detail('wiki-p1');
-  const config = (await e.app.inject('/api/mcps?sessionId=s1')).json().servers[0];
+  const config = scoped('s1');
+  assert.ok(config && config.transport === 'http');
   const call = async (name: string, args: object) => (await e.app.inject({
     method: 'POST', url: new URL(config.url).pathname,
     payload: { id: 1, method: 'tools/call', params: { name, arguments: args } },

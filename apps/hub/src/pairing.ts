@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const hash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
@@ -148,9 +148,9 @@ export function isPairingRequiredForRequest(req: FastifyRequest): boolean {
   return requiresCredentials(req);
 }
 
-function currentClient(req: FastifyRequest) {
+function currentClient(req: FastifyRequest, cookieOnly = false) {
   const cookie = req.headers.cookie?.match(/(?:^|;\s*)niu_pair=([^;]+)/)?.[1];
-  const bearer = req.headers.authorization?.match(/^Bearer\s+(\S+)$/i)?.[1];
+  const bearer = cookieOnly ? undefined : req.headers.authorization?.match(/^Bearer\s+(\S+)$/i)?.[1];
   if (!cookie && !bearer) return;
   const clients = readPairingState().clients;
   for (const token of [cookie, bearer]) {
@@ -158,6 +158,23 @@ function currentClient(req: FastifyRequest) {
     const digest = hash(token);
     const client = clients.find(c => c.tokenHash === digest);
     if (client) return client;
+  }
+}
+
+export function hasPairedClient(req: FastifyRequest) {
+  return pairingMode() !== 'off' && !!currentClient(req);
+}
+
+export function hasPairedBrowser(req: FastifyRequest) {
+  return pairingMode() !== 'off' && !!currentClient(req, true);
+}
+
+export async function requirePairedBrowser(req: FastifyRequest, reply: FastifyReply) {
+  if (pairingMode() === 'off') {
+    return reply.code(403).send({ error: 'MCP changes require browser pairing. Enable pairing and pair this browser first.' });
+  }
+  if (!hasPairedBrowser(req)) {
+    return reply.code(401).send({ error: 'Pair this browser to make MCP changes.', code: 'pairing_required' });
   }
 }
 

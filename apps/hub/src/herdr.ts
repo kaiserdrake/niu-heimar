@@ -1,3 +1,5 @@
+import { buildMcpLaunch, type McpLaunch, type McpLaunchManager } from './mcp/launch.js';
+import { resolveMcpName } from './mcp/builtins.js';
 import { compactImages, imageMarkdown, toolImages, type SaveImage } from './traceImages.js';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
@@ -113,6 +115,8 @@ export function withPickedSkill(
   domain: DomainName,
   skills: SkillRecord[],
   mcpServers: McpServerConfig[] = [],
+  checkConnections?: (slug: string, ids: string[]) => void,
+  toolless = false,
 ) {
   if (slug === undefined) return message;
   if (typeof slug !== 'string' || !slug.trim()) return null;
@@ -123,18 +127,21 @@ export function withPickedSkill(
   let domains: unknown;
   try { domains = JSON.parse(skill.domains_json); } catch { return null; }
   if (!Array.isArray(domains) || !domains.includes(domain)) return null;
-  if (domain === 'WORK') {
-    if (skill.verified !== 1) return null;
-    let requiredMcps: unknown;
-    try { requiredMcps = JSON.parse(skill.required_mcps_json); } catch { return null; }
-    if (!Array.isArray(requiredMcps)) return null;
-    for (const mcpId of requiredMcps) {
-      if (typeof mcpId !== 'string') return null;
-      const cfg = mcpServers.find((m) => m.id === mcpId || m.name === mcpId);
-      if (!cfg) return null;
-      if (!isMcpAllowedInDomain(cfg, 'WORK')) return null;
+  if (domain === 'WORK' && skill.verified !== 1) return null;
+  let requiredMcps: unknown;
+  try { requiredMcps = JSON.parse(skill.required_mcps_json ?? '[]'); } catch { return null; }
+  if (!Array.isArray(requiredMcps)) return null;
+  const connections = new Set<string>();
+  for (const id of requiredMcps) {
+    if (typeof id !== 'string') return null;
+    const cfg = resolveMcpName(id, mcpServers);
+    if (!cfg || !isMcpAllowedInDomain(cfg, domain)) return null;
+    if (!('kind' in cfg)) {
+      if (toolless) return null; // Headless runs cannot reach user connections.
+      connections.add(cfg.id);
     }
   }
+  if (connections.size) checkConnections?.(skill.slug, [...connections]);
   return `${message}\n\n---\n[Skill ${skill.slug} — ${skill.name}]\n${skill.prompt_template}`;
 }
 
@@ -194,6 +201,7 @@ export function providerToCliBinary(
   model: string,
   options?: {
     task?: string;
+    mcp?: Pick<McpLaunch, 'args'>;
     effort?: string;
     effortLaunch?: ProbedEffortLaunch;
     bypassPermissions?: boolean;
@@ -214,7 +222,8 @@ export function providerToCliBinary(
       if (mode === 'auto') args.push('--dangerously-skip-permissions');
       else if (mode === 'accept-edits') args.push('--permission-mode', 'acceptEdits');
       else if (mode === 'plan') args.push('--permission-mode', 'plan');
-      if (task) args.push(task);
+      if (options?.mcp) args.push(...options.mcp.args);
+      if (task) args.push(...(options?.mcp ? ['--'] : []), task);
       return args;
     }
     case 'gemini-neon': {
@@ -233,7 +242,8 @@ export function providerToCliBinary(
         args.push('--approve-for-me');
         for (const dir of options?.addDirs || []) args.push('--add-dir', dir);
       }
-      if (task) args.push(task);
+      if (options?.mcp) args.push(...options.mcp.args);
+      if (task) args.push(...(options?.mcp ? ['--'] : []), task);
       return args;
     }
     case 'opencode': {
@@ -261,7 +271,7 @@ export function providerToCliBinary(
   }
 }
 
-function providerToHeadlessArgs(
+export function providerToHeadlessArgs(
   provider: ProviderId,
   model: string,
   prompt: string,
@@ -269,6 +279,7 @@ function providerToHeadlessArgs(
   addDirs: string[] = [],
   effort?: string,
   effortLaunch?: ProbedEffortLaunch,
+  mcp?: Pick<McpLaunch, 'args'>,
 ): { cmd: string; args: string[]; streamMode: 'agy-json' | 'claude-json' | 'plain' } {
   const trimmed = (model || '').trim();
   const hasExplicitModel = Boolean(trimmed && trimmed !== 'default' && trimmed !== 'auto');
@@ -309,15 +320,16 @@ function providerToHeadlessArgs(
       return {
         cmd: 'claude',
         streamMode: 'claude-json',
-        args: hasExplicitModel
-          ? ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--model', resolvedModel, ...effortFlags, ...addDirFlags]
-          : ['-p', prompt, '--output-format', 'stream-json', '--verbose', ...effortFlags, ...addDirFlags],
+        args: ['-p', '--output-format', 'stream-json', '--verbose',
+          ...(hasExplicitModel ? ['--model', resolvedModel] : []), ...effortFlags, ...addDirFlags,
+          ...(mcp?.args ?? ['--strict-mcp-config']), ...(prompt ? ['--', prompt] : [])],
       };
     case 'codex':
       return {
         cmd: 'codex',
         streamMode: 'plain',
-        args: [...effortFlags, 'exec', ...(hasExplicitModel ? ['--model', resolvedModel] : []), prompt],
+        args: [...effortFlags, 'exec', ...(hasExplicitModel ? ['--model', resolvedModel] : []),
+          ...(mcp?.args ?? []), '--', prompt],
       };
     case 'opencode': {
       const args = ['run', ...effortFlags];
@@ -751,6 +763,7 @@ export function interactiveAgentCwd(requested: string): string {
 }
 
 export class HerdrCoreBridge {
+  mcpLauncher?: McpLaunchManager;
   private readonly bin: string;
 
   constructor(
@@ -983,6 +996,7 @@ export class HerdrCoreBridge {
   }
 
   async spawnInteractiveAgent(params: {
+    preparedMcp?: McpLaunch;
     provider: ProviderId;
     model: string;
     effort?: string;
@@ -997,8 +1011,9 @@ export class HerdrCoreBridge {
     permissionMode?: PermissionMode;
     /** Folders outside cwd that a sandboxed agent may write to. */
     addDirs?: string[];
-  }): Promise<{ herdrId: string; simulated: boolean; output: string; terminal?: HcTerminalInfo | null }> {
+  }): Promise<{ herdrId: string; simulated: boolean; output: string; terminal?: HcTerminalInfo | null; mcp?: McpLaunch }> {
     const cwd = interactiveAgentCwd(params.cwd);
+    const mcp = params.preparedMcp ?? buildMcpLaunch(params, this.mcpLauncher);
     const fullTask = params.task?.trim()
       ? params.parentHerdrId
         ? `${params.task.trim()}\n\nWhen finished, report back with: ${this.bin} send ${params.parentHerdrId} "<summary>"`
@@ -1006,7 +1021,8 @@ export class HerdrCoreBridge {
       : undefined;
 
     const cli = providerToCliBinary(params.provider, params.model, {
-      task: fullTask,
+      mcp,
+      task: fullTask && mcp.recipe ? fullTask + '\n\n' + mcp.recipe : fullTask,
       effort: params.effort,
       effortLaunch: this.probedEffortLaunch?.(params.provider, params.model, params.effort, 'tui'),
       bypassPermissions: params.bypassPermissions,
@@ -1052,7 +1068,7 @@ export class HerdrCoreBridge {
         const parsed = JSON.parse(stdout) as { address?: string; terminal?: { address?: string } };
         herdrId = parsed.address || parsed.terminal?.address || '';
       } catch {
-        const idMatch = /\b(t\d+|hc-\w+)\b/.exec(stdout);
+        const idMatch = /\b(t\d[a-z0-9]*|hc-\w+)\b/.exec(stdout);
         herdrId = idMatch ? idMatch[1] : '';
       }
       if (herdrId && params.provider === 'claude' && cli.includes('--dangerously-skip-permissions')) {
@@ -1063,17 +1079,18 @@ export class HerdrCoreBridge {
           // The blocked-prompt fallback still offers manual choices.
         }).finally(() => this.claudeStartups.delete(herdrId));
       }
-      if (!herdrId) {
-        herdrId = `t${Math.floor(10 + Math.random() * 89)}`;
-      }
-      const terminal = await this.getTerminal(herdrId);
+      if (!herdrId) throw new Error('hc returned no terminal address');
+      // Do not wait for a Codex approval screen before binding its MCP token.
+      const terminal = await this.getTerminal(herdrId, { timeout: 2000, inspectPrompt: false });
       return {
         herdrId,
         simulated: false,
+        mcp,
         output: `Live hc PTY ${herdrId} (${params.provider}/${params.model || 'default'})`,
         terminal,
       };
     } catch (err) {
+      mcp.cleanup();
       const fallbackId = `t${Math.floor(10 + Math.random() * 89)}`;
       return {
         herdrId: fallbackId,
@@ -1160,8 +1177,17 @@ export class HerdrCoreBridge {
     cwd: string;
     task: string;
     reportTo?: string;
+    sessionId?: string;
   }): Promise<{ herdrId: string; simulated: boolean; output: string }> {
+    const sessionId = params.sessionId ?? this.mcpLauncher?.parentSession(params.reportTo);
+    if (sessionId && this.mcpLauncher) {
+      const spawned = await this.spawnInteractiveAgent({ ...params, sessionId, sessionTitle: sessionId,
+        role: 'worker', name: 'Worker', parentHerdrId: params.reportTo });
+      if (!spawned.simulated) this.mcpLauncher.recordWorker(sessionId, spawned.herdrId, params, spawned.mcp);
+      return { herdrId: spawned.herdrId, simulated: spawned.simulated, output: spawned.output };
+    }
     const cli = providerToCliBinary(params.provider, params.model, {
+      mcp: buildMcpLaunch({ provider: params.provider }),
       task: params.reportTo
         ? `${params.task}\n\nWhen finished, report back with: ${this.bin} send ${params.reportTo} "<summary>"`
         : params.task,
@@ -1239,6 +1265,8 @@ export class HerdrCoreBridge {
     message: string,
     fallback?: {
       provider: ProviderId;
+      sessionId?: string;
+      ptyRecipe?: string;
       model: string;
       effort?: string;
       cwd: string;
@@ -1282,7 +1310,9 @@ export class HerdrCoreBridge {
     }
 
     try {
-      const { stdout } = await execFileAsync(this.bin, ['send', '--json', herdrId, message], {
+      // Interactive credentials must never carry over to the headless fallback.
+      const interactive = fallback?.ptyRecipe ? fallback.ptyRecipe + '\n\n' + message : message;
+      const { stdout } = await execFileAsync(this.bin, ['send', '--json', herdrId, interactive], {
         timeout: 10_000,
         env: buildHcEnv(),
       });
@@ -1332,6 +1362,8 @@ export class HerdrCoreBridge {
       // Direct headless CLI fallback with live NDJSON streaming for agy & claude
       const resolvedCwd = expandHome(fallback.cwd);
       const cwd = fs.existsSync(resolvedCwd) ? resolvedCwd : process.cwd();
+      const mcp = buildMcpLaunch({ provider: fallback.provider, sessionId: fallback.sessionId, headless: true },
+        this.mcpLauncher);
       const { cmd, args, streamMode } = providerToHeadlessArgs(
         fallback.provider,
         fallback.model,
@@ -1340,9 +1372,10 @@ export class HerdrCoreBridge {
         fallback.addDirs || [],
         fallback.effort,
         this.probedEffortLaunch?.(fallback.provider, fallback.model, fallback.effort, 'run'),
+        mcp,
       );
 
-      return await new Promise((resolve) => {
+      return await new Promise<Awaited<ReturnType<HerdrCoreBridge['sendMessage']>>>((resolve) => {
         const child = spawn(cmd, args, {
           cwd,
           env: { ...process.env, PATH: `${process.env.HOME || '/root'}/.local/bin:${process.env.PATH || ''}` },
@@ -1609,7 +1642,7 @@ export class HerdrCoreBridge {
 
         child.on('error', (err) => finish(1, null, err));
         child.on('close', (code, signal) => finish(code, signal));
-      });
+      }).finally(mcp.cleanup);
     }
   }
 

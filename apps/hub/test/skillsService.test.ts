@@ -59,40 +59,10 @@ function createTestEnv(t: test.TestContext) {
   );
 
   const db = new HubDatabase(stateDir);
-  const mcpServers: McpServerConfig[] = [
-    {
-      id: 'herdr-core',
-      name: 'herdr-core',
-      transport: 'stdio',
-      domains: ['WORK', 'PERSONAL', 'EXTRAS'],
-      workAllowed: true,
-      enabled: true,
-    },
-    {
-      id: 'github',
-      name: 'github',
-      transport: 'stdio',
-      domains: ['PERSONAL'],
-      workAllowed: false,
-      enabled: true,
-    },
-    {
-      id: 'notebooklm-mcp',
-      name: 'notebooklm-mcp',
-      transport: 'stdio',
-      domains: ['PERSONAL'],
-      workAllowed: false,
-      enabled: true,
-    },
-    {
-      id: 'personal-only',
-      name: 'personal-only',
-      transport: 'stdio',
-      domains: ['PERSONAL'],
-      workAllowed: false,
-      enabled: true,
-    },
-  ];
+  const mcpServers: McpServerConfig[] = ['notebooklm-mcp', 'personal-only'].map(id => ({
+    id, name: id, description: '', transport: 'stdio', command: 'example',
+    workAllowed: false, enabled: true, createdAt: new Date().toISOString(),
+  }));
 
   const service = new SkillsService({
     db,

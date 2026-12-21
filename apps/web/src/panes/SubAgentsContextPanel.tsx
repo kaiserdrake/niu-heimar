@@ -1,6 +1,7 @@
 import { usePlugins } from '../plugins/PluginProvider';
 import { useEffect, useState, useMemo, useRef } from 'react';
 import {
+  AlertTriangle,
   GitFork,
   List,
   Play,
@@ -11,12 +12,13 @@ import {
   LocateFixed,
 } from 'lucide-react';
 import { buildAgentGraph, countFolded, effectiveStatus, type AgentBranch } from '../lib/agentGraph';
+import { getAgentMcpInfo } from '../lib/mcpConnections';
 import { hubFetch } from '../api';
 import { isUnackedError } from '../../../hub/src/sessionWaiting';
 import { agentDot } from '../lib/sessionDot';
 import { isLightTheme, getAgentStatusColor, getProviderColor, type ThemeTokens } from '../theme';
 import { HerdrTerminalPromptBar } from '../components/HerdrTerminalPromptBar';
-import type { ChatAttachment, AgentEdge, AgentNode } from '../types';
+import type { ChatAttachment, AgentEdge, AgentNode, McpServerConfig, SessionAgentMcpInfo } from '../types';
 import { CustomPluginPane } from '../panes/CustomPluginPane';
 import { FileManagerPane } from './FileManagerPane';
 import type { ToastItem } from '../components/Toast';
@@ -103,6 +105,8 @@ export function SubAgentsContextPanel({
   onOpenInNotes,
   onInsertReference,
   onOpenProposalSession,
+  mcpServers = [],
+  agentMcps = [],
   t,
 }: {
   ptySlots: [string | null, string | null];
@@ -137,6 +141,8 @@ export function SubAgentsContextPanel({
   onOpenInNotes: (noteId: string, compare?: boolean) => void;
   onInsertReference: (text: string) => void;
   onOpenProposalSession?: (sessionId?: string | null) => void;
+  mcpServers?: McpServerConfig[];
+  agentMcps?: SessionAgentMcpInfo[];
   t: ThemeTokens;
 }) {
   const now = useNow();
@@ -259,6 +265,15 @@ export function SubAgentsContextPanel({
     ? plugins.find((p) => `plugin:${p.id}` === mode)
     : undefined;
 
+  const mcpNameById = useMemo(
+    () => new Map(mcpServers.map((m) => [m.id, m.name])),
+    [mcpServers]
+  );
+  const agentMcpByHerdrId = useMemo(
+    () => new Map(agentMcps.map((a) => [a.herdrId, a])),
+    [agentMcps]
+  );
+
   const { root } = useMemo(
     () => agentsView === 'graph' ? buildAgentGraph(agents, edges, now) : { root: null, finished: 0 },
     [agentsView, agents, edges, now]
@@ -286,6 +301,15 @@ export function SubAgentsContextPanel({
     const inSlot2 = isWorker && resolvedSlotIds[1] === ag.herdr_id;
     const pinned1 = isWorker && ptySlots[0] === ag.herdr_id;
     const pinned2 = isWorker && ptySlots[1] === ag.herdr_id;
+    const mcpInfo = getAgentMcpInfo(ag, agentMcpByHerdrId.get(ag.herdr_id));
+    const mcpTooltipParts = [
+      ag.summary || ag.name,
+      mcpInfo.builtins.length ? `Built-ins: ${mcpInfo.builtins.join(', ')}` : '',
+      mcpInfo.grants.length
+        ? `Grants: ${mcpInfo.grants.map((id) => mcpNameById.get(id) ?? id).join(', ')}`
+        : '',
+      mcpInfo.warnings.length ? `Warnings: ${mcpInfo.warnings.join('; ')}` : '',
+    ].filter(Boolean);
 
     return (
       <div key={ag.id} className={lead ? '' : 'relative pl-5 pt-1.5 min-w-[210px]'}>
@@ -299,7 +323,7 @@ export function SubAgentsContextPanel({
           </>
         )}
         <div
-          title={ag.summary || ag.name}
+          title={mcpTooltipParts.join('\n')}
           data-hc-sidebar-agent={ag.herdr_id}
           onClick={() => {
             onSelectNode(ag.herdr_id);
@@ -312,12 +336,12 @@ export function SubAgentsContextPanel({
           }}
           onContextMenu={e => openAgentMenu(e, ag)}
           style={{
-            height: compact ? 28 : 46,
+            minHeight: compact ? 28 : 46,
             backgroundColor: selectedNodeId === ag.herdr_id ? t.bgElevated : t.bgChrome,
             border: `1.5px solid ${borderColor(ag)}`,
             transition: DONE_FADE,
           }}
-          className="flex flex-col justify-center rounded-lg px-2 cursor-pointer"
+          className="flex flex-col justify-center rounded-lg px-2 py-1 cursor-pointer"
         >
           <div className="flex items-center gap-1.5 text-xs font-semibold">
             <span className="truncate" style={{ color: t.textPrimary }}>
@@ -362,6 +386,48 @@ export function SubAgentsContextPanel({
           {!compact && (
             <div className="text-[10px] font-mono truncate" style={{ color: pColor }}>
               {ag.provider}{ag.model && '/' + ag.model}
+            </div>
+          )}
+          {!compact && mcpInfo.hasAny && (
+            <div className="mt-1 flex items-center flex-wrap gap-1 text-[9.5px] font-mono">
+              {mcpInfo.warnings.map((w) => (
+                <span
+                  key={w}
+                  className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded"
+                  style={{
+                    backgroundColor: `${t.yellow}20`,
+                    color: t.yellow,
+                    border: `1px solid ${t.yellow}55`,
+                  }}
+                >
+                  <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                  <span className="truncate max-w-[165px]">{w}</span>
+                </span>
+              ))}
+              {mcpInfo.builtins.length > 0 && (
+                <span
+                  className="px-1 py-0.2 rounded truncate max-w-[165px]"
+                  style={{
+                    backgroundColor: t.bgMain,
+                    color: t.textMuted,
+                    border: `1px solid ${t.borderSubtle}`,
+                  }}
+                >
+                  built-ins: {mcpInfo.builtins.join(', ')}
+                </span>
+              )}
+              {mcpInfo.grants.length > 0 && (
+                <span
+                  className="px-1 py-0.2 rounded truncate max-w-[165px]"
+                  style={{
+                    backgroundColor: `${t.cyan}18`,
+                    color: t.cyan,
+                    border: `1px solid ${t.cyan}44`,
+                  }}
+                >
+                  grants: {mcpInfo.grants.map((id) => mcpNameById.get(id) ?? id).join(', ')}
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -655,6 +721,64 @@ export function SubAgentsContextPanel({
                       {ag.provider}/{ag.model}{!alert && ` · ${displayedStatus(ag)}`}
                     </div>
                     {ag.status === 'error' && <div className="mb-1">{errorAction(ag)}</div>}
+                    {(() => {
+                      const mcpInfo = getAgentMcpInfo(ag, agentMcpByHerdrId.get(ag.herdr_id));
+                      if (!mcpInfo.hasAny) return null;
+                      return (
+                        <div className="mb-1.5 space-y-1 text-[10px]">
+                          {mcpInfo.warnings.map((w) => (
+                            <div
+                              key={w}
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5"
+                              style={{
+                                backgroundColor: `${t.yellow}20`,
+                                color: t.yellow,
+                                border: `1px solid ${t.yellow}55`,
+                              }}
+                            >
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              <span>{w}</span>
+                            </div>
+                          ))}
+                          {mcpInfo.builtins.length > 0 && (
+                            <div className="flex items-center flex-wrap gap-1">
+                              <span style={{ color: t.textMuted }}>Built-ins:</span>
+                              {mcpInfo.builtins.map((id) => (
+                                <span
+                                  key={id}
+                                  className="px-1.5 py-0.2 rounded"
+                                  style={{
+                                    backgroundColor: t.bgMain,
+                                    color: t.textSecondary,
+                                    border: `1px solid ${t.borderSubtle}`,
+                                  }}
+                                >
+                                  {id}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {mcpInfo.grants.length > 0 && (
+                            <div className="flex items-center flex-wrap gap-1">
+                              <span style={{ color: t.textMuted }}>Grants:</span>
+                              {mcpInfo.grants.map((id) => (
+                                <span
+                                  key={id}
+                                  className="px-1.5 py-0.2 rounded"
+                                  style={{
+                                    backgroundColor: `${t.cyan}18`,
+                                    color: t.cyan,
+                                    border: `1px solid ${t.cyan}44`,
+                                  }}
+                                >
+                                  {mcpNameById.get(id) ?? id}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                     {ag.summary}
                   </div>
                   <HerdrTerminalPromptBar

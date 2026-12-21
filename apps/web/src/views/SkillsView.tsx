@@ -210,7 +210,7 @@ export function SkillsView({
   t,
 }: {
   skills: SkillRecord[];
-  mcpServers: McpServerConfig[];
+  mcpServers: Pick<McpServerConfig, 'id' | 'name' | 'workAllowed'>[];
   roleKeys: string[];
   syncStatus?: SkillsSyncStatus | null;
   onSyncStatusChange?: (s: SkillsSyncStatus) => void;

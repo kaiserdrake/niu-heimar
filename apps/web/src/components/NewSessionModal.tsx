@@ -1,18 +1,20 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Bot,
   FolderGit2,
   GitBranch,
   Loader2,
+  Plug,
   Plus,
   Server,
   Shield,
   X,
 } from 'lucide-react';
 import type { ThemeTokens } from '../theme';
+import { isConnectionAllowedInDomain } from '../lib/mcpConnections';
 import { resolveLeadTargets } from '../lib/providers';
-import type { ProjectConfig, ProviderEntry, RouteTarget, RoutingConfig } from '../types';
+import type { McpServerConfig, ProjectConfig, ProviderEntry, RouteTarget, RoutingConfig } from '../types';
 import { LeadModelSelector } from './LeadModelSelector';
 import { Modal } from './Modal';
 
@@ -22,6 +24,8 @@ export interface NewSessionPayload {
   worktree: boolean;
   /** Omitted when the user keeps the default Lead. */
   lead?: RouteTarget;
+  /** Enabled, domain-allowed MCP connections selected for the session (empty by default). */
+  mcpConnections?: string[];
 }
 
 export interface NewSessionModalProps {
@@ -30,6 +34,7 @@ export interface NewSessionModalProps {
   worktreeByDefault: boolean;
   routing: RoutingConfig | null;
   providers: ProviderEntry[];
+  mcpServers: McpServerConfig[];
   busy?: boolean;
   error?: string | null;
   onCancel: () => void;
@@ -43,6 +48,7 @@ export function NewSessionModal({
   worktreeByDefault,
   routing,
   providers,
+  mcpServers,
   busy = false,
   error = null,
   onCancel,
@@ -59,6 +65,7 @@ export function NewSessionModal({
   const [worktree, setWorktree] = useState(worktreeByDefault);
 
   const [lead, setLead] = useState<RouteTarget | null>(null);
+  const [selectedMcpIds, setSelectedMcpIds] = useState<string[]>([]);
 
   useEffect(() => {
     setWorktree(worktreeByDefault);
@@ -66,6 +73,25 @@ export function NewSessionModal({
 
   const selectedProject =
     projects.find((p) => p.id === projectId) || projects[0] || null;
+
+  const eligibleMcps = useMemo(() => {
+    if (!selectedProject) return [];
+    return mcpServers.filter((conn) => isConnectionAllowedInDomain(conn, selectedProject.domain));
+  }, [mcpServers, selectedProject]);
+
+  useEffect(() => {
+    const allowedIds = new Set(eligibleMcps.map((c) => c.id));
+    setSelectedMcpIds((prev) => {
+      const next = prev.filter((id) => allowedIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [eligibleMcps]);
+
+  const toggleMcp = (id: string) => {
+    setSelectedMcpIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
 
   const domainColor =
     selectedProject?.domain === 'WORK'
@@ -88,6 +114,7 @@ export function NewSessionModal({
       description: description.trim(),
       worktree,
       lead: lead || undefined,
+      mcpConnections: selectedMcpIds.length > 0 ? selectedMcpIds : undefined,
     });
   };
 
@@ -271,6 +298,107 @@ export function NewSessionModal({
                   : 'WORK domain isolated'}
               </span>
             </div>
+          </div>
+        )}
+
+        {/* Optional MCP Connections */}
+        {selectedProject && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className="flex items-center gap-1.5 text-[11px] font-semibold"
+                style={{ color: t.textSecondary }}
+              >
+                <Plug className="w-3 h-3 shrink-0" />
+                MCP Connections
+              </span>
+              <span className="text-[10px]" style={{ color: t.textMuted }}>
+                {selectedMcpIds.length > 0
+                  ? `${selectedMcpIds.length} selected`
+                  : 'None selected by default'}
+              </span>
+            </div>
+            {eligibleMcps.length === 0 ? (
+              <div
+                className="rounded-lg px-3 py-2 text-[11px]"
+                style={{
+                  backgroundColor: t.bgMain,
+                  border: `1px solid ${t.borderSubtle}`,
+                  color: t.textMuted,
+                }}
+              >
+                No enabled MCP connections available for {selectedProject.domain}.
+              </div>
+            ) : (
+              <div
+                role="group"
+                aria-label="MCP Connections"
+                className="rounded-lg p-1.5 space-y-1 max-h-36 overflow-y-auto"
+                style={{
+                  backgroundColor: t.bgMain,
+                  border: `1px solid ${t.border}`,
+                }}
+              >
+                {eligibleMcps.map((conn) => {
+                  const checked = selectedMcpIds.includes(conn.id);
+                  return (
+                    <label
+                      key={conn.id}
+                      className={`flex items-start gap-2 rounded-md px-2 py-1.5 cursor-pointer transition-colors ${
+                        busy ? 'opacity-50 pointer-events-none' : 'niu-hover-surface'
+                      }`}
+                      style={{
+                        backgroundColor: checked ? `${t.blue}18` : 'transparent',
+                        border: `1px solid ${checked ? `${t.blue}55` : 'transparent'}`,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={busy}
+                        onChange={() => toggleMcp(conn.id)}
+                        className="mt-0.5 accent-current shrink-0"
+                        style={{ color: t.blue }}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-semibold text-[11px]" style={{ color: t.textPrimary }}>
+                            {conn.name}
+                          </span>
+                          <span
+                            className="px-1 py-0.2 rounded text-[9.5px] uppercase"
+                            style={{
+                              backgroundColor: t.bgElevated,
+                              color: t.textMuted,
+                              border: `1px solid ${t.borderSubtle}`,
+                            }}
+                          >
+                            {conn.transport}
+                          </span>
+                          {typeof conn.tokenEstimate === 'number' && (
+                            <span
+                              className="px-1 py-0.2 rounded text-[9.5px]"
+                              style={{
+                                backgroundColor: `${t.cyan}18`,
+                                color: t.cyan,
+                              }}
+                              title="Approximate schema token cost"
+                            >
+                              ~{conn.tokenEstimate.toLocaleString()} tok
+                            </span>
+                          )}
+                        </div>
+                        {conn.description && (
+                          <div className="text-[10.5px] truncate" style={{ color: t.textMuted }}>
+                            {conn.description}
+                          </div>
+                        )}
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 

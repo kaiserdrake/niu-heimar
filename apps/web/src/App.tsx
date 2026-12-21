@@ -70,7 +70,7 @@ import {
   syncViewScale,
 } from './theme';
 import { classifyBlockedOptionResolution, type BlockedResolutionRecord, type NiuTranscriptBlock } from './HerdrChat';
-import type { AgentEdge, AgentNode, Automation, ChatAttachment, DomainName, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchTopicRecord, ResearchTopicSummary, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionRecord, SkillRecord, SkillsSyncStatus, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
+import type { AgentEdge, AgentNode, Automation, ChatAttachment, DomainName, McpRegistry, McpServerConfig, NavId, NewProviderInput, ProjectConfig, ProviderConfig, ProviderEntry, ProviderId, ProvidersStatePayload, ResearchTopicRecord, ResearchTopicSummary, RouteTarget, RoutingConfig, RunActivityItem, IdeLayout, SessionMcpState, SessionRecord, SkillRecord, SkillsSyncStatus, TranscriptBlock, TuiLayoutId, TuiSessionPaneState, VaultNoteRecord, ViewId, WorkspaceMachine } from './types';
 import { normalizeAutomation, type NormalizedAutomation } from './components/automation/helpers';
 import { ResearchTopicsSidebar } from './components/ResearchTopicsSidebar';
 import type { EphemeralResearchDraft } from './views/ResearchView';
@@ -92,6 +92,8 @@ import { inFloatingWindow, requestMinimizeVisibleWindows } from './lib/floatingW
 import { Modal } from './components/Modal';
 import { ModernTooltip } from './components/ModernTooltip';
 import { NewSessionModal, type NewSessionPayload } from './components/NewSessionModal';
+import { SessionMcpBar, SkillMcpConfirmModal } from './components/SessionMcpBar';
+import { formatMcpError, isPairedBrowserError, parseSkillMcpConfirmError } from './lib/mcpConnections';
 import { lockNow } from './lib/pinLock';
 import { OnboardingModal } from './components/OnboardingModal';
 import { parseSettingsHash, settingsHash, VALID_SETTINGS_TABS } from './components/pluginSettingsModel';
@@ -602,7 +604,31 @@ export default function App() {
   const [selectedNodeId, setSelectedNodeId] = useState('t1');
 
   const [routing, setRouting] = useState<RoutingConfig | null>(null);
+  const [mcpBuiltins, setMcpBuiltins] = useState<McpRegistry['builtins']>([]);
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
+  const [sessionMcpState, setSessionMcpState] = useState<SessionMcpState>({ selected: [], pending: [] });
+  const [skillMcpPrompt, setSkillMcpPrompt] = useState<{
+    sessionId: string;
+    herdrId: string;
+    message: string;
+    isRetryApproval: boolean;
+    attached: ChatAttachment[];
+    steerOpts?: { skillSlug?: string; btw?: boolean; bypassSlashCommands?: boolean };
+    skillSlug: string;
+    missingIds: string[];
+    requestIds: string[];
+  } | null>(null);
+  // Keep the original composer submission pending through confirmation.
+  // Only cancellation or a failed retry should restore its text and attachments.
+  const skillSubmit = useRef<((sent: boolean) => void) | null>(null);
+  const decidingSkill = useRef(false);
+  const cancelSkillConfirmation = () => {
+    skillSubmit.current?.(false);
+    skillSubmit.current = null;
+    setSkillMcpPrompt(null);
+  };
+  const [skillMcpBusy, setSkillMcpBusy] = useState(false);
+  const [skillMcpError, setSkillMcpError] = useState<{ message: string; pairing: boolean } | null>(null);
   const [worktreeByDefault, setWorktreeByDefault] = useState(true);
   const [vaultNotes, setVaultNotes] = useState<VaultNoteRecord[]>([]);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
@@ -971,11 +997,33 @@ export default function App() {
     }
   };
 
+  const loadSessionMcps = useCallback(async (sid: string) => {
+    if (!sid) {
+      setSessionMcpState({ selected: [], pending: [] });
+      return;
+    }
+    try {
+      const next = await hubFetch<SessionMcpState>(
+        `/api/sessions/${encodeURIComponent(sid)}/mcps`
+      );
+      if (activeSessionIdRef.current !== sid) return;
+      setSessionMcpState({
+        selected: Array.isArray(next.selected) ? next.selected : [],
+        pending: Array.isArray(next.pending) ? next.pending : [],
+        agents: Array.isArray(next.agents) ? next.agents : undefined,
+      });
+    } catch {
+      if (activeSessionIdRef.current !== sid) return;
+      setSessionMcpState({ selected: [], pending: [] });
+    }
+  }, []);
+
   /** Switch the active session: clear the previous session's agents right away, then load the new ones. */
   const selectSession = (sid: string, opts?: { source: 'user' }) => {
     if (!sid) return;
     setWorkspaceProjectId('');
     if (sid === activeSessionId && sid === activeSessionIdRef.current && agents.length > 0) {
+      void loadSessionMcps(sid);
       return;
     }
     activeSessionIdRef.current = sid;
@@ -985,6 +1033,9 @@ export default function App() {
       setEdges([]);
       setDiffSnapshot(null);
       setAdeSuggestion(null);
+      setSessionMcpState({ selected: [], pending: [] });
+      cancelSkillConfirmation();
+      setSkillMcpError(null);
       if (
         opts?.source === 'user' &&
         !adeMuted &&
@@ -999,6 +1050,7 @@ export default function App() {
       }
     }
     void loadSessionAgents(sid);
+    void loadSessionMcps(sid);
   };
 
   const loadVaultNotes = async () => {
@@ -1133,7 +1185,7 @@ export default function App() {
       hubFetch<{ machines: WorkspaceMachine[]; projects: ProjectConfig[] }>('/api/workspaces'),
       hubFetch<{ sessions: SessionRecord[] }>('/api/sessions'),
       hubFetch<{ routing: RoutingConfig }>('/api/routing'),
-      hubFetch<{ servers: McpServerConfig[] }>('/api/mcps'),
+      hubFetch<McpRegistry>('/api/mcps'),
       hubFetch<{ worktreeByDefault: boolean }>('/api/settings/worktree'),
       hubFetch<{ notes: VaultNoteRecord[] }>('/api/vault/notes'),
       loadSkills(),
@@ -1165,7 +1217,10 @@ export default function App() {
         );
       }
     }
-    if (mcps.status === 'fulfilled') setMcpServers(mcps.value.servers);
+    if (mcps.status === 'fulfilled') {
+      setMcpServers(mcps.value.connections);
+      setMcpBuiltins(mcps.value.builtins);
+    }
     if (wt.status === 'fulfilled') setWorktreeByDefault(wt.value.worktreeByDefault);
     if (notes.status === 'fulfilled') {
       setVaultNotes(notes.value.notes);
@@ -1672,7 +1727,13 @@ export default function App() {
           setAgents((prev) => {
             const exists = prev.some((a) => a.id === node.id);
             return exists ? prev.map(a => a.id === node.id
-              ? { ...node, hc_state: node.hc_state ?? a.hc_state }
+              ? {
+                  ...node,
+                  hc_state: node.hc_state ?? a.hc_state,
+                  mcpBuiltins: node.mcpBuiltins ?? a.mcpBuiltins,
+                  mcpGrants: node.mcpGrants ?? a.mcpGrants,
+                  mcpWarnings: node.mcpWarnings ?? a.mcpWarnings,
+                }
               : a) : [...prev, node];
           });
         }
@@ -1693,11 +1754,18 @@ export default function App() {
           if (edge) {
             setEdges((prev) => (prev.some((e) => e.id === edge.id) ? prev : [...prev, edge]));
           }
+          void loadSessionMcps(sid);
         }
       } else if (event === 'session:agents:refresh') {
         const sid = String(p.sessionId || '');
         if (sid && sid === activeSessionIdRef.current) {
           void loadSessionAgents(sid, false);
+          void loadSessionMcps(sid);
+        }
+      } else if (event === 'session:mcps') {
+        const sid = String(p.sessionId || '');
+        if (sid && sid === activeSessionIdRef.current) {
+          void loadSessionMcps(sid);
         }
       } else if (event === 'session:created') {
         const created = p as unknown as SessionRecord;
@@ -1731,6 +1799,8 @@ export default function App() {
               setEdges([]);
               setSelectedNodeId('');
               setActiveHerdrId('');
+              setSessionMcpState({ selected: [], pending: [] });
+              cancelSkillConfirmation();
               localStorage.removeItem('niu:activeSessionId');
               setDiffSnapshot(null);
             }
@@ -1833,7 +1903,10 @@ export default function App() {
       void hubFetch<{ sessions: SessionRecord[] }>('/api/sessions')
         .then((r) => setSessions(r.sessions))
         .catch(() => undefined);
-      if (activeSessionIdRef.current) void loadSessionAgents(activeSessionIdRef.current, false);
+      if (activeSessionIdRef.current) {
+        void loadSessionAgents(activeSessionIdRef.current, false);
+        void loadSessionMcps(activeSessionIdRef.current);
+      }
       void loadAttentionAgents();
     }
   );
@@ -1944,23 +2017,17 @@ export default function App() {
   }, [activeNav]);
   activeDomainRef.current = activeDomain;
   const skillsForActiveDomain = useMemo(() => {
-    // Mirror the hub's isMcpAllowedInDomain guard, including personal-only servers.
-    const personalOnly = new Set(['github', 'notebooklm-mcp']);
-    const workMcps = new Set(
-      mcpServers
-        .filter((m) => m.enabled && m.workAllowed && !personalOnly.has(m.id) && !personalOnly.has(m.name))
-        .map((m) => m.id)
-    );
-    return skills.filter((sk) => {
-      if (!sk.enabled || !parseJsonArray<DomainName>(sk.domains_json).includes(activeDomain)) return false;
-      if (activeDomain !== 'WORK') return true;
-      if (!sk.verified) return false;
-      // Malformed requirements must fail closed, unlike an explicit empty list.
-      return parseJsonArray<unknown>(sk.required_mcps_json, [null]).every(
-        (id) => typeof id === 'string' && workMcps.has(id)
-      );
-    });
-  }, [skills, activeDomain, mcpServers]);
+    const allowed = (id: unknown) => {
+      if (typeof id !== 'string') return false;
+      const builtin = mcpBuiltins.find(b => b.id === id);
+      if (builtin) return builtin.domains.includes(activeDomain);
+      const connection = mcpServers.find(m => m.id === id) ?? mcpServers.find(m => m.name === id);
+      return connection?.enabled && (activeDomain !== 'WORK' || connection.workAllowed);
+    };
+    return skills.filter(sk => sk.enabled && parseJsonArray<DomainName>(sk.domains_json).includes(activeDomain)
+      && (activeDomain !== 'WORK' || sk.verified)
+      && parseJsonArray<unknown>(sk.required_mcps_json, [null]).every(allowed));
+  }, [skills, activeDomain, mcpServers, mcpBuiltins]);
   const sessionPluginCards = usePluginCards({ sessionId: activeSessionId, domain: activeDomain });
   const sessionProject = projects.find((p) => p.id === selectedSession?.project_id);
   const activityProject = sessionProject?.domain === activeDomain ? sessionProject : undefined;
@@ -2343,7 +2410,7 @@ export default function App() {
     setNewSessionModalProjectId(targetId);
   };
 
-  const handleCreateSession = async ({ projectId, description, worktree, lead }: NewSessionPayload) => {
+  const handleCreateSession = async ({ projectId, description, worktree, lead, mcpConnections }: NewSessionPayload) => {
     if (newSessionBusy) return;
     setNewSessionBusy(true);
     setNewSessionError(null);
@@ -2357,10 +2424,11 @@ export default function App() {
           worktree,
           provider: lead?.provider,
           model: lead?.model,
+          ...(mcpConnections && mcpConnections.length > 0 ? { mcpConnections } : {}),
         }),
       });
     } catch (err) {
-      const msg = errorMessage(err);
+      const msg = formatMcpError(err, 'create');
       setNewSessionError(msg);
       notifyError(`New session failed: ${msg}`);
       setNewSessionBusy(false);
@@ -2409,6 +2477,8 @@ export default function App() {
           setEdges([]);
           setSelectedNodeId('');
           setActiveHerdrId('');
+          setSessionMcpState({ selected: [], pending: [] });
+          cancelSkillConfirmation();
           localStorage.removeItem('niu:activeSessionId');
         }
         flashPill(`Archived "${sess.title}"`);
@@ -3182,10 +3252,12 @@ export default function App() {
       }
     }
 
+    const promptBlockId = `p-${startedAt}`;
+    const resolvedSkillSlug = steerOpts?.skillSlug ?? matchedSkill?.slug;
     const initialBlocks: TranscriptBlock[] = [];
     if (!isRetryApproval) {
       initialBlocks.push({
-        id: `p-${startedAt}`,
+        id: promptBlockId,
         kind: 'prompt',
         text: message,
         attachments: attached.length > 0 ? attached : undefined,
@@ -3219,7 +3291,7 @@ export default function App() {
           method: 'POST',
           body: JSON.stringify({
             message,
-            skillSlug: steerOpts?.skillSlug ?? matchedSkill?.slug,
+            skillSlug: resolvedSkillSlug,
             approveOnce: allowPermissions,
             attachments: attached.length > 0 ? attached : undefined,
             runId,
@@ -3271,7 +3343,41 @@ export default function App() {
       });
       return true;
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const skillConfirm = resolvedSkillSlug ? parseSkillMcpConfirmError(err) : null;
+      if (skillConfirm && resolvedSkillSlug) {
+        setActiveRunsByKey((prev) => {
+          if (!prev[key]) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        // Remove the optimistic prompt/run blocks so confirming and retrying does not duplicate them.
+        setTranscriptsByKey((prev) => ({
+          ...prev,
+          [key]: (prev[key] || []).filter((b) => b.id !== runId && b.id !== promptBlockId),
+        }));
+        setSkillMcpError(null);
+        if (skillSubmit.current || activeSessionIdRef.current !== activeSessionId) return false;
+        const submission = new Promise<boolean>(resolve => { skillSubmit.current = resolve; });
+        setSkillMcpPrompt({
+          sessionId: activeSessionId,
+          herdrId,
+          message,
+          isRetryApproval,
+          attached,
+          steerOpts: { ...steerOpts, skillSlug: resolvedSkillSlug },
+          skillSlug: resolvedSkillSlug,
+          missingIds: skillConfirm.missing,
+          requestIds: skillConfirm.requestIds,
+        });
+        void loadSessionMcps(activeSessionId);
+        return submission;
+      }
+      const msg = resolvedSkillSlug
+        ? formatMcpError(err, 'skill')
+        : err instanceof Error
+          ? err.message
+          : String(err);
       const finishedAt = Date.now();
       setActiveRunsByKey((prev) => {
         if (!prev[key]) return prev;
@@ -3295,6 +3401,55 @@ export default function App() {
       }));
       notifyError(`${herdrId}: ${msg}`);
       return false;
+    }
+  };
+
+  const handleDecideSkillMcp = async (decision: 'confirm' | 'decline') => {
+    if (!skillMcpPrompt || decidingSkill.current) return;
+    const prompt = skillMcpPrompt;
+    const finish = skillSubmit.current;
+    if (!finish) return;
+    const current = () => skillSubmit.current === finish && activeSessionIdRef.current === prompt.sessionId;
+    const path = `/api/sessions/${encodeURIComponent(prompt.sessionId)}/mcps`;
+    decidingSkill.current = true;
+    setSkillMcpBusy(true);
+    setSkillMcpError(null);
+    try {
+      // A previous POST may have succeeded even if its response was lost.
+      let latest = await hubFetch<SessionMcpState>(path);
+      if (!current()) return;
+      setSessionMcpState(latest);
+      const pending = latest.pending.filter(r => prompt.requestIds.length
+        ? prompt.requestIds.includes(r.id)
+        : prompt.missingIds.length ? prompt.missingIds.includes(r.connection_id)
+          : r.source === 'skill' && r.requested_by === prompt.skillSlug);
+      for (const request of pending) {
+        latest = await hubFetch<SessionMcpState>(`${path}/requests/${encodeURIComponent(request.id)}`, {
+          method: 'POST',
+          body: JSON.stringify({ decision }),
+        });
+        if (!current()) return;
+        setSessionMcpState(latest);
+      }
+      if (decision === 'confirm' && prompt.missingIds.every(id => latest.selected.includes(id))) {
+        skillSubmit.current = null;
+        setSkillMcpPrompt(null);
+        flashPill(`Confirmed MCP connection; retrying ${prompt.skillSlug}`);
+        void handleSteerAgent(prompt.herdrId, prompt.message, prompt.isRetryApproval,
+          prompt.attached, prompt.steerOpts).then(finish, () => finish(false));
+      } else {
+        cancelSkillConfirmation();
+        flashPill(`MCP access incomplete. ${prompt.skillSlug} was not applied`);
+      }
+    } catch (err) {
+      if (!current()) return;
+      setSkillMcpError({
+        message: formatMcpError(err, 'skill'),
+        pairing: isPairedBrowserError(err),
+      });
+    } finally {
+      decidingSkill.current = false;
+      setSkillMcpBusy(false);
     }
   };
 
@@ -3369,18 +3524,18 @@ export default function App() {
   const handleToggleMcp = async (mcpId: string, enabled: boolean) => {
     setMcpToggleBusyId(mcpId);
     try {
-      const res = await hubFetch<{ servers: McpServerConfig[] }>(`/api/mcps/${encodeURIComponent(mcpId)}`, {
+      const res = await hubFetch<McpRegistry>(`/api/mcps/${encodeURIComponent(mcpId)}`, {
         method: 'PATCH',
         body: JSON.stringify({ enabled }),
       });
-      setMcpServers(res.servers);
+      setMcpServers(res.connections);
       setMcpFailedIds((prev) => {
         if (!prev[mcpId]) return prev;
         const next = { ...prev };
         delete next[mcpId];
         return next;
       });
-      const target = res.servers.find((m) => m.id === mcpId);
+      const target = res.connections.find((m) => m.id === mcpId);
       flashPill(`${target?.name || mcpId}: ${enabled ? 'enabled' : 'disabled'}`);
     } catch (err: unknown) {
       const msg = errorMessage(err);
@@ -4084,6 +4239,18 @@ export default function App() {
           {mobileNav === 'workspace' && bootState !== 'error' && !workspaceProject && (
             <TerminalSendContext.Provider value={(code) => void handleSendToTerminal(code)}>
               <div className="flex-1 min-h-0 flex flex-col" style={{ backgroundColor: t.bgChrome }}>
+                {activeSessionId && (
+                  <SessionMcpBar
+                    sessionId={activeSessionId}
+                    domain={activeDomain}
+                    state={sessionMcpState}
+                    mcpServers={mcpServers}
+                    onStateChange={setSessionMcpState}
+                    onRefresh={() => loadSessionMcps(activeSessionId)}
+                    notify={notify}
+                    t={t}
+                  />
+                )}
                 <HerdrPtyGrid
                   sendStatusText={promptSendStatus?.sessionId === activeSessionId ? promptSendStatus.text : null}
                   isMobile={true}
@@ -4438,6 +4605,7 @@ export default function App() {
             worktreeByDefault={worktreeByDefault}
             routing={routing}
             providers={providers}
+            mcpServers={mcpServers}
             busy={newSessionBusy}
             error={newSessionError}
             onCancel={() => {
@@ -4445,6 +4613,31 @@ export default function App() {
               setNewSessionError(null);
             }}
             onCreate={(payload) => void handleCreateSession(payload)}
+            t={t}
+          />
+        )}
+
+        {skillMcpPrompt && (
+          <SkillMcpConfirmModal
+            skillSlug={skillMcpPrompt.skillSlug}
+            requests={sessionMcpState.pending.filter((r) =>
+              skillMcpPrompt.requestIds.length > 0
+                ? skillMcpPrompt.requestIds.includes(r.id)
+                : skillMcpPrompt.missingIds.length > 0
+                  ? skillMcpPrompt.missingIds.includes(r.connection_id)
+                  : r.source === 'skill' && r.requested_by === skillMcpPrompt.skillSlug
+            )}
+            missingIds={skillMcpPrompt.missingIds}
+            requestIds={skillMcpPrompt.requestIds}
+            mcpServers={mcpServers}
+            busy={skillMcpBusy}
+            error={skillMcpError}
+            onConfirm={() => void handleDecideSkillMcp('confirm')}
+            onDecline={() => void handleDecideSkillMcp('decline')}
+            onDismiss={() => {
+              cancelSkillConfirmation();
+              setSkillMcpError(null);
+            }}
             t={t}
           />
         )}
@@ -4549,8 +4742,8 @@ export default function App() {
                 aria-pressed={mcpMenuOpen}
                 title={
                   hasMcpFailure
-                    ? 'MCP Servers — connection failure detected'
-                    : `MCP Servers (${mcpServers.filter((m) => m.enabled).length}/${mcpServers.length} enabled)`
+                    ? 'MCP Connections — connection failure detected'
+                    : `MCP Connections (${mcpServers.filter((m) => m.enabled).length}/${mcpServers.length} enabled)`
                 }
                 className="w-9 h-9 rounded-lg flex items-center justify-center relative transition-colors"
                 style={{
@@ -4681,7 +4874,7 @@ export default function App() {
         <div
           data-mcp-quick-menu
           role="dialog"
-          aria-label="MCP Servers"
+          aria-label="MCP Connections"
           className="fixed left-14 top-48 z-50 w-72 rounded-2xl shadow-2xl overflow-hidden"
           style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
         >
@@ -4691,7 +4884,7 @@ export default function App() {
           >
             <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: t.textPrimary }}>
               <Network className="w-3.5 h-3.5" style={{ color: t.cyan }} />
-              <span>MCP Servers</span>
+              <span>MCP Connections</span>
             </div>
             <span className="text-[10.5px]" style={{ color: t.textMuted }}>
               {mcpServers.filter((m) => m.enabled).length}/{mcpServers.length} on
@@ -4701,7 +4894,7 @@ export default function App() {
           <div className="max-h-72 overflow-y-auto p-2 space-y-1">
             {mcpServers.length === 0 && (
               <div className="px-2 py-4 text-center text-[11px]" style={{ color: t.textMuted }}>
-                No MCP servers configured
+                No MCP connections configured
               </div>
             )}
             {mcpServers.map((mcp) => {
@@ -4727,6 +4920,11 @@ export default function App() {
                         {mcp.workAllowed ? 'WORK' : 'no-WORK'}
                       </span>
                     </div>
+                    {mcpFailedIds[mcp.id] && (
+                      <div role="alert" className="text-[11px] break-words" style={{ color: t.red }}>
+                        {mcpFailedIds[mcp.id]}
+                      </div>
+                    )}
                     {mcp.description && (
                       <div className="text-[10px] truncate" style={{ color: t.textMuted }}>
                         {mcp.description}
@@ -4797,7 +4995,9 @@ export default function App() {
       {activeNav === 'skills' && (
         <SkillsView
           skills={skills}
-          mcpServers={mcpServers}
+          mcpServers={[...mcpServers, ...mcpBuiltins.map(b => ({
+            id: b.id, name: b.id, workAllowed: b.domains.includes('WORK'),
+          }))]}
           roleKeys={routing ? Object.keys(routing.roles) : ['planner', 'ui-design', 'implementer-complex', 'implementer-medium', 'implementer-low', 'reviewer', 'tester', 'doc-writer']}
           syncStatus={skillsSync}
           onSyncStatusChange={setSkillsSync}
@@ -5692,6 +5892,18 @@ export default function App() {
           {activeNav === 'workspace' && (
           <>
           <main data-app-main className="relative flex-1 flex flex-col min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
+            {activeSessionId && !workspaceProject && bootState !== 'error' && (
+              <SessionMcpBar
+                sessionId={activeSessionId}
+                domain={activeDomain}
+                state={sessionMcpState}
+                mcpServers={mcpServers}
+                onStateChange={setSessionMcpState}
+                onRefresh={() => loadSessionMcps(activeSessionId)}
+                notify={notify}
+                t={t}
+              />
+            )}
             {workspaceProject && (
               <div
                 role="status"
@@ -6221,6 +6433,8 @@ export default function App() {
                     setActiveNav('workspace');
                     setActiveView('chat');
                   }}
+                  mcpServers={mcpServers}
+                  agentMcps={sessionMcpState.agents}
                   t={t}
                 />
               </aside>
@@ -6359,6 +6573,7 @@ export default function App() {
           worktreeByDefault={worktreeByDefault}
           routing={routing}
           providers={providers}
+          mcpServers={mcpServers}
           busy={newSessionBusy}
           error={newSessionError}
           onCancel={() => {
@@ -6366,6 +6581,31 @@ export default function App() {
             setNewSessionError(null);
           }}
           onCreate={(payload) => void handleCreateSession(payload)}
+          t={t}
+        />
+      )}
+
+      {skillMcpPrompt && (
+        <SkillMcpConfirmModal
+          skillSlug={skillMcpPrompt.skillSlug}
+          requests={sessionMcpState.pending.filter((r) =>
+            skillMcpPrompt.requestIds.length > 0
+              ? skillMcpPrompt.requestIds.includes(r.id)
+              : skillMcpPrompt.missingIds.length > 0
+                ? skillMcpPrompt.missingIds.includes(r.connection_id)
+                : r.source === 'skill' && r.requested_by === skillMcpPrompt.skillSlug
+          )}
+          missingIds={skillMcpPrompt.missingIds}
+          requestIds={skillMcpPrompt.requestIds}
+          mcpServers={mcpServers}
+          busy={skillMcpBusy}
+          error={skillMcpError}
+          onConfirm={() => void handleDecideSkillMcp('confirm')}
+          onDecline={() => void handleDecideSkillMcp('decline')}
+          onDismiss={() => {
+            cancelSkillConfirmation();
+            setSkillMcpError(null);
+          }}
           t={t}
         />
       )}

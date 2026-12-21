@@ -1,3 +1,4 @@
+import { builtins, resolveMcpName } from '../mcp/builtins.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { isMcpAllowedInDomain, redactSecrets } from '../guard.js';
 import type { ResearchService } from '../research.js';
@@ -54,12 +55,13 @@ export async function draftSkillFromSpecs(
   existingSlugs: string[],
   research: Pick<ResearchService, 'completeOnce'>,
 ) {
-  const mcps = servers.filter(server => server.enabled).map(server => ({
-    id: server.id,
-    name: server.name,
-    description: server.description,
-    workAllowed: isMcpAllowedInDomain(server, 'WORK'),
-  }));
+  const mcps = [...builtins, ...servers].flatMap(({ id }) => {
+    const server = resolveMcpName(id, servers);
+    if (!server || ('enabled' in server && !server.enabled)) return [];
+    return [{ id, name: 'name' in server ? server.name : id, description: server.description,
+      domains: [...VALID_DOMAINS].filter(domain => isMcpAllowedInDomain(server, domain)),
+      workAllowed: isMcpAllowedInDomain(server, 'WORK') }];
+  });
   const sharedContext = [
     'Workflow stage roles: ' + JSON.stringify(roles),
     'Granular task routes (also valid delegation roles): ' + JSON.stringify(taskRoutes),
@@ -69,7 +71,7 @@ export async function draftSkillFromSpecs(
     '9hub Architecture & Infrastructure:',
     '- Skills are invoked via /slug in ADE chat and appended to the Main Lead orchestrator prompt.',
     '- The Main Lead delegates subtasks to routed worker agents (role from workflow/task routes) via POST /api/sessions/<sessionId>/delegate and monitors them with hc wait, hc read, hc send.',
-    '- Domain isolation: WORK blocks personal MCPs (github, notebooklm-mcp) and gh CLI; PERSONAL and EXTRAS allow them. Never instruct reading .env, printenv, or provider-secrets.json.',
+    '- Domain isolation: WORK blocks personal MCPs (github, notebooklm-mcp) and gh CLI; Use each MCP only in its listed domains. Never instruct reading .env, printenv, or provider-secrets.json.',
     '- Design-first skills can write proposals to Proposals/<slug>.md (status: "review") in the session vault and await explicit user approval before implementation.',
   ];
 
@@ -128,7 +130,7 @@ export async function draftSkillFromSpecs(
     const domains = [...new Set(cleanList(raw.domains).map(d => d.toUpperCase() as DomainName))]
       .filter(d => VALID_DOMAINS.has(d));
     if (!domains.length) domains.push('PERSONAL');
-    const allowed = new Set(mcps.filter(m => !domains.includes('WORK') || m.workAllowed).map(m => m.id));
+    const allowed = new Set(mcps.filter(m => domains.every(d => m.domains.includes(d))).map(m => m.id));
     const role = cleanText(raw.role);
     const draft = {
       slug: existing?.slug ? normalizeSkillSlug(existing.slug) : slug,

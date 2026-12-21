@@ -1,3 +1,4 @@
+import { buildMcpLaunch } from '../mcp/launch.js';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -78,6 +79,7 @@ export async function runHeadlessCli(target: RouteTarget, prompt: string, option
       TERM: 'dumb',
     };
     const claude = target.provider === 'claude';
+    const mcp = buildMcpLaunch({ provider: target.provider, automation: true });
     const credentials = claude
       ? ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']
       : ['GEMINI_API_KEY'];
@@ -90,7 +92,7 @@ export async function runHeadlessCli(target: RouteTarget, prompt: string, option
     let stdin: string;
     if (claude) {
       args = ['--print', '--input-format', 'text', '--output-format', 'json',
-        '--restricted', '--safe-mode', '--strict-mcp-config', '--tools', '',
+        '--restricted', '--safe-mode', ...mcp.args, '--tools', '',
         '--no-session-persistence', '--no-chrome', '--disable-slash-commands',
         '--system-prompt', systemPrompt];
       stdin = prompt;

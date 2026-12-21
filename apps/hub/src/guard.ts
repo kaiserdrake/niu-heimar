@@ -1,3 +1,4 @@
+import type { BuiltinMcp } from './mcp/builtins.js';
 import path from 'node:path';
 import type { McpServerConfig, ProjectConfig } from './types.js';
 
@@ -8,13 +9,14 @@ export interface GuardResult {
 
 const ENV_FILE_REGEX = /(^|\/)\.env(\.|$)/i;
 const ALLOWED_ENV_TEMPLATES = /\.(example|sample|template)$/i;
-const SECRET_STORE_REGEX = /(^|\/)provider-secrets\.json$/i;
+const SECRET_STORE_REGEX = /(^|\/)(?:(?:provider|mcp)-secrets\.json$|mcp-launch(?:\/|$))/i;
 
 const BLOCKED_COMMAND_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\b(printenv|env)\b(\s|$|\|)/, reason: 'Dumping process environment variables is blocked by Hub guard.' },
   { pattern: /\bdocker\s+compose\s+config\b/i, reason: '`docker compose config` can reveal resolved secrets.' },
   { pattern: /(^|[\s"'=])\.env(\.[a-zA-Z0-9_-]+)?($|[\s"'])/, reason: 'Accessing .env files in shell commands is blocked.' },
   { pattern: /provider-secrets\.json\b/i, reason: 'Accessing provider-secrets.json is blocked by Hub guard.' },
+  { pattern: /mcp-secrets\.json\b/i, reason: 'Accessing mcp-secrets.json is blocked by Hub guard.' },
   { pattern: /\/proc\/(self|\d+)\/environ/, reason: 'Reading /proc/*/environ is blocked by Hub guard.' },
 ];
 
@@ -81,8 +83,18 @@ export function checkCommandGuard(command: string, project: ProjectConfig, prote
   return { allowed: true };
 }
 
-export function isMcpAllowedInDomain(mcp: McpServerConfig, domain: string): boolean {
-  if (!mcp.enabled) return false;
-  if (domain === 'WORK' && (!mcp.workAllowed || [mcp.id, mcp.name].some(name => ['github', 'notebooklm-mcp'].includes(name)))) return false;
-  return true;
+export const ALWAYS_BLOCKED_WORK_MCPS = new Set(['github', 'notebooklm-mcp']);
+
+export function mcpSlug(name: string) {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+export function blockedInWork(mcp: Pick<McpServerConfig, 'id' | 'name'>) {
+  return [mcp.id, mcp.name].some(key => ALWAYS_BLOCKED_WORK_MCPS.has(mcpSlug(key)));
+}
+
+export function isMcpAllowedInDomain(mcp: McpServerConfig | BuiltinMcp, domain: string): boolean {
+  if ('kind' in mcp) return mcp.domains.some(d => d === domain)
+    && !(domain === 'WORK' && ALWAYS_BLOCKED_WORK_MCPS.has(mcp.id));
+  return mcp.enabled && (domain !== 'WORK' || (mcp.workAllowed && !blockedInWork(mcp)));
 }

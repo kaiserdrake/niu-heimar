@@ -1,6 +1,15 @@
+import { buildMcpLaunch, McpLaunchManager } from './mcp/launch.js';
+import { registerMcpGateway } from './mcp/gateway.js';
 import { settleTypedAnswer } from './answerSettle.js';
 import { registerSessionMcps } from './vault/mcp.js';
-import { isMcpAllowedInDomain, redactSecrets } from './guard.js';
+import { loadConnections } from './mcp/connections.js';
+import { registerMcpRoutes } from './mcp/routes.js';
+import { McpSecrets } from './mcp/secrets.js';
+import { McpAccess } from './mcp/access.js';
+import { McpPool } from './mcp/transport.js';
+import { McpProxy } from './mcp/proxy.js';
+import { agentToken, registerSessionMcpRoutes } from './mcp/sessionRoutes.js';
+import { redactSecrets } from './guard.js';
 import { parseBlockedTerminalPrompt } from './promptParse.js';
 import { registerPluginRoutes } from './pluginRoutes.js';
 import { latestLeadRun, sessionAttention, statusDrifted } from './sessionWaiting.js';
@@ -21,7 +30,7 @@ import { registerAuthRoutes } from './auth.js';
 import { allowedOrigin, registerPtyRoutes, requireSessionAgent } from './ptyRoutes.js';
 import { isPty } from './ptySessions.js';
 import { HcRpc } from './hcRpc.js';
-import { registerPairing } from './pairing.js';
+import { hasPairedClient, registerPairing, requirePairedBrowser } from './pairing.js';
 import { cleanupAllAgentsAndTasks } from './cleanup.js';
 import { registerFileRoutes } from './fileRoutes.js';
 import { registerWorktreeRoutes } from './worktreeRoutes.js';
@@ -82,7 +91,6 @@ import type {
   AgentRunRecord,
   ChatAttachment,
   DomainName,
-  McpServerConfig,
   PermissionMode,
   ProjectConfig,
   ProposalStatus,
@@ -119,7 +127,7 @@ function loadJson<T>(relPrimary: string, relFallback: string): T {
   return JSON.parse(fs.readFileSync(fs.existsSync(p1) ? p1 : p2, 'utf8')) as T;
 }
 
-let mcpServers = loadJson<{ servers: McpServerConfig[] }>('config/mcps.json', 'config/mcps.example.json').servers;
+const mcpServers = loadConnections(CONFIG_DIR);
 let worktreeByDefault = process.env.NIU_WORKTREE_DEFAULT !== 'false';
 
 const projectsById = new Map<string, ProjectConfig>();
@@ -664,7 +672,7 @@ function stripAnsiForHandoff(raw: string): string {
 }
 
 /** Leads that already received the delegation brief (key: `${sessionId}:${herdrId}`). */
-const briefedLeads = new Set<string>();
+const briefedAgents = new Set<string>();
 
 const DELEGATION_BRIEF_OPEN = '<niu-delegation-policy>';
 const DELEGATION_BRIEF_CLOSE = '</niu-delegation-policy>';
@@ -704,6 +712,7 @@ async function buildLeadDelegationBrief(sessionId: string): Promise<string> {
     "  The note id and version are in the note's frontmatter. Only record the user's own decision, never your judgement or a worker's report; if it is unclear which proposal or decision they mean, ask. Do not edit the status in the file.",
     '',
     router.renderDelegationPolicy(sessionId, hubUrl, vaultSessionInfo(sessionId)?.domain),
+    mcpLaunches.brief(sessionId),
     '',
     buildSessionVaultBrief(sessionId),
     ...(memory ? [memory] : []),
@@ -778,6 +787,7 @@ async function buildLeadHandoffPrompt(params: {
 }
 
 async function cleanupSessionProcesses(sessionId: string): Promise<void> {
+  db.revokeSessionMcps(sessionId);
   terminals.closeSession(sessionId);
   const { nodes } = db.listSessionAgents(sessionId, { includeParked: true });
   const addrs = new Set<string>(nodes.map((n) => n.herdr_id).filter(Boolean));
@@ -869,7 +879,7 @@ async function ensureSessionLeadTerminal(
 
   const task = (async () => {
     const sess = db.getSession(sessionId);
-    if (!sess) return null;
+    if (!sess || sess.status !== 'active' || agentsBlocked) return null;
     const project = projectsById.get(sess.project_id);
     if (!project) return null;
 
@@ -960,6 +970,8 @@ async function ensureSessionLeadTerminal(
       status: spawned.simulated ? 'error' : 'idle',
       summary: spawned.output,
     });
+    spawned.mcp?.bind(node);
+    briefedAgents.delete(node.id);
     emitEvent('session:agents:refresh', { sessionId, lead: node });
     return spawned.herdrId;
   })().finally(() => {
@@ -2050,29 +2062,96 @@ app.put<{ Body: RoutingConfigFile; Querystring: { domain?: DomainName } }>('/api
   };
 });
 
-const scopedMcps = registerSessionMcps(app, vault, vaultSessionInfo, () => mcpServers,
-  hubUrl, vaultRetrieval, db);
-app.post<{ Body: McpServerConfig }>('/api/mcps', async (req) => {
-  mcpServers = [...mcpServers, req.body];
-  fs.writeFileSync(path.join(ROOT_DIR, 'config/mcps.json'), JSON.stringify({ servers: mcpServers }, null, 2));
-  return { servers: scopedMcps() };
+const scopedVault = registerSessionMcps(app, vault, vaultSessionInfo, hubUrl, vaultRetrieval, db);
+const mcpSecrets = new McpSecrets();
+const mcpPool = new McpPool(mcpSecrets);
+const mcpAccess = new McpAccess(db, mcpServers, id => agentsBlocked ? undefined : vaultSessionInfo(id), (session, id) => mcpPool.stop(session, id));
+const mcpProxy = new McpProxy(mcpAccess, mcpPool, event => app.log.info(event, 'MCP RPC'));
+db.onMcpSessionInvalidated = session => mcpPool.stop(session);
+registerMcpRoutes(app, CONFIG_DIR, mcpServers, db, mcpSecrets, id => mcpPool.stop(undefined, id));
+const mcpLaunches = new McpLaunchManager(db, mcpAccess, scopedVault, mcpServers, hubUrl,
+  path.join(ROOT_DIR, 'apps/hub/scripts/mcp-stdio.mjs'), reason => app.log.warn(reason));
+herdr.mcpLauncher = mcpLaunches;
+registerMcpGateway(app, mcpAccess, mcpProxy);
+function notifyMcp(sessionId: string, worker: string | undefined, connection: string, declined = false) {
+  const target = db.listSessionAgents(sessionId).nodes.find(run => worker
+    ? run.herdr_id === worker : run.role === 'orchestrator' && !run.parent_agent_id);
+  if (!target) return;
+  // Persist only identifiers. Rebuild the notice against current access at delivery.
+  db.db.prepare(`INSERT OR REPLACE INTO mcp_notices(launch_id,connection_id,declined)
+    SELECT id,?,? FROM mcp_launches WHERE run_id=?`).run(connection, Number(declined), target.id);
+}
+
+let deliveringNotices = false;
+async function deliverMcpNotices() {
+  if (deliveringNotices || agentsBlocked) return;
+  deliveringNotices = true;
+  try {
+    const pending = db.db.prepare(`SELECT n.*,l.run_id,l.session_id,a.herdr_id FROM mcp_notices n
+      JOIN mcp_launches l ON l.id=n.launch_id JOIN agent_runs a ON a.id=l.run_id
+      JOIN agent_tokens t ON t.run_id=a.id JOIN sessions s ON s.id=l.session_id
+      WHERE s.status='active' ORDER BY n.id`).all();
+    const visited = new Set<string>();
+    for (const row of pending) {
+      const address = String(row.herdr_id);
+      if (visited.has(address)) continue;
+      visited.add(address);
+      const term = await herdr.getTerminal(address);
+      if (!term || term.state !== 'live' || term.labels?.session !== row.session_id ||
+          ['working', 'blocked'].includes(mapHcTerminalStatus(term))) continue;
+      if (agentsBlocked || db.unverifiedMcpRuns.has(String(row.run_id)) ||
+          !db.db.prepare('SELECT 1 FROM mcp_notices WHERE id=?').get(row.id)) continue;
+      const session = String(row.session_id);
+      const target = db.listSessionAgents(session).nodes.find(run => run.id === row.run_id && run.herdr_id === address);
+      const connection = String(row.connection_id);
+      let selected: boolean;
+      try { selected = mcpAccess.session(session).selected.includes(connection); }
+      catch { continue; }
+      const allowed = target && ((target.role === 'orchestrator' && !target.parent_agent_id) ||
+        mcpAccess.grants(session, address).includes(connection));
+      const notice = target && allowed && selected !== Boolean(row.declined)
+        ? mcpLaunches.notice(target, connection, Boolean(row.declined)) : '';
+      if (notice) {
+        try {
+          const sent = await herdr.sendMessage(address, notice);
+          if (sent.simulated) continue;
+        } catch {
+          app.log.warn({ session, address }, 'MCP notice deferred until the terminal accepts messages');
+          continue;
+        }
+      }
+      db.db.prepare('DELETE FROM mcp_notices WHERE id=?').run(row.id);
+    }
+  } catch {
+    app.log.warn('MCP notice delivery deferred');
+  } finally { deliveringNotices = false; }
+}
+registerSessionMcpRoutes(app, mcpAccess, mcpProxy, sessionId => emitEvent('session:mcps', { sessionId }),
+  id => db.listSessionAgents(id).nodes.map(run => ({ herdrId: run.herdr_id, ...mcpLaunches.status(run) })), notifyMcp);
+// Detached process groups do not receive the hub's termination signals.
+const stopMcpChildren = () => mcpPool.shutdown();
+const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+const handlers = signals.map(signal => {
+  const handler = () => {
+    stopMcpChildren();
+    process.kill(process.pid, signal); // restore the normal signal exit status
+  };
+  process.once(signal, handler);
+  return { signal, handler };
+});
+process.once('exit', stopMcpChildren);
+app.addHook('onClose', async () => {
+  for (const { signal, handler } of handlers) process.off(signal, handler);
+  process.off('exit', stopMcpChildren);
+  stopMcpChildren();
 });
 
-app.patch<{ Params: { id: string }; Body: { enabled?: boolean; workAllowed?: boolean } }>(
-  '/api/mcps/:id',
-  async (req, reply) => {
-    const idx = mcpServers.findIndex((m) => m.id === req.params.id);
-    if (idx < 0) return reply.code(404).send({ error: 'MCP server not found' });
-    const updated: McpServerConfig = {
-      ...mcpServers[idx],
-      ...(typeof req.body?.enabled === 'boolean' ? { enabled: req.body.enabled } : {}),
-      ...(typeof req.body?.workAllowed === 'boolean' ? { workAllowed: req.body.workAllowed } : {}),
-    };
-    mcpServers = mcpServers.map((m, i) => (i === idx ? updated : m));
-    fs.writeFileSync(path.join(ROOT_DIR, 'config/mcps.json'), JSON.stringify({ servers: mcpServers }, null, 2));
-    return { servers: scopedMcps() };
-  }
-);
+function checkAutomationConnections(sessionId: string) {
+  return (_slug: string, ids: string[]) => {
+    const { selected, domain } = mcpAccess.session(sessionId);
+    mcpAccess.validate(ids, domain, selected);
+  };
+}
 
 registerPluginRoutes(app, path.join(ROOT_DIR, 'config'));
 
@@ -2086,11 +2165,17 @@ app.post<{
     worktree?: boolean;
     provider?: ProviderId;
     model?: string;
+    mcpConnections?: string[];
   };
 }>('/api/sessions', async (req, reply) => {
   const project = projectsById.get(req.body.projectId);
   if (!project) return reply.code(404).send({ error: 'Unknown projectId' });
 
+  if (Array.isArray(req.body.mcpConnections) && req.body.mcpConnections.length) {
+    await requirePairedBrowser(req, reply);
+    if (reply.sent) return reply;
+  }
+  const selection = mcpAccess.validate(req.body.mcpConnections === undefined ? [] : req.body.mcpConnections, project.domain);
   const id = `sess-${crypto.randomUUID().slice(0, 6)}`;
   let branch: string | null = null;
   let wtPath: string | null = project.path;
@@ -2112,6 +2197,7 @@ app.post<{
     description,
     projectId: project.id,
     projectDomain: project.domain,
+    mcpConnections: mcpAccess.validate(selection, project.domain),
     worktreeEnabled,
     worktreeBranch: branch,
     worktreePath: wtPath,
@@ -2322,6 +2408,7 @@ app.get<{ Params: { id: string } }>('/api/sessions/:id/agents', async (req) => {
     const t = byAddr.get(n.herdr_id);
     return {
       ...n,
+      ...mcpLaunches.status(n),
       hc_state: t?.state ?? 'missing',
       status: t ? mapHcTerminalStatus(t) : n.status,
     };
@@ -2346,6 +2433,7 @@ app.post<{
     const t = byAddr.get(n.herdr_id);
     return {
       ...n,
+      ...mcpLaunches.status(n),
       hc_state: t?.state ?? 'missing',
       status: t ? mapHcTerminalStatus(t) : n.status,
     };
@@ -2367,6 +2455,7 @@ app.post<{
     fromHerdrId?: string;
     bypassPermissions?: boolean;
     permissionMode?: PermissionMode;
+    mcps?: string[];
   };
 }>('/api/sessions/:id/spawn', async (req, reply) => {
   if (router.isHubOnlyRole(req.body?.role) || router.isHubOnlyRole(req.body?.taskType)) {
@@ -2379,6 +2468,12 @@ app.post<{
   const sess = db.getSession(req.params.id);
   if (!sess) return reply.code(404).send({ error: 'Session not found' });
   const project = projectsById.get(sess.project_id)!;
+
+  const grantIds = req.body.mcps;
+  const grantToken = agentToken(req);
+  if (grantIds !== undefined && (!Array.isArray(grantIds) || grantIds.length > 0)) {
+    mcpAccess.checkGrant(grantToken, sess.id, grantIds);
+  }
 
   const exhaustedProviders = await getExhaustedProviders();
   let resolved: ReturnType<AgentRouter['resolveRoute']>;
@@ -2500,6 +2595,8 @@ app.post<{
       ? `[Fallback: ${resolved.fallbackReason}] ${req.body.task || spawned.output}`
       : req.body.task || spawned.output,
   });
+  spawned.mcp?.bind(node);
+  if (!spawned.simulated && workerTask?.trim()) briefedAgents.add(node.id);
   const edge = parentAgentId
     ? db.addAgentEdge({
         id: `edge-${crypto.randomUUID().slice(0, 8)}`,
@@ -2728,6 +2825,16 @@ function watchSpawnedSubagentForStream(params: {
   timer.unref?.();
 }
 
+  if (!spawned.simulated && grantIds?.length) {
+    try {
+      // The lead token or selection may have changed during launch.
+      const grants = mcpAccess.grant(grantToken, sess.id, spawned.herdrId, grantIds);
+      for (const id of grants) notifyMcp(sess.id, spawned.herdrId, id);
+    } catch {
+      resolved.warnings.push('Worker started without MCP grants. Check the current selection and issue grants again.');
+      app.log.warn({ sessionId: sess.id, runId }, 'Could not grant MCP access after spawn');
+    }
+  }
   emitEvent('agent:spawned', { sessionId: sess.id, node, edge });
   if (!spawned.simulated && parentHerdrId) {
     emitEvent('hc:message', {
@@ -2766,11 +2873,13 @@ app.post<{
     fromHerdrId?: string;
     bypassPermissions?: boolean;
     permissionMode?: PermissionMode;
+    mcps?: string[];
   };
 }>('/api/sessions/:id/delegate', async (req, reply) => {
   const res = await app.inject({
     method: 'POST',
     url: `/api/sessions/${encodeURIComponent(req.params.id)}/spawn`,
+    headers: { 'x-niu-agent-token': agentToken(req) },
     payload: req.body,
   });
   return reply.code(res.statusCode).send(res.json());
@@ -2818,19 +2927,9 @@ app.patch<{
       return { node: oldLead, reused: true, handoffSent: false };
     }
 
-    // Build handoff snapshot BEFORE killing oldLead when force-restarting.
     const workers = allNodes.filter(
       (n) => n.role !== 'orchestrator' && n.role !== 'orchestrator-parked'
     );
-    const preCapturedHandoff = forceRestart
-      ? await buildLeadHandoffPrompt({
-          sessionTitle: sess.title,
-          oldLead,
-          project,
-          cwd,
-          workers,
-        })
-      : undefined;
 
     // Find a live parked lead for the requested provider/model (and prune any dead parked rows for it).
     let parkedMatch: AgentRunRecord | undefined;
@@ -2850,6 +2949,15 @@ app.patch<{
         }
       }
     }
+
+    // Finish handoff and MCP preparation before changing the current lead.
+    const handoffTask = parkedMatch ? undefined : await buildLeadHandoffPrompt({
+      sessionTitle: sess.title, oldLead, project, cwd, workers,
+    });
+    const task = handoffTask ? `${await buildLeadDelegationBrief(sess.id)}\n\n${handoffTask}` : handoffTask;
+    const preparedMcp = parkedMatch ? undefined : buildMcpLaunch({
+      sessionId: sess.id, provider: targetProvider, role: 'orchestrator',
+    }, mcpLaunches);
 
     // Park the previous lead if it is still live (or kill it when force-restarting for new CLI flags).
     if (oldLead) {
@@ -2881,23 +2989,13 @@ app.patch<{
         status: liveTerm ? mapHcTerminalStatus(liveTerm) : 'idle',
         summary: `Re-attached to live ${parkedMatch.provider}/${parkedMatch.model} (${parkedMatch.herdr_id}).`,
       });
+      mcpLaunches.rotate(node);
+      briefedAgents.delete(node.id);
       emitEvent('session:agents:refresh', { sessionId: sess.id, lead: node });
       const updatedSess = db.getSession(sess.id);
       if (updatedSess) emitEvent('session:updated', updatedSess);
       return { node, reused: true, handoffSent: false };
     }
-
-    // Option 2: Spawn a new lead and seed it with a compact handoff from the previous lead & workspace.
-    const handoffTask =
-      preCapturedHandoff !== undefined
-        ? preCapturedHandoff
-        : await buildLeadHandoffPrompt({
-            sessionTitle: sess.title,
-            oldLead,
-            project,
-            cwd,
-            workers,
-          });
 
     const spawned = await herdr.spawnInteractiveAgent({
       provider: targetProvider,
@@ -2907,12 +3005,13 @@ app.patch<{
       sessionTitle: sess.title,
       role: 'orchestrator',
       name: 'Main Lead',
-      task: handoffTask ? `${await buildLeadDelegationBrief(sess.id)}\n\n${handoffTask}` : handoffTask,
+      task,
+      preparedMcp,
       bypassPermissions: Boolean(req.body.bypassPermissions),
       permissionMode: req.body.permissionMode,
       addDirs: sessionVaultDirs(sess.id),
     });
-    if (handoffTask && !spawned.simulated) briefedLeads.add(`${sess.id}:${spawned.herdrId}`);
+    if (handoffTask && !spawned.simulated) briefedAgents.add(`${sess.id}:${spawned.herdrId}`);
 
     const node = db.upsertAgentRun({
       id: `${sess.id}:${spawned.herdrId}`,
@@ -2928,6 +3027,7 @@ app.patch<{
         ? `Switched Main Lead to ${targetProvider}/${targetModel} (${spawned.herdrId}) with context handoff.`
         : `Switched Main Lead to ${targetProvider}/${targetModel} (${spawned.herdrId}).`,
     });
+    spawned.mcp?.bind(node);
     emitEvent('session:agents:refresh', { sessionId: sess.id, lead: node });
     const updatedSess = db.getSession(sess.id);
     if (updatedSess) emitEvent('session:updated', updatedSess);
@@ -2948,12 +3048,15 @@ app.post<{
     const agent = nodes.find((n) => n.herdr_id === req.params.herdrId);
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
 
+    const preparedMcp = buildMcpLaunch({ sessionId: sess.id, provider: agent.provider, role: agent.role }, mcpLaunches);
+    const restoreGrants = mcpAccess.captureRestartGrants(sess.id, agent.herdr_id);
     await herdr.killTerminal(agent.herdr_id);
     await herdr.removeTerminal(agent.herdr_id);
     db.deleteAgentRun(agent.id);
 
     const parentNode = agent.parent_agent_id ? nodes.find((n) => n.id === agent.parent_agent_id) : undefined;
     const spawned = await herdr.spawnInteractiveAgent({
+      preparedMcp,
       provider: agent.provider,
       model: agent.model,
       effort: agent.effort ?? undefined,
@@ -2981,8 +3084,21 @@ app.post<{
       status: spawned.simulated ? 'error' : 'idle',
       summary: spawned.output,
     });
+    spawned.mcp?.bind(node);
+    briefedAgents.delete(node.id);
+    let warning: string | undefined;
+    if (!spawned.simulated) {
+      try {
+        restoreGrants(node.herdr_id);
+        for (const id of mcpAccess.grants(sess.id, node.herdr_id)) notifyMcp(sess.id, node.herdr_id, id);
+      }
+      catch {
+        warning = 'Agent restarted without MCP grants. Check the selection and issue grants again.';
+        app.log.warn({ sessionId: sess.id, runId: node.id }, 'Could not restore MCP grants');
+      }
+    }
     emitEvent('session:agents:refresh', { sessionId: sess.id, node });
-    return { node };
+    return { node, warning };
   }
 );
 
@@ -3104,9 +3220,34 @@ app.post<{
     if (terminal && mapHcTerminalStatus(terminal) === 'blocked') {
       return reply.code(409).send({ error: 'Cannot send. The agent is waiting for your answer in the terminal.' });
     }
+    const missing: string[] = [];
     const message = withPickedSkill(req.body.message || '', req.body.skillSlug, project.domain,
-      req.body.skillSlug === undefined ? [] : db.listSkills(), mcpServers);
+      req.body.skillSlug === undefined ? [] : db.listSkills(), mcpServers, (_slug, ids) => {
+        const { selected, domain } = mcpAccess.session(sess.id);
+        missing.push(...mcpAccess.validate(ids, domain).filter(id => !selected.includes(id)));
+      });
     if (message === null) return reply.code(404).send({ error: 'Skill unavailable in this domain' });
+    if (missing.length) {
+      const token = agentToken(req);
+      // A paired API client can open a request. Decisions still require niu_pair.
+      if (!hasPairedClient(req)) {
+        if (token && !req.headers.origin && !req.headers['sec-fetch-site'])
+          mcpAccess.authenticate(token, sess.id, true);
+        else {
+          await requirePairedBrowser(req, reply);
+          if (reply.sent) return reply;
+        }
+      }
+      const slug = req.body.skillSlug!;
+      const requestIds = missing.map(id => {
+        const request = mcpAccess.request(sess.id, id, 'skill', slug, 'Required by ' + slug);
+        if (!request) throw new Error('Could not create MCP request');
+        return String(request.id);
+      });
+      emitEvent('session:mcps', { sessionId: sess.id });
+      return reply.code(409).send({ code: 'mcp_confirmation_required', missing, requestIds,
+        error: 'MCP confirmation required before applying this skill: ' + missing.join(', ') });
+    }
     const prepared = await attachments.prepareForSend(
       req.body.attachments ?? [],
       imageScope(sess.id, project.domain),
@@ -3116,10 +3257,12 @@ app.post<{
     if (!prepared.attached) return reply.code(prepared.status).send({ error: prepared.error });
     const attached = prepared.attached;
     let promptText = formatPromptWithAttachments(message, attached);
+    const slashCommand = promptText.trimStart().startsWith('/');
+    const ptyRecipe = !slashCommand && !req.body.btw && !briefedAgents.has(agent.id) ? mcpLaunches.usage(agent) : '';
     // Brief the Main Lead on delegation once per lead process, so routing actually gets used.
-    if (agent?.role === 'orchestrator' && !req.body.btw) {
+    if (!slashCommand && agent?.role === 'orchestrator' && !req.body.btw) {
       const briefKey = `${sess.id}:${agent.herdr_id}`;
-      if (!briefedLeads.has(briefKey)) {
+      if (!briefedAgents.has(briefKey)) {
         promptText = `${await buildLeadDelegationBrief(sess.id)}\n\n${promptText}`;
       }
     }
@@ -3133,6 +3276,7 @@ app.post<{
     if (isBtwWhileWorking) {
       const btwBody = `[Additional context while working — incorporate this into your current task without interrupting or restarting]:\n${promptText}`;
       const btwRes = await herdr.sendMessage(req.params.herdrId, btwBody, {
+        sessionId: sess.id, ptyRecipe,
         provider: resolvedProvider,
         model: resolvedModel,
         effort: agent.effort ?? undefined,
@@ -3172,6 +3316,7 @@ app.post<{
     const beforePtyText = await herdr.readTerminalText(req.params.herdrId, 160);
 
     const res = await herdr.sendMessage(req.params.herdrId, promptText, {
+      sessionId: sess.id, ptyRecipe,
       provider: resolvedProvider,
       model: resolvedModel,
       effort: agent.effort ?? undefined,
@@ -3197,7 +3342,7 @@ app.post<{
       });
       return reply.code(502).send({ error: res.message });
     }
-    if (agent.role === 'orchestrator' && !req.body.btw) briefedLeads.add(composerKey);
+    if (!slashCommand && !req.body.btw && res.deliveredVia === 'hc-pty') briefedAgents.add(composerKey);
     if (req.body.skillSlug) skillsService.recordRun(req.body.skillSlug, true);
     const workingNode = db.upsertAgentRun({
       id: agent.id,
@@ -4026,7 +4171,8 @@ const sessionControlFacade: SessionControlFacade = {
       domain: opts.domain,
     });
     const prompt = opts.skillSlug
-      ? withPickedSkill(opts.prompt, opts.skillSlug, opts.domain, skillsService.listSkills(opts.domain), mcpServers)
+      ? withPickedSkill(opts.prompt, opts.skillSlug, opts.domain, skillsService.listSkills(opts.domain), mcpServers,
+        checkAutomationConnections(sessionId))
       : opts.prompt;
     if (prompt === null) {
       throw new Error(`Skill "${opts.skillSlug}" is unavailable or blocked in domain "${opts.domain}".`);
@@ -4044,7 +4190,8 @@ const sessionControlFacade: SessionControlFacade = {
   },
   async sendToAgent(sessionId, herdrId, opts) {
     const msg = opts.skillSlug
-      ? withPickedSkill(opts.message, opts.skillSlug, opts.domain, skillsService.listSkills(opts.domain), mcpServers)
+      ? withPickedSkill(opts.message, opts.skillSlug, opts.domain, skillsService.listSkills(opts.domain), mcpServers,
+        checkAutomationConnections(sessionId))
       : opts.message;
     if (msg === null) {
       throw new Error(`Skill "${opts.skillSlug}" is unavailable or blocked in domain "${opts.domain}".`);
@@ -4509,7 +4656,7 @@ if (fs.existsSync(WEB_DIST_DIR)) {
   });
 }
 
-const stopHcEvents = herdr.startEventStream((ev) => {
+const startHcEvents = () => herdr.startEventStream((ev) => {
   onPtyEvent(ev);
   if (ev.type === 'snapshot' && ev.terminals) {
     for (const term of ev.terminals) {
@@ -4530,6 +4677,7 @@ const stopHcEvents = herdr.startEventStream((ev) => {
   if (ev.type === 'removed' && ev.terminal) {
     const existing = db.findAgentByHerdrId(ev.terminal);
     // Lead records survive external terminal removal, but their acknowledgement must not.
+    if (existing?.role === 'orchestrator') mcpAccess.revoke(existing.id, existing.session_id);
     if (existing?.role === 'orchestrator' && existing.error_acked_at) {
       db.setErrorAck(existing.id, false);
     } else if (existing && existing.role !== 'orchestrator') {
@@ -4558,12 +4706,17 @@ const driftAuditTimer = setInterval(() => {
 driftAuditTimer.unref();
 
 let transcriptLinkTimer: ReturnType<typeof setInterval>;
+let stopHcEvents: (() => void) | undefined;
+let reconcileRetry: NodeJS.Timeout | undefined;
+let noticeTimer: NodeJS.Timeout | undefined;
 
 app.addHook('onClose', async () => {
   clearInterval(discordSummaryTimer);
   clearInterval(leadPtyStreamPoller);
   usageLimits.stopBackgroundPolling();
-  stopHcEvents();
+  stopHcEvents?.();
+  clearInterval(noticeTimer);
+  clearTimeout(reconcileRetry);
   clearInterval(transcriptLinkTimer);
   clearInterval(driftAuditTimer);
   await driftAudit;
@@ -4578,6 +4731,18 @@ app.addHook('onClose', async () => {
 });
 
 await app.listen({ host: HUB_HOST, port: HUB_PORT });
+mcpLaunches.cleanupUnbound();
+stopHcEvents = startHcEvents();
+async function reconcileMcpTerminals() {
+  try {
+    await mcpLaunches.reconcile(() => herdr.listTerminals(true, true));
+  } catch {
+    app.log.warn('Could not verify MCP terminals. Retrying in 10 seconds.');
+    reconcileRetry = setTimeout(reconcileMcpTerminals, 10_000).unref();
+  }
+}
+await reconcileMcpTerminals();
+noticeTimer = setInterval(deliverMcpNotices, 3000).unref();
 skillsService.init();
 automationService?.init();
 automationService?.start();

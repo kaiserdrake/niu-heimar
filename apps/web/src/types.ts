@@ -80,6 +80,16 @@ export interface AgentNode {
   summary: string;
   /** Last time the agent entered or left a busy/failed state (hub-set, UTC). */
   updated_at?: string;
+  /** Optional MCP runtime metadata populated by the hub when available. */
+  mcp_builtins_json?: string | null;
+  mcp_builtins?: string[];
+  mcpBuiltins?: string[];
+  mcp_grants?: string[];
+  mcpGrants?: string[];
+  mcp_warnings?: string[];
+  mcpWarnings?: string[];
+  mcp_isolation_enforced?: boolean;
+  mcpIsolationEnforced?: boolean;
 }
 
 export interface AgentEdge {
@@ -191,16 +201,50 @@ export interface DepStatusItem {
   latestVersion?: string;
 }
 
+export interface McpRegistry {
+  connections: McpServerConfig[];
+  builtins: { id: string; domains: DomainName[]; kind: 'tool' | 'mcp'; available: boolean; reason: string | null }[];
+}
+
 export interface McpServerConfig {
   id: string;
   name: string;
   transport: 'stdio' | 'http';
-  scope: 'hub' | 'workspace' | 'project' | 'user';
+  args?: string[];
+  envKeys?: string[];
+  headerKeys?: string[];
+  createdAt: string;
   command?: string;
   url?: string;
   workAllowed: boolean;
   enabled: boolean;
   description: string;
+  tokenEstimate?: number;
+}
+
+export interface SessionMcpRequest {
+  id: string;
+  session_id: string;
+  connection_id: string;
+  source: 'lead' | 'user' | 'skill';
+  requested_by: string;
+  reason: string;
+  status: 'pending' | 'confirmed' | 'declined';
+  created_at: string;
+  decided_at: string | null;
+}
+
+export interface SessionAgentMcpInfo {
+  herdrId: string;
+  mcpBuiltins: string[];
+  mcpGrants: string[];
+  mcpWarnings: string[];
+}
+
+export interface SessionMcpState {
+  selected: string[];
+  pending: SessionMcpRequest[];
+  agents?: SessionAgentMcpInfo[];
 }
 
 export type ProviderTransport = 'cli' | 'ollama-http' | 'openai-http' | 'gemini-http';

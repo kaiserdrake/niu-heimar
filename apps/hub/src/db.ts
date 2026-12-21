@@ -130,6 +130,10 @@ export interface SkillCacheInput {
 export class HubDatabase {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
+  // Credentials restored from disk stay suspended until hc verifies their owners.
+  readonly unverifiedMcpRuns = new Set<string>();
+  onMcpCleanup?: (sessionId: string, runId?: string) => void;
+  onMcpSessionInvalidated?: (sessionId: string) => void;
 
   constructor(stateDir?: string, mode: 'hub' | 'vault' = 'hub') {
     const dir = expandHome(stateDir || process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide');
@@ -422,6 +426,60 @@ export class HubDatabase {
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
+      CREATE TABLE IF NOT EXISTS mcp_launches (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        run_id TEXT UNIQUE REFERENCES agent_runs(id) ON DELETE CASCADE,
+        domain TEXT NOT NULL,
+        vault_hash TEXT UNIQUE,
+        builtins_json TEXT NOT NULL DEFAULT '[]',
+        warnings_json TEXT NOT NULL DEFAULT '[]'
+      );
+      CREATE TABLE IF NOT EXISTS mcp_notices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        launch_id TEXT NOT NULL REFERENCES mcp_launches(id) ON DELETE CASCADE,
+        connection_id TEXT NOT NULL,
+        declined INTEGER NOT NULL,
+        UNIQUE(launch_id, connection_id)
+      );
+      CREATE TABLE IF NOT EXISTS agent_tokens (
+        token_hash TEXT PRIMARY KEY,
+        run_id TEXT UNIQUE NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+        herdr_id TEXT NOT NULL,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        domain TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE IF NOT EXISTS agent_mcp_grants (
+        run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+        herdr_id TEXT NOT NULL,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        connection_id TEXT NOT NULL,
+        granted_by TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (session_id, herdr_id, connection_id)
+      );
+      CREATE TRIGGER IF NOT EXISTS invalidate_mcp_identity
+        AFTER UPDATE OF role, herdr_id, session_id ON agent_runs
+        WHEN OLD.role <> NEW.role OR OLD.herdr_id <> NEW.herdr_id OR OLD.session_id <> NEW.session_id
+        BEGIN
+          DELETE FROM agent_tokens WHERE run_id = OLD.id;
+          DELETE FROM agent_mcp_grants WHERE run_id = OLD.id;
+        END;
+      CREATE TABLE IF NOT EXISTS session_mcp_requests (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        connection_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        requested_by TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        decided_at TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS pending_connection_request
+        ON session_mcp_requests(session_id, connection_id) WHERE status = 'pending';
+
       CREATE TABLE IF NOT EXISTS agent_edges (
         id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -571,6 +629,9 @@ export class HubDatabase {
       .prepare('PRAGMA table_info(sessions)')
       .all() as unknown as Array<{ name: string }>;
     const sessionColNames = new Set(sessionCols.map((c) => c.name));
+    if (!sessionColNames.has('mcp_connections_json')) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN mcp_connections_json TEXT NOT NULL DEFAULT '[]'");
+    }
     if (!sessionColNames.has('description')) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN description TEXT NOT NULL DEFAULT '';");
     }
@@ -831,6 +892,32 @@ export class HubDatabase {
   }
 
   // ---- Sessions & Agents ----
+  stopUnusedMcpPool(session: string) {
+    if (!this.db.prepare('SELECT 1 FROM agent_tokens WHERE session_id=?').get(session))
+      this.onMcpSessionInvalidated?.(session);
+  }
+
+  revokeSessionMcps(session: string) {
+    this.onMcpCleanup?.(session);
+    this.db.prepare('DELETE FROM agent_tokens WHERE session_id=?').run(session);
+    this.db.prepare('DELETE FROM agent_mcp_grants WHERE session_id=?').run(session);
+    this.onMcpSessionInvalidated?.(session);
+  }
+
+  revokeMcpGrants(id: string) {
+    this.db.prepare('DELETE FROM mcp_notices WHERE connection_id = ?').run(id);
+    this.db.prepare('DELETE FROM agent_mcp_grants WHERE connection_id = ?').run(id);
+    this.db.prepare(`UPDATE session_mcp_requests SET status = 'declined', decided_at = datetime('now')
+      WHERE connection_id = ? AND status = 'pending'`).run(id);
+  }
+
+  removeMcpConnection(id: string) {
+    this.revokeMcpGrants(id);
+    this.db.prepare(`UPDATE sessions SET mcp_connections_json = (
+      SELECT json_group_array(value) FROM json_each(sessions.mcp_connections_json) WHERE value <> ?
+    ) WHERE EXISTS (SELECT 1 FROM json_each(sessions.mcp_connections_json) WHERE value = ?)`).run(id, id);
+  }
+
   listSessions(): SessionRecord[] {
     return this.db
       .prepare(
@@ -871,6 +958,7 @@ export class HubDatabase {
     description?: string;
     projectId: string;
     projectDomain?: DomainName;
+    mcpConnections?: string[];
     worktreeEnabled: boolean;
     worktreeBranch: string | null;
     worktreePath: string | null;
@@ -879,8 +967,8 @@ export class HubDatabase {
     const locked = desc.length > 0 ? 1 : 0;
     this.db
       .prepare(
-        `INSERT INTO sessions (id, title, description, description_locked, project_id, project_domain, worktree_enabled, worktree_branch, worktree_path)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO sessions (id, title, description, description_locked, project_id, project_domain, mcp_connections_json, worktree_enabled, worktree_branch, worktree_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.id,
@@ -889,6 +977,7 @@ export class HubDatabase {
         locked,
         input.projectId,
         input.projectDomain ?? null,
+        JSON.stringify(input.mcpConnections ?? []),
         input.worktreeEnabled ? 1 : 0,
         input.worktreeBranch,
         input.worktreePath
@@ -902,6 +991,7 @@ export class HubDatabase {
         archived_at = CASE WHEN ? = 'archived' THEN COALESCE(archived_at, ?, datetime('now')) END
         WHERE id = ?`)
       .run(status, status, archivedAt ?? null, id);
+    if (status === 'archived') this.revokeSessionMcps(id);
     return this.getSession(id);
   }
 
@@ -926,6 +1016,8 @@ export class HubDatabase {
   }
 
   deleteSession(id: string): boolean {
+    this.onMcpCleanup?.(id);
+    this.onMcpSessionInvalidated?.(id);
     const info = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
     return Number(info.changes) > 0;
   }
@@ -1043,6 +1135,7 @@ export class HubDatabase {
   }
 
   updateAgentRole(id: string, role: string, summary?: string): AgentRunRecord | undefined {
+    // The identity trigger revokes this run. Other agents share the session pool.
     if (summary !== undefined) {
       this.db
         .prepare("UPDATE agent_runs SET role = ?, summary = ?, updated_at = datetime('now') WHERE id = ?")
@@ -1052,9 +1145,10 @@ export class HubDatabase {
         .prepare("UPDATE agent_runs SET role = ?, updated_at = datetime('now') WHERE id = ?")
         .run(role, id);
     }
-    return this.db
-      .prepare('SELECT * FROM agent_runs WHERE id = ?')
+    const updated = this.db.prepare('SELECT * FROM agent_runs WHERE id = ?')
       .get(id) as unknown as AgentRunRecord | undefined;
+    if (updated) this.stopUnusedMcpPool(updated.session_id);
+    return updated;
   }
 
   findAgentByHerdrId(herdrId: string): AgentRunRecord | undefined {
@@ -1064,8 +1158,13 @@ export class HubDatabase {
   }
 
   deleteAgentRun(id: string): void {
+    const run = this.db.prepare('SELECT session_id FROM agent_runs WHERE id = ?').get(id);
+    if (run) {
+      this.onMcpCleanup?.(String(run.session_id), id);
+    }
     this.db.prepare('DELETE FROM agent_edges WHERE from_agent_id = ? OR to_agent_id = ?').run(id, id);
     this.db.prepare('DELETE FROM agent_runs WHERE id = ?').run(id);
+    if (run) this.stopUnusedMcpPool(String(run.session_id));
   }
 
   // ---- Vault Notes & Proposals ----

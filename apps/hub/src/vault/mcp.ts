@@ -1,8 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { HubDatabase } from '../db.js';
 import { checkFilePathGuard, isMcpAllowedInDomain, redactSecrets } from '../guard.js';
-import type { McpServerConfig, MemoryType } from '../types.js';
+import { vaultBuiltin } from '../mcp/builtins.js';
+import type { MemoryType } from '../types.js';
 import { isDomain } from '../vaultfs.js';
 import type { MemorySearchInput, VaultRetrievalService } from './retrieval.js';
 import { WIKI_WRITE_PROTECTED, VaultError, type SessionInfo, type VaultService } from './service.js';
@@ -130,38 +131,41 @@ interface Request {
   params?: { name: string; arguments?: Record<string, unknown> };
 }
 
-const isVault = (m: McpServerConfig) => m.id === 'obsidian-vault-mcp' || m.name === 'obsidian-vault-mcp' ||
-  m.command?.includes('obsidian-vault-mcp');
-
-// Replace legacy shared-root commands at discovery, including local overrides.
-// Each opaque URL is bound to one session and invalidated on restart or domain change.
 export function registerSessionMcps(app: FastifyInstance, vault: VaultService,
-  lookup: (id: string) => SessionInfo | undefined, servers: () => McpServerConfig[], origin: string,
+  lookup: (id: string) => SessionInfo | undefined, origin: string,
   retrieval?: VaultRetrievalService, db?: HubDatabase) {
   const tools = [...noteTools, ...(retrieval ? memoryTools : []), ...(db ? [rememberTool] : [])];
+  const hash = (token: string) => createHash('sha256').update(token).digest('hex');
+  // Standalone vault consumers can register without a hub agent database.
   const bindings = new Map<string, SessionInfo>();
-  function scoped(session?: SessionInfo) {
-    let url: string | undefined;
-    if (session) {
-      if (!isDomain(session.domain) || session.archived) return [];
-      const token = [...bindings].find(([, s]) => s.id === session.id && s.domain === session.domain)?.[0] ?? randomUUID();
-      bindings.set(token, { ...session });
-      url = origin + '/api/mcp/vault/' + token;
-    }
-    return servers().filter(m => !session || isMcpAllowedInDomain(m, session.domain)).map(m =>
-      isVault(m) ? { ...m, command: undefined, transport: 'http' as const, url } : m);
+  function scoped(sessionId: string, launchId?: string) {
+    const session = lookup(sessionId);
+    if (!session || !isDomain(session.domain) || session.archived ||
+        !isMcpAllowedInDomain(vaultBuiltin, session.domain)) return null;
+    const token = randomUUID();
+    if (db) {
+      if (!launchId || !db.db.prepare(`UPDATE mcp_launches SET vault_hash=?
+        WHERE id=? AND session_id=? AND domain=?`).run(hash(token), launchId, session.id, session.domain).changes)
+        return null;
+    } else bindings.set(hash(token), { ...session });
+    return vaultBuiltin.resolve({ domain: session.domain, vaultUrl: origin + '/api/mcp/vault/' + token });
   }
-  app.get<{ Querystring: { sessionId?: string } }>('/api/mcps', async ({ query }, reply) => {
-    if (query.sessionId === undefined) return { servers: scoped() };
-    const session = lookup(query.sessionId);
-    if (!session) return reply.code(404).send({ error: 'Session not found' });
-    return { servers: scoped(session) };
+  app.route({
+    method: ['GET', 'HEAD', 'DELETE'], url: '/api/mcp/vault/:token', logLevel: 'silent',
+    exposeHeadRoute: false,
+    handler: async (_req, reply) => reply.header('Allow', 'POST').code(405).send(),
   });
   app.post<{ Params: { token: string }; Body: Request }>('/api/mcp/vault/:token', { logLevel: 'silent' }, async ({ params, body }, reply) => {
-    const bound = bindings.get(params.token);
+    const digest = hash(params.token);
+    const bound = db ? db.db.prepare(`SELECT l.session_id AS id, l.domain, l.run_id FROM mcp_launches l
+      LEFT JOIN agent_runs a ON a.id=l.run_id AND a.session_id=l.session_id
+      WHERE l.vault_hash=? AND (l.run_id IS NULL OR a.role <> 'orchestrator-parked')`).get(digest) as
+      (Pick<SessionInfo, 'id' | 'domain'> & { run_id: string | null }) | undefined : bindings.get(digest);
+    if (bound && 'run_id' in bound && typeof bound.run_id === 'string' && db?.unverifiedMcpRuns.has(bound.run_id))
+      return reply.code(503).send();
     const session = bound && lookup(bound.id);
     if (!bound || !session || session.archived || session.domain !== bound.domain ||
-        !servers().some(m => isVault(m) && isMcpAllowedInDomain(m, session.domain)))
+        !isMcpAllowedInDomain(vaultBuiltin, session.domain))
       return reply.code(404).send();
     if (body?.id === undefined) return reply.code(202).send();
     const rpc = { jsonrpc: '2.0', id: body.id };

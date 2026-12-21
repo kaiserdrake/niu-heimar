@@ -23,7 +23,14 @@ export function readFileAsBase64(file: File): Promise<string> {
 }
 
 export class HubHttpError extends Error {
-  constructor(message: string, readonly code?: string, readonly conflictWith?: string) {
+  constructor(
+    message: string,
+    readonly code?: string,
+    readonly conflictWith?: string,
+    readonly status?: number,
+    readonly missing?: string[],
+    readonly requestIds?: string[]
+  ) {
     super(message);
   }
 }
@@ -39,6 +46,8 @@ export async function hubFetch<T>(url: string, init?: RequestInit): Promise<T> {
     if (body) {
       let code: string | undefined;
       let conflictWith: string | undefined;
+      let missing: string[] | undefined;
+      let requestIds: string[] | undefined;
       if (res.status === 401) {
         try {
           const parsed = JSON.parse(body) as { code?: unknown };
@@ -55,11 +64,17 @@ export async function hubFetch<T>(url: string, init?: RequestInit): Promise<T> {
           const value = conflict?.code ?? conflict?.error;
           if (typeof value === 'string') code = value;
           if (typeof conflict?.with === 'string') conflictWith = conflict.with;
+          if (Array.isArray(conflict?.missing)) {
+            missing = conflict.missing.filter((v: unknown): v is string => typeof v === 'string');
+          }
+          if (Array.isArray(conflict?.requestIds)) {
+            requestIds = conflict.requestIds.filter((v: unknown): v is string => typeof v === 'string');
+          }
         } catch {
           // Some endpoints return plain text.
         }
       }
-      throw new HubHttpError(extractErrorText(body), code, conflictWith);
+      throw new HubHttpError(extractErrorText(body), code, conflictWith, res.status, missing, requestIds);
     }
     if (res.status >= 500) {
       throw new Error(`HTTP ${res.status} (Hub restarted or dropped the connection mid-request)`);

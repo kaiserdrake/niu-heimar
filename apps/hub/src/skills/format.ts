@@ -1,3 +1,4 @@
+import { resolveMcpName } from '../mcp/builtins.js';
 import { isMap, parseDocument, stringify as yamlStringify } from 'yaml';
 import { isMcpAllowedInDomain } from '../guard.js';
 import type { DomainName, McpServerConfig } from '../types.js';
@@ -295,8 +296,8 @@ const SECRET_LEAK_RULES: Array<{ pattern: RegExp; message: string; allowExample?
     message: 'Prompt references `printenv` (blocked by Hub Guard).',
   },
   {
-    pattern: /provider-secrets\.json\b/i,
-    message: 'Prompt references `provider-secrets.json` (blocked by Hub Guard).',
+    pattern: /(?:provider|mcp)-secrets\.json\b/i,
+    message: 'Prompt references a secret store (blocked by Hub Guard).',
   },
   {
     pattern: /\/proc\/(self|\d+)\/environ/i,
@@ -327,8 +328,6 @@ const SECRET_LEAK_RULES: Array<{ pattern: RegExp; message: string; allowExample?
     message: 'Prompt contains a literal private key block (blocked by Hub Guard).',
   },
 ];
-
-const ALWAYS_BLOCKED_WORK_MCPS = new Set(['github', 'notebooklm-mcp']);
 
 export function verifySkill(
   input: SkillVerifyInput,
@@ -391,31 +390,18 @@ export function verifySkill(
     'Go to Prompt & MCPs and remove references to ".env", "printenv", "provider-secrets.json", or literal keys/tokens from the prompt (use ".env.example" or generic wording like "dotenv files" instead).'
   );
 
-  // 4. WORK domain MCP isolation
-  const domains = input.domains ?? [];
-  const requiredMcps = input.requiredMcps ?? [];
-  const blockedWorkMcps: string[] = [];
-  if (domains.includes('WORK')) {
-    const byId = new Map(mcpConfigs.map((m) => [m.id, m]));
-    const byName = new Map(mcpConfigs.map((m) => [m.name, m]));
-    for (const mcpId of requiredMcps) {
-      if (ALWAYS_BLOCKED_WORK_MCPS.has(mcpId)) {
-        blockedWorkMcps.push(mcpId);
-        continue;
-      }
-      const cfg = byId.get(mcpId) ?? byName.get(mcpId);
-      if (cfg && !isMcpAllowedInDomain(cfg, 'WORK')) {
-        blockedWorkMcps.push(mcpId);
-      }
-    }
-  }
+  // 4. Check requirements against every domain the skill declares.
+  const blocked = (input.requiredMcps ?? []).filter(id => {
+    const cfg = resolveMcpName(id, mcpConfigs);
+    return !cfg || input.domains?.some(domain => !isMcpAllowedInDomain(cfg, domain));
+  });
   pushCheck(
     'work-isolation',
-    blockedWorkMcps.length === 0,
-    blockedWorkMcps.length === 0
-      ? 'Passed WORK domain MCP isolation checks.'
-      : `WORK domain cannot require blocked MCP(s): ${blockedWorkMcps.join(', ')}.`,
-    `Go to Prompt & MCPs and either uncheck the WORK domain, or uncheck the personal/blocked MCP(s): ${blockedWorkMcps.join(', ')}.`
+    blocked.length === 0,
+    blocked.length === 0
+      ? 'Passed MCP domain isolation checks.'
+      : `Missing, disabled or domain-blocked MCP(s): ${blocked.join(', ')}.`,
+    'Check the required MCPs and selected domains in Prompt & MCPs.'
   );
 
   const failed = checks.filter((c) => !c.passed);

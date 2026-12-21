@@ -133,11 +133,16 @@ export interface WorkspaceConfigFile {
   }>;
 }
 
-export interface McpServerConfig {
+export type McpServerConfig = McpConnection;
+
+export interface McpConnection {
   id: string;
   name: string;
   transport: 'stdio' | 'http';
-  scope: 'hub' | 'workspace' | 'project' | 'user';
+  args?: string[];
+  envKeys?: string[];
+  headerKeys?: string[];
+  createdAt: string;
   command?: string;
   url?: string;
   workAllowed: boolean;
@@ -293,6 +298,7 @@ export interface ProvidersConfigFile {
 }
 
 export interface SessionRecord {
+  mcp_connections_json?: string;
   id: string;
   title: string;
   description: string;

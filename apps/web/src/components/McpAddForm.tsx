@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Plus } from 'lucide-react';
 import { errorMessage, hubFetch } from '../api';
 import type { ThemeTokens } from '../theme';
-import type { McpServerConfig } from '../types';
+import type { McpRegistry, McpServerConfig } from '../types';
 
 export interface McpAddFormProps {
   onAdded: (servers: McpServerConfig[]) => void;
@@ -13,30 +13,35 @@ export interface McpAddFormProps {
 export function McpAddForm({ onAdded, t }: McpAddFormProps) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
+  const [transport, setTransport] = useState<'stdio' | 'http'>('stdio');
+  const [url, setUrl] = useState('');
+  const [args, setArgs] = useState('');
   const [command, setCommand] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const ready = name.trim() && (transport === 'http' ? url : command).trim();
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !command.trim() || busy) return;
+    if (!ready || busy) return;
+    if (transport === 'stdio' && !window.confirm('This command can run as the hub user. Only add it if you trust it. Continue?')) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await hubFetch<{ servers: McpServerConfig[] }>('/api/mcps', {
+      const res = await hubFetch<McpRegistry>('/api/mcps', {
         method: 'POST',
         body: JSON.stringify({
-          id: `mcp-${Date.now().toString().slice(-4)}`,
           name: name.trim(),
-          transport: /^https?:\/\//i.test(command.trim()) ? 'http' : 'stdio',
-          scope: 'user',
-          command: command.trim(),
-          workAllowed: false,
-          enabled: true,
+          transport,
+          ...(transport === 'http' ? { url: url.trim() } : {
+            command: command.trim(), args: args.split(/\r?\n/).filter(arg => arg.trim() !== ''),
+          }),
           description: 'Custom MCP server',
         }),
       });
-      onAdded(res.servers);
+      onAdded(res.connections);
+      setUrl('');
+      setArgs('');
       setName('');
       setCommand('');
       setOpen(false);
@@ -72,14 +77,26 @@ export function McpAddForm({ onAdded, t }: McpAddFormProps) {
             className="w-full rounded-lg px-2.5 py-1.5 outline-none niu-composer-textarea"
             style={inputStyle}
           />
-          <input
-            aria-label="MCP command or URL"
-            value={command}
-            onChange={(e) => setCommand(e.target.value)}
-            placeholder="npx -y ... or https://..."
-            className="w-full rounded-lg px-2.5 py-1.5 outline-none niu-composer-textarea"
-            style={inputStyle}
-          />
+          <select aria-label="MCP transport" value={transport} style={inputStyle}
+            className="w-full rounded-lg px-2.5 py-1.5"
+            onChange={e => setTransport(e.target.value === 'http' ? 'http' : 'stdio')}>
+            <option value="stdio">stdio</option>
+            <option value="http">HTTP</option>
+          </select>
+          {transport === 'http' ? (
+            <input type="url" aria-label="MCP URL" value={url} placeholder="https://example.com/mcp"
+              onChange={e => setUrl(e.target.value)} style={inputStyle}
+              className="w-full rounded-lg px-2.5 py-1.5 outline-none niu-composer-textarea" />
+          ) : (
+            <>
+              <input aria-label="MCP command" value={command} placeholder="Executable (e.g. npx)"
+                onChange={e => setCommand(e.target.value)} style={inputStyle}
+                className="w-full rounded-lg px-2.5 py-1.5 outline-none niu-composer-textarea" />
+              <textarea aria-label="MCP arguments" value={args} placeholder="Arguments, one per line"
+                onChange={e => setArgs(e.target.value)} style={inputStyle}
+                className="w-full rounded-lg px-2.5 py-1.5 outline-none niu-composer-textarea" />
+            </>
+          )}
           {error && (
             <div role="alert" className="break-words" style={{ color: t.red }}>
               {error}
@@ -87,7 +104,7 @@ export function McpAddForm({ onAdded, t }: McpAddFormProps) {
           )}
           <button
             type="submit"
-            disabled={busy || !name.trim() || !command.trim()}
+            disabled={busy || !ready}
             className="px-3 py-1 rounded-lg font-semibold disabled:opacity-50"
             style={{ backgroundColor: t.blue, color: '#fff' }}
           >
