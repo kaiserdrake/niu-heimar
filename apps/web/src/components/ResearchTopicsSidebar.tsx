@@ -240,7 +240,7 @@ export function ResearchTopicsSidebar({
         </div>
 
         {!isRenaming && (
-          <div className="relative flex justify-end -mt-5" onClick={(e) => e.stopPropagation()}>
+          <div className="relative ml-auto w-fit -mt-5" onClick={(e) => e.stopPropagation()}>
             <button type="button" aria-label={`${topic.title} actions`} aria-expanded={topicMenuId === topic.id}
               onClick={() => setTopicMenuId((id) => id === topic.id ? null : topic.id)}
               onBlur={(e) => { if (!e.currentTarget.parentElement?.contains(e.relatedTarget)) setTopicMenuId(null); }}
