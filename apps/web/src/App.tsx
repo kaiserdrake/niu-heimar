@@ -12,6 +12,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileDiff,
+  FileText,
   FlaskConical,
   Code2,
   Cpu,
@@ -53,6 +54,7 @@ import { McpAddForm } from './components/McpAddForm';
 import { HcPillOverlay, type HcFlightEvent } from './components/HcPillOverlay';
 import { UsageLimitBar, type BackgroundActivity } from './components/UsageLimitBar';
 import { WikiLogWindow, type WikiLogTarget } from './components/WikiLogWindow';
+import { ProjectInstructionsModal, type ProjectInstructionsTarget } from './components/ProjectInstructionsModal';
 import type { ActiveBlockedPrompt } from './components/StreamPromptCard';
 import { errorMessage, hubFetch, HubHttpError } from './api';
 import { useHubEvents } from './hooks/useHubEvents';
@@ -239,6 +241,36 @@ function safeDecodeURIComponent(value: string): string {
     return decodeURIComponent(value);
   } catch {
     return value;
+  }
+}
+
+const SESSION_VIEWS_KEY = 'niu:sessionViews';
+const VIEW_IDS: readonly ViewId[] = ['chat', 'tui', 'diff', 'git'];
+
+/** Each session remembers its own workstation view (Chat, TUI, Diff, Git). */
+function readSessionViews(): Record<string, ViewId> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SESSION_VIEWS_KEY) || '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function readSessionView(sessionId: string): ViewId | null {
+  const view = readSessionViews()[sessionId];
+  return VIEW_IDS.includes(view) ? view : null;
+}
+
+function writeSessionView(sessionId: string, view: ViewId): void {
+  if (!sessionId) return;
+  const views = readSessionViews();
+  if (views[sessionId] === view) return;
+  views[sessionId] = view;
+  try {
+    localStorage.setItem(SESSION_VIEWS_KEY, JSON.stringify(views));
+  } catch {
+    // storage unavailable: the view just is not remembered
   }
 }
 
@@ -529,6 +561,11 @@ export default function App() {
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
+
+  // Remember the view for the session it was chosen in (the ref already points at the new session during a switch).
+  useEffect(() => {
+    writeSessionView(activeSessionIdRef.current, activeView);
+  }, [activeView]);
 
   useEffect(() => {
     localStorage.setItem('niu:activeNav', activeNav);
@@ -1031,6 +1068,7 @@ export default function App() {
     activeSessionIdRef.current = sid;
     setActiveSessionId(sid);
     if (sid !== activeSessionId) {
+      setActiveView(readSessionView(sid) ?? 'chat');
       setAgents([]);
       setEdges([]);
       setDiffSnapshot(null);
@@ -1093,15 +1131,16 @@ export default function App() {
   };
 
   // "New proposal" toast. It only offers to open the note; it never moves focus.
-  const [proposalToast, setProposalToast] = useState<{ id: string; title: string } | null>(null);
-  const [proposalToastHeld, setProposalToastHeld] = useState(false);
-  // A button click removes the toast without a mouseleave, so each new toast starts unheld.
-  useEffect(() => setProposalToastHeld(false), [proposalToast]);
+  const [proposalToast, setProposalToast] = useState<{ id: string; title: string; domain: string } | null>(null);
+  // It stays while the proposal is pending review (what the badge counts), unless opened or dismissed.
+  const proposalToastSeenRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!proposalToast || proposalToastHeld) return;
-    const timer = window.setTimeout(() => setProposalToast(null), 8_000);
-    return () => window.clearTimeout(timer);
-  }, [proposalToast, proposalToastHeld]);
+    if (!proposalToast) return;
+    const note = vaultNotes.find((n) => n.id === proposalToast.id);
+    // The list reloads shortly after the announcement, so a note not seen yet is not gone.
+    if (note?.status === 'review') proposalToastSeenRef.current = note.id;
+    else if (note || proposalToastSeenRef.current === proposalToast.id) setProposalToast(null);
+  }, [proposalToast, vaultNotes]);
   const noteWindows = useNoteWindows();
   const noteWindowsRef = useRef(noteWindows);
   noteWindowsRef.current = noteWindows;
@@ -1123,11 +1162,7 @@ export default function App() {
     if (!note?.isProposal || noteWindowsRef.current.some((w) => w.id === id)) return;
     // Stay inside the domain on screen (WORK and PERSONAL never mix).
     if (note.domain !== 'UNASSIGNED' && note.domain !== activeDomainRef.current) return;
-    if (activeNavRef.current === 'notes') {
-      notify(`New proposal: ${note.title}`, 'info', { label: 'Open', run: () => openNotesView({ noteId: id }) });
-    } else {
-      setProposalToast({ id, title: note.title });
-    }
+    setProposalToast({ id, title: note.title, domain: note.domain });
   };
 
   const loadSkills = async () => {
@@ -2036,6 +2071,39 @@ export default function App() {
   const sessionWikiJobs = useWikiJobs(activeDomain, activityProject?.id, notesSessionId || undefined);
   const wikiUpdateActive = useWikiUpdateActive(sessionWikiJobs.jobs);
   const [wikiLog, setWikiLog] = useState<WikiLogTarget | null>(null);
+  const [instructionsTarget, setInstructionsTarget] = useState<ProjectInstructionsTarget | null>(null);
+  const prevDomainForInstructionsRef = useRef(activeDomain);
+  useEffect(() => {
+    if (prevDomainForInstructionsRef.current !== activeDomain) {
+      const prev = prevDomainForInstructionsRef.current;
+      prevDomainForInstructionsRef.current = activeDomain;
+      setInstructionsTarget((cur) => (cur && cur.domain === prev ? null : cur));
+    }
+  }, [activeDomain]);
+  const openProjectInstructions = (project?: ProjectConfig | null) => {
+    const target = project ?? activeProject;
+    if (!target) return;
+    const existingForTarget = activeSessions.find((x) => x.project_id === target.id);
+    if (target.domain !== activeDomain) {
+      if (existingForTarget) selectSession(existingForTarget.id, { source: 'user' });
+      else setWorkspaceProjectId(target.id);
+    }
+    const projectSessionId =
+      !workspaceProject && activeSession?.project_id === target.id && target.domain === activeDomain
+        ? activeSession.id
+        : existingForTarget?.id;
+    const domainSessionId =
+      projectSessionId ??
+      (target.domain === activeDomain && notesSessionId ? notesSessionId : undefined) ??
+      activeSessions.find((x) => projects.find((p) => p.id === x.project_id)?.domain === target.domain)?.id;
+    setInstructionsTarget({
+      projectId: target.id,
+      projectName: target.name,
+      domain: target.domain,
+      sessionId: projectSessionId,
+      readSessionId: domainSessionId,
+    });
+  };
   const backgroundActivities: BackgroundActivity[] = [
     {
       id: 'wiki-update',
@@ -3881,6 +3949,7 @@ export default function App() {
       run: () => setPromptValue('/btw '),
     },
     { id: 's-new', label: '/session new', desc: 'Create new isolated worktree session', run: () => openNewSessionModal(activeProject?.id) },
+    { id: 's-instructions', label: '/instructions', desc: 'Edit and approve per-project agent instructions', run: () => openProjectInstructions(activeProject) },
     { id: 's-spawn', label: '/spawn', desc: 'Spawn a routed sub-agent', run: () => setSpawnModalOpen(true) },
     {
       id: 'sys-providers',
@@ -4991,6 +5060,7 @@ export default function App() {
               onTargetHandled={() => setNotesTarget(null)}
               onInsertReference={insertIntoPrompt}
               onOpenProposalSession={openProposalSession}
+              onOpenInstructions={activeProject ? () => openProjectInstructions(activeProject) : undefined}
               notify={notify}
               sidebarToasts={
                 <ToastStack
@@ -5862,6 +5932,19 @@ export default function App() {
                   <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: t.cyan }} />
                   <span>{existingSession ? 'Open latest session' : 'Browse files & notes'}</span>
                 </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setSpaceMenu(null);
+                    openProjectInstructions(target);
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center gap-2 niu-hover-surface"
+                  style={{ color: t.textSecondary }}
+                >
+                  <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: t.purple }} />
+                  <span>Project instructions</span>
+                </button>
               </div>
             );
           })()}
@@ -6582,11 +6665,9 @@ export default function App() {
 
       <NoteWindowLayer activeDomain={activeDomain} sessionId={activeSessionId || undefined} notifyError={notifyError} t={t} fontSize={fontSize} fontFamily={activeFontStack} />
       <PluginWindowLayer domain={activeDomain} sessionId={activeSessionId || undefined} t={t} />
-      {proposalToast && (
+      {proposalToast && (proposalToast.domain === 'UNASSIGNED' || proposalToast.domain === activeDomain) && (
         <div
           role="status"
-          onMouseEnter={() => setProposalToastHeld(true)}
-          onMouseLeave={() => setProposalToastHeld(false)}
           // Bottom left, clear of the right sidebar (Notes tree) and the note window dock.
           className="fixed bottom-14 left-4 z-50 max-w-sm rounded-xl px-3.5 py-2.5 shadow-2xl flex items-center gap-3 font-mono text-xs"
           style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.purple}88`, color: t.textPrimary }}
@@ -7022,6 +7103,15 @@ export default function App() {
       </div>
       {wikiLog && wikiLog.domain === activeDomain && (
         <WikiLogWindow target={wikiLog} onClose={() => setWikiLog(null)} t={t} />
+      )}
+      {instructionsTarget && instructionsTarget.domain === activeDomain && (
+        <ProjectInstructionsModal
+          key={`${instructionsTarget.domain}:${instructionsTarget.projectId}:${instructionsTarget.sessionId ?? ''}`}
+          target={instructionsTarget}
+          onClose={() => setInstructionsTarget(null)}
+          notify={notify}
+          t={t}
+        />
       )}
       <UsageLimitBar
         backgroundActivities={backgroundActivities}

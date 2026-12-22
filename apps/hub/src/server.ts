@@ -30,6 +30,7 @@ import { registerAuthRoutes } from './auth.js';
 import { allowedOrigin, registerPtyRoutes, requireSessionAgent } from './ptyRoutes.js';
 import { isPty } from './ptySessions.js';
 import { HcRpc } from './hcRpc.js';
+import { ProjectInstructions, workerInstructions } from './projectInstructions.js';
 import { hasPairedClient, registerPairing, requirePairedBrowser } from './pairing.js';
 import { cleanupAllAgentsAndTasks } from './cleanup.js';
 import { registerFileRoutes } from './fileRoutes.js';
@@ -559,6 +560,7 @@ function vaultSessionInfo(sessionId: string): SessionInfo | undefined {
 }
 
 const vault = new VaultService(db, { sessionInfo: vaultSessionInfo, project: id => projectsById.get(id) });
+const instructions = new ProjectInstructions(db, vault, workspace);
 const runRemote: RemoteCommandRunner = (project, command, cwd) => workspace.runCommand(project, command, cwd);
 const stalenessCache = new GitStalenessCache({
   getProject: id => projectsById.get(id),
@@ -711,6 +713,7 @@ function worktreeRuleLines(sessionId: string): string[] {
 }
 
 async function buildLeadDelegationBrief(sessionId: string): Promise<string> {
+  const block = await instructions.brief(sessionId, projectsById);
   const memory = await sessionMemoryBrief(sessionId, 'orchestrator');
   return [
     DELEGATION_BRIEF_OPEN,
@@ -729,6 +732,7 @@ async function buildLeadDelegationBrief(sessionId: string): Promise<string> {
     '',
     buildSessionVaultBrief(sessionId),
     ...(memory ? [memory] : []),
+    ...(block ? ['Do not paste the project instructions block into delegated tasks. The hub supplies it to each worker.', block] : []),
     DELEGATION_BRIEF_CLOSE,
   ].join('\n');
 }
@@ -1091,6 +1095,7 @@ await app.register(cors, {
 });
 await app.register(websocket);
 registerPairing(app);
+instructions.register(app, projectsById);
 registerAuthRoutes(app);
 
 // "Stop and block" from the lock screen: every agent terminal is killed and none can start until unlock.
@@ -2576,6 +2581,8 @@ app.post<{
     const memory = await sessionMemoryBrief(sess.id, resolved.normalizedRole, activePaths ?? extractPathsFromTask(task));
     if (memory) workerTask += `\n\n${memory}`;
   }
+
+  workerTask = workerInstructions(workerTask || '', await instructions.brief(sess.id, projectsById));
 
   // Codex and Antigravity workers follow a lead running in Auto; otherwise they stop at every prompt.
   // Codex stays sandboxed. Antigravity's Auto skips every check: its reviewed `--mode auto` needs a

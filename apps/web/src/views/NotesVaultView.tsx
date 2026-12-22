@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { BookOpen } from 'lucide-react';
+import { BookOpen, FileText } from 'lucide-react';
 import type { ThemeTokens } from '../theme';
 import type { DomainName, SessionRecord } from '../types';
 import type { ToastItem } from '../components/Toast';
@@ -47,6 +47,7 @@ export function NotesVaultView({
   onTargetHandled,
   onInsertReference,
   onOpenProposalSession,
+  onOpenInstructions,
   notify,
   sidebarToasts,
   t,
@@ -60,6 +61,7 @@ export function NotesVaultView({
   onTargetHandled: () => void;
   onInsertReference: (text: string) => void;
   onOpenProposalSession?: (sessionId?: string | null) => void;
+  onOpenInstructions?: () => void;
   notify: (message: string, kind?: ToastItem['kind']) => void;
   sidebarToasts?: ReactNode;
   t: ThemeTokens;
@@ -207,27 +209,38 @@ export function NotesVaultView({
             </button>
           ))}
           {projectId && (
-            <button type="button" disabled={wikiBusy} aria-label="Update wiki" title="Update wiki"
-              className="ml-auto rounded p-1 niu-hover-surface disabled:opacity-50"
-              style={{ color: t.textSecondary }}
-              onClick={async () => {
-                setWikiQueueRequests(pending => new Set(pending).add(wikiProjectKey));
-                try {
-                  await queueWikiUpdate(activeDomain, projectId, sessionId);
-                  notify('Wiki update queued', 'success');
-                  await wikiJobs.refresh();
-                } catch (err) {
-                  notify(errorMessage(err), 'error');
-                } finally {
-                  setWikiQueueRequests(pending => {
-                    const next = new Set(pending);
-                    next.delete(wikiProjectKey);
-                    return next;
-                  });
-                }
-              }}>
-              <BookOpen aria-hidden="true" className="h-3.5 w-3.5" />
-            </button>
+            <div className="ml-auto flex items-center gap-1">
+              {onOpenInstructions && (
+                <button type="button" aria-label="Project instructions" title="Project instructions"
+                  className="rounded px-1.5 py-0.5 flex items-center gap-1 niu-hover-surface"
+                  style={{ color: t.textSecondary }}
+                  onClick={onOpenInstructions}>
+                  <FileText aria-hidden="true" className="h-3.5 w-3.5" />
+                  <span>Instructions</span>
+                </button>
+              )}
+              <button type="button" disabled={wikiBusy} aria-label="Update wiki" title="Update wiki"
+                className="rounded p-1 niu-hover-surface disabled:opacity-50"
+                style={{ color: t.textSecondary }}
+                onClick={async () => {
+                  setWikiQueueRequests(pending => new Set(pending).add(wikiProjectKey));
+                  try {
+                    await queueWikiUpdate(activeDomain, projectId, sessionId);
+                    notify('Wiki update queued', 'success');
+                    await wikiJobs.refresh();
+                  } catch (err) {
+                    notify(errorMessage(err), 'error');
+                  } finally {
+                    setWikiQueueRequests(pending => {
+                      const next = new Set(pending);
+                      next.delete(wikiProjectKey);
+                      return next;
+                    });
+                  }
+                }}>
+                <BookOpen aria-hidden="true" className="h-3.5 w-3.5" />
+              </button>
+            </div>
           )}
         </div>
         <NoteGraph

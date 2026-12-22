@@ -315,6 +315,10 @@ export class HubDatabase {
 
   private migrate(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS project_instructions (
+        domain TEXT NOT NULL, project_id TEXT NOT NULL, body TEXT NOT NULL, approved_at TEXT NOT NULL,
+        PRIMARY KEY (domain, project_id)
+      );
       CREATE TABLE IF NOT EXISTS automations (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,

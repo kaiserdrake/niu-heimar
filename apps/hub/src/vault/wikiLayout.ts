@@ -8,7 +8,7 @@ export type WikiSpecPath = `specs/${string}`;
 export type WikiModulePath = `modules/${string}`;
 export type WikiGotchaPath = `gotchas/${string}`;
 export type WikiPath =
-  | 'index' | '_index' | 'architecture' | 'runbook' | 'log'
+  | 'index' | 'instructions' | '_index' | 'architecture' | 'runbook' | 'log'
   | WikiSpecPath | WikiModulePath | WikiGotchaPath | `decisions/${string}`;
 
 export const isWikiSpec = (page: string): page is WikiSpecPath => page.startsWith('specs/');
@@ -50,7 +50,7 @@ export function wikiIdentity(id: string, projectId: string, domain: string):
     scoped = true;
   }
   const page = parts.join('/');
-  if (parts.length && !/^(?:_index|architecture|runbook|log|(?:specs|modules|gotchas)\/[a-z0-9-]+|decisions\/\d{3,}-[a-z0-9-]+)$/.test(page)) return;
+  if (parts.length && !/^(?:_index|instructions|architecture|runbook|log|(?:specs|modules|gotchas)\/[a-z0-9-]+|decisions\/\d{3,}-[a-z0-9-]+)$/.test(page)) return;
   return { page: (page || 'index') as WikiPath, generation, scoped };
 }
 

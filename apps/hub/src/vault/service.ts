@@ -2146,7 +2146,7 @@ export class VaultService {
   }
 
   public wikiBase(project: WikiProject, page: WikiPath = 'index'): {
-    note: NoteDetail | null; previous: string; lastEditAt: number; previousVersion?: number;
+    note: NoteDetail | null; rawBody?: string; previous: string; lastEditAt: number; previousVersion?: number;
   } {
     if (!this.wikiAvailable()) throw new VaultError(503, 'Vault unavailable');
     const find = () => this.wikiPages(project).find(note => !note.deleted_at && !note.replaced &&
@@ -2174,7 +2174,11 @@ export class VaultService {
       'SELECT markdown, sha, version FROM vault_note_revisions WHERE note_id = ? AND author = ? ORDER BY id DESC LIMIT 1'
     ).get(current.id, WIKI_CURATOR_ROLE) as { markdown: string; sha: string | null; version: number } | undefined;
     const lastEditAt = revision?.sha === file.sha ? 0 : Math.max(file.mtimeMs, Date.parse(current.updated_at) || 0);
-    return { note: this.detail(current.id), previous: revision?.markdown ?? '', lastEditAt, previousVersion: revision?.version };
+    // Approval checks must see the actual line endings, before normalizeBody converts CRLF.
+    return {
+      note: this.detail(current.id), previous: revision?.markdown ?? '', lastEditAt, previousVersion: revision?.version,
+      ...(page === 'instructions' ? { rawBody: parseNote(file.raw).tail.replace(/^\r?\n/, '') } : {}),
+    };
   }
 
   public wikiFolder(project: WikiProject, legacyPath?: string): string {
