@@ -63,3 +63,74 @@ test('headless automation accepts built-in requirements and rejects user connect
   assert.ok(pick(skill));
   assert.equal(pick({ ...skill, required_mcps_json: '["faq"]' }), null);
 });
+
+test('interactive recipes follow selections, pending delegation, grants and the saved Claude config', async t => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { setup, SESSIONS } = await import('./vaultHelpers.js');
+  const { McpAccess } = await import('../src/mcp/access.js');
+  const { McpLaunchManager } = await import('../src/mcp/launch.js');
+  const { db, cleanup } = setup();
+  t.after(cleanup);
+  db.createSession({ id: 's1', title: 'MCP', projectId: 'p1', projectDomain: 'PERSONAL',
+    worktreeEnabled: false, worktreeBranch: null, worktreePath: null });
+  const connections = [{ id: 'faq', name: 'FAQ', description: 'Search', transport: 'stdio' as const,
+    command: 'faq', enabled: true, workAllowed: false, createdAt: '' }];
+  const access = new McpAccess(db, connections, id => SESSIONS[id], () => {});
+  const manager = new McpLaunchManager(db, access, () => null, connections, 'http://localhost', 'relay', () => {});
+  const ctx = { sessionId: 's1', provider: 'claude' as const, role: 'orchestrator' };
+  const lead = db.upsertAgentRun({ ...ctx, id: 's1:t1', herdrId: 't1', parentAgentId: null,
+    name: 'Lead', model: 'default', status: 'idle', summary: '' });
+  const launch = buildMcpLaunch(ctx, manager);
+  launch.bind(lead);
+  assert.equal(launch.recipe, '');
+  assert.equal(manager.usage(lead), '');
+  assert.match(manager.brief('s1', launch.header), /^[^\n]*-H @.*agent\.header.*\/mcps\/requests[^\n]*$/);
+  assert.doesNotMatch(manager.brief('s1'), /agent\.header/);
+  const file = launch.args[launch.args.indexOf('--mcp-config') + 1];
+  const dir = path.dirname(file);
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(config.mcpServers.niu, { type: 'stdio', command: process.execPath,
+    args: ['relay', dir, 'http://localhost/api/mcp/gateway'] });
+  const token = fs.readFileSync(path.join(dir, 'agent.header'), 'utf8').trim().split(' ')[1];
+  const request = access.request('s1', 'faq', 'lead', 't1', 'Search');
+  access.decide('s1', String(request?.id), 'confirm');
+  const note = manager.notice(lead, 'faq');
+  assert.match(note, /call\(\{connection,tool,arguments\}\).*\n.*agent\.header/);
+  assert.ok(note.endsWith(manager.usage(lead)));
+  assert.ok(!note.includes(token));
+
+  const headless = buildMcpLaunch({ ...ctx, headless: true }, manager);
+  assert.equal(headless.recipe, '');
+  assert.equal(JSON.parse(fs.readFileSync(headless.args[2], 'utf8')).mcpServers.niu, undefined);
+  headless.cleanup();
+  const worker = { ...ctx, role: 'worker', parentHerdrId: 't1' };
+  for (const provider of ['claude', 'codex', 'gemini-neon', 'opencode', 'ollama'] as const) {
+    const bare = buildMcpLaunch({ ...worker, provider }, manager);
+    assert.equal(bare.recipe, '');
+    bare.cleanup();
+    const delegated = buildMcpLaunch({ ...worker, provider, pendingMcps: ['faq'] }, manager);
+    const run = db.upsertAgentRun({ ...worker, provider, id: 's1:' + provider, herdrId: provider,
+      parentAgentId: lead.id, name: 'Worker', model: 'default', status: 'idle', summary: '' });
+    delegated.bind(run);
+    assert.equal(manager.usage(run), '');
+    access.grant(token, 's1', provider, ['faq']);
+    assert.equal(manager.usage(run), delegated.recipe);
+    const notice = manager.notice(run, 'faq');
+    if (provider === 'ollama') assert.equal(notice, '');
+    else {
+      assert.ok(notice.endsWith(delegated.recipe));
+      if (provider === 'claude' || provider === 'codex') {
+        assert.match(notice, /call\(\{connection,tool,arguments\}\)/);
+        assert.doesNotMatch(notice, /agent\.header/);
+      } else assert.match(notice, /\/api\/mcp\/call/);
+    }
+  }
+  delete config.mcpServers.niu;
+  fs.writeFileSync(file, JSON.stringify(config));
+  assert.match(manager.notice(lead, 'faq'), /\/api\/mcp\/call/);
+  assert.doesNotMatch(manager.usage(lead), /niu MCP gateway/);
+  access.remove('s1', 'faq');
+  assert.equal(manager.usage(lead), '');
+  assert.equal(manager.notice(lead, 'faq'), '');
+});

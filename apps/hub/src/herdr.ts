@@ -997,6 +997,7 @@ export class HerdrCoreBridge {
 
   async spawnInteractiveAgent(params: {
     preparedMcp?: McpLaunch;
+    pendingMcps?: string[];
     provider: ProviderId;
     model: string;
     effort?: string;
@@ -1267,6 +1268,7 @@ export class HerdrCoreBridge {
       provider: ProviderId;
       sessionId?: string;
       ptyRecipe?: string;
+      headlessMessage?: string;
       model: string;
       effort?: string;
       cwd: string;
@@ -1367,7 +1369,7 @@ export class HerdrCoreBridge {
       const { cmd, args, streamMode } = providerToHeadlessArgs(
         fallback.provider,
         fallback.model,
-        message,
+        fallback.headlessMessage ?? message,
         Boolean(fallback.allowPermissions),
         fallback.addDirs || [],
         fallback.effort,

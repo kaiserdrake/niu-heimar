@@ -712,10 +712,10 @@ function worktreeRuleLines(sessionId: string): string[] {
   ];
 }
 
-async function buildLeadDelegationBrief(sessionId: string): Promise<string> {
+async function buildLeadDelegationBrief(sessionId: string, header?: string) {
   const block = await instructions.brief(sessionId, projectsById);
   const memory = await sessionMemoryBrief(sessionId, 'orchestrator');
-  return [
+  const render = (auth?: string) => [
     DELEGATION_BRIEF_OPEN,
     'You are the Main Lead orchestrator of a niu-heimar session. Do not do all the work yourself:',
     '- Delegate self-contained subtasks (implementation, research, tests, code review, docs) to routed worker agents so they run in parallel and on the cheapest suitable model. Break larger requests into independent subtasks, then review and integrate the results.',
@@ -728,13 +728,14 @@ async function buildLeadDelegationBrief(sessionId: string): Promise<string> {
     "  The note id and version are in the note's frontmatter. Only record the user's own decision, never your judgement or a worker's report; if it is unclear which proposal or decision they mean, ask. Do not edit the status in the file.",
     '',
     router.renderDelegationPolicy(sessionId, hubUrl, vaultSessionInfo(sessionId)?.domain),
-    mcpLaunches.brief(sessionId),
+    mcpLaunches.brief(sessionId, auth),
     '',
     buildSessionVaultBrief(sessionId),
     ...(memory ? [memory] : []),
     ...(block ? ['Do not paste the project instructions block into delegated tasks. The hub supplies it to each worker.', block] : []),
     DELEGATION_BRIEF_CLOSE,
   ].join('\n');
+  return { headless: render(), interactive: render(header) };
 }
 
 async function buildLeadHandoffPrompt(params: {
@@ -1000,8 +1001,10 @@ async function ensureSessionLeadTerminal(
     const provider = lead?.provider || defOrch.provider;
     const model = lead?.model || defOrch.model;
     const handoff = db.getSessionHandoff(sessionId);
+    const preparedMcp = buildMcpLaunch({ sessionId, provider, role: 'orchestrator' }, mcpLaunches);
     const spawned = await herdr.spawnInteractiveAgent({
-      task: handoff ? `${await buildLeadDelegationBrief(sessionId)}\n\n${handoff}` : undefined,
+      preparedMcp,
+      task: handoff ? `${(await buildLeadDelegationBrief(sessionId, preparedMcp.header)).interactive}\n\n${handoff}` : undefined,
       provider,
       model,
       effort: lead?.effort ?? undefined,
@@ -2612,6 +2615,7 @@ app.post<{
     name: resolved.normalizedRole,
     parentHerdrId,
     task: workerTask,
+    pendingMcps: grantIds,
     permissionMode: workerMode(resolved.provider),
     addDirs: sessionVaultDirs(sess.id),
   });
@@ -2629,6 +2633,7 @@ app.post<{
       name: resolved.normalizedRole,
       parentHerdrId,
       task: workerTask,
+      pendingMcps: grantIds,
       permissionMode: workerMode(fallback.provider),
       addDirs: sessionVaultDirs(sess.id),
     });
@@ -3026,10 +3031,10 @@ app.patch<{
     const handoffTask = parkedMatch ? undefined : await buildLeadHandoffPrompt({
       sessionTitle: sess.title, oldLead, project, cwd, workers,
     });
-    const task = handoffTask ? `${await buildLeadDelegationBrief(sess.id)}\n\n${handoffTask}` : handoffTask;
     const preparedMcp = parkedMatch ? undefined : buildMcpLaunch({
       sessionId: sess.id, provider: targetProvider, role: 'orchestrator',
     }, mcpLaunches);
+    const task = handoffTask ? `${(await buildLeadDelegationBrief(sess.id, preparedMcp?.header)).interactive}\n\n${handoffTask}` : handoffTask;
 
     // Park the previous lead if it is still live (or kill it when force-restarting for new CLI flags).
     if (oldLead) {
@@ -3328,6 +3333,7 @@ app.post<{
     );
     if (!prepared.attached) return reply.code(prepared.status).send({ error: prepared.error });
     const attached = prepared.attached;
+    let headlessMessage: string | undefined;
     let promptText = formatPromptWithAttachments(message, attached);
     const slashCommand = promptText.trimStart().startsWith('/');
     const ptyRecipe = !slashCommand && !req.body.btw && !briefedAgents.has(agent.id) ? mcpLaunches.usage(agent) : '';
@@ -3335,7 +3341,9 @@ app.post<{
     if (!slashCommand && agent?.role === 'orchestrator' && !req.body.btw) {
       const briefKey = `${sess.id}:${agent.herdr_id}`;
       if (!briefedAgents.has(briefKey)) {
-        promptText = `${await buildLeadDelegationBrief(sess.id)}\n\n${promptText}`;
+        const brief = await buildLeadDelegationBrief(sess.id, mcpLaunches.leadHeader(agent));
+        headlessMessage = `${brief.headless}\n\n${promptText}`;
+        promptText = `${brief.interactive}\n\n${promptText}`;
       }
     }
     const runId = req.body.runId || `run-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
@@ -3388,7 +3396,7 @@ app.post<{
     const beforePtyText = await herdr.readTerminalText(req.params.herdrId, 160);
 
     const res = await herdr.sendMessage(req.params.herdrId, promptText, {
-      sessionId: sess.id, ptyRecipe,
+      sessionId: sess.id, ptyRecipe, headlessMessage,
       provider: resolvedProvider,
       model: resolvedModel,
       effort: agent.effort ?? undefined,

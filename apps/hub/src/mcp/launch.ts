@@ -9,8 +9,8 @@ import type { McpAccess } from './access.js';
 import { builtins, vaultBuiltin } from './builtins.js';
 import { writeJson } from './connections.js';
 
-type Context = { provider: ProviderId; sessionId?: string; role?: string; headless?: boolean; automation?: boolean };
-export type McpLaunch = { args: string[]; recipe: string; cleanup(): void; bind(run: AgentRunRecord): void };
+type Context = { provider: ProviderId; sessionId?: string; role?: string; parentHerdrId?: string; pendingMcps?: string[]; headless?: boolean; automation?: boolean };
+export type McpLaunch = { args: string[]; header?: string; recipe: string; cleanup(): void; bind(run: AgentRunRecord): void };
 type LaunchRow = { id: string; builtins_json: string; warnings_json: string };
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
 const line = (value: string) => redactSecrets(value.replace(/[\r\n]+/g, ' ').slice(0, 300));
@@ -114,12 +114,29 @@ export class McpLaunchManager {
     };
   }
 
+  private header(id: string) {
+    return quote(path.join(this.dir, id, 'agent.header'));
+  }
+
+  leadHeader(run: AgentRunRecord) {
+    const launch = this.row(run.id);
+    return launch && run.provider !== 'ollama' ? this.header(launch.id) : undefined;
+  }
+
+  // A running Claude CLI cannot pick up a new server on hub restart.
+  private hasGateway(provider: ProviderId, id: string) {
+    if (provider !== 'claude') return provider === 'codex';
+    try {
+      return Boolean(JSON.parse(fs.readFileSync(path.join(this.dir, id, 'builtins.json'), 'utf8')).mcpServers.niu);
+    } catch { return false; }
+  }
+
   private recipe(provider: ProviderId, id: string, lead: boolean) {
     if (provider === 'ollama') return '';
-    const curl = 'curl -fsS -H @' + quote(path.join(this.dir, id, 'agent.header'));
-    if (provider === 'codex') return [
+    const curl = 'curl -fsS -H @' + this.header(id);
+    if (this.hasGateway(provider, id)) return [
       'Use the niu MCP gateway. list({}) lists allowed tools. list({connection,tool}) returns one schema. call({connection,tool,arguments}) runs a tool.',
-      ...(lead ? ['Shell curl may be blocked. For authorized delegation, requests and grants use ' + curl +
+      ...(lead ? ['For connection requests, worker grants and delegation with mcps, use ' + curl +
         ' with the hub route. Never print or share the header file.'] : []),
     ].join('\n');
     return [
@@ -132,14 +149,22 @@ export class McpLaunchManager {
     ].join('\n');
   }
 
-  usage(run: AgentRunRecord) {
+  usage(run: AgentRunRecord, connection?: string) {
     const launch = this.row(run.id);
-    return launch ? this.recipe(run.provider, launch.id, run.role === 'orchestrator') : '';
+    if (!launch || run.role === 'orchestrator-parked') return '';
+    const role = run.parent_agent_id ? 'worker' : run.role;
+    const { domain } = this.access.session(run.session_id);
+    const allowed = this.access.allowed({ run_id: run.id, session_id: run.session_id, herdr_id: run.herdr_id, role, domain });
+    if (!allowed.some(c => connection === undefined || c.id === connection)) return '';
+    return this.recipe(run.provider, launch.id, role === 'orchestrator');
   }
 
-  brief(session: string) {
+  brief(session: string, header?: string) {
     const { selected, domain } = this.access.session(session);
     const rows = this.connections.filter(c => selected.includes(c.id) && isMcpAllowedInDomain(c, domain));
+    if (!rows.length) return header
+      ? `Request a connection from the user (keep the header private) with curl -fsS -H @${header} -H 'Content-Type: application/json' -d '{"connectionId":"ID","reason":"WHY"}' ${this.origin}/api/sessions/${session}/mcps/requests`
+      : 'Ask the user to select a connection in the session.';
     return [
       ...rows.map(c => 'MCP ' + c.id + ' (' + line(c.name) + ') — ' + line(c.description)),
       'Delegate only selected connections using mcps: ["connection-id"]. Workers get no connections by default.',
@@ -151,12 +176,11 @@ export class McpLaunchManager {
   notice(run: AgentRunRecord, id: string, declined = false) {
     const c = this.connections.find(item => item.id === id);
     if (!c) return '';
-    const launch = this.row(run.id);
-    if (!launch || run.provider === 'ollama') return '';
+    if (run.provider === 'ollama') return '';
+    if (declined && !this.row(run.id)) return '';
     if (declined) return 'MCP request declined for ' + line(c.name) + '.';
-    const usage = run.provider === 'codex' ? 'Use niu list({}).'
-      : this.recipe(run.provider, launch.id, false).split('\n')[1] ?? '';
-    return 'MCP available ' + id + ' (' + line(c.name) + ') — ' + line(c.description) + ' ' + usage;
+    const usage = this.usage(run, id);
+    return usage ? 'MCP available ' + id + ' (' + line(c.name) + ') — ' + line(c.description) + '\n' + usage : '';
   }
 
   rotate(run: AgentRunRecord) {
@@ -174,7 +198,11 @@ export class McpLaunchManager {
   }
 
   prepare(ctx: Context, sessionId: string): McpLaunch {
-    const { domain } = this.access.session(sessionId);
+    const { domain, selected } = this.access.session(sessionId);
+    const lead = ctx.role === 'orchestrator' && !ctx.parentHerdrId;
+    // Delegation validates pending grants before spawn and again after binding.
+    const includeUsage = !ctx.headless && this.connections.some(c => selected.includes(c.id) &&
+      (lead || ctx.pendingMcps?.includes(c.id)) && isMcpAllowedInDomain(c, domain));
     const id = randomUUID();
     const dir = path.join(this.dir, id);
     const cleanup = () => this.remove(id);
@@ -210,10 +238,13 @@ export class McpLaunchManager {
         }
         attached.push(builtin.id);
       }
+      if (!ctx.headless) {
+        const argv = [this.relay, dir, this.origin + '/api/mcp/gateway'];
+        if (provider === 'claude') servers.niu = { type: 'stdio', command: process.execPath, args: argv };
+        if (provider === 'codex') codexServer('niu', process.execPath, argv);
+      }
       if (provider === 'claude' || provider === 'codex') writeJson(config, { mcpServers: servers });
       if (provider === 'claude') args.push('--strict-mcp-config', '--mcp-config', config);
-      if (provider === 'codex' && !ctx.headless)
-        codexServer('niu', process.execPath, [this.relay, dir, this.origin + '/api/mcp/gateway']);
       this.hub.db.prepare('UPDATE mcp_launches SET builtins_json=?,warnings_json=? WHERE id=?')
         .run(JSON.stringify(attached), JSON.stringify(warnings), id);
       // If hc returns but recording the run fails, do not leave an unbound
@@ -222,7 +253,8 @@ export class McpLaunchManager {
       return {
         args,
         cleanup: () => { clearTimeout(expiry); cleanup(); },
-        recipe: ctx.headless ? '' : this.recipe(provider, id, ctx.role === 'orchestrator'),
+        header: lead && !ctx.headless && provider !== 'ollama' ? this.header(id) : undefined,
+        recipe: includeUsage ? this.recipe(provider, id, lead) : '',
         bind: run => {
           if (run.session_id !== sessionId || run.provider !== provider) { cleanup(); return; }
           const old = this.row(run.id);
