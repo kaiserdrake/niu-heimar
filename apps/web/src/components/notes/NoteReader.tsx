@@ -1,7 +1,10 @@
 import { revisionKey, canCompare } from '../../lib/noteAutosave';
 import { noteImages, resolveWikilink } from '../../lib/noteImages';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Check, ChevronDown, ChevronRight, Loader2, Pencil } from 'lucide-react';
+import { AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Check, ChevronDown, ChevronRight, Loader2, Pencil, Search } from 'lucide-react';
+import { useNoteSearch } from '../../hooks/useNoteSearch';
+import { markNoteSearchTargetInteracted } from '../../lib/noteSearch';
+import { NoteSearchBar } from './NoteSearchBar';
 import type { ThemeTokens } from '../../theme';
 import type { DomainName, ProposalStatus, SessionRecord } from '../../types';
 import type { ResolvedNote } from '../../lib/noteGraph';
@@ -66,6 +69,7 @@ function MemoryMetadata({ note, sessionId, t }: { note: NoteDetail; sessionId?: 
 }
 
 export function NoteReader({
+  active = true,
   noteId,
   domain: activeDomain,
   sessionId,
@@ -84,6 +88,7 @@ export function NoteReader({
   notify,
   t,
 }: {
+  active?: boolean;
   noteId: string;
   domain: DomainName;
   /** The active session, linked on restore when the note's own sessions are gone. */
@@ -128,6 +133,7 @@ export function NoteReader({
   const [draftMenuPos, setDraftMenuPos] = useState<{ x: number; y: number } | null>(null);
   const noteRef = useRef(note);
   noteRef.current = note;
+  const readerRootRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
   const liveDraft = useLiveDraft(noteId);
@@ -232,6 +238,23 @@ export function NoteReader({
 
   const draftState = current ? resolveReaderDraft(current, liveDraft, showSaved) : null;
   const hasDraft = Boolean(draftState?.hasDraft);
+  const displayMarkdown = draftState?.displayMarkdown ?? current?.markdown ?? '';
+
+  const search = useNoteSearch({
+    targetId: 'reader',
+    kind: 'reader',
+    scopeKey: `${activeDomain}:${noteId}`,
+    contentKey: `${current?.id ?? ''}:${current?.version ?? ''}:${displayMarkdown}`,
+    active: Boolean(active && current && !deleted),
+    mode: 'dom',
+    rootRef: readerRootRef,
+    scrollContainerRef,
+    contentRef: articleRef,
+  });
+
+  useEffect(() => {
+    if (active && current) markNoteSearchTargetInteracted('reader');
+  }, [active, current?.id]);
 
   useEffect(() => {
     if (!hasDraft) {
@@ -384,11 +407,10 @@ export function NoteReader({
       {current.author} · v{revisionKey(current)} · {isWiki && 'Last updated '}{new Date(current.updatedAt).toLocaleString()}
     </div>
   );
-  const displayMarkdown = draftState?.displayMarkdown ?? current.markdown;
   const startsWithHeading = /^\s*#\s/.test(displayMarkdown);
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 min-w-0">
+    <div ref={readerRootRef} className="flex-1 flex flex-col min-h-0 min-w-0">
       {confirmDialog}
       <div className="shrink-0" style={{ backgroundColor: t.bgChrome, borderBottom: `1px solid ${t.border}` }}>
         <div className="px-4 pt-2 flex items-center gap-2 flex-wrap font-mono text-xs">
@@ -486,6 +508,20 @@ export function NoteReader({
             title={archived ? 'Restore this note to edit it' : undefined}
           >
             <Pencil className="w-3 h-3" /> Edit
+          </button>
+          <button
+            type="button"
+            onClick={search.open ? search.closeSearch : search.openSearch}
+            className={button}
+            style={{
+              backgroundColor: search.open ? t.bgElevated : undefined,
+              color: search.open ? t.cyan : t.textSecondary,
+            }}
+            aria-pressed={search.open}
+            aria-label="Find in note"
+            title="Find in note (/)"
+          >
+            <Search className="w-3 h-3" /> Find
           </button>
           {(archived || (current.isProposal && current.domain !== 'UNASSIGNED')) && (
             <button
@@ -628,7 +664,21 @@ export function NoteReader({
 
       {/* The local graph floats over the note, above the links bar below. */}
       <div className="relative flex min-h-0 flex-1 flex-col">
-      <div key={current.id} ref={scrollContainerRef} className="flex-1 overflow-y-auto px-5 py-4" style={{ backgroundColor: t.bgPty }}>
+      {search.open && (
+        <NoteSearchBar
+          inputRef={search.inputRef}
+          query={search.query}
+          matchIndex={search.matchIndex}
+          matchCount={search.matchCount}
+          t={t}
+          onQueryChange={search.setQuery}
+          onConfirm={search.confirmSearch}
+          onPrev={search.prevMatch}
+          onNext={search.nextMatch}
+          onClose={search.closeSearch}
+        />
+      )}
+      <div key={current.id} ref={scrollContainerRef} tabIndex={-1} className="flex-1 overflow-y-auto px-5 py-4 outline-none" style={{ backgroundColor: t.bgPty }}>
         <article ref={articleRef} className="max-w-[76ch] mx-auto space-y-3">
           {!startsWithHeading && (
             <h1 className="text-lg font-bold" style={{ color: t.textPrimary }}>

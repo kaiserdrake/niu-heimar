@@ -191,7 +191,7 @@ export function NotesVaultView({
   };
 
   const pane = (
-    <div className="flex-1 flex min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
+    <div data-notes-vault-view="" className="flex-1 flex min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
       <div
         className="relative flex-1 flex flex-col min-w-0 overflow-hidden"
         onDragStartCapture={(e) => {
@@ -274,6 +274,7 @@ export function NotesVaultView({
           ) : (
             <NoteReader
               key={contextKey}
+              active={active && reading}
               noteId={selectedId}
               domain={activeDomain}
               sessionId={sessionId}

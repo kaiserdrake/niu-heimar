@@ -55,13 +55,14 @@ import {
   type TextEdit,
 } from '../../lib/editorTransforms';
 import { fetchNoteTree, fetchNote, NoteConflictError, saveNote, uploadImage, type NoteDetail } from '../../lib/vaultApi';
-import { TerminalSearchBar } from '../TerminalSearchBar';
-import { findTextRanges, scrollRangeIntoView, searchPattern } from '../../lib/transcriptSearch';
-import { isLightTheme, type ThemeTokens } from '../../theme';
+import { useNoteSearch } from '../../hooks/useNoteSearch';
+import { markNoteSearchTargetInteracted } from '../../lib/noteSearch';
+import type { ThemeTokens } from '../../theme';
 import { Modal } from '../Modal';
 import { EditorToolbar } from './EditorToolbar';
 import { Markdown } from './Markdown';
 import { DiffPanel } from './NoteCompare';
+import { NoteSearchBar } from './NoteSearchBar';
 
 const AUTOSAVE_KEY = 'niu:noteAutosave';
 const OPEN_KEY = 'niu:noteWindows';
@@ -159,37 +160,6 @@ function applyEditToTextarea(
 // One window
 // ---------------------------------------------------------------------------
 
-const SEARCH_LIMIT = 2000;
-const MATCH = 'niu-note-match';
-const ACTIVE = 'niu-note-active-match';
-
-// The registry is document-wide. Remove only ranges owned by this window.
-function highlightRanges(name: string, ranges: Range[]) {
-  if (!ranges.length || typeof Highlight === 'undefined' || !CSS.highlights) return;
-  const highlight = CSS.highlights.get(name) ?? new Highlight();
-  highlight.priority = name === ACTIVE ? 1 : 0;
-  for (const range of ranges) highlight.add(range);
-  CSS.highlights.set(name, highlight);
-  return () => {
-    for (const range of ranges) highlight.delete(range);
-    if (!highlight.size) CSS.highlights.delete(name);
-  };
-}
-
-function selectMatch(area: HTMLTextAreaElement, start: number, end: number) {
-  area.setSelectionRange(start, end);
-  // Measure wrapped lines without changing the editor value or moving focus.
-  const mirror = area.cloneNode(false) as HTMLTextAreaElement;
-  Object.assign(mirror.style, {
-    position: 'absolute', visibility: 'hidden', overflow: 'hidden',
-    width: `${area.clientWidth}px`, height: '0', paddingBlock: '0',
-  });
-  mirror.value = area.value.slice(0, start) + '\u200b';
-  area.after(mirror);
-  area.scrollTop = mirror.scrollHeight - area.clientHeight / 2;
-  mirror.remove();
-}
-
 interface WindowProps {
   activeDomain: DomainName;
   /** Sent on WORK reads so the hub refuses notes outside the session's domain. */
@@ -219,12 +189,6 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
   const [draftFailed, setDraftFailed] = useState(false);
   const [preview, setPreview] = useState(Boolean(win.preview));
   const previewRef = useRef<HTMLDivElement>(null);
-  const searchInput = useRef<HTMLInputElement>(null);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [query, setQuery] = useState('');
-  const [caseSensitive, setCaseSensitive] = useState(false);
-  const [matches, setMatches] = useState<Range[] | { start: number; end: number }[]>([]);
-  const [matchIndex, setMatchIndex] = useState(0);
   const [compare, setCompare] = useState<'incoming' | 'updated' | null>(null);
   const [tablePickerOpen, setTablePickerOpen] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
@@ -370,7 +334,8 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
 
   useEffect(() => {
     raiseFloatingWindow(windowKey);
-  }, [windowKey, win.focusSeq]);
+    markNoteSearchTargetInteracted(`window:${id}`);
+  }, [windowKey, id, win.focusSeq]);
 
   useLayoutEffect(() => {
     setPreview(Boolean(win.preview));
@@ -378,14 +343,55 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
     setTablePickerOpen(false);
   }, [win.previewSeq, win.preview]);
 
+  const comparing =
+    doc && compare === 'incoming' && doc.incoming
+      ? { old: doc.incoming.markdown, from: `v${revisionKey(doc.incoming)} (on disk)`, to: 'your draft' }
+      : doc && compare === 'updated' && doc.updatedFrom
+      ? { old: doc.updatedFrom.markdown, from: `v${revisionKey(doc.updatedFrom)}`, to: `v${revisionKey(doc.base)}` }
+      : null;
+
+  const focusNoteSurface = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      const area = textareaRef.current;
+      if (previewRef.current && previewRef.current.getClientRects().length > 0) {
+        previewRef.current.focus({ preventScroll: true });
+      } else if (area && area.getClientRects().length > 0) {
+        area.focus({ preventScroll: true });
+      } else {
+        rootRef.current?.focus({ preventScroll: true });
+      }
+    });
+  }, []);
+
+  const search = useNoteSearch({
+    targetId: `window:${id}`,
+    kind: 'window',
+    windowNoteId: id,
+    scopeKey: `${activeDomain}:${id}:${doc?.note.domain ?? ''}`,
+    contentKey: `${doc?.base.version ?? ''}:${doc?.text ?? ''}`,
+    active: Boolean(doc && !comparing && !win.minimized),
+    mode: preview ? 'dom' : 'textarea',
+    rootRef,
+    scrollContainerRef: previewRef,
+    contentRef: previewRef,
+    textareaRef,
+    rawText: doc?.text,
+    onFocusNote: focusNoteSurface,
+  });
+
   const focusEditor = useCallback(() => {
     window.requestAnimationFrame(() => {
       const area = textareaRef.current;
-      if (searchInput.current === document.activeElement) return;
-      if (!previewRef.current && area && area.getClientRects().length > 0) area.focus({ preventScroll: true });
-      else rootRef.current?.focus({ preventScroll: true });
+      if (search.inputRef.current === document.activeElement) return;
+      if (previewRef.current && previewRef.current.getClientRects().length > 0) {
+        previewRef.current.focus({ preventScroll: true });
+      } else if (!previewRef.current && area && area.getClientRects().length > 0) {
+        area.focus({ preventScroll: true });
+      } else {
+        rootRef.current?.focus({ preventScroll: true });
+      }
     });
-  }, []);
+  }, [search.inputRef]);
 
   useEffect(() => {
     if (win.minimized || focusedSeqRef.current === win.focusSeq || (!doc && !loadError)) return;
@@ -624,25 +630,14 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
     [runTransform]
   );
 
-  const focusSearch = () => {
-    searchInput.current?.focus({ preventScroll: true });
-    searchInput.current?.select();
-  };
-
   const openSearch = () => {
     setCompare(null);
     setTablePickerOpen(false);
-    setSearchOpen(true);
-    focusSearch();
+    search.openSearch();
   };
 
-  useLayoutEffect(() => {
-    if (searchOpen) focusSearch();
-  }, [searchOpen]);
-
   const closeSearch = () => {
-    setSearchOpen(false);
-    focusEditor();
+    search.closeSearch();
   };
 
   const onKeyDown = (e: ReactKeyboardEvent) => {
@@ -655,7 +650,7 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
     else if (mod && !e.altKey && !e.shiftKey && (e.code === 'Enter' || e.code === 'NumpadEnter')) {
       void save().then((ok) => ok && minimize());
     } else if (!mod && !e.altKey && !e.shiftKey && e.code === 'Escape') {
-      if (searchOpen) closeSearch();
+      if (search.open) closeSearch();
       else if (tablePickerOpen) closeTablePicker('escape');
       else if (compare) closeCompare();
       else restoreOutsideFocus();
@@ -708,54 +703,6 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
     </button>
   );
 
-  const comparing =
-    doc && compare === 'incoming' && doc.incoming
-      ? { old: doc.incoming.markdown, from: `v${revisionKey(doc.incoming)} (on disk)`, to: 'your draft' }
-      : doc && compare === 'updated' && doc.updatedFrom
-      ? { old: doc.updatedFrom.markdown, from: `v${revisionKey(doc.updatedFrom)}`, to: `v${revisionKey(doc.base)}` }
-      : null;
-
-  const searching = searchOpen && !comparing && !win.minimized;
-  const text = searching ? doc?.text : undefined;
-  useLayoutEffect(() => {
-    if (!searching || !query || text === undefined) {
-      setMatches((prev) => prev.length ? [] : prev);
-      return;
-    }
-    const pattern = searchPattern(query, caseSensitive, true);
-    setMatchIndex(0);
-    if (preview && previewRef.current) {
-      const ranges = findTextRanges(previewRef.current, pattern).slice(0, SEARCH_LIMIT);
-      setMatches(ranges);
-      return highlightRanges(MATCH, ranges);
-    }
-    const offsets = [];
-    for (const match of text.matchAll(pattern)) {
-      offsets.push({ start: match.index, end: match.index + match[0].length });
-      if (offsets.length === SEARCH_LIMIT) break;
-    }
-    setMatches(offsets);
-  }, [searching, query, caseSensitive, preview, text]);
-
-  useLayoutEffect(() => {
-    const activeMatch = matches[matchIndex];
-    if (!searching || activeMatch === undefined) return;
-    if ('start' in activeMatch) {
-      const area = textareaRef.current;
-      // A rescan while typing in the editor must leave the caret alone.
-      if (area && document.activeElement !== area) selectMatch(area, activeMatch.start, activeMatch.end);
-    } else if (previewRef.current) {
-      scrollRangeIntoView(activeMatch, previewRef.current);
-      return highlightRanges(ACTIVE, [activeMatch]);
-    }
-  }, [searching, matches, matchIndex]);
-
-  const stepMatch = (delta: number) => {
-    searchInput.current?.focus({ preventScroll: true });
-    if (matches.length) setMatchIndex((i) => (i + delta + matches.length) % matches.length);
-  };
-  const light = isLightTheme(t);
-
   const modalButton = 'px-3 py-1 rounded niu-hover-surface';
   const dialog = (heading: string, body: string, buttons: ReactNode, onCancel: () => void) =>
     createPortal(
@@ -802,11 +749,11 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
             <button
               type="button"
               className={iconButton}
-              style={{ color: searchOpen ? t.blue : t.textSecondary }}
-              aria-pressed={searchOpen}
+              style={{ color: search.open ? t.blue : t.textSecondary }}
+              aria-pressed={search.open}
               aria-label="Find in note"
-              title="Find in note (Ctrl+F / Alt+/)"
-              onClick={searchOpen ? closeSearch : openSearch}
+              title="Find in note (/ · Ctrl+F)"
+              onClick={search.open ? closeSearch : openSearch}
             >
               <Search className="w-3.5 h-3.5" />
             </button>
@@ -835,6 +782,7 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
         closeTitle="Close (Alt+Shift+W)"
         rootRef={rootRef}
         onKeyDown={onKeyDown}
+        onRaise={() => markNoteSearchTargetInteracted(`window:${id}`)}
         onDragStartCapture={(e) => {
           if (!isLocal(doc?.note.domain, activeDomain)) e.preventDefault();
         }}
@@ -921,32 +869,21 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
             </>
           )}
 
-        {searching && (
-          <div className="relative shrink-0 h-9">
-            <style>{`
-              ::highlight(${MATCH}) { background-color: ${light ? '#fde68a' : '#5c4d1a'} }
-              ::highlight(${ACTIVE}) { background-color: ${light ? '#fb923c' : '#a85a00'} }
-            `}</style>
-            <TerminalSearchBar
-              inputRef={searchInput}
-              label="Find in note"
-              direction="top-down"
-              query={query}
-              results={{ index: matches.length ? matchIndex : -1, count: matches.length }}
-              caseSensitive={caseSensitive}
-              screenOnly={false}
-              limit={SEARCH_LIMIT}
-              background={t.bgChrome}
-              foreground={t.textPrimary}
-              onQueryChange={setQuery}
-              onToggleCase={() => setCaseSensitive((v) => !v)}
-              onOlder={() => stepMatch(-1)}
-              onNewer={() => stepMatch(1)}
+        <div className="relative flex-1 min-h-0" style={{ backgroundColor: t.bgPty }}>
+          {search.open && (
+            <NoteSearchBar
+              inputRef={search.inputRef}
+              query={search.query}
+              matchIndex={search.matchIndex}
+              matchCount={search.matchCount}
+              t={t}
+              onQueryChange={search.setQuery}
+              onConfirm={search.confirmSearch}
+              onPrev={search.prevMatch}
+              onNext={search.nextMatch}
               onClose={closeSearch}
             />
-          </div>
-        )}
-        <div className="relative flex-1 min-h-0" style={{ backgroundColor: t.bgPty }}>
+          )}
           {!doc ? (
             <div className="p-3 text-[12px]" style={{ color: loadError ? t.red : t.textMuted }}>
               {loadError ?? 'Loading…'}{' '}
@@ -1011,7 +948,7 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
                 style={{ backgroundColor: t.bgPty, color: t.textPrimary, fontFamily, fontSize }}
               />
               {preview && !comparing && (
-                <div ref={previewRef} className="h-full overflow-auto p-3" style={{ color: t.textPrimary, fontSize }}>
+                <div ref={previewRef} tabIndex={-1} className="h-full overflow-auto p-3 outline-none" style={{ color: t.textPrimary, fontSize }}>
                   <Markdown {...noteImages(doc.note.domain, doc.note.relPath)} text={doc.text} t={t}
                     onWikilink={target => {
                       const domain = doc.note.domain === 'UNASSIGNED' ? activeDomain : doc.note.domain;
