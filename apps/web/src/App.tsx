@@ -2,7 +2,7 @@ import { sessionDot } from './lib/sessionDot';
 import { applyStatuses, endRun, mergeFetchedAgents, startRun, type ActiveRuns, type StatusSnapshot } from './lib/runState';
 import { byNewestSession } from './lib/sessionOrder';
 import { isUnackedError, type SessionAttention } from '../../hub/src/sessionWaiting';
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -18,6 +18,7 @@ import {
   Folder,
   GitBranch,
   GitFork,
+  Info,
   LayoutGrid,
   Loader2,
   Lock,
@@ -778,6 +779,7 @@ export default function App() {
   const [editSummaryDraft, setEditSummaryDraft] = useState('');
   const [summaryBusy, setSummaryBusy] = useState(false);
   const [sessionMenu, setSessionMenu] = useState<{ sessionId: string; top: number; left: number } | null>(null);
+  const [sessionDetails, setSessionDetails] = useState<{ sessionId: string; mcp: SessionMcpState | null; error: string | null } | null>(null);
   const [spaceMenu, setSpaceMenu] = useState<{ projectId: string; top: number; left: number } | null>(null);
   const [collapsedMachines, setCollapsedMachines] = useState<Record<string, boolean>>({});
   const [settingsOpenAddMachine, setSettingsOpenAddMachine] = useState(false);
@@ -2379,11 +2381,29 @@ export default function App() {
     const vw = window.innerWidth / zoom;
     const vh = window.innerHeight / zoom;
     const menuWidth = 192;
-    const menuHeight = 135;
+    const menuHeight = 170;
     const left = Math.max(8, Math.min(e.clientX / zoom, vw - menuWidth - 8));
     const top = Math.max(8, Math.min(e.clientY / zoom, vh - menuHeight - 8));
     setSessionMenu({ sessionId, top, left });
   };
+
+  const openSessionDetails = (sessionId: string) => {
+    setSessionDetails({ sessionId, mcp: null, error: null });
+    hubFetch<SessionMcpState>(`/api/sessions/${encodeURIComponent(sessionId)}/mcps`)
+      .then((mcp) => setSessionDetails((cur) => (cur?.sessionId === sessionId ? { ...cur, mcp } : cur)))
+      .catch((err: unknown) =>
+        setSessionDetails((cur) => (cur?.sessionId === sessionId ? { ...cur, error: errorMessage(err) } : cur))
+      );
+  };
+
+  useEffect(() => {
+    if (!sessionDetails) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSessionDetails(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sessionDetails]);
 
   const openSpaceContextMenu = (e: React.MouseEvent, projectId: string) => {
     e.preventDefault();
@@ -5896,6 +5916,7 @@ export default function App() {
           <main data-app-main className="relative flex-1 flex flex-col min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
             {activeSessionId && !workspaceProject && bootState !== 'error' && (
               <SessionMcpBar
+                pendingOnly
                 sessionId={activeSessionId}
                 domain={activeDomain}
                 state={sessionMcpState}
@@ -5950,6 +5971,19 @@ export default function App() {
                   <button
                     type="button"
                     role="menuitem"
+                    onClick={() => {
+                      setSessionMenu(null);
+                      openSessionDetails(target.id);
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 niu-hover-surface"
+                    style={{ color: t.textPrimary }}
+                  >
+                    <Info className="w-3.5 h-3.5 shrink-0" style={{ color: t.blue }} />
+                    <span>Session details</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
                     disabled={busy || summaryBusy}
                     onClick={() => {
                       setSessionMenu(null);
@@ -6000,6 +6034,92 @@ export default function App() {
                     <Trash2 className="w-3.5 h-3.5 shrink-0" />
                     <span>Delete this session</span>
                   </button>
+                </div>
+              );
+            })()}
+
+            {sessionDetails && (() => {
+              const target = sessions.find((x) => x.id === sessionDetails.sessionId);
+              if (!target) return null;
+              const proj = projects.find((p) => p.id === target.project_id);
+              const mcpById = new Map(mcpServers.map((m) => [m.id, m]));
+              const rows: Array<[string, string]> = [
+                ['ID', target.id],
+                ['Project', proj ? `${proj.name} (${proj.domain})` : target.project_id],
+                ['Status', target.status],
+                ['Lead', [target.lead_provider, target.lead_model].filter(Boolean).join(' / ') || 'default'],
+                ...(target.worktree_branch ? [['Branch', target.worktree_branch] as [string, string]] : []),
+                ...(target.worktree_path ? [['Worktree', target.worktree_path] as [string, string]] : []),
+                ['Created', target.created_at],
+                ['Last active', target.last_active_at || target.updated_at],
+              ];
+              return (
+                <div
+                  className="fixed inset-0 z-50 flex items-center justify-center p-4"
+                  style={{ backgroundColor: 'rgba(0,0,0,0.45)' }}
+                  onClick={() => setSessionDetails(null)}
+                >
+                  <div
+                    role="dialog"
+                    aria-label="Session details"
+                    onClick={(e) => e.stopPropagation()}
+                    className="w-full max-w-md max-h-[80vh] overflow-y-auto rounded-xl shadow-2xl p-4 space-y-3 text-[12px]"
+                    style={{ backgroundColor: t.bgElevated, border: `1px solid ${t.border}`, color: t.textPrimary }}
+                  >
+                    <div className="font-semibold text-[13px] break-words">{target.title}</div>
+                    {target.description && (
+                      <div className="text-[11.5px] break-words" style={{ color: t.textSecondary }}>{target.description}</div>
+                    )}
+                    <dl className="grid grid-cols-[80px_1fr] gap-x-3 gap-y-1 font-mono text-[11px]">
+                      {rows.map(([k, v]) => (
+                        <Fragment key={k}>
+                          <dt style={{ color: t.textMuted }}>{k}</dt>
+                          <dd className="break-all">{v}</dd>
+                        </Fragment>
+                      ))}
+                    </dl>
+                    <div>
+                      <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider mb-1" style={{ color: t.textMuted }}>
+                        <Plug className="w-3 h-3" /> MCP connections
+                      </div>
+                      {sessionDetails.error ? (
+                        <div className="text-[11px]" style={{ color: t.red }}>{sessionDetails.error}</div>
+                      ) : !sessionDetails.mcp ? (
+                        <div className="text-[11px]" style={{ color: t.textMuted }}>Loading…</div>
+                      ) : sessionDetails.mcp.selected.length === 0 ? (
+                        <div className="text-[11px]" style={{ color: t.textMuted }}>None</div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {sessionDetails.mcp.selected.map((id) => (
+                            <span
+                              key={id}
+                              className="rounded-md px-2 py-0.5 text-[10.5px] font-mono"
+                              style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}` }}
+                              title={mcpById.get(id)?.description || id}
+                            >
+                              {mcpById.get(id)?.name ?? id}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {(sessionDetails.mcp?.pending.length ?? 0) > 0 && (
+                        <div className="mt-1 text-[10.5px]" style={{ color: t.yellow }}>
+                          {sessionDetails.mcp!.pending.length} pending request(s):{' '}
+                          {sessionDetails.mcp!.pending.map((r) => mcpById.get(r.connection_id)?.name ?? r.connection_id).join(', ')}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setSessionDetails(null)}
+                        className="px-3 py-1 rounded-lg text-[11.5px] niu-hover-surface"
+                        style={{ border: `1px solid ${t.border}`, color: t.textSecondary }}
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
                 </div>
               );
             })()}

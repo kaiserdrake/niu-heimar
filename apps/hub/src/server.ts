@@ -698,6 +698,18 @@ async function sessionMemoryBrief(sessionId: string, role: string, activePaths?:
   }
 }
 
+/** Where agents must put any git worktree they create: the same `<parent>/.worktrees/<project>` folder niu-heimar uses for session worktrees. */
+function worktreeRuleLines(sessionId: string): string[] {
+  const sess = db.getSession(sessionId);
+  const project = sess ? projectsById.get(sess.project_id) : undefined;
+  if (!project) return [];
+  const rawPath = project.type === 'local' ? expandHome(project.path) : project.path;
+  const base = `${path.posix.dirname(rawPath)}/.worktrees/${project.name}`;
+  return [
+    `- Git worktrees: if you or a worker needs an isolated worktree, always create it under ${base}/ (for example \`git worktree add -b <branch> ${base}/<name>\`). Never create one inside the project folder, reuse the project folder as a "worktree", or use a tool's default location such as .claude/worktrees. Pass this rule on to every worker you delegate to.`,
+  ];
+}
+
 async function buildLeadDelegationBrief(sessionId: string): Promise<string> {
   const memory = await sessionMemoryBrief(sessionId, 'orchestrator');
   return [
@@ -707,6 +719,7 @@ async function buildLeadDelegationBrief(sessionId: string): Promise<string> {
     '- Do minor work yourself when that costs fewer tokens than briefing a worker: small edits, quick lookups, short answers and coordination.',
     '- If you spawn workers, say which ones and summarize their results to the user.',
     "- Do NOT run the project's test harness (full test suites, typecheck/build loops) after every change. Only when the user requests /git-stage, first suggest running the test harness and run it before staging if they agree.",
+    ...worktreeRuleLines(sessionId),
     '- When the user clearly approves or rejects a proposal in this chat, record it right away so the Notes and Proposals view matches:',
     `  curl -sS -X POST ${hubUrl}/api/vault/notes/<note id>/decision -H 'Content-Type: application/json' -d '{"sessionId":"${sessionId}","decision":"approved|rejected","baseVersion":<version the user saw>}'`,
     "  The note id and version are in the note's frontmatter. Only record the user's own decision, never your judgement or a worker's report; if it is unclear which proposal or decision they mean, ask. Do not edit the status in the file.",
