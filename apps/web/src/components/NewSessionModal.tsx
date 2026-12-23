@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Bot,
   FolderGit2,
+  FolderOpen,
   GitBranch,
   Loader2,
   Plug,
@@ -13,15 +14,27 @@ import {
 } from 'lucide-react';
 import type { ThemeTokens } from '../theme';
 import { isConnectionAllowedInDomain } from '../lib/mcpConnections';
-import { resolveLeadTargets } from '../lib/providers';
+import { newSessionLead } from '../lib/providers';
 import type { McpServerConfig, ProjectConfig, ProviderEntry, RouteTarget, RoutingConfig } from '../types';
 import { LeadModelSelector } from './LeadModelSelector';
+import { errorMessage, hubFetch } from '../api';
+import { DirectoryBrowser } from './DirectoryBrowser';
+import type { DomainName, SessionRecord, WorkspaceMachine } from '../types';
 import { Modal } from './Modal';
 
-export interface NewSessionPayload {
-  projectId: string;
+interface CheckedDirectory {
+  path: string;
+  domain: DomainName;
+  reason: string;
+  warning?: string;
+  project?: { id: string; name: string };
+}
+
+export type NewSessionPayload = (
+  | { projectId: string; worktree: boolean }
+  | { machineId: string; directory: string; expectedDomain: DomainName }
+) & {
   description: string;
-  worktree: boolean;
   /** Omitted when the user keeps the default Lead. */
   lead?: RouteTarget;
   /** Enabled, domain-allowed MCP connections selected for the session (empty by default). */
@@ -31,6 +44,10 @@ export interface NewSessionPayload {
 export interface NewSessionModalProps {
   projects: ProjectConfig[];
   initialProjectId: string;
+  initialMachineId?: string;
+  machines: WorkspaceMachine[];
+  sessions: SessionRecord[];
+  machineStatus: Record<string, { online: boolean }>;
   worktreeByDefault: boolean;
   routing: RoutingConfig | null;
   providers: ProviderEntry[];
@@ -45,6 +62,10 @@ export interface NewSessionModalProps {
 export function NewSessionModal({
   projects,
   initialProjectId,
+  machines,
+  sessions,
+  machineStatus,
+  initialMachineId,
   worktreeByDefault,
   routing,
   providers,
@@ -72,21 +93,56 @@ export function NewSessionModal({
     setWorktree(worktreeByDefault);
   }, [worktreeByDefault]);
 
-  const selectedProject =
-    projects.find((p) => p.id === projectId) || projects[0] || null;
-
-  const eligibleMcps = useMemo(() => {
-    if (!selectedProject) return [];
-    return mcpServers.filter((conn) => isConnectionAllowedInDomain(conn, selectedProject.domain));
-  }, [mcpServers, selectedProject]);
+  const [directoryMode, setDirectoryMode] = useState(!initialProjectId || !projects.length);
+  const [machineId, setMachineId] = useState(initialMachineId || machines.find(m => m.type === 'local')?.id || machines[0]?.id || '');
+  const machine = machines.find(m => m.id === machineId);
+  const remote = directoryMode && machine?.type === 'ssh';
+  const [path, setPath] = useState('');
+  const [browsing, setBrowsing] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [validation, setValidation] = useState<{ key: string; result?: CheckedDirectory; error?: string }>();
+  const target = machine?.type === 'local' ? 'local' : machine?.sshAlias || machine?.host;
+  const key = JSON.stringify([machineId, target, path]);
+  const check = directoryMode && validation?.key === key ? validation : undefined;
+  const checked = check?.result;
+  const recent = useMemo(() => [...new Set(sessions.filter(s => s.workspace_mode === 'directory' &&
+    s.machine_id === machineId && s.machine_target === target && s.worktree_path)
+    .sort((a, b) => b.updated_at.localeCompare(a.updated_at)).map(s => s.worktree_path!))].slice(0, 4), [sessions, machineId, target]);
 
   useEffect(() => {
+    setValidation(undefined);
+    if (!directoryMode || !target || !path || browsing) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      hubFetch<CheckedDirectory>('/api/session-directories/check', {
+        method: 'POST', body: JSON.stringify({ machineId, path }), signal: controller.signal,
+      }).then(result => {
+        if (!controller.signal.aborted) setValidation({ key, result });
+      }).catch(err => {
+        if (!controller.signal.aborted) setValidation({ key, error: errorMessage(err) });
+      });
+    }, 350);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [directoryMode, target, machineId, path, key, browsing, error, retry]);
+
+  const selectedProject = directoryMode ? undefined : projects.find(p => p.id === projectId);
+  const matchingProject = checked?.project && projects.find(p => p.id === checked.project?.id && p.machineId === machineId);
+  const domain = directoryMode ? checked?.domain : selectedProject?.domain;
+  const eligibleMcps = useMemo(() => {
+    if (!domain) return [];
+    return mcpServers.filter(conn => isConnectionAllowedInDomain(conn, domain));
+  }, [mcpServers, domain]);
+
+  useEffect(() => { if (!domain) setTab('session'); }, [domain]);
+
+  useEffect(() => {
+    if (!domain) return;
     const allowedIds = new Set(eligibleMcps.map((c) => c.id));
     setSelectedMcpIds((prev) => {
       const next = prev.filter((id) => allowedIds.has(id));
       return next.length === prev.length ? prev : next;
     });
-  }, [eligibleMcps]);
+  }, [eligibleMcps, domain]);
 
   const toggleMcp = (id: string) => {
     setSelectedMcpIds((prev) =>
@@ -95,9 +151,9 @@ export function NewSessionModal({
   };
 
   const domainColor =
-    selectedProject?.domain === 'WORK'
+    domain === 'WORK'
       ? t.yellow
-      : selectedProject?.domain === 'EXTRAS'
+      : domain === 'EXTRAS'
         ? t.purple
         : t.cyan;
 
@@ -105,17 +161,21 @@ export function NewSessionModal({
   const worktreeName = `wt/sess-…-${(selectedProject?.name || '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')}`;
-  const { primaryLead, secondaryLead } = resolveLeadTargets(routing);
-  const selectedLead = lead || primaryLead;
+  const { primaryLead, secondaryLead, chosenLead, selectedLead, notice } =
+    newSessionLead(routing, providers, domain, lead, remote);
 
+  const canCreate = !!domain && !!selectedLead && !(remote && selectedLead.provider === 'codex');
   const submit = () => {
-    if (busy || !selectedProject) return;
+    if (busy || !canCreate) return;
+    const location = directoryMode && checked ? { machineId, directory: path, expectedDomain: checked.domain }
+      : selectedProject ? { projectId: selectedProject.id, worktree } : null;
+    if (!location) return;
+    const connections = selectedMcpIds.filter(id => eligibleMcps.some(conn => conn.id === id));
     onCreate({
-      projectId: selectedProject.id,
+      ...location,
       description: description.trim(),
-      worktree,
-      lead: lead || undefined,
-      mcpConnections: selectedMcpIds.length > 0 ? selectedMcpIds : undefined,
+      lead: chosenLead,
+      mcpConnections: connections.length > 0 ? connections : undefined,
     });
   };
 
@@ -124,11 +184,24 @@ export function NewSessionModal({
     submit();
   };
 
+  const noWorkspaceToggleLabel = directoryMode
+    ? projects.length
+      ? 'No workspace mode active — switch to project mode'
+      : 'No workspace mode active (no projects available)'
+    : 'Switch to no workspace mode (run in any directory)';
+
+  if (browsing) return (
+    <Modal onClose={() => setBrowsing(false)} labelledBy="niu-new-session-modal-title">
+      <DirectoryBrowser machineId={machineId} initialPath={checked?.path || '~'} t={t}
+        onBack={() => setBrowsing(false)} onSelect={value => { setPath(value); setBrowsing(false); }} />
+    </Modal>
+  );
+
   return (
     <Modal onClose={busy ? () => {} : onCancel} labelledBy="niu-new-session-modal-title">
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-2xl rounded-xl p-5 space-y-4 font-mono text-xs shadow-2xl"
+        className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto rounded-xl p-5 space-y-4 font-mono text-xs shadow-2xl"
         style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
       >
         <div className="flex items-center justify-between gap-2">
@@ -140,7 +213,7 @@ export function NewSessionModal({
             >
               New Session
             </h2>
-            {selectedProject && (
+            {domain && (
               <span
                 className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
                 style={{
@@ -149,7 +222,19 @@ export function NewSessionModal({
                   border: `1px solid ${domainColor}44`,
                 }}
               >
-                {selectedProject.domain}
+                {domain}
+              </span>
+            )}
+            {directoryMode && (
+              <span
+                className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
+                style={{
+                  backgroundColor: `${t.cyan}22`,
+                  color: t.cyan,
+                  border: `1px solid ${t.cyan}44`,
+                }}
+              >
+                No workspace
               </span>
             )}
           </div>
@@ -165,8 +250,41 @@ export function NewSessionModal({
           </button>
         </div>
 
-        {/* Project selector */}
-        {projects.length > 0 && (
+        {directoryMode && (
+          <div className="space-y-2 break-all" style={{ color: t.textSecondary }}>
+            <label className="block">Machine
+              <select className="block w-full rounded-lg p-2 mt-1" style={{ background: t.bgMain, color: t.textPrimary }}
+                value={machineId} disabled={busy} onChange={e => { setMachineId(e.target.value); setPath(''); }}>
+                {!machine && <option value={machineId}>Select a machine</option>}
+                {machines.map(m => <option key={m.id} value={m.id}>{m.name} ({m.type === 'local' ? 'hub · online'
+                  : 'SSH · ' + (machineStatus[m.id] ? machineStatus[m.id].online ? 'online' : 'offline' : 'unknown')})</option>)}
+              </select>
+            </label>
+            <label htmlFor="session-directory" className="block">Directory</label>
+            <div className="flex gap-2">
+              <input id="session-directory" className="min-w-0 flex-1 rounded-lg p-2" style={{ background: t.bgMain, color: t.textPrimary }}
+                placeholder="/absolute/path or ~/folder" disabled={busy || !machine} value={path} onChange={e => setPath(e.target.value)} />
+              <button type="button" disabled={busy || !machine} style={{ color: t.cyan }} onClick={() => setBrowsing(true)}>Browse…</button>
+            </div>
+            {!!recent.length && <div className="flex flex-wrap gap-2">Recent
+              {recent.map(value => <button type="button" key={value} disabled={busy} title={value}
+                className="max-w-full truncate hover:underline" style={{ color: t.cyan }} onClick={() => setPath(value)}>{value}</button>)}
+            </div>}
+            <div aria-live="polite">
+              {path && !check && 'Checking directory…'}
+              {check?.error && <span style={{ color: t.red }}>{check.error} <button type="button" className="underline" onClick={() => setRetry(n => n + 1)}>Retry</button></span>}
+              {checked && <>
+                <p className="whitespace-pre-wrap">{checked.path}</p>
+                <p style={{ color: domainColor }}>{checked.domain} · {checked.reason} {checked.warning}</p>
+                {matchingProject && <button type="button" disabled={busy} style={{ color: t.cyan }}
+                  onClick={() => { setProjectId(matchingProject.id); setDirectoryMode(false); }}>Use project {matchingProject.name} instead</button>}
+              </>}
+            </div>
+            <p>No automatic wiki or memory entries. {remote ? 'Agents run on the hub and work in this directory over SSH.' : 'Runs directly in this directory.'}</p>
+            {remote && <p style={{ color: t.yellow }}>Codex is unavailable for SSH directory sessions. Choose another lead.</p>}
+          </div>
+        )}
+        {!directoryMode && projects.length > 0 && (
           <div className="space-y-1.5">
             <label
               htmlFor="niu-new-session-project"
@@ -202,6 +320,7 @@ export function NewSessionModal({
               key={id}
               type="button"
               role="tab"
+              disabled={id === 'mcp' && !domain}
               id={`niu-new-session-tab-${id}`}
               aria-selected={tab === id}
               aria-controls={`niu-new-session-panel-${id}`}
@@ -214,7 +333,7 @@ export function NewSessionModal({
             >
               {id === 'mcp' && <Plug className="w-3 h-3 shrink-0" />}
               {id === 'mcp' ? 'MCP' : 'Session'}
-              {id === 'mcp' && selectedMcpIds.length > 0 && (
+              {id === 'mcp' && domain && selectedMcpIds.length > 0 && (
                 <span
                   className="px-1.5 rounded text-[10px]"
                   style={{ backgroundColor: `${t.blue}22`, color: t.blue }}
@@ -235,7 +354,7 @@ export function NewSessionModal({
           className={`col-start-1 row-start-1 min-w-0 space-y-4 ${tab === 'session' ? '' : 'invisible'}`}
         >
         {/* Session Details summary */}
-        {selectedProject && (
+        {domain && (
           <div
             className="rounded-lg p-3 space-y-2 text-[11px]"
             style={{
@@ -251,6 +370,7 @@ export function NewSessionModal({
             </div>
 
             <div className="grid grid-cols-[110px_1fr] gap-y-1.5 gap-x-2 items-center">
+              {selectedProject && <>
               <span className="flex items-center gap-1.5" style={{ color: t.textMuted }}>
                 <FolderGit2 className="w-3 h-3 shrink-0" />
                 Workspace
@@ -270,6 +390,13 @@ export function NewSessionModal({
               <span style={{ color: t.textPrimary }}>
                 {selectedProject.host}{' '}
                 <span style={{ color: t.textMuted }}>({selectedProject.type})</span>
+                {selectedProject.type === 'ssh' && (
+                  <span className="block mt-1" style={{ color: t.textSecondary }}>
+                    Agents run on midgard and work over SSH. The remote folder must be reachable at launch.
+                    {worktree && ' If Git cannot create the remote worktree, session creation stops.'}
+                    {selectedLead?.provider === 'codex' && ' Codex may ask for SSH approval.'}
+                  </span>
+                )}
               </span>
 
               <span className="flex items-center gap-1.5" style={{ color: t.textMuted }}>
@@ -305,19 +432,22 @@ export function NewSessionModal({
                 </button>
               </div>
 
+              </>}
               <span className="flex items-center gap-1.5" style={{ color: t.textMuted }}>
                 <Bot className="w-3 h-3 shrink-0" />
                 Main Lead
               </span>
               <div className="flex items-center justify-between gap-2 min-w-0">
                 <span className="truncate" style={{ color: t.textPrimary }}>
-                  {selectedLead.provider}
+                  {selectedLead?.provider ?? 'Choose provider'}
                 </span>
                 <LeadModelSelector
-                  currentProvider={selectedLead.provider}
-                  currentModel={selectedLead.model}
+                  domain={domain}
+                  currentProvider={selectedLead?.provider ?? ''}
+                  currentModel={selectedLead?.model ?? 'Select lead'}
                   primaryLead={primaryLead}
                   secondaryLead={secondaryLead}
+                  remoteDirectory={remote}
                   providers={providers}
                   onSelect={(provider, model) => setLead({ provider, model })}
                   placement="bottom"
@@ -325,14 +455,15 @@ export function NewSessionModal({
                   t={t}
                 />
               </div>
+              {notice && <span className="col-span-2" style={{ color: t.yellow }}>{notice}</span>}
 
               <span className="flex items-center gap-1.5" style={{ color: t.textMuted }}>
                 <Shield className="w-3 h-3 shrink-0" />
                 Policy
               </span>
               <span style={{ color: t.textSecondary }}>
-                VCS: {selectedProject.vcs} ·{' '}
-                {selectedProject.allowPersonalMcps
+                {selectedProject && <>VCS: {selectedProject.vcs} · </>}
+                {domain !== 'WORK'
                   ? 'Personal MCPs allowed'
                   : 'WORK domain isolated'}
               </span>
@@ -359,7 +490,7 @@ export function NewSessionModal({
           </div>
           <textarea
             id="niu-new-session-description"
-            autoFocus
+            autoFocus={!directoryMode}
             rows={4}
             disabled={busy}
             value={description}
@@ -391,7 +522,7 @@ export function NewSessionModal({
           {/* Out of flow, so a long list scrolls instead of growing the modal. */}
           <div className="absolute inset-0 flex flex-col">
         {/* Optional MCP Connections */}
-        {selectedProject && (
+        {domain && (
           <div className="flex-1 min-h-0 flex flex-col gap-1.5">
             <p className="text-[10px]" style={{ color: t.textMuted }}>
               Optional. None are selected by default.
@@ -405,7 +536,7 @@ export function NewSessionModal({
                   color: t.textMuted,
                 }}
               >
-                No enabled MCP connections available for {selectedProject.domain}.
+                No enabled MCP connections available for {domain}.
               </div>
             ) : (
               <div
@@ -494,33 +625,51 @@ export function NewSessionModal({
             }}
           >
             <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-            <span className="break-words">{error}</span>
+            <span role="alert" className="min-w-0 break-words">{error}</span>
           </div>
         )}
 
-        <div className="flex justify-end gap-2 pt-1">
+        <div className="flex items-center justify-between gap-2 pt-1">
           <button
             type="button"
-            disabled={busy}
-            onClick={onCancel}
-            className="px-3 py-1.5 rounded-lg niu-hover-surface disabled:opacity-40"
-            style={{ color: t.textSecondary }}
+            aria-pressed={directoryMode}
+            aria-label={noWorkspaceToggleLabel}
+            title={noWorkspaceToggleLabel}
+            disabled={busy || (directoryMode && !projects.length)}
+            onClick={() => setDirectoryMode((m) => !m)}
+            className="inline-flex items-center justify-center w-11 h-11 sm:w-8 sm:h-8 rounded-lg shrink-0 transition-colors niu-hover-surface disabled:opacity-40"
+            style={{
+              backgroundColor: directoryMode ? `${t.cyan}22` : 'transparent',
+              border: `1px solid ${directoryMode ? `${t.cyan}66` : t.border}`,
+              color: directoryMode ? t.cyan : t.textSecondary,
+            }}
           >
-            Cancel
+            <FolderOpen className="w-4 h-4" />
           </button>
-          <button
-            type="submit"
-            disabled={busy || !selectedProject}
-            className="px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-            style={{ backgroundColor: t.blue, color: '#fff' }}
-          >
-            {busy ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Plus className="w-3.5 h-3.5" />
-            )}
-            {busy ? 'Creating...' : 'Create Session'}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onCancel}
+              className="px-3 py-1.5 rounded-lg niu-hover-surface disabled:opacity-40"
+              style={{ color: t.textSecondary }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={busy || !canCreate}
+              className="px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+              style={{ backgroundColor: t.blue, color: '#fff' }}
+            >
+              {busy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Plus className="w-3.5 h-3.5" />
+              )}
+              {busy ? 'Creating...' : 'Create Session'}
+            </button>
+          </div>
         </div>
       </form>
     </Modal>

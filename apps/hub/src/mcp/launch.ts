@@ -18,7 +18,7 @@ const line = (value: string) => redactSecrets(value.replace(/[\r\n]+/g, ' ').sli
 function isolation(provider: ProviderId, domain: DomainName) {
   if (domain !== 'WORK' || provider === 'ollama') return [];
   return [provider === 'claude'
-    ? 'Claude strict MCP mode is enabled. Isolation of claude.ai connectors is unverified.'
+    ? 'Strict MCP mode enabled - connectors via claude.ai unverified'
     : 'MCP isolation not enforced. This CLI may load global servers, plugins or connectors.'];
 }
 

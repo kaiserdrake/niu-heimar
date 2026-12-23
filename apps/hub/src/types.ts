@@ -117,13 +117,16 @@ export interface ProjectConfig {
 }
 
 export interface WorkspaceConfigFile {
+  workGitHosts?: string[];
   machines: Array<{
     id: string;
     name: string;
     host: string;
     type: MachineType;
     sshAlias?: string;
+    workspaceRoot?: string;
     hiddenProjects?: string[];
+    hiddenProjectDomains?: Record<string, DomainName>;
     domains: Array<{
       name: DomainName;
       vcs: VcsType;
@@ -298,6 +301,9 @@ export interface ProvidersConfigFile {
 }
 
 export interface SessionRecord {
+  workspace_mode?: 'project' | 'directory';
+  machine_id?: string | null;
+  machine_target?: string | null;
   mcp_connections_json?: string;
   id: string;
   title: string;

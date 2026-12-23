@@ -1,5 +1,5 @@
 import { buildMcpLaunch, type McpLaunch, type McpLaunchManager } from './mcp/launch.js';
-import { resolveMcpName } from './mcp/builtins.js';
+import { resolveMcpName, vaultBuiltin } from './mcp/builtins.js';
 import { compactImages, imageMarkdown, toolImages, type SaveImage } from './traceImages.js';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
@@ -117,6 +117,7 @@ export function withPickedSkill(
   mcpServers: McpServerConfig[] = [],
   checkConnections?: (slug: string, ids: string[]) => void,
   toolless = false,
+  vaultEnabled = true,
 ) {
   if (slug === undefined) return message;
   if (typeof slug !== 'string' || !slug.trim()) return null;
@@ -135,7 +136,7 @@ export function withPickedSkill(
   for (const id of requiredMcps) {
     if (typeof id !== 'string') return null;
     const cfg = resolveMcpName(id, mcpServers);
-    if (!cfg || !isMcpAllowedInDomain(cfg, domain)) return null;
+    if (!cfg || (!vaultEnabled && cfg === vaultBuiltin) || !isMcpAllowedInDomain(cfg, domain)) return null;
     if (!('kind' in cfg)) {
       if (toolless) return null; // Headless runs cannot reach user connections.
       connections.add(cfg.id);
@@ -764,6 +765,8 @@ export function interactiveAgentCwd(requested: string): string {
 
 export class HerdrCoreBridge {
   mcpLauncher?: McpLaunchManager;
+  /** Called only for a new process, including retries and headless fallback. */
+  sessionLaunch?: (id: string, provider: ProviderId, role?: string, purpose?: 'commit') => Promise<{ cwd: string; brief?: string; remoteProject?: boolean } | undefined>;
   private readonly bin: string;
 
   constructor(
@@ -995,6 +998,20 @@ export class HerdrCoreBridge {
     }
   }
 
+  // Commit prompts already contain the diff. Never forward the interactive SSH brief.
+  async oneShotLaunch(sessionId: string, provider: ProviderId, cwd: string) {
+    if (!this.sessionLaunch) throw new Error('Session launch check unavailable');
+    const launch = await this.sessionLaunch(sessionId, provider, undefined, 'commit');
+    const folder = launch?.cwd ?? expandHome(cwd);
+    if (!fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`Commit message folder unavailable: ${folder}`);
+    }
+    return {
+      cwd: folder,
+      codexFlags: launch?.remoteProject && provider === 'codex' ? ['--skip-git-repo-check'] : [],
+    };
+  }
+
   async spawnInteractiveAgent(params: {
     preparedMcp?: McpLaunch;
     pendingMcps?: string[];
@@ -1013,12 +1030,17 @@ export class HerdrCoreBridge {
     /** Folders outside cwd that a sandboxed agent may write to. */
     addDirs?: string[];
   }): Promise<{ herdrId: string; simulated: boolean; output: string; terminal?: HcTerminalInfo | null; mcp?: McpLaunch }> {
-    const cwd = interactiveAgentCwd(params.cwd);
+    const launch = await this.sessionLaunch?.(params.sessionId, params.provider, params.role).catch(err => {
+      params.preparedMcp?.cleanup();
+      throw err;
+    });
+    const cwd = launch?.cwd ?? interactiveAgentCwd(params.cwd);
     const mcp = params.preparedMcp ?? buildMcpLaunch(params, this.mcpLauncher);
-    const fullTask = params.task?.trim()
+    const task = launch?.brief ? [launch.brief, params.task].filter(Boolean).join('\n\n') : params.task;
+    const fullTask = task?.trim()
       ? params.parentHerdrId
-        ? `${params.task.trim()}\n\nWhen finished, report back with: ${this.bin} send ${params.parentHerdrId} "<summary>"`
-        : params.task.trim()
+        ? `${task.trim()}\n\nWhen finished, report back with: ${this.bin} send ${params.parentHerdrId} "<summary>"`
+        : task.trim()
       : undefined;
 
     const cli = providerToCliBinary(params.provider, params.model, {
@@ -1081,6 +1103,16 @@ export class HerdrCoreBridge {
         }).finally(() => this.claudeStartups.delete(herdrId));
       }
       if (!herdrId) throw new Error('hc returned no terminal address');
+      // Ollama's interactive CLI takes no initial task argument.
+      if (launch?.brief && params.provider === 'ollama' && fullTask) {
+        try {
+          const sent = await this.sendMessage(herdrId, fullTask);
+          if (sent.simulated) throw new Error('SSH brief delivery failed');
+        } catch (err) {
+          await this.killTerminal(herdrId);
+          throw err;
+        }
+      }
       // Do not wait for a Codex approval screen before binding its MCP token.
       const terminal = await this.getTerminal(herdrId, { timeout: 2000, inspectPrompt: false });
       return {
@@ -1181,10 +1213,10 @@ export class HerdrCoreBridge {
     sessionId?: string;
   }): Promise<{ herdrId: string; simulated: boolean; output: string }> {
     const sessionId = params.sessionId ?? this.mcpLauncher?.parentSession(params.reportTo);
-    if (sessionId && this.mcpLauncher) {
+    if (sessionId && (this.mcpLauncher || this.sessionLaunch)) {
       const spawned = await this.spawnInteractiveAgent({ ...params, sessionId, sessionTitle: sessionId,
         role: 'worker', name: 'Worker', parentHerdrId: params.reportTo });
-      if (!spawned.simulated) this.mcpLauncher.recordWorker(sessionId, spawned.herdrId, params, spawned.mcp);
+      if (!spawned.simulated) this.mcpLauncher?.recordWorker(sessionId, spawned.herdrId, params, spawned.mcp);
       return { herdrId: spawned.herdrId, simulated: spawned.simulated, output: spawned.output };
     }
     const cli = providerToCliBinary(params.provider, params.model, {
@@ -1267,6 +1299,7 @@ export class HerdrCoreBridge {
     fallback?: {
       provider: ProviderId;
       sessionId?: string;
+      role?: string;
       ptyRecipe?: string;
       headlessMessage?: string;
       model: string;
@@ -1363,13 +1396,18 @@ export class HerdrCoreBridge {
 
       // Direct headless CLI fallback with live NDJSON streaming for agy & claude
       const resolvedCwd = expandHome(fallback.cwd);
-      const cwd = fs.existsSync(resolvedCwd) ? resolvedCwd : process.cwd();
+      const launch = fallback.sessionId ? await this.sessionLaunch?.(fallback.sessionId, fallback.provider, fallback.role) : undefined;
+      if (launch?.remoteProject && fallback.provider === 'codex') {
+        throw new Error('Headless Codex cannot request SSH approval. Restart the interactive agent or choose another provider.');
+      }
+      const cwd = launch?.cwd ?? (fs.existsSync(resolvedCwd) ? resolvedCwd : process.cwd());
+      const prompt = fallback.headlessMessage ?? message;
       const mcp = buildMcpLaunch({ provider: fallback.provider, sessionId: fallback.sessionId, headless: true },
         this.mcpLauncher);
       const { cmd, args, streamMode } = providerToHeadlessArgs(
         fallback.provider,
         fallback.model,
-        fallback.headlessMessage ?? message,
+        launch?.brief ? launch.brief + '\n\n' + prompt : prompt,
         Boolean(fallback.allowPermissions),
         fallback.addDirs || [],
         fallback.effort,

@@ -1,3 +1,4 @@
+import { usesVault } from '../sessionContext.js';
 import { collectRepoBootstrap } from './wikiBootstrap.js';
 import { CuratorError, curatorJson } from './wikiResponse.js';
 import fs from 'node:fs';
@@ -229,6 +230,7 @@ export class WikiJobs {
 
   /** Store the copy before terminal cleanup. A captured row cannot start until the lifecycle change finishes. */
   stageSession(session: SessionRecord, event: WikiSessionEvent, capture?: SessionCapture): void {
+    if (!usesVault(session)) return;
     const key = sessionKey(event);
     if (this.db.db.prepare('SELECT 1 FROM wiki_jobs WHERE event_key = ?').get(key)) return;
     const project = this.options.project(session.project_id);

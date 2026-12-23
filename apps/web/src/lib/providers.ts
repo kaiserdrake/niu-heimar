@@ -1,4 +1,26 @@
-import type { ProviderEntry, ProviderId, ProviderModelOption, RouteTarget, RoutingConfig, RoutingModelInfo } from '../types';
+import type { DomainName, ProviderEntry, ProviderId, ProviderModelOption, RouteTarget, RoutingConfig, RoutingModelInfo } from '../types';
+
+export function allowedLeadProviders(providers: ProviderEntry[], domain: DomainName | undefined) {
+  return domain === 'WORK' ? providers.filter(p => p.allowInWorkDomain === true) : providers;
+}
+
+export function newSessionLead(
+  routing: RoutingConfig | null, providers: ProviderEntry[], domain: DomainName | undefined, lead: RouteTarget | null,
+  remoteDirectory = false,
+) {
+  const { primaryLead, secondaryLead } = resolveLeadTargets(routing);
+  const allowed = allowedLeadProviders(providers, domain);
+  const canSelect = (target: RouteTarget) => !(remoteDirectory && target.provider === 'codex') &&
+    (domain !== 'WORK' || allowed.some(p => p.id === target.provider));
+  const chosenLead = lead && canSelect(lead) ? lead : undefined;
+  const selectedLead = chosenLead ?? (canSelect(primaryLead) ? primaryLead :
+    routing?.defaultOrchestratorFallback && canSelect(secondaryLead) ? secondaryLead : undefined);
+  const notice = remoteDirectory && !selectedLead ? 'Choose a lead available for this SSH directory.' :
+    remoteDirectory && !chosenLead && primaryLead.provider === 'codex' ? 'Using the fallback lead because Codex is unavailable over SSH.' :
+    !selectedLead ? 'Choose a lead allowed in WORK.' :
+    !chosenLead && selectedLead === secondaryLead ? 'Using the fallback lead because WORK blocks the default.' : undefined;
+  return { primaryLead, secondaryLead, chosenLead, selectedLead, notice };
+}
 
 export interface LeadProviderPreset {
   provider: ProviderId;

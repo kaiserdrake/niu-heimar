@@ -2483,6 +2483,7 @@ export function NiuTranscriptStream({
 
 export function LiveSessionDiffDrawer({
   diffText,
+  error,
   loading,
   onRefresh,
   onOpenFullDiff,
@@ -2490,6 +2491,7 @@ export function LiveSessionDiffDrawer({
   t,
 }: {
   diffText: string;
+  error?: string | null;
   loading: boolean;
   onRefresh: () => void;
   onOpenFullDiff: () => void;
@@ -2588,7 +2590,7 @@ export function LiveSessionDiffDrawer({
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-2.5" style={{ backgroundColor: t.bgPty }}>
-        {loading && files.length === 0 ? (
+        {error ? <p role="alert">{error}</p> : loading && files.length === 0 ? (
           <div className="flex items-center gap-2 text-[length:var(--niu-font-size)]" style={{ color: t.textMuted }}>
             <HerdrRingSpinner size={12} color={t.cyan} />
             <span>Loading git diff…</span>
@@ -2603,6 +2605,26 @@ export function LiveSessionDiffDrawer({
           ))
         )}
       </div>
+    </div>
+  );
+}
+
+export function SshAgentNotice({ agents, onRestart }: {
+  agents: Array<{ herdr_id: string; name: string; provider: string; restartRequired?: boolean }>;
+  onRestart: (id: string) => void;
+}) {
+  const stale = agents.filter(a => a.restartRequired);
+  const codex = agents.some(a => a.provider === 'codex');
+  if (!stale.length && !codex) return null;
+  return (
+    <div role="status" className="shrink-0 px-3 py-1 text-xs bg-amber-500/10">
+      {stale.map(a => (
+        <div key={a.herdr_id}>
+          {a.name} started in the wrong hub folder. Messages are blocked.{' '}
+          <button type="button" className="underline" onClick={() => onRestart(a.herdr_id)}>Restart agent</button>
+        </div>
+      ))}
+      {codex && <div>Codex runs on midgard and may ask for approval to use SSH.</div>}
     </div>
   );
 }

@@ -13,7 +13,7 @@ import { redactSecrets } from './guard.js';
 import { parseBlockedTerminalPrompt } from './promptParse.js';
 import { registerPluginRoutes } from './pluginRoutes.js';
 import { latestLeadRun, sessionAttention, statusDrifted } from './sessionWaiting.js';
-import { missingWorktreeError } from './sessionWorktree.js';
+import { createProjectSession, missingWorktreeError } from './sessionWorktree.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -48,7 +48,8 @@ import { VaultEmbeddingService } from './vault/embeddings.js';
 import { auditProjectDrift } from './vault/driftAudit.js';
 import { GitStalenessCache, type RemoteCommandRunner } from './vault/staleness.js';
 import { forwardVaultEvents, registerVaultRoutes } from './vault/routes.js';
-import { VaultError, VaultService, type SessionInfo } from './vault/service.js';
+import { createSessionContext, usesVault, replaceAgent } from './sessionContext.js';
+import { VaultError, VaultService } from './vault/service.js';
 import { WikiJobs } from './vault/wikiJobs.js';
 import { runWikiCurator } from './vault/wikiCurator.js';
 import { CuratorError } from './vault/wikiResponse.js';
@@ -85,7 +86,7 @@ import { AutomationService } from './automation/engine.js';
 import { registerAutomationRoutes } from './automation/routes.js';
 import type { SessionControlFacade } from './automation/steps.js';
 import { AgentRouter, RouteTargetError, WIKI_CURATOR_ROLE } from './routing.js';
-import { buildCommitMessagePrompt, loadCommitFormats, resolveCommitFormat, saveCommitFormats } from './commitFormat.js';
+import { buildCommitMessagePrompt, loadCommitFormats, remoteCommitFormat, resolveCommitFormat, saveCommitFormats } from './commitFormat.js';
 import { exportRoutingMarkdown, routingExportModels } from './routingExport.js';
 import { TerminalManager } from './terminal.js';
 import type {
@@ -106,7 +107,10 @@ import type {
   TaskComplexity,
   WorkspaceConfigFile,
 } from './types.js';
-import { WorkspaceService, isValidSshTarget } from './workspace.js';
+import { registerSessionDirectoryRoutes } from './sessionDirectoryRoutes.js';
+import { createRemoteLaunchFolder, createSessionDirectory, DirectoryError, removeRemoteLaunchFolder } from './sessionDirectory.js';
+import { isDomain } from './vaultfs.js';
+import { shellQuotePath, WorkspaceService, hiddenProjectDomains, isValidSshTarget } from './workspace.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '../../..');
@@ -133,12 +137,15 @@ let worktreeByDefault = process.env.NIU_WORKTREE_DEFAULT !== 'false';
 
 const projectsById = new Map<string, ProjectConfig>();
 
-function resolveWorkspaces(): WorkspaceConfigFile {
+let registeredMachines: WorkspaceConfigFile['machines'] = [];
+
+function resolveWorkspaces(forInspection = false): WorkspaceConfigFile {
   const raw = loadJson<WorkspaceConfigFile>('config/workspaces.json', 'config/workspaces.example.json');
   const workspaceRoot = expandHome(process.env.NIU_WORKSPACE_ROOT || '~/WORKSPACE');
 
   const resolvedMachines = raw.machines.map((m) => {
     const resolvedDomains = m.domains.map((d) => {
+      if (d.projects.some(p => p.id.startsWith('dir:'))) throw new Error('Project ids starting with dir: are reserved');
       if (m.type !== 'local') {
         return d;
       }
@@ -159,7 +166,7 @@ function resolveWorkspaces(): WorkspaceConfigFile {
       }
 
       // 2. Auto-discover real project directories under ~/WORKSPACE/<DOMAIN>/ (excluding hidden ones).
-      const domainDir = path.join(workspaceRoot, d.name);
+      const domainDir = path.join(forInspection && m.workspaceRoot ? expandHome(m.workspaceRoot) : workspaceRoot, d.name);
       if (fs.existsSync(domainDir) && fs.statSync(domainDir).isDirectory()) {
         const entries = fs
           .readdirSync(domainDir, { withFileTypes: true })
@@ -173,17 +180,25 @@ function resolveWorkspaces(): WorkspaceConfigFile {
           projects.push({
             id: `${m.id}-${d.name.toLowerCase()}-${slug}`,
             name: ent.name,
-            path: `~/WORKSPACE/${d.name}/${ent.name}`,
+            path: forInspection ? abs : `~/WORKSPACE/${d.name}/${ent.name}`,
           });
         }
       }
 
+      if (forInspection) {
+        // Keep configured roots even when absent during discovery.
+        for (const p of d.projects) {
+          if (!seenPaths.has(path.resolve(expandHome(p.path)))) projects.push(p);
+        }
+      }
       return { ...d, projects };
     });
 
     return { ...m, domains: resolvedDomains };
   });
 
+  if (forInspection) return { ...raw, machines: resolvedMachines };
+  registeredMachines = resolvedMachines;
   projectsById.clear();
   for (const m of resolvedMachines) {
     for (const d of m.domains) {
@@ -210,6 +225,10 @@ function resolveWorkspaces(): WorkspaceConfigFile {
 resolveWorkspaces();
 
 const db = new HubDatabase();
+const {
+  projectForSession, sessionScope, vaultSessionInfo, agentCwd, workFolder,
+  isRemoteSession, projectLaunch, wrongLaunchFolder, matchCodexRun,
+} = createSessionContext(projectsById, () => registeredMachines, id => db.getSession(id));
 // Legacy records had only a project id. Pin their current configured domain once, so moving a
 // project later cannot carry its existing sessions' terminal or note context into its new wiki.
 const pinLegacySessionDomain = db.db.prepare('UPDATE sessions SET project_domain = ? WHERE project_id = ? AND project_domain IS NULL');
@@ -229,7 +248,100 @@ let router = createRouter();
 const hcRpc = new HcRpc();
 const herdr = new HerdrCoreBridge(undefined, providerRegistry.getProbedEffortLaunch.bind(providerRegistry));
 const workspace = new WorkspaceService();
+const directories = createSessionDirectory(workspace, () => resolveWorkspaces(true));
 const terminals = new TerminalManager();
+
+class LeadProviderError extends Error {
+  readonly statusCode = 422;
+  readonly code = 'lead_provider_blocked';
+}
+
+function requireLeadProvider(provider: ProviderId, domain: DomainName) {
+  if (!providerRegistry.isProviderAllowed(provider, domain)) {
+    throw new LeadProviderError(`Provider "${provider}" is not allowed in WORK. Switch the lead to an allowed provider.`);
+  }
+}
+
+function defaultLeadFor(domain: DomainName, excluded?: ProviderId): RouteTarget | undefined {
+  const { defaultOrchestrator: primary, defaultOrchestratorFallback: fallback } = router.getConfig();
+  if (primary.provider !== excluded && providerRegistry.isProviderAllowed(primary.provider, domain)) return primary;
+  return fallback && fallback.provider !== excluded && providerRegistry.isProviderAllowed(fallback.provider, domain) ? fallback : undefined;
+}
+
+function resolveLead(domain: DomainName, chosen?: RouteTarget, excluded?: ProviderId): RouteTarget {
+  if (chosen) {
+    requireLeadProvider(chosen.provider, domain);
+    return chosen;
+  }
+  const lead = defaultLeadFor(domain, excluded);
+  if (!lead && excluded) throw new LeadProviderError('Choose a lead available for this SSH directory.');
+  if (!lead) throw new LeadProviderError('No configured default lead is allowed in WORK. Choose an allowed lead.');
+  return lead;
+}
+
+function excludedProvider(session?: SessionRecord): ProviderId | undefined {
+  return session?.workspace_mode === 'directory' && session.machine_target !== 'local' ? 'codex' : undefined;
+}
+
+function delegationPolicy(id: string) {
+  const session = db.getSession(id);
+  return router.renderDelegationPolicy(id, hubUrl, sessionScope(session)?.domain, excludedProvider(session));
+}
+
+function checkDirectoryProvider(remote: boolean, provider: ProviderId) {
+  if (remote && provider === 'codex') {
+    throw new DirectoryError('provider_unavailable', 'Codex SSH access is unverified. Choose another provider.');
+  }
+}
+
+async function readyDirectory(session: SessionRecord, provider?: ProviderId) {
+  if (session.workspace_mode !== 'directory') return;
+  if (provider) checkDirectoryProvider(session.machine_target !== 'local', provider);
+  try {
+    return await directories.assertDirectoryReady(session);
+  } catch (err) {
+    if (err instanceof DirectoryError) {
+      if (err.code === 'machine_unknown') throw new DirectoryError('machine_changed');
+      if (['directory_missing', 'directory_invalid', 'directory_blocked'].includes(err.code)) {
+        throw new DirectoryError('directory_changed', err.message + ' — ' + session.worktree_path);
+      }
+    }
+    throw err;
+  }
+}
+
+function readyProject(session: SessionRecord, provider?: ProviderId, purpose?: 'commit' | 'shell') {
+  return projectLaunch(session, directories, () => agentsBlocked, provider, purpose);
+}
+
+async function shellLaunch(session: SessionRecord) {
+  return usesVault(session) ? (await readyProject(session, undefined, 'shell'))?.cwd : readyDirectory(session);
+}
+
+herdr.sessionLaunch = sessionLaunch;
+async function sessionLaunch(id: string, provider: ProviderId, role?: string, purpose?: 'commit'): Promise<{ cwd: string; brief?: string; remoteProject?: boolean } | undefined> {
+  const session = db.getSession(id);
+  if (!session) throw new Error('Session no longer exists');
+  const cwd = await readyDirectory(session, provider);
+  if (role === 'orchestrator' || role === 'orchestrator-parked') {
+    requireLeadProvider(provider, sessionScope(session)?.domain ?? 'WORK');
+  }
+  if (usesVault(session)) return readyProject(session, provider, purpose);
+  if (!cwd) return;
+  if (agentsBlocked || db.getSession(id)?.status !== 'active') throw new Error('Session cannot start');
+  const target = session.machine_target!;
+  if (target === 'local') return { cwd };
+  const command = 'cd -- ' + shellQuotePath(session.worktree_path!) + ' && pwd';
+  const brief = [
+    'You run on the hub. The launch folder is empty and must never be used for project work. Attachments stay on the hub.',
+    'Work only over SSH on machine ' + JSON.stringify(session.machine_id) + ' in ' + JSON.stringify(session.worktree_path) + '.',
+    'Use this command, replacing pwd with each remote command and preserving shell quoting:',
+    'ssh -o BatchMode=yes -o ConnectTimeout=8 ' + shellQuotePath(target) + ' ' + shellQuotePath(command),
+    'Read AGENTS.md and CLAUDE.md there if present. If SSH fails, stop and report it. Never switch to a local copy.',
+  ].join('\n');
+  return { cwd, brief };
+}
+
 const eventClients = new Set<WebSocket>();
 const activeComposerRuns = new Set<string>();
 const activePtyStreamRuns = new Map<
@@ -286,14 +398,14 @@ const transcriptResolver = new TranscriptResolver({
  * workers may share a folder, including the hub home directory for SSH projects.
  */
 async function readAgentTranscript(
-  sess: { id: string; project_id: string } | undefined,
+  sess: SessionRecord | undefined,
   provider: ProviderId,
   herdrId: string
 ): Promise<ReturnType<typeof readRichAgentTranscript>> {
-  const project = sess ? projectsById.get(sess.project_id) : undefined;
-  if (!sess || !project) return { filePath: null, mtimeMs: 0, blocks: [] };
-  const found = await transcriptResolver.resolve(herdrId, provider, { sessionId: sess.id, domain: project.domain });
-  return readRichAgentTranscript(provider, found?.file ?? null, 24, saveImage(sess.id, project.domain));
+  const scope = sessionScope(sess);
+  if (!scope) return { filePath: null, mtimeMs: 0, blocks: [] };
+  const found = await transcriptResolver.resolve(herdrId, provider, { sessionId: scope.id, domain: scope.domain });
+  return readRichAgentTranscript(provider, found?.file ?? null, 24, saveImage(scope.id, scope.domain));
 }
 
 /** SQLite `datetime('now')` is UTC without a zone suffix. */
@@ -320,7 +432,7 @@ const leadPtyStreamPoller = setInterval(() => {
           if (term?.state !== 'live' || mapHcTerminalStatus(term) !== 'blocked'
             || (term.labels?.session && term.labels.session !== agent.session_id)) return [];
           const session = db.getSession(agent.session_id);
-          const project = session && projectsById.get(session.project_id);
+          const project = session && projectForSession(session);
           return [{
             id: agent.id, domain: project?.domain ?? 'WORK',
             session: session?.title, project: project?.name,
@@ -495,7 +607,7 @@ const leadPtyStreamPoller = setInterval(() => {
             // ignore
           }
           const session = db.getSession(lead.session_id);
-          const project = session && projectsById.get(session.project_id);
+          const project = sessionScope(session);
           tail = compactImages(tail, project && saveImage(lead.session_id, project.domain));
           emitEvent('agent:run:done', {
             sessionId: lead.session_id,
@@ -549,14 +661,6 @@ function emitEvent(event: string, payload: unknown): void {
       automationService.handleInternalEvent('session:archived', payload as Record<string, unknown>);
     }
   }
-}
-
-function vaultSessionInfo(sessionId: string): SessionInfo | undefined {
-  const sess = db.getSession(sessionId);
-  const project = sess ? projectsById.get(sess.project_id) : undefined;
-  return sess && project && (!sess.project_domain || sess.project_domain === project.domain)
-    ? { id: sess.id, domain: project.domain, projectId: project.id, archived: sess.status === 'archived' }
-    : undefined;
 }
 
 const vault = new VaultService(db, { sessionInfo: vaultSessionInfo, project: id => projectsById.get(id) });
@@ -629,19 +733,21 @@ async function scanTranscriptsForNotes(): Promise<void> {
   try {
     const sessions: LinkableSession[] = [];
     for (const sess of db.listSessions()) {
-      const project = projectsById.get(sess.project_id);
-      if (!project || sess.status !== 'active') continue;
+      const project = projectForSession(sess);
+      const domain = sessionScope(sess)?.domain;
+      if (!domain || sess.status !== 'active') continue;
       // The session's terminals: hc's session label, plus the agents the hub recorded for it.
       const addresses = new Set(db.listSessionAgents(sess.id).nodes.map((n) => n.herdr_id).filter(Boolean));
       for (const t of (await herdr.listTerminalsByLabel({ session: sess.id })) ?? []) addresses.add(t.address);
       const transcripts: string[] = [];
       for (const address of addresses) {
-        const found = await transcriptResolver.resolve(address, undefined, { sessionId: sess.id, domain: project.domain });
+        const found = await transcriptResolver.resolve(address, undefined, { sessionId: sess.id, domain });
         if (found) transcripts.push(found.file);
       }
       sessions.push({
         id: sess.id,
-        cwd: path.resolve(interactiveAgentCwd(sess.worktree_path || project.path)),
+        cwd: project ? (usesVault(sess) && !isRemoteSession(sess) ? path.resolve(interactiveAgentCwd(agentCwd(sess))) : agentCwd(sess)) : '',
+        usesVault: usesVault(sess),
         startedAt: sessionStartMs(sess),
         transcripts,
       });
@@ -703,16 +809,20 @@ async function sessionMemoryBrief(sessionId: string, role: string, activePaths?:
 /** Where agents must put any git worktree they create: the same `<parent>/.worktrees/<project>` folder niu-heimar uses for session worktrees. */
 function worktreeRuleLines(sessionId: string): string[] {
   const sess = db.getSession(sessionId);
-  const project = sess ? projectsById.get(sess.project_id) : undefined;
+  if (sess?.workspace_mode === 'directory') return ['- Do not create worktrees unless the user asks. Pass this rule on to workers.'];
+  const project = sess ? projectForSession(sess) : undefined;
   if (!project) return [];
   const rawPath = project.type === 'local' ? expandHome(project.path) : project.path;
   const base = `${path.posix.dirname(rawPath)}/.worktrees/${project.name}`;
   return [
+    ...(project.type === 'ssh' ? [`- Run all git worktree commands over SSH on ${project.machineId}.`] : []),
     `- Git worktrees: if you or a worker needs an isolated worktree, always create it under ${base}/ (for example \`git worktree add -b <branch> ${base}/<name>\`). Never create one inside the project folder, reuse the project folder as a "worktree", or use a tool's default location such as .claude/worktrees. Pass this rule on to every worker you delegate to.`,
   ];
 }
 
 async function buildLeadDelegationBrief(sessionId: string, header?: string) {
+  const session = db.getSession(sessionId);
+  const hasVault = session && usesVault(session);
   const block = await instructions.brief(sessionId, projectsById);
   const memory = await sessionMemoryBrief(sessionId, 'orchestrator');
   const render = (auth?: string) => [
@@ -723,11 +833,13 @@ async function buildLeadDelegationBrief(sessionId: string, header?: string) {
     '- If you spawn workers, say which ones and summarize their results to the user.',
     "- Do NOT run the project's test harness (full test suites, typecheck/build loops) after every change. Only when the user requests /git-stage, first suggest running the test harness and run it before staging if they agree.",
     ...worktreeRuleLines(sessionId),
-    '- When the user clearly approves or rejects a proposal in this chat, record it right away so the Notes and Proposals view matches:',
-    `  curl -sS -X POST ${hubUrl}/api/vault/notes/<note id>/decision -H 'Content-Type: application/json' -d '{"sessionId":"${sessionId}","decision":"approved|rejected","baseVersion":<version the user saw>}'`,
-    "  The note id and version are in the note's frontmatter. Only record the user's own decision, never your judgement or a worker's report; if it is unclear which proposal or decision they mean, ask. Do not edit the status in the file.",
+    ...(hasVault ? [
+      '- When the user clearly approves or rejects a proposal in this chat, record it right away so the Notes and Proposals view matches:',
+      `  curl -sS -X POST ${hubUrl}/api/vault/notes/<note id>/decision -H 'Content-Type: application/json' -d '{"sessionId":"${sessionId}","decision":"approved|rejected","baseVersion":<version the user saw>}'`,
+      "  The note id and version are in the note's frontmatter. Only record the user's own decision, never your judgement or a worker's report; if it is unclear which proposal or decision they mean, ask. Do not edit the status in the file.",
+    ] : []),
     '',
-    router.renderDelegationPolicy(sessionId, hubUrl, vaultSessionInfo(sessionId)?.domain),
+    delegationPolicy(sessionId),
     mcpLaunches.brief(sessionId, auth),
     '',
     buildSessionVaultBrief(sessionId),
@@ -741,19 +853,22 @@ async function buildLeadDelegationBrief(sessionId: string, header?: string) {
 async function buildLeadHandoffPrompt(params: {
   sessionTitle: string;
   oldLead?: AgentRunRecord;
-  project: ProjectConfig;
+  project?: ProjectConfig;
   cwd: string;
   workers: AgentRunRecord[];
   workersStopped?: boolean;
+  directory?: boolean;
 }): Promise<string | undefined> {
   const sections: string[] = [];
 
   try {
+    if (!params.project) throw new Error('Machine unavailable');
     const gitRes = await workspace.runCommand(
       params.project,
       'git status --short && echo "---DIFFSTAT---" && (git diff --stat HEAD 2>/dev/null || git diff --stat)',
       params.cwd
     );
+    if (params.directory && gitRes.exitCode) sections.push('Git status unavailable.');
     const gitText = (gitRes.stdout || '').trim();
     const cleanedGit = gitText
       .split('\n')
@@ -764,7 +879,7 @@ async function buildLeadHandoffPrompt(params: {
       sections.push(`Workspace git status & diffstat:\n${cleanedGit.slice(0, 900)}`);
     }
   } catch {
-    // best-effort
+    if (params.directory) sections.push('Git status unavailable.');
   }
 
   if (params.workers.length > 0) {
@@ -810,8 +925,9 @@ async function buildLeadHandoffPrompt(params: {
 
 /** Saves the lead's context. Call while its terminal still exists, so the output can be read. */
 async function captureSessionHandoff(sess: SessionRecord): Promise<void> {
-  const project = projectsById.get(sess.project_id);
-  if (!project) return;
+  const project = projectForSession(sess);
+  if (!project && usesVault(sess)) return;
+  const domain = sessionScope(sess)?.domain;
   try {
     const { nodes } = db.listSessionAgents(sess.id, { includeParked: true });
     const oldLead = nodes.find((n) => n.role === 'orchestrator');
@@ -821,16 +937,17 @@ async function captureSessionHandoff(sess: SessionRecord): Promise<void> {
       ? await herdr.getTerminal(oldLead.herdr_id, { timeout: 2000, inspectPrompt: false })
       : null;
     const terminal = found?.labels?.session === sess.id &&
-      (found.labels.domain === undefined || found.labels.domain === project.domain) ? found : undefined;
+      (found.labels.domain === undefined || found.labels.domain === domain) ? found : undefined;
     // A dead lead has no output to read, so do not replace context saved earlier.
     if (db.getSessionHandoff(sess.id) && terminal?.state !== 'live') return;
     const prompt = await buildLeadHandoffPrompt({
       sessionTitle: sess.title,
       oldLead: terminal ? oldLead : undefined,
       project,
-      cwd: sess.worktree_path || project.path,
+      cwd: sess.worktree_path || project?.path || '',
       workers: nodes.filter((n) => n.role !== 'orchestrator' && n.role !== 'orchestrator-parked'),
       workersStopped: true,
+      directory: sess.workspace_mode === 'directory',
     });
     if (prompt) db.saveSessionHandoff(sess.id, prompt);
   } catch (err) {
@@ -931,6 +1048,39 @@ async function syncHcTerminalToSession(term: HcTerminalInfo): Promise<void> {
   }
 }
 
+// Addresses (including the new-session placeholder t1) can be reused across sessions.
+async function ownedTerminal(sessionId: string, address: string) {
+  const term = await herdr.getTerminal(address, { timeout: 5000, inspectPrompt: false });
+  return term?.address === address && term.labels?.session === sessionId ? term : null;
+}
+
+async function retireTerminal(sessionId: string, address: string) {
+  if (!await ownedTerminal(sessionId, address)) {
+    app.log.warn({ sessionId, address }, 'Skipped terminal retirement because ownership could not be verified');
+    return;
+  }
+  await herdr.killTerminal(address);
+  await herdr.removeTerminal(address);
+}
+
+async function liveSessionLeads(sess: SessionRecord, nodes: AgentRunRecord[]) {
+  // `hc ls` carries no labels. Sessions that must prove ownership read them with `hc get`.
+  const verify = isRemoteSession(sess) || !usesVault(sess);
+  const listed = await herdr.listTerminals(false, verify);
+  if (!verify) return listed;
+  const recorded = new Set(nodes.filter(n => !n.parent_agent_id || n.role === 'orchestrator-parked').map(n => n.herdr_id));
+  const candidates = listed.filter(t => t.state === 'live' && (recorded.has(t.address) ||
+    (t.labels?.session === sess.id && t.labels.role === 'orchestrator')));
+  const verified = await Promise.all(candidates.map(async t => {
+    const term = await herdr.getTerminal(t.address, { timeout: 5000, inspectPrompt: false });
+    if (!term || term.address !== t.address) {
+      throw new DirectoryError('directory_changed', 'Could not verify lead terminal. Retry before switching agents.');
+    }
+    return term;
+  }));
+  return verified.filter(t => t.labels?.session === sess.id && t.state === 'live');
+}
+
 async function ensureSessionLeadTerminal(
   sessionId: string,
   opts?: { bypassPermissions?: boolean; permissionMode?: PermissionMode }
@@ -941,16 +1091,21 @@ async function ensureSessionLeadTerminal(
   const task = (async () => {
     const sess = db.getSession(sessionId);
     if (!sess || sess.status !== 'active' || agentsBlocked) return null;
-    const project = projectsById.get(sess.project_id);
+    const project = projectForSession(sess);
+    if (!project && sess.workspace_mode === 'directory') throw new DirectoryError('machine_changed');
     if (!project) return null;
 
-    const liveTerms = await herdr.listTerminals(false);
     const { nodes: allNodes } = db.listSessionAgents(sessionId, { includeParked: true });
+    const liveTerms = await liveSessionLeads(sess, allNodes);
     const parkedHerdrIds = new Set(
       allNodes.filter((n) => n.role === 'orchestrator-parked').map((n) => n.herdr_id)
     );
     const nodes = allNodes.filter((n) => n.role !== 'orchestrator-parked');
     const lead = nodes.find((n) => n.role === 'orchestrator' || !n.parent_agent_id) || nodes[0];
+
+    // Opening a session must not stop a pre-migration lead. Keep its row for explicit restart.
+    if (liveTerms.some(t => !parkedHerdrIds.has(t.address) && wrongLaunchFolder(sess, t) &&
+        (t.address === lead?.herdr_id || t.labels?.role === 'orchestrator'))) return null;
 
     // 1. Check if current lead herdr_id is already live in hc
     // New sessions carry a placeholder address ('t1') that may belong to another session's PTY.
@@ -960,7 +1115,7 @@ async function ensureSessionLeadTerminal(
         (t) =>
           t.address === lead.herdr_id &&
           t.state === 'live' &&
-          (!t.labels?.session || t.labels.session === sessionId)
+          ((usesVault(sess) && !t.labels?.session) || t.labels?.session === sessionId)
       )
     ) {
       return lead.herdr_id;
@@ -997,9 +1152,9 @@ async function ensureSessionLeadTerminal(
     }
 
     // 3. Spawn a real hc PTY for this session's lead
-    const defOrch = router.getConfig().defaultOrchestrator;
-    const provider = lead?.provider || defOrch.provider;
-    const model = lead?.model || defOrch.model;
+    const { provider, model } = resolveLead(sessionScope(sess)?.domain ?? 'WORK', lead && {
+      provider: lead.provider, model: lead.model || router.getConfig().defaultOrchestrator.model,
+    }, excludedProvider(sess));
     const handoff = db.getSessionHandoff(sessionId);
     const preparedMcp = buildMcpLaunch({ sessionId, provider, role: 'orchestrator' }, mcpLaunches);
     const spawned = await herdr.spawnInteractiveAgent({
@@ -1008,7 +1163,7 @@ async function ensureSessionLeadTerminal(
       provider,
       model,
       effort: lead?.effort ?? undefined,
-      cwd: sess.worktree_path || project.path,
+      cwd: agentCwd(sess),
       sessionId,
       sessionTitle: sess.title,
       role: 'orchestrator',
@@ -1018,6 +1173,7 @@ async function ensureSessionLeadTerminal(
       addDirs: sessionVaultDirs(sessionId),
     });
 
+    if (isRemoteSession(sess) && spawned.simulated) throw new Error(spawned.output);
     if (lead && lead.herdr_id !== spawned.herdrId) {
       db.deleteAgentRun(lead.id);
     }
@@ -1055,7 +1211,8 @@ usageLimits.startBackgroundPolling();
 
 if (db.listSessions().length === 0) {
   const firstProj = Array.from(projectsById.values())[0];
-  if (firstProj) {
+  const defOrch = firstProj && defaultLeadFor(firstProj.domain);
+  if (firstProj && defOrch) {
     const sess = db.createSession({
       id: 'sess-default',
       title: `Session · ${firstProj.name}`,
@@ -1065,7 +1222,6 @@ if (db.listSessions().length === 0) {
       worktreeBranch: worktreeByDefault ? `wt/sess-default-${firstProj.name}` : 'main',
       worktreePath: firstProj.path,
     });
-    const defOrch = router.getConfig().defaultOrchestrator;
     db.upsertAgentRun({
       id: `${sess.id}:t1`,
       sessionId: sess.id,
@@ -1103,6 +1259,7 @@ registerAuthRoutes(app);
 
 // "Stop and block" from the lock screen: every agent terminal is killed and none can start until unlock.
 let agentsBlocked = false;
+const authorizeDirectory = registerSessionDirectoryRoutes(app, directories, () => agentsBlocked);
 const onPtyEvent = registerPtyRoutes(app, {
   isAgent: address => !!db.findAgentByHerdrId(address),
   bridge: herdr,
@@ -1154,7 +1311,7 @@ const wikiJobs = new WikiJobs(db, vault, {
 const wikiSessionSources = { db, herdr, workspace, transcriptResolver, cleanTerminal: stripAnsiForHandoff };
 
 async function stageSessionWiki(session: SessionRecord, event: WikiSessionEvent): Promise<void> {
-  const project = projectsById.get(session.project_id);
+  const project = projectForSession(session);
   if (!project || (session.project_domain && session.project_domain !== project.domain)) {
     wikiJobs.stageSession(session, event);
     return;
@@ -1181,7 +1338,7 @@ async function pastWikiSessions(domain: DomainName, projectId: string, copiedSes
   const project = projectsById.get(projectId);
   if (!project || project.domain !== domain) return { evidence: [], partial: [] };
   const sessions = db.listSessions().filter(session => session.status === 'archived' &&
-    session.project_id === projectId && session.project_domain === domain && !copiedSessions.has(session.id));
+    usesVault(session) && session.project_id === projectId && session.project_domain === domain && !copiedSessions.has(session.id));
   // Keep the manual trigger bounded on first fill. Older records can still contribute their project notes.
   const selected = sessions.slice(0, 4).reverse();
   const copies = await Promise.all(selected.map(session => copyWikiSession(wikiSessionSources, session, project, {
@@ -1438,6 +1595,7 @@ app.post<{
     host,
     type: 'ssh',
     sshAlias,
+    workspaceRoot: req.body?.workspaceRoot?.trim().replace(/\/+$/, '') || '~/WORKSPACE',
     domains: [
       { name: 'WORK', vcs: 'gitlab', allowPersonalMcps: false, projects: domainMap.WORK },
       { name: 'PERSONAL', vcs: 'github', allowPersonalMcps: true, projects: domainMap.PERSONAL },
@@ -1446,6 +1604,7 @@ app.post<{
   };
 
   const nextConfig: WorkspaceConfigFile = {
+    ...raw,
     machines: [...raw.machines, newMachine],
   };
   const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
@@ -1501,7 +1660,7 @@ app.get<{ Params: { id: string } }>(
       }
     } else {
       const sshTarget = machine.sshAlias || machine.host;
-      const probe = await workspace.testSshConnection(sshTarget, '~/WORKSPACE');
+      const probe = await workspace.testSshConnection(sshTarget, machine.workspaceRoot);
       if (probe.ok) {
         for (const p of probe.discoveredProjects) {
           const k = normKey(p.path);
@@ -1524,6 +1683,12 @@ app.get<{ Params: { id: string } }>(
       }
     }
 
+    for (const p of machine.hiddenProjects || []) {
+      const domain = machine.hiddenProjectDomains?.[p];
+      if (domain && !seen.has(normKey(p))) {
+        items.push({ domain, name: path.basename(p), path: p, enabled: false, isCustom: true });
+      }
+    }
     return { machineId: machine.id, machineName: machine.name, items, probeError };
   }
 );
@@ -1554,12 +1719,32 @@ app.put<{
     EXTRAS: [],
   };
   const usedIds = new Set<string>();
+  // A relative path would resolve against the hub's own folder and never name the intended one.
+  const rooted = (p: string) => p === '~' || p.startsWith('~/') || p.startsWith('/');
+  const newFolders: string[] = [];
 
   for (const item of req.body?.enabledProjects || []) {
     const dom: DomainName =
       item.domain === 'WORK' || item.domain === 'PERSONAL' || item.domain === 'EXTRAS' ? item.domain : 'PERSONAL';
-    const cleanPath = (item.path || '').trim();
+    let cleanPath = (item.path || '').trim();
     if (!cleanPath) continue;
+    // A bare name is a folder in the chosen domain of this machine's workspace.
+    if (!rooted(cleanPath) && !cleanPath.includes('/') && !cleanPath.startsWith('.')) {
+      cleanPath = `~/WORKSPACE/${dom}/${cleanPath}`;
+      if (machine.type === 'local') {
+        newFolders.push(path.join(expandHome(process.env.NIU_WORKSPACE_ROOT || '~/WORKSPACE'), dom, path.basename(cleanPath)));
+        cleanPath = newFolders[newFolders.length - 1];
+      }
+    }
+    if (!rooted(cleanPath)) {
+      // Entries saved by earlier versions are dropped rather than blocking the save.
+      if (existingByPath.has(normKey(cleanPath))) continue;
+      return reply.code(400).send({ error: `Use a folder name, ~/path or /path, not "${cleanPath}".` });
+    }
+    if (machine.type === 'local' && !existingByPath.has(normKey(cleanPath)) && !newFolders.includes(cleanPath) &&
+        !fs.existsSync(expandHome(cleanPath))) {
+      return reply.code(400).send({ error: `Folder not found: ${cleanPath}` });
+    }
     const prev = existingByPath.get(normKey(cleanPath));
     const cleanName =
       (item.name || '').trim() || prev?.name || cleanPath.replace(/\/+$/, '').split('/').pop() || 'project';
@@ -1572,13 +1757,17 @@ app.put<{
     domainMap[dom].push({ id: projId, name: cleanName, path: cleanPath });
   }
 
-  const hiddenProjects = Array.from(
-    new Set((req.body?.hiddenPaths || []).map((p) => p.trim()).filter(Boolean))
-  );
+  // An offline scan or a legacy hidden path can be missing from the form.
+  // Only discard its isolation metadata when explicitly enabled again.
+  const enabled = new Set(Object.values(domainMap).flat().map(p => normKey(p.path)));
+  const hiddenProjects = Array.from(new Set([
+    ...(machine.hiddenProjects || []), ...(req.body?.hiddenPaths || []),
+  ].map(p => p.trim()).filter(p => rooted(p) && !enabled.has(normKey(p)))));
 
   const updatedMachine: WorkspaceConfigFile['machines'][number] = {
     ...machine,
     hiddenProjects,
+    hiddenProjectDomains: hiddenProjectDomains(machine, hiddenProjects),
     domains: [
       { name: 'WORK', vcs: 'gitlab', allowPersonalMcps: false, projects: domainMap.WORK },
       { name: 'PERSONAL', vcs: 'github', allowPersonalMcps: true, projects: domainMap.PERSONAL },
@@ -1587,8 +1776,11 @@ app.put<{
   };
 
   const nextConfig: WorkspaceConfigFile = {
+    ...raw,
     machines: raw.machines.map((m) => (m.id === machine.id ? updatedMachine : m)),
   };
+  // Created only once the whole request has been accepted.
+  for (const folder of newFolders) fs.mkdirSync(folder, { recursive: true });
   const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
   fs.writeFileSync(targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8');
 
@@ -1621,7 +1813,7 @@ app.post<{ Params: { id: string }; Body?: { workspaceRoot?: string } }>(
     }
 
     const sshTarget = machine.sshAlias || machine.host;
-    const probe = await workspace.testSshConnection(sshTarget, req.body?.workspaceRoot || '~/WORKSPACE');
+    const probe = await workspace.testSshConnection(sshTarget, req.body?.workspaceRoot || machine.workspaceRoot);
     if (!probe.ok) {
       return reply.code(502).send({ error: probe.error || `Could not connect to ${sshTarget}` });
     }
@@ -1636,6 +1828,7 @@ app.post<{ Params: { id: string }; Body?: { workspaceRoot?: string } }>(
 
     let added = 0;
     for (const p of probe.discoveredProjects) {
+      if (machine.hiddenProjects?.includes(p.path)) continue;
       const list = byDomain.get(p.domain)!;
       if (list.some((existing) => existing.path === p.path)) continue;
       const pSlug = p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
@@ -1650,6 +1843,7 @@ app.post<{ Params: { id: string }; Body?: { workspaceRoot?: string } }>(
 
     const updatedMachine: WorkspaceConfigFile['machines'][number] = {
       ...machine,
+      workspaceRoot: req.body?.workspaceRoot?.trim().replace(/\/+$/, '') || machine.workspaceRoot,
       domains: [
         { name: 'WORK', vcs: 'gitlab', allowPersonalMcps: false, projects: byDomain.get('WORK') || [] },
         { name: 'PERSONAL', vcs: 'github', allowPersonalMcps: true, projects: byDomain.get('PERSONAL') || [] },
@@ -1658,6 +1852,7 @@ app.post<{ Params: { id: string }; Body?: { workspaceRoot?: string } }>(
     };
 
     const nextConfig: WorkspaceConfigFile = {
+      ...raw,
       machines: raw.machines.map((m) => (m.id === machine.id ? updatedMachine : m)),
     };
     const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
@@ -1684,6 +1879,7 @@ app.delete<{ Params: { id: string } }>('/api/workspaces/machines/:id', async (re
   }
 
   const nextConfig: WorkspaceConfigFile = {
+    ...raw,
     machines: raw.machines.filter((m) => m.id !== req.params.id),
   };
   const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
@@ -1777,7 +1973,7 @@ app.post<{
 
 app.get<{ Querystring: { sessionId?: string } }>('/api/routing/policy', async (req) => {
   const sid = req.query?.sessionId || '<session-id>';
-  return { policy: router.renderDelegationPolicy(sid, hubUrl, vaultSessionInfo(sid)?.domain) };
+  return { policy: delegationPolicy(sid) };
 });
 
 app.get<{ Querystring: { check?: string } }>('/api/providers', async (req) => {
@@ -1989,23 +2185,12 @@ function syncCodexUsage(days: number): void {
   if (now - codexUsageSyncedAt < 15_000) return;
   codexUsageSyncedAt = now;
   try {
-    const projects = [...projectsById.values()].sort((a, b) => b.path.length - a.path.length);
     const sessions = db.listSessions();
     const agents = db.listAgentRunsByProvider('codex');
-    const under = (cwd: string, base: string | null | undefined) => !!base && (cwd === base || cwd.startsWith(base + '/'));
+    const match = matchCodexRun(sessions, agents);
     const sql = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
     const rows = readCodexRuns(days > 0 ? now - (days + 1) * 86_400_000 : 0).map((run) => {
-      const project = projects.find((p) => under(run.cwd, p.path));
-      // The agent spawned for this run: the nearest Codex agent created shortly before the log starts.
-      const agent = agents
-        .filter((a) => {
-          const lag = run.startedAt - Date.parse(a.created_at.replace(' ', 'T') + 'Z');
-          return lag >= -5_000 && lag <= 180_000;
-        })
-        .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
-      const session = agent
-        ? sessions.find((s) => s.id === agent.session_id)
-        : sessions.find((s) => under(run.cwd, s.worktree_path) && (!project || s.project_id === project.id));
+      const { session, project, agent } = match(run);
       return {
         key: `codex:${run.id}`,
         agentId: agent?.id ?? null,
@@ -2018,7 +2203,8 @@ function syncCodexUsage(days: number): void {
           : 'external-cli'),
         provider: 'codex' as ProviderId,
         model: run.model,
-        domain: ((session && projectsById.get(session.project_id)?.domain) ?? project?.domain ?? 'EXTRAS') as DomainName,
+        domain: session?.project_domain ?? (session && projectForSession(session)?.domain)
+          ?? project?.domain ?? ('EXTRAS' as const),
         inputTokens: run.inputTokens,
         outputTokens: run.outputTokens,
         durationMs: Math.max(0, run.endedAt - run.startedAt),
@@ -2135,7 +2321,7 @@ app.put<{ Body: RoutingConfigFile; Querystring: { domain?: DomainName } }>('/api
 const scopedVault = registerSessionMcps(app, vault, vaultSessionInfo, hubUrl, vaultRetrieval, db);
 const mcpSecrets = new McpSecrets();
 const mcpPool = new McpPool(mcpSecrets);
-const mcpAccess = new McpAccess(db, mcpServers, id => agentsBlocked ? undefined : vaultSessionInfo(id), (session, id) => mcpPool.stop(session, id));
+const mcpAccess = new McpAccess(db, mcpServers, id => agentsBlocked ? undefined : sessionScope(db.getSession(id)), (session, id) => mcpPool.stop(session, id));
 const mcpProxy = new McpProxy(mcpAccess, mcpPool, event => app.log.info(event, 'MCP RPC'));
 db.onMcpSessionInvalidated = session => mcpPool.stop(session);
 registerMcpRoutes(app, CONFIG_DIR, mcpServers, db, mcpSecrets, id => mcpPool.stop(undefined, id));
@@ -2183,6 +2369,9 @@ async function deliverMcpNotices() {
         ? mcpLaunches.notice(target, connection, Boolean(row.declined)) : '';
       if (notice) {
         try {
+          const sess = db.getSession(session);
+          if (!sess) continue;
+          await checkRemoteInput(sess, address);
           const sent = await herdr.sendMessage(address, notice);
           if (sent.simulated) continue;
         } catch {
@@ -2231,53 +2420,66 @@ app.post<{
   Body: {
     title?: string;
     description?: string;
-    projectId: string;
+    projectId?: string;
+    machineId?: string;
+    directory?: string;
+    expectedDomain?: DomainName;
     worktree?: boolean;
     provider?: ProviderId;
     model?: string;
     mcpConnections?: string[];
   };
 }>('/api/sessions', async (req, reply) => {
-  const project = projectsById.get(req.body.projectId);
-  if (!project) return reply.code(404).send({ error: 'Unknown projectId' });
-
-  if (Array.isArray(req.body.mcpConnections) && req.body.mcpConnections.length) {
+  const body = req.body;
+  if (!body || typeof body !== 'object') throw new DirectoryError('directory_invalid');
+  const directoryMode = 'directory' in body || 'machineId' in body || 'expectedDomain' in body;
+  if (directoryMode && !authorizeDirectory(req, reply)) return reply;
+  if (Array.isArray(body.mcpConnections) && body.mcpConnections.length) {
     await requirePairedBrowser(req, reply);
     if (reply.sent) return reply;
   }
-  const selection = mcpAccess.validate(req.body.mcpConnections === undefined ? [] : req.body.mcpConnections, project.domain);
+  const chosenLead = body.provider !== undefined
+    ? { provider: body.provider, model: body.model?.trim() || 'default' }
+    : undefined;
+  let lead: RouteTarget;
   const id = `sess-${crypto.randomUUID().slice(0, 6)}`;
+  const description = typeof body.description === 'string' ? body.description.trim() : '';
   let branch: string | null = null;
-  let wtPath: string | null = project.path;
-  let worktreeEnabled = false;
-  const useWorktree = typeof req.body.worktree === 'boolean' ? req.body.worktree : worktreeByDefault;
-  if (useWorktree) {
-    const wt = await workspace.ensureWorktree(project, id);
-    if (wt) {
-      branch = wt.branch;
-      wtPath = wt.worktreePath;
-      worktreeEnabled = true;
+  let sess: SessionRecord;
+  if (directoryMode) {
+    if ('projectId' in body || (body.worktree !== undefined && body.worktree !== false) ||
+        typeof body.machineId !== 'string' || typeof body.directory !== 'string' || !isDomain(body.expectedDomain)) {
+      throw new DirectoryError('directory_invalid');
     }
+    const checked = await directories.checkDirectory(body.machineId, body.directory, body.expectedDomain);
+    if (!authorizeDirectory(req, reply)) return reply;
+    const remote = checked.machineType === 'ssh';
+    lead = resolveLead(checked.domain, chosenLead, remote ? 'codex' : undefined);
+    checkDirectoryProvider(remote, lead.provider);
+    const mcpConnections = mcpAccess.validate(body.mcpConnections === undefined ? [] : body.mcpConnections, checked.domain);
+    if (remote) createRemoteLaunchFolder(id);
+    try {
+      sess = db.createSession({
+        id, description, mcpConnections, title: body.title || `Session · ${path.basename(checked.path)}`,
+        workspaceMode: 'directory', machineId: checked.machineId, machineTarget: checked.machineTarget,
+        projectDomain: checked.domain, worktreePath: checked.path,
+      });
+    } catch (err) {
+      if (remote) removeRemoteLaunchFolder(id);
+      throw err;
+    }
+  } else {
+    const project = body.projectId && projectsById.get(body.projectId);
+    if (!project) return reply.code(404).send({ error: 'Unknown projectId' });
+    lead = resolveLead(project.domain, chosenLead);
+    const selection = mcpAccess.validate(body.mcpConnections === undefined ? [] : body.mcpConnections, project.domain);
+    const useWorktree = typeof body.worktree === 'boolean' ? body.worktree : worktreeByDefault;
+    sess = await createProjectSession(db, workspace, project, {
+      id, description, title: body.title || `Session · ${project.name}`, useWorktree,
+    }, () => mcpAccess.validate(selection, project.domain));
+    branch = sess.worktree_branch;
   }
 
-  const description = typeof req.body.description === 'string' ? req.body.description.trim() : '';
-  const sess = db.createSession({
-    id,
-    title: req.body.title || `Session · ${project.name}`,
-    description,
-    projectId: project.id,
-    projectDomain: project.domain,
-    mcpConnections: mcpAccess.validate(selection, project.domain),
-    worktreeEnabled,
-    worktreeBranch: branch,
-    worktreePath: wtPath,
-  });
-
-  // The lead PTY is spawned later by ensure-lead, using the provider/model recorded here.
-  const defOrch = router.getConfig().defaultOrchestrator;
-  const lead = req.body.provider
-    ? { provider: req.body.provider, model: req.body.model?.trim() || 'default' }
-    : defOrch;
   db.upsertAgentRun({
     id: `${sess.id}:t1`,
     sessionId: sess.id,
@@ -2323,7 +2525,7 @@ app.addHook('preHandler', async (req, reply) => {
 app.addHook('preHandler', async (req, reply) => {
   if (!NEEDS_SESSION_FOLDER.has(req.routeOptions.url ?? '')) return;
   const sess = db.getSession((req.params as { id: string }).id);
-  if (!sess || projectsById.get(sess.project_id)?.type !== 'local') return;
+  if (!sess || sess.workspace_mode === 'directory' || projectForSession(sess)?.type !== 'local') return;
   const error = missingWorktreeError(sess.worktree_path, sess.worktree_branch);
   if (error) return reply.code(409).send({ error });
 });
@@ -2335,22 +2537,24 @@ app.patch<{ Params: { id: string }; Body: { archived?: boolean } }>(
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
     const archived = Boolean(req.body?.archived);
     if (archived === (sess.status === 'archived')) return { session: sess };
-    const event = archived ? wikiJobs.sessionEvent(sess, 'archive') : undefined;
-    if (event) {
-      // The terminal text and transcript ownership must be copied while the processes still exist.
-      try {
-        await stageSessionWiki(sess, event);
-      } catch {
-        app.log.warn({ sessionId: sess.id }, 'Could not record the archive wiki copy');
-        const project = projectsById.get(sess.project_id);
+    const event = archived && usesVault(sess) ? wikiJobs.sessionEvent(sess, 'archive') : undefined;
+    if (archived) {
+      if (event) {
+        // The terminal text and transcript ownership must be copied while the processes still exist.
         try {
-          wikiJobs.stageSession(sess, event, project ? {
-            failed: true,
-            snapshot: { domain: project.domain, projectId: project.id, event, evidence: [],
-              partial: ['The session copy could not be saved'] },
-          } : undefined);
+          await stageSessionWiki(sess, event);
         } catch {
-          app.log.warn({ sessionId: sess.id }, 'Could not queue a partial wiki copy');
+          app.log.warn({ sessionId: sess.id }, 'Could not record the archive wiki copy');
+          const project = projectForSession(sess);
+          try {
+            wikiJobs.stageSession(sess, event, project ? {
+              failed: true,
+              snapshot: { domain: project.domain, projectId: project.id, event, evidence: [],
+                partial: ['The session copy could not be saved'] },
+            } : undefined);
+          } catch {
+            app.log.warn({ sessionId: sess.id }, 'Could not queue a partial wiki copy');
+          }
         }
       }
       await captureSessionHandoff(sess);
@@ -2390,7 +2594,7 @@ app.delete<{
   const sess = db.getSession(req.params.id);
   if (!sess) return reply.code(404).send({ error: 'Session not found' });
   const skipSummary = req.body?.skipWikiSummary === true || req.query.skipWikiSummary === 'true';
-  const event = skipSummary ? undefined : wikiJobs.sessionEvent(sess, 'delete');
+  const event = skipSummary || !usesVault(sess) ? undefined : wikiJobs.sessionEvent(sess, 'delete');
   if (event) {
     try {
       await stageSessionWiki(sess, event);
@@ -2405,8 +2609,8 @@ app.delete<{
     req.body?.removeWorktree === true || req.query?.removeWorktree === 'true';
   let worktreeRemoved = false;
   let worktreeError: string | undefined;
-  if (removeWorktree && sess.worktree_enabled && sess.worktree_path) {
-    const project = projectsById.get(sess.project_id);
+  if (removeWorktree && usesVault(sess) && sess.worktree_enabled && sess.worktree_path) {
+    const project = projectForSession(sess);
     if (project && sess.project_domain && project.domain !== sess.project_domain) {
       worktreeError = 'The project domain changed since this worktree was created';
     } else if (project) {
@@ -2422,13 +2626,17 @@ app.delete<{
     app.log.warn({ err, sessionId: sess.id }, 'Could not clean up session attachments');
   }
   try {
-    vault.deleteSessionProposals(sess.id);
+    if (usesVault(sess)) vault.deleteSessionProposals(sess.id);
   } catch (err) {
     app.log.warn({ err, sessionId: sess.id }, 'Could not delete session proposals');
   }
   db.deleteSession(sess.id);
+  if (isRemoteSession(sess)) {
+    try { removeRemoteLaunchFolder(sess.id); }
+    catch (err) { app.log.warn({ err, sessionId: sess.id }, 'Could not remove SSH launch folder'); }
+  }
   if (event) wikiJobs.publishSession(event);
-  wikiJobs.discardInterruptedCopies(sess.id);
+  if (usesVault(sess)) wikiJobs.discardInterruptedCopies(sess.id);
   emitEvent('session:deleted', { id: sess.id });
   return { ok: true, id: sess.id, worktreeRemoved, worktreeError };
 }));
@@ -2473,20 +2681,41 @@ app.get('/api/agents/attention', async () => {
   return { nodes };
 });
 
-app.get<{ Params: { id: string } }>('/api/sessions/:id/agents', async (req) => {
-  const data = db.listSessionAgents(req.params.id);
+function checkAgentFolder(sess: SessionRecord, terminal: HcTerminalInfo | null) {
+  if (wrongLaunchFolder(sess, terminal)) {
+    throw new DirectoryError('directory_changed', 'This agent started in the wrong hub folder. Choose Restart agent before sending messages.');
+  }
+}
+
+async function checkRemoteInput(sess: SessionRecord, address: string) {
+  if (!isRemoteSession(sess)) return;
+  if (!projectForSession(sess)) throw new DirectoryError('machine_changed', 'Session project or machine unavailable');
+  const terminal = await ownedTerminal(sess.id, address);
+  if (!terminal || terminal.state !== 'live') throw new DirectoryError('directory_changed', 'Cannot verify live agent session');
+  checkAgentFolder(sess, terminal);
+}
+
+async function sessionAgentGraph(sess: SessionRecord | undefined, id: string) {
+  const data = db.listSessionAgents(id);
   const hcTerminals = await herdr.listTerminals(true);
-  const byAddr = new Map(hcTerminals.map((t) => [t.address, t]));
-  const nodes = data.nodes.map((n) => {
+  const byAddr = new Map(hcTerminals.map(t => [t.address, t]));
+  const nodes = await Promise.all(data.nodes.map(async n => {
     const t = byAddr.get(n.herdr_id);
+    const restartRequired = !!sess && isRemoteSession(sess) && t?.state === 'live' &&
+      wrongLaunchFolder(sess, await ownedTerminal(id, n.herdr_id));
     return {
       ...n,
       ...mcpLaunches.status(n),
+      restartRequired,
       hc_state: t?.state ?? 'missing',
       status: t ? mapHcTerminalStatus(t) : n.status,
     };
-  });
+  }));
   return { nodes, edges: data.edges };
+}
+
+app.get<{ Params: { id: string } }>('/api/sessions/:id/agents', async (req) => {
+  return sessionAgentGraph(db.getSession(req.params.id), req.params.id);
 });
 
 app.post<{
@@ -2499,19 +2728,7 @@ app.post<{
     bypassPermissions: Boolean(req.body?.bypassPermissions),
     permissionMode: req.body?.permissionMode,
   });
-  const data = db.listSessionAgents(sess.id);
-  const hcTerminals = await herdr.listTerminals(true);
-  const byAddr = new Map(hcTerminals.map((t) => [t.address, t]));
-  const nodes = data.nodes.map((n) => {
-    const t = byAddr.get(n.herdr_id);
-    return {
-      ...n,
-      ...mcpLaunches.status(n),
-      hc_state: t?.state ?? 'missing',
-      status: t ? mapHcTerminalStatus(t) : n.status,
-    };
-  });
-  return { leadHerdrId, nodes, edges: data.edges };
+  return { leadHerdrId, ...(await sessionAgentGraph(sess, sess.id)) };
 });
 
 app.post<{
@@ -2540,7 +2757,8 @@ app.post<{
   }
   const sess = db.getSession(req.params.id);
   if (!sess) return reply.code(404).send({ error: 'Session not found' });
-  const project = projectsById.get(sess.project_id)!;
+  const project = projectForSession(sess);
+  if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Session project or machine unavailable' });
 
   const grantIds = req.body.mcps;
   const grantToken = agentToken(req);
@@ -2560,6 +2778,7 @@ app.post<{
       model: req.body.model,
       effort: req.body.effort,
       domain: sess.project_domain ?? project.domain,
+      excludedProvider: excludedProvider(sess),
       exhaustedProviders,
     });
   } catch (err) {
@@ -2571,15 +2790,21 @@ app.post<{
     return reply.code(403).send({ error: 'This role is reserved for the hub' });
   }
   const lead = getSessionLead(sess.id);
-  const parentHerdrId =
-    req.body.fromHerdrId || lead?.herdr_id || (await ensureSessionLeadTerminal(sess.id)) || undefined;
+  const parentHerdrId = req.body.fromHerdrId || lead?.herdr_id || (await ensureSessionLeadTerminal(sess.id)) || undefined;
+  if (isRemoteSession(sess)) {
+    if (!parentHerdrId) throw new DirectoryError('directory_changed', 'Restart the lead before spawning a worker.');
+    await checkRemoteInput(sess, parentHerdrId);
+  }
   const parentAgentId =
     (req.body.fromHerdrId ? `${sess.id}:${req.body.fromHerdrId}` : lead?.id) ||
     (parentHerdrId ? `${sess.id}:${parentHerdrId}` : null);
 
   // Workers get the vault rules directly, so it does not depend on the lead passing them on.
   let workerTask = task;
-  if (task && !task.includes('<niu-vault>')) workerTask += `\n\n${buildSessionVaultBrief(sess.id)}`;
+  if (task && !task.includes('<niu-vault>')) {
+    const brief = buildSessionVaultBrief(sess.id);
+    if (brief) workerTask += `\n\n${brief}`;
+  }
   if (task && !task.includes('<niu-vault-memory>')) {
     const memory = await sessionMemoryBrief(sess.id, resolved.normalizedRole, activePaths ?? extractPathsFromTask(task));
     if (memory) workerTask += `\n\n${memory}`;
@@ -2608,7 +2833,7 @@ app.post<{
     provider: resolved.provider,
     model: resolved.model,
     effort: resolved.effort,
-    cwd: sess.worktree_path || project.path,
+    cwd: agentCwd(sess),
     sessionId: sess.id,
     sessionTitle: sess.title,
     role: resolved.normalizedRole,
@@ -2626,7 +2851,7 @@ app.post<{
       (fallback.provider !== resolved.provider || fallback.effort !== resolved.effort)) {
     const retry = await herdr.spawnInteractiveAgent({
       ...fallback,
-      cwd: sess.worktree_path || project.path,
+      cwd: agentCwd(sess),
       sessionId: sess.id,
       sessionTitle: sess.title,
       role: resolved.normalizedRole,
@@ -2854,7 +3079,7 @@ function watchSpawnedSubagentForStream(params: {
               .slice(-18)
               .join('\n');
             const session = db.getSession(sessionId);
-            const project = session && projectsById.get(session.project_id);
+            const project = sessionScope(session);
             tail = compactImages(cleaned, project && saveImage(sessionId, project.domain));
           } catch {
             // ignore
@@ -2862,7 +3087,7 @@ function watchSpawnedSubagentForStream(params: {
           // Codex tokens come exactly from its own logs; the others are estimated from the task and the final output.
           if (workerProvider !== 'codex' && existingNode) {
             const workerSession = db.getSession(sessionId);
-            const workerProject = workerSession && projectsById.get(workerSession.project_id);
+            const workerProject = sessionScope(workerSession);
             db.recordUsageEvent({
               sessionId,
               herdrId: workerHerdrId,
@@ -2976,22 +3201,27 @@ app.patch<{
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const project = projectsById.get(sess.project_id)!;
-    const cwd = sess.worktree_path || project.path;
+    const project = projectForSession(sess);
+    if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Session project or machine unavailable' });
+    const cwd = workFolder(sess);
 
     const targetProvider = req.body.provider;
+    requireLeadProvider(targetProvider, sessionScope(sess)?.domain ?? 'WORK');
+    await readyDirectory(sess, targetProvider);
     const targetModel = (req.body.model || 'default').trim() || 'default';
-    const forceRestart = Boolean(req.body.forceRestart);
+    const requestedRestart = Boolean(req.body.forceRestart);
 
-    const liveTerms = await herdr.listTerminals(false);
+    const { nodes: allNodes } = db.listSessionAgents(sess.id, { includeParked: true });
+    const liveTerms = await liveSessionLeads(sess, allNodes);
     const liveByAddr = new Map(
       liveTerms.filter((t) => t.state === 'live').map((t) => [t.address, t])
     );
 
-    const { nodes: allNodes } = db.listSessionAgents(sess.id, { includeParked: true });
     const oldLead =
       allNodes.find((n) => n.role === 'orchestrator') ||
       allNodes.find((n) => n.role !== 'orchestrator-parked' && !n.parent_agent_id);
+
+    const forceRestart = requestedRestart || (!!oldLead && wrongLaunchFolder(sess, liveByAddr.get(oldLead.herdr_id)));
 
     // Already on this live lead — nothing to switch (unless forceRestart requested, e.g. Auto-Approve toggle).
     if (
@@ -3017,10 +3247,10 @@ app.patch<{
           candidate.provider === targetProvider &&
           candidate.model === targetModel
         ) {
-          if (!parkedMatch && liveByAddr.has(candidate.herdr_id)) {
+          if (!parkedMatch && liveByAddr.has(candidate.herdr_id) && !wrongLaunchFolder(sess, liveByAddr.get(candidate.herdr_id))) {
             parkedMatch = candidate;
           } else if (!liveByAddr.has(candidate.herdr_id)) {
-            await herdr.removeTerminal(candidate.herdr_id);
+            if (await ownedTerminal(sess.id, candidate.herdr_id)) await herdr.removeTerminal(candidate.herdr_id);
             db.deleteAgentRun(candidate.id);
           }
         }
@@ -3029,27 +3259,32 @@ app.patch<{
 
     // Finish handoff and MCP preparation before changing the current lead.
     const handoffTask = parkedMatch ? undefined : await buildLeadHandoffPrompt({
-      sessionTitle: sess.title, oldLead, project, cwd, workers,
+      sessionTitle: sess.title, oldLead: oldLead && (!isRemoteSession(sess) || liveByAddr.has(oldLead.herdr_id)) ? oldLead : undefined,
+      project, cwd, workers, directory: sess.workspace_mode === 'directory',
     });
     const preparedMcp = parkedMatch ? undefined : buildMcpLaunch({
       sessionId: sess.id, provider: targetProvider, role: 'orchestrator',
     }, mcpLaunches);
     const task = handoffTask ? `${(await buildLeadDelegationBrief(sess.id, preparedMcp?.header)).interactive}\n\n${handoffTask}` : handoffTask;
 
-    // Park the previous lead if it is still live (or kill it when force-restarting for new CLI flags).
-    if (oldLead) {
-      if (!forceRestart && liveByAddr.has(oldLead.herdr_id)) {
-        db.updateAgentRole(
-          oldLead.id,
-          'orchestrator-parked',
-          `Parked ${oldLead.provider}/${oldLead.model} (${oldLead.herdr_id})`
-        );
-      } else {
-        await herdr.killTerminal(oldLead.herdr_id);
-        await herdr.removeTerminal(oldLead.herdr_id);
-        db.deleteAgentRun(oldLead.id);
+    const retireLead = async () => {
+      // Park the previous lead if it is still live (or kill it when force-restarting for new CLI flags).
+      if (oldLead) {
+        if (!forceRestart && liveByAddr.has(oldLead.herdr_id)) {
+          db.updateAgentRole(
+            oldLead.id,
+            'orchestrator-parked',
+            `Parked ${oldLead.provider}/${oldLead.model} (${oldLead.herdr_id})`
+          );
+        } else {
+          await retireTerminal(sess.id, oldLead.herdr_id);
+          db.deleteAgentRun(oldLead.id);
+        }
       }
-    }
+    };
+    const replaceFirst = !usesVault(sess) || isRemoteSession(sess);
+    if (parkedMatch && usesVault(sess)) await readyProject(sess, targetProvider);
+    if (parkedMatch) await retireLead();
 
     // Option 1: Re-attach to an existing live parked lead for this provider/model.
     if (parkedMatch) {
@@ -3074,10 +3309,10 @@ app.patch<{
       return { node, reused: true, handoffSent: false };
     }
 
-    const spawned = await herdr.spawnInteractiveAgent({
+    const spawned = await replaceAgent(replaceFirst, retireLead, () => herdr.spawnInteractiveAgent({
       provider: targetProvider,
       model: targetModel,
-      cwd,
+      cwd: agentCwd(sess),
       sessionId: sess.id,
       sessionTitle: sess.title,
       role: 'orchestrator',
@@ -3087,7 +3322,8 @@ app.patch<{
       bypassPermissions: Boolean(req.body.bypassPermissions),
       permissionMode: req.body.permissionMode,
       addDirs: sessionVaultDirs(sess.id),
-    });
+    }));
+    if (replaceFirst && spawned.simulated) return reply.code(502).send({ error: spawned.output });
     if (handoffTask && !spawned.simulated) briefedAgents.add(`${sess.id}:${spawned.herdrId}`);
 
     const node = db.upsertAgentRun({
@@ -3120,24 +3356,32 @@ app.post<{
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const project = projectsById.get(sess.project_id)!;
+    const project = projectForSession(sess);
+    if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Session project or machine unavailable' });
     const { nodes } = db.listSessionAgents(sess.id);
     const agent = nodes.find((n) => n.herdr_id === req.params.herdrId);
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
 
+    if (agent.role === 'orchestrator' || agent.role === 'orchestrator-parked' || !agent.parent_agent_id) {
+      requireLeadProvider(agent.provider, sessionScope(sess)?.domain ?? 'WORK');
+    }
+    await readyDirectory(sess, agent.provider);
+    const parentNode = agent.parent_agent_id ? nodes.find(n => n.id === agent.parent_agent_id) : undefined;
+    if (parentNode) await checkRemoteInput(sess, parentNode.herdr_id);
     const preparedMcp = buildMcpLaunch({ sessionId: sess.id, provider: agent.provider, role: agent.role }, mcpLaunches);
     const restoreGrants = mcpAccess.captureRestartGrants(sess.id, agent.herdr_id);
-    await herdr.killTerminal(agent.herdr_id);
-    await herdr.removeTerminal(agent.herdr_id);
-    db.deleteAgentRun(agent.id);
+    const retireAgent = async () => {
+      await retireTerminal(sess.id, agent.herdr_id);
+      db.deleteAgentRun(agent.id);
+    };
+    const replaceFirst = !usesVault(sess) || isRemoteSession(sess);
 
-    const parentNode = agent.parent_agent_id ? nodes.find((n) => n.id === agent.parent_agent_id) : undefined;
-    const spawned = await herdr.spawnInteractiveAgent({
+    const spawned = await replaceAgent(replaceFirst, retireAgent, () => herdr.spawnInteractiveAgent({
       preparedMcp,
       provider: agent.provider,
       model: agent.model,
       effort: agent.effort ?? undefined,
-      cwd: sess.worktree_path || project.path,
+      cwd: agentCwd(sess),
       sessionId: sess.id,
       sessionTitle: sess.title,
       role: agent.role,
@@ -3146,8 +3390,8 @@ app.post<{
       bypassPermissions: Boolean(req.body?.bypassPermissions),
       permissionMode: req.body?.permissionMode,
       addDirs: sessionVaultDirs(sess.id),
-    });
-
+    }));
+    if (replaceFirst && spawned.simulated) return reply.code(502).send({ error: spawned.output });
     const node = db.upsertAgentRun({
       id: `${sess.id}:${spawned.herdrId}`,
       sessionId: sess.id,
@@ -3196,18 +3440,19 @@ app.delete<{ Params: { id: string; herdrId: string } }>(
 
 registerAttachmentDelete(app, attachments, id => {
   const sess = db.getSession(id);
-  const project = sess && projectsById.get(sess.project_id);
-  return sess && project ? imageScope(sess.id, project.domain) : undefined;
+  const scope = sessionScope(sess);
+  return scope && imageScope(scope.id, scope.domain);
 });
 
 registerTraceImages(app, traceImages, attachments.rootDir, id => {
   const sess = db.getSession(id);
-  const project = sess && projectsById.get(sess.project_id);
-  if (!sess || !project) return;
+  const project = sess && projectForSession(sess);
+  const scope = sessionScope(sess);
+  if (!sess || !scope) return;
   return {
-    scope: imageScope(sess.id, project.domain),
+    scope: imageScope(sess.id, scope.domain),
     vaultDirs: sessionVaultDirs(sess.id),
-    root: project.type === 'local' ? expandHome(sess.worktree_path || project.path) : undefined,
+    root: project?.type === 'local' ? expandHome(sess.worktree_path || project.path) : undefined,
   };
 });
 
@@ -3230,9 +3475,9 @@ app.post<{
       return reply.code(400).send({ error: 'No files provided' });
     }
     const sess = req.body.sessionId && db.getSession(req.body.sessionId);
-    const project = sess && projectsById.get(sess.project_id);
-    if (req.body.sessionId && !project) return reply.code(404).send({ error: 'Attachment session or project not found' });
-    const scope = sess && project ? imageScope(sess.id, project.domain) : undefined;
+    const owner = sess && sessionScope(sess);
+    if (req.body.sessionId && !owner) return reply.code(404).send({ error: 'Attachment session or project not found' });
+    const scope = owner ? imageScope(owner.id, owner.domain) : undefined;
     const saved = list.map((f) => attachments.saveBase64File(f, scope));
     return reply.code(201).send({ attachments: saved });
   } catch (err) {
@@ -3287,13 +3532,14 @@ app.post<{
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const project = projectsById.get(sess.project_id)!;
+    const project = projectForSession(sess);
     const { nodes } = db.listSessionAgents(sess.id);
-    if (!project) return reply.code(404).send({ error: 'Session project not found' });
+    if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Session project or machine unavailable' });
     const target = req.params.herdrId;
     const terminal = nodes.some(n => n.herdr_id === target) ? await herdr.getTerminal(target) : null;
     const agent = sessionSendTarget(nodes, sess.id, project.domain, target, terminal);
     if (!agent) return reply.code(404).send({ error: 'Agent not found in this session' });
+    checkAgentFolder(sess, terminal);
     if (terminal && mapHcTerminalStatus(terminal) === 'blocked') {
       return reply.code(409).send({ error: 'Cannot send. The agent is waiting for your answer in the terminal.' });
     }
@@ -3302,7 +3548,7 @@ app.post<{
       req.body.skillSlug === undefined ? [] : db.listSkills(), mcpServers, (_slug, ids) => {
         const { selected, domain } = mcpAccess.session(sess.id);
         missing.push(...mcpAccess.validate(ids, domain).filter(id => !selected.includes(id)));
-      });
+      }, false, usesVault(sess));
     if (message === null) return reply.code(404).send({ error: 'Skill unavailable in this domain' });
     if (missing.length) {
       const token = agentToken(req);
@@ -3348,6 +3594,8 @@ app.post<{
     }
     const runId = req.body.runId || `run-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
     const startedAt = Date.now();
+    // Legacy session roots can predate the orchestrator role.
+    const fallbackRole = agent.parent_agent_id ? agent.role : 'orchestrator';
     const resolvedProvider = agent.provider || router.getConfig().defaultOrchestrator.provider;
     const resolvedModel = agent.model || router.getConfig().defaultOrchestrator.model;
 
@@ -3356,13 +3604,14 @@ app.post<{
     if (isBtwWhileWorking) {
       const btwBody = `[Additional context while working — incorporate this into your current task without interrupting or restarting]:\n${promptText}`;
       const btwRes = await herdr.sendMessage(req.params.herdrId, btwBody, {
-        sessionId: sess.id, ptyRecipe,
+        sessionId: sess.id, role: fallbackRole, ptyRecipe,
         provider: resolvedProvider,
         model: resolvedModel,
         effort: agent.effort ?? undefined,
-        cwd: sess.worktree_path || project.path,
+        cwd: agentCwd(sess),
         allowPermissions: Boolean(req.body.approveOnce),
       }).catch((err: Error) => err);
+      if (btwRes instanceof DirectoryError || btwRes instanceof LeadProviderError) throw btwRes;
       if (btwRes instanceof Error) return reply.code(502).send({ error: btwRes.message });
       if (req.body.skillSlug) skillsService.recordRun(req.body.skillSlug, true);
       return {
@@ -3396,12 +3645,12 @@ app.post<{
     const beforePtyText = await herdr.readTerminalText(req.params.herdrId, 160);
 
     const res = await herdr.sendMessage(req.params.herdrId, promptText, {
-      sessionId: sess.id, ptyRecipe, headlessMessage,
+      sessionId: sess.id, role: fallbackRole, ptyRecipe, headlessMessage,
       provider: resolvedProvider,
       model: resolvedModel,
       effort: agent.effort ?? undefined,
       saveImage: saveImage(sess.id, project.domain),
-      cwd: sess.worktree_path || project.path,
+      cwd: agentCwd(sess),
       allowPermissions: Boolean(req.body.approveOnce),
       addDirs: attached.length > 0 ? [attachments.rootDir] : [],
       onActivity: (activity) => {
@@ -3420,6 +3669,7 @@ app.post<{
         sessionId: sess.id, herdrId: target, runId, durationMs: Date.now() - startedAt,
         activities: [], output: res.message, status: 'error', deliveredVia: 'hc-pty',
       });
+      if (res instanceof DirectoryError || res instanceof LeadProviderError) throw res;
       return reply.code(502).send({ error: res.message });
     }
     if (!slashCommand && !req.body.btw && res.deliveredVia === 'hc-pty') briefedAgents.add(composerKey);
@@ -3643,6 +3893,7 @@ app.post<{
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
     const keys = Array.isArray(req.body?.keys) ? req.body.keys : [];
     if (keys.length === 0) return reply.code(400).send({ error: 'keys array is required' });
+    await checkRemoteInput(sess, req.params.herdrId);
     const result = await herdr.sendKeys(req.params.herdrId, keys);
     if (!result.ok) return reply.code(400).send({ error: result.output });
     if (req.body?.optionLabel || req.body?.optionKind) {
@@ -3675,6 +3926,7 @@ app.post<{
     const text = typeof req.body?.text === 'string' ? req.body.text.replace(/[\r\n]+/g, ' ').trim() : '';
     if (keys.length === 0) return reply.code(400).send({ error: 'keys array is required' });
     if (!text || text.length > 4000) return reply.code(400).send({ error: 'text is required (max 4000 chars)' });
+    await checkRemoteInput(sess, herdrId);
     const before = await herdr.readTerminalText(herdrId, 40);
     const pressed = await herdr.sendKeys(herdrId, keys);
     if (!pressed.ok) return reply.code(400).send({ error: pressed.output });
@@ -3733,21 +3985,25 @@ app.post<{ Params: { id: string; herdrId: string } }>(
 app.get<{ Params: { id: string } }>('/api/sessions/:id/diff', async (req, reply) => {
   const sess = db.getSession(req.params.id);
   if (!sess) return reply.code(404).send({ error: 'Session not found' });
-  const project = projectsById.get(sess.project_id)!;
+  const project = projectForSession(sess);
+  if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Session project or machine unavailable' });
   return { diff: await workspace.getDiff(project, sess.worktree_path || undefined) };
 });
 
 app.get<{ Params: { id: string } }>('/api/sessions/:id/git-status', async (req, reply) => {
   const sess = db.getSession(req.params.id);
   if (!sess) return reply.code(404).send({ error: 'Session not found' });
-  const project = projectsById.get(sess.project_id)!;
+  const project = projectForSession(sess);
+  if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Session project or machine unavailable' });
   const summary = await workspace.getGitStatusSummary(project, sess.worktree_path || undefined);
   return { status: summary };
 });
 
 registerFileRoutes(app, {
+  readyDirectory,
   getSession: (id) => db.getSession(id),
   getProject: (id) => projectsById.get(id),
+  projectForSession,
   workspace,
 });
 
@@ -3781,7 +4037,8 @@ function sanitizeCommitMessage(raw: string): string {
 async function runOneShotAgentPrompt(
   { provider, model, effort }: RouteTarget,
   prompt: string,
-  cwd: string
+  cwd: string,
+  sessionId: string
 ): Promise<string> {
   const { execFile } = await import('node:child_process');
   const { promisify } = await import('node:util');
@@ -3789,6 +4046,7 @@ async function runOneShotAgentPrompt(
   const { buildHcEnv } = await import('./herdr.js');
   const env = buildHcEnv();
 
+  const launch = await herdr.oneShotLaunch(sessionId, provider, cwd);
   // Tag as hub-internal so the lead transcript lookup ignores this run's conversation file.
   prompt = `${INTERNAL_PROMPT_MARKER}\n${prompt}`;
 
@@ -3844,7 +4102,7 @@ async function runOneShotAgentPrompt(
     }
     case 'codex': {
       cmd = 'codex';
-      args = [...effortFlags, 'exec', ...(hasExplicitModel ? ['--model', trimmed] : []), prompt];
+      args = [...effortFlags, 'exec', ...launch.codexFlags, ...(hasExplicitModel ? ['--model', trimmed] : []), prompt];
       break;
     }
     case 'ollama': {
@@ -3855,7 +4113,7 @@ async function runOneShotAgentPrompt(
   }
 
   const run = execAsync(cmd, args, {
-    cwd: fs.existsSync(cwd) ? cwd : undefined,
+    cwd: launch.cwd,
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
     env,
@@ -3886,12 +4144,20 @@ app.put('/api/config/commit-formats', async (req, reply) => {
   }
 });
 
+function sessionCommitFormat(sess: SessionRecord, project: ProjectConfig) {
+  if (usesVault(sess) && isRemoteSession(sess)) {
+    if (sess.project_domain !== project.domain) throw new DirectoryError('domain_changed');
+    return remoteCommitFormat(workspace, project, workFolder(sess), CONFIG_DIR);
+  }
+  return resolveCommitFormat(expandHome(agentCwd(sess)), sess.project_domain ?? project.domain, CONFIG_DIR);
+}
+
 app.get<{ Params: { id: string } }>('/api/sessions/:id/vcs/commit-format', async (req, reply) => {
   const sess = db.getSession(req.params.id);
   if (!sess) return reply.code(404).send({ error: 'Session not found' });
-  const project = projectsById.get(sess.project_id);
-  if (!project) return reply.code(404).send({ error: 'Project not found' });
-  return resolveCommitFormat(sess.worktree_path || project.path, sess.project_domain ?? project.domain, CONFIG_DIR);
+  const project = projectForSession(sess);
+  if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Project or machine unavailable' });
+  return sessionCommitFormat(sess, project);
 });
 
 app.post<{ Params: { id: string }; Body: Partial<RouteTarget> }>(
@@ -3899,8 +4165,9 @@ app.post<{ Params: { id: string }; Body: Partial<RouteTarget> }>(
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const project = projectsById.get(sess.project_id);
-    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    const project = projectForSession(sess);
+    if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Project or machine unavailable' });
+    await readyDirectory(sess);
     const ctx = await workspace.getGitCommitContext(project, sess.worktree_path || undefined);
     if (!ctx.hasChanges) {
       return reply.code(400).send({ error: 'Working tree is clean — nothing to commit.' });
@@ -3916,6 +4183,7 @@ app.post<{ Params: { id: string }; Body: Partial<RouteTarget> }>(
         model: req.body?.model,
         effort: req.body?.effort,
         domain: sess.project_domain ?? project.domain,
+        excludedProvider: excludedProvider(sess),
         exhaustedProviders,
       });
     } catch (err) {
@@ -3923,8 +4191,8 @@ app.post<{ Params: { id: string }; Body: Partial<RouteTarget> }>(
       return reply.code(422).send(err.toResponse());
     }
 
-    const cwd = sess.worktree_path || project.path;
-    const format = resolveCommitFormat(cwd, sess.project_domain ?? project.domain, CONFIG_DIR);
+    const cwd = agentCwd(sess);
+    const format = await sessionCommitFormat(sess, project);
     const prompt = buildCommitMessagePrompt(format, ctx);
     let active: RouteTarget = resolved;
     let warnings = resolved.warnings;
@@ -3934,8 +4202,9 @@ app.post<{ Params: { id: string }; Body: Partial<RouteTarget> }>(
     let primaryErr = '';
 
     try {
-      rawOutput = await runOneShotAgentPrompt(active, prompt, cwd);
+      rawOutput = await runOneShotAgentPrompt(active, prompt, cwd, sess.id);
     } catch (err) {
+      if (err instanceof DirectoryError) throw err;
       primaryErr = (err as Error).message || 'Primary git-ops agent failed';
     }
 
@@ -3946,9 +4215,10 @@ app.post<{ Params: { id: string }; Body: Partial<RouteTarget> }>(
         usedFallback = true;
         fallbackReason = primaryErr ? `primary failed: ${primaryErr}` : 'primary returned empty output';
         warnings = [`${fallbackReason}. Using ${active.provider}/${active.model}.`, ...router.effortWarnings(active)];
-        rawOutput = await runOneShotAgentPrompt(active, prompt, cwd);
+        rawOutput = await runOneShotAgentPrompt(active, prompt, cwd, sess.id);
         message = sanitizeCommitMessage(rawOutput);
       } catch (err) {
+        if (err instanceof DirectoryError) throw err;
         return reply.code(502).send({
           error: `Git agent failed (${resolved.provider}/${resolved.model} & fallback ${resolved.fallback.provider}/${resolved.fallback.model}): ${(err as Error).message}`,
         });
@@ -3968,7 +4238,7 @@ app.post<{ Params: { id: string }; Body: Partial<RouteTarget> }>(
       provider: active.provider,
       model: active.model,
       effort: active.effort,
-      warnings,
+      warnings: format.warning ? [...warnings, format.warning] : warnings,
       route: resolved.normalizedRole,
       usedFallback,
       fallbackReason,
@@ -3980,10 +4250,10 @@ app.get('/api/sessions/vcs/summary', async () => {
   const active = db.listSessions().filter((s) => s.status !== 'archived');
   const entries = await Promise.all(
     active.map(async (sess) => {
-      const project = projectsById.get(sess.project_id);
+      const project = projectForSession(sess);
       if (!project) return [sess.id, null] as const;
       try {
-        const overview = await workspace.getVcsOverview(project, sess.worktree_path || undefined);
+        const overview = await workspace.getVcsOverview(project, sess.worktree_path || undefined, sess.workspace_mode === 'directory');
         const stagedCount = overview.stagedFiles.length;
         const unstagedCount = overview.unstagedCount;
         const unpushedCount = overview.unpushedCommits.length;
@@ -4034,12 +4304,15 @@ app.get('/api/sessions/vcs/summary', async () => {
 registerWorktreeRoutes(app, {
   projects: () => Array.from(projectsById.values()),
   sessions: () => db.listSessions(),
+  projectForSession,
   workspace,
 });
 
 registerVcsRoutes(app, {
+  readyDirectory,
   getSession: (id) => db.getSession(id),
   getProject: (id) => projectsById.get(id),
+  projectForSession,
   workspace,
 });
 
@@ -4048,17 +4321,24 @@ app.post<{ Params: { id: string }; Body: { action: 'commit' | 'push' | 'merge'; 
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const project = projectsById.get(sess.project_id)!;
+    const project = projectForSession(sess);
+    if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Session project or machine unavailable' });
+    await readyDirectory(sess);
+    const directoryPush = sess.workspace_mode === 'directory' && req.body.action === 'push';
     const requestedBranch = req.body.branch?.trim();
+    if (directoryPush && !requestedBranch) {
+      return reply.code(400).send({ error: 'Confirm the current branch before pushing.' });
+    }
     if (requestedBranch && (!/^[a-zA-Z0-9._][a-zA-Z0-9._/-]*$/.test(requestedBranch) || requestedBranch.includes('..'))) {
       return reply.code(400).send({ error: 'Invalid branch name' });
     }
     return workspace.runVcsAction(
       project,
       req.body.action,
-      requestedBranch || sess.worktree_branch || 'main',
+      directoryPush ? requestedBranch! : requestedBranch || sess.worktree_branch || 'main',
       req.body.message,
-      sess.worktree_path || undefined
+      sess.worktree_path || undefined,
+      directoryPush
     );
   }
 );
@@ -4068,7 +4348,7 @@ app.get<{ Params: { id: string } }>(
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const project = projectsById.get(sess.project_id);
+    const project = projectForSession(sess);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
     if (!sess.worktree_branch || !sess.worktree_path) return { status: null };
     return {
@@ -4082,7 +4362,7 @@ app.post<{ Params: { id: string }; Body: { title?: string; body?: string } }>(
   async (req, reply) => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const project = projectsById.get(sess.project_id);
+    const project = projectForSession(sess);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
     const title = req.body.title?.trim();
     if (!title) return reply.code(400).send({ error: 'A title is required' });
@@ -4112,6 +4392,8 @@ const approvalDeps = (_note: { id: string }, targetSessionId?: string): Approval
         const term = lead ? await herdr.getTerminal(lead.herdr_id) : null;
         // Addresses get reused, so the terminal must still carry this session's label.
         if (!lead || term?.labels?.session !== sessionId || term.state === 'finished') return null;
+        const sess = db.getSession(sessionId);
+        if (!sess || !projectForSession(sess) || wrongLaunchFolder(sess, term)) return null;
         return { address: lead.herdr_id, blocked: mapHcTerminalStatus(term) === 'blocked' };
       },
       send: async (address, message) => !(await herdr.sendMessage(address, message)).simulated,
@@ -4166,7 +4448,7 @@ const sessionControlFacade: SessionControlFacade = {
     return db.getSession(sessionId) ?? null;
   },
   listSessionsForProject(projectId) {
-    return db.listSessions().filter((s) => s.project_id === projectId);
+    return db.listSessions().filter((s) => s.workspace_mode !== 'directory' && s.project_id === projectId);
   },
   listIdleSessions(idleMinutes) {
     const cutoff = Date.now() - idleMinutes * 60_000;
@@ -4182,6 +4464,7 @@ const sessionControlFacade: SessionControlFacade = {
     const project = projectsById.get(projectId);
     if (!project) throw new Error(`Project "${projectId}" not found.`);
     const id = `sess-${crypto.randomUUID().slice(0, 6)}`;
+    resolveLead(project.domain);
     const session = db.createSession({
       id,
       projectId: project.id,
@@ -4189,7 +4472,7 @@ const sessionControlFacade: SessionControlFacade = {
       title: opts?.title || `${project.name} Automation`,
       worktreeEnabled: false,
       worktreeBranch: null,
-      worktreePath: project.path ? expandHome(project.path) : null,
+      worktreePath: project.type === 'ssh' ? project.path : project.path ? expandHome(project.path) : null,
     });
     emitEvent('session:updated', { sessionId: session.id, status: 'active' });
     return session;
@@ -4211,7 +4494,7 @@ const sessionControlFacade: SessionControlFacade = {
       await captureSessionHandoff(sess);
       await cleanupSessionProcesses(sessionId);
       db.updateSessionStatus(sessionId, 'archived');
-      emitEvent('session:updated', { sessionId, status: 'archived', projectId: sess.project_id, domain: sess.project_domain });
+      emitEvent('session:updated', { sessionId, status: 'archived', projectId: sess.project_id, domain: sess.project_domain, workspace_mode: sess.workspace_mode });
     });
   },
   async ensureSessionLeadTerminal(sessionId, opts) {
@@ -4235,6 +4518,7 @@ const sessionControlFacade: SessionControlFacade = {
   checkWorktree(sessionId) {
     const sess = db.getSession(sessionId);
     if (!sess) return `Session "${sessionId}" not found.`;
+    if (!usesVault(sess) || isRemoteSession(sess)) return null; // Checked on its machine at launch.
     if (sess.worktree_path && !fs.existsSync(sess.worktree_path)) {
       return `Worktree path does not exist: ${sess.worktree_path}`;
     }
@@ -4254,13 +4538,31 @@ const sessionControlFacade: SessionControlFacade = {
     });
     const prompt = opts.skillSlug
       ? withPickedSkill(opts.prompt, opts.skillSlug, opts.domain, skillsService.listSkills(opts.domain), mcpServers,
-        checkAutomationConnections(sessionId))
+        checkAutomationConnections(sessionId), false, usesVault(sess))
       : opts.prompt;
     if (prompt === null) {
       throw new Error(`Skill "${opts.skillSlug}" is unavailable or blocked in domain "${opts.domain}".`);
     }
     const leadHerdrId = await ensureSessionLeadTerminal(sessionId);
     if (!leadHerdrId) throw new Error(`Could not resolve lead terminal for session "${sessionId}".`);
+    if (!usesVault(sess) || isRemoteSession(sess)) {
+      // Use the same worker launch, grants and retry checks as manual delegation.
+      const response = await app.inject({
+        method: 'POST', url: `/api/sessions/${encodeURIComponent(sessionId)}/spawn`,
+        payload: {
+          role: opts.role, taskType: opts.taskType, complexity: opts.complexity, task: prompt,
+          provider: opts.provider, model: opts.model, effort: opts.effort, fromHerdrId: leadHerdrId,
+        },
+      });
+      const result = response.json();
+      if (response.statusCode !== 200 || result.simulated || !result.node) {
+        throw new Error(result.message || result.error || 'Worker failed to start');
+      }
+      return {
+        herdrId: result.node.herdr_id, provider: result.node.provider, model: result.node.model,
+        effort: result.node.effort ?? undefined, usedFallback: Boolean(result.resolved.usedFallback),
+      };
+    }
     await herdr.sendMessage(leadHerdrId, prompt);
     return {
       herdrId: leadHerdrId,
@@ -4271,13 +4573,16 @@ const sessionControlFacade: SessionControlFacade = {
     };
   },
   async sendToAgent(sessionId, herdrId, opts) {
+    const sess = db.getSession(sessionId);
+    if (!sess) throw new Error(`Session "${sessionId}" not found.`);
     const msg = opts.skillSlug
       ? withPickedSkill(opts.message, opts.skillSlug, opts.domain, skillsService.listSkills(opts.domain), mcpServers,
-        checkAutomationConnections(sessionId))
+        checkAutomationConnections(sessionId), false, usesVault(sess))
       : opts.message;
     if (msg === null) {
       throw new Error(`Skill "${opts.skillSlug}" is unavailable or blocked in domain "${opts.domain}".`);
     }
+    await checkRemoteInput(sess, herdrId);
     await herdr.sendMessage(herdrId, msg);
   },
   async waitForLeadReady(sessionId, herdrId, timeoutSec, signal) {
@@ -4660,23 +4965,50 @@ app.get('/ws/events', { websocket: true }, (socket) => {
 });
 
 app.get<{ Params: { herdrId: string } }>('/ws/hc/:herdrId', { websocket: true }, async (socket, req) => {
-  await terminals.attachHerdrTerminal(req.params.herdrId, socket);
+  const address = req.params.herdrId;
+  await terminals.attachHerdrTerminal(address, socket, async () => {
+    const terminal = await herdr.getTerminal(address, { timeout: 5000, inspectPrompt: false });
+    if (!terminal || terminal.address !== address) {
+      throw new Error('Could not verify the terminal with hc get. Reconnect to retry.');
+    }
+    const owner = terminal.labels?.session ?? db.findAgentByHerdrId(address)?.session_id;
+    const sess = owner && db.getSession(owner);
+    if (!sess || !isRemoteSession(sess)) return () => true;
+    if (!projectForSession(sess)) throw new Error('Session project or machine unavailable');
+    if (terminal.labels?.session !== sess.id) throw new Error('Cannot verify terminal ownership');
+    if (wrongLaunchFolder(sess, terminal)) return () => false;
+    // Spaces may drop the project while the browser keeps this socket open.
+    return () => {
+      if (projectForSession(sess)) return true;
+      shellFailure(socket, 'Session project or machine unavailable');
+      return false;
+    };
+  });
 });
+
+function shellFailure(socket: WebSocket, message: string) {
+  if (socket.readyState !== 1) return;
+  socket.send(JSON.stringify({ type: 'data', data: `\r\n[${message}]\r\n` }));
+  // XtermPane treats a close without an exit frame as a transient transport failure.
+  socket.send(JSON.stringify({ type: 'exit', exitCode: 1 }));
+  socket.close(1000, 'Session shell unavailable');
+}
 
 app.get<{ Params: { sessionId: string } }>('/ws/terminal/:sessionId', { websocket: true }, async (socket, req) => {
   const sess = db.getSession(req.params.sessionId);
-  if (!sess) {
-    socket.close(1008, 'Unknown session');
-    return;
+  if (!sess) return shellFailure(socket, 'Unknown session');
+  const project = projectForSession(sess);
+  if (!project) return shellFailure(socket, 'Session project or machine unavailable');
+  const missing = usesVault(sess) && project.type === 'local' && missingWorktreeError(sess.worktree_path, sess.worktree_branch);
+  if (missing) return shellFailure(socket, missing);
+  try {
+    if (agentsBlocked) throw new Error('Agents blocked');
+    const launchCwd = await shellLaunch(sess);
+    if (agentsBlocked) throw new Error('Agents blocked');
+    await terminals.attachSession(sess.id, project, sess.worktree_path, socket, launchCwd);
+  } catch (err) {
+    shellFailure(socket, err instanceof Error ? err.message : 'Session terminal unavailable');
   }
-  const project = projectsById.get(sess.project_id)!;
-  const missing = project.type === 'local' && missingWorktreeError(sess.worktree_path, sess.worktree_branch);
-  if (missing) {
-    socket.send(JSON.stringify({ type: 'data', data: `\r\n[${missing}]\r\n` }));
-    socket.close(1011, 'Worktree folder missing');
-    return;
-  }
-  await terminals.attachSession(sess.id, project, sess.worktree_path, socket);
 });
 
 app.post<{ Params: { id: string }; Body: { text?: string; execute?: boolean } }>(
@@ -4686,9 +5018,12 @@ app.post<{ Params: { id: string }; Body: { text?: string; execute?: boolean } }>
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
     const text = (req.body?.text || '').replace(/\r\n/g, '\n');
     if (!text.trim()) return reply.code(400).send({ error: 'text is required' });
-    const project = projectsById.get(sess.project_id)!;
+    const project = projectForSession(sess);
+    if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Session project or machine unavailable' });
     const payload = req.body?.execute ? `${text.trimEnd()}\r` : text.trimEnd();
-    await terminals.writeToSession(sess.id, project, sess.worktree_path, payload);
+    const launchCwd = await shellLaunch(sess);
+    if (agentsBlocked) return reply.code(423).send({ error: 'Agents blocked' });
+    await terminals.writeToSession(sess.id, project, sess.worktree_path, payload, launchCwd);
     return { ok: true };
   }
 );

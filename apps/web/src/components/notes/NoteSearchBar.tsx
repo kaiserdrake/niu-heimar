@@ -4,7 +4,7 @@ import { NOTE_SEARCH_LIMIT, noteHighlightCss } from '../../lib/noteSearch';
 import { isLightTheme, type ThemeTokens } from '../../theme';
 
 interface NoteSearchBarProps {
-  inputRef: RefObject<HTMLInputElement | null>;
+  inputRef: RefObject<HTMLInputElement>;
   query: string;
   matchIndex: number;
   matchCount: number;

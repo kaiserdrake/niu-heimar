@@ -42,11 +42,12 @@ import {
   Trash2,
   Workflow,
   Command,
+  FolderOpen,
 } from 'lucide-react';
 import { setTabStatus, type TabStatus } from './lib/tabStatus';
 import type { HealthcheckReport } from './components/HealthcheckPanel';
 import type { SettingsTabId } from './views/SettingsView';
-import { LiveSessionDiffDrawer, ProviderIcon, TerminalSendContext, parseUnifiedDiffFiles } from './HerdrChat';
+import { LiveSessionDiffDrawer, SshAgentNotice, ProviderIcon, TerminalSendContext, parseUnifiedDiffFiles } from './HerdrChat';
 import { HerdrPtyGrid, resolvePtySlotWorkers, type LeadLoadState } from './HerdrPtyGrid';
 import { XtermPane } from './XtermPane';
 import { MachineProjectsModal } from './components/MachineProjectsModal';
@@ -94,6 +95,8 @@ import { clearSessionPluginWindows } from './plugins/pluginWindows';
 import { inFloatingWindow, requestMinimizeVisibleWindows } from './lib/floatingWindows';
 import { Modal } from './components/Modal';
 import { ModernTooltip } from './components/ModernTooltip';
+import { fileStatus } from './lib/filesApi';
+import { directoryLabel, projectForSession, sessionMachine } from './lib/sessionProject';
 import { NewSessionModal, type NewSessionPayload } from './components/NewSessionModal';
 import { SessionMcpBar, SkillMcpConfirmModal } from './components/SessionMcpBar';
 import { formatMcpError, isPairedBrowserError, parseSkillMcpConfirmError } from './lib/mcpConnections';
@@ -337,6 +340,14 @@ function loadInitialRoute(): {
 }
 
 function SessionCheckoutIcon({ session, projectPath }: { session: SessionRecord; projectPath?: string }) {
+  if (session.workspace_mode === 'directory') {
+    const label = ['No workspace', session.worktree_path].filter(Boolean).join(' · ');
+    return (
+      <span role="img" aria-label={label} title={label} className="shrink-0 opacity-75">
+        <FolderOpen aria-hidden="true" className="w-3 h-3" />
+      </span>
+    );
+  }
   // The bootstrap session can have worktrees enabled but still use the project root.
   const worktree = session.worktree_path && (projectPath
     ? session.worktree_path !== projectPath
@@ -500,9 +511,9 @@ export default function App() {
   const [checkingMachines, setCheckingMachines] = useState(false);
   const [projects, setProjects] = useState<ProjectConfig[]>([]);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
-  const sessionsWithDomain = useMemo(() => {
+  const vaultSessions = useMemo(() => {
     const domainByProjectId = new Map(projects.map((project) => [project.id, project.domain]));
-    return sessions.map((session) => ({
+    return sessions.filter(s => s.workspace_mode !== 'directory').map((session) => ({
       ...session,
       domain: domainByProjectId.get(session.project_id),
     }));
@@ -742,6 +753,7 @@ export default function App() {
   const [filesDirtySeq, setFilesDirtySeq] = useState(0);
   const [spawnBusy, setSpawnBusy] = useState(false);
   const [spawnError, setSpawnError] = useState<string | null>(null);
+  const [newSessionMachineId, setNewSessionMachineId] = useState<string>();
   const [newSessionModalProjectId, setNewSessionModalProjectId] = useState<string | null>(null);
   const [newSessionBusy, setNewSessionBusy] = useState(false);
   const [newSessionError, setNewSessionError] = useState<string | null>(null);
@@ -1358,7 +1370,7 @@ export default function App() {
   const pluginAttachmentSeqRef = useRef(0);
 
   const pluginSession = sessions.find(s => s.id === activeSessionId);
-  const pluginDomain = projects.find(p => p.id === pluginSession?.project_id)?.domain;
+  const pluginDomain = pluginSession?.workspace_mode === 'directory' ? pluginSession.project_domain ?? 'WORK' : projects.find(p => p.id === pluginSession?.project_id)?.domain;
   const runtime = usePluginRuntime({
     session: pluginSession && pluginDomain && activeNav !== 'research'
       ? { id: pluginSession.id, domain: pluginDomain } : null,
@@ -1404,7 +1416,7 @@ export default function App() {
       spawnModalOpen ||
       settingsOpen ||
       onboardingOpen ||
-      newSessionModalProjectId ||
+      newSessionModalProjectId !== null ||
       editSummaryTarget ||
       deleteSessionTarget ||
       projectPickerMachine
@@ -2032,10 +2044,17 @@ export default function App() {
     if (activeNav !== 'pty') setWorkspaceProjectId('');
   }, [activeNav, activeView]);
   const workspaceProject = workspaceProjectId ? projects.find((p) => p.id === workspaceProjectId) : undefined;
-  const activeProject = workspaceProject || projects.find((p) => p.id === activeSession?.project_id) || projects[0];
+  const directorySession = !workspaceProject && activeSession?.workspace_mode === 'directory';
+  const sessionLocation = projectForSession(activeSession, projects, machines);
+  const remoteDirectory = directorySession && activeSession?.machine_target !== 'local';
+  const activeProject = workspaceProject || (directorySession ? undefined : sessionLocation);
+  const activeLocationLabel = activeSession?.worktree_branch ||
+    (directorySession && activeSession ? directoryLabel(activeSession, machines) : activeProject?.name);
   // With a workspace selected and no session, the right sidebar browses the workspace itself.
   const panelSessionId = workspaceProject ? `project:${workspaceProject.id}` : activeSessionId;
-  const activeDomain = activeProject?.domain || 'PERSONAL';
+  const activeDomain = directorySession
+    ? activeSession?.project_domain ?? 'WORK'
+    : activeProject?.domain ?? activeSession?.project_domain ?? 'PERSONAL';
   // Off-page, load names once when the palette opens.
   const pty = usePtySessions({
     enabled: activeNav === 'pty' || (paletteOpen && paletteMode === 'commands'),
@@ -2055,6 +2074,7 @@ export default function App() {
   const skillsForActiveDomain = useMemo(() => {
     const allowed = (id: unknown) => {
       if (typeof id !== 'string') return false;
+      if (directorySession && id === 'obsidian-vault-mcp') return false;
       const builtin = mcpBuiltins.find(b => b.id === id);
       if (builtin) return builtin.domains.includes(activeDomain);
       const connection = mcpServers.find(m => m.id === id) ?? mcpServers.find(m => m.name === id);
@@ -2063,9 +2083,9 @@ export default function App() {
     return skills.filter(sk => sk.enabled && parseJsonArray<DomainName>(sk.domains_json).includes(activeDomain)
       && (activeDomain !== 'WORK' || sk.verified)
       && parseJsonArray<unknown>(sk.required_mcps_json, [null]).every(allowed));
-  }, [skills, activeDomain, mcpServers, mcpBuiltins]);
+  }, [skills, activeDomain, mcpServers, mcpBuiltins, directorySession]);
   const sessionPluginCards = usePluginCards({ sessionId: activeSessionId, domain: activeDomain });
-  const sessionProject = projects.find((p) => p.id === selectedSession?.project_id);
+  const sessionProject = selectedSession && selectedSession.workspace_mode !== 'directory' ? sessionLocation : undefined;
   const activityProject = sessionProject?.domain === activeDomain ? sessionProject : undefined;
   const notesSessionId = !workspaceProject && sessionProject?.domain === activeDomain ? selectedSession?.id || '' : '';
   const sessionWikiJobs = useWikiJobs(activeDomain, activityProject?.id, notesSessionId || undefined);
@@ -2108,7 +2128,7 @@ export default function App() {
     {
       id: 'wiki-update',
       label: 'Wiki updating',
-      active: wikiUpdateActive,
+      active: !directorySession && wikiUpdateActive,
       detail: activityProject ? `Wiki updating for ${activityProject.name}` : undefined,
       onOpen: activityProject ? () => setWikiLog({
         domain: activeDomain, projectId: activityProject.id, projectName: activityProject.name,
@@ -2168,6 +2188,23 @@ export default function App() {
   }, [sessions.length, refreshVcsBadges]);
 
   // The drawer and full view share diffText, so only the newest request may update it.
+  const [repository, setRepository] = useState<{ sessionId: string; root?: string; error?: string }>();
+  const [gitRetry, setGitRetry] = useState(0);
+  const gitDirectory = activeNav === 'workspace' && activeView === 'git' && directorySession ? activeSessionId : '';
+  useEffect(() => {
+    setRepository(undefined);
+    if (!gitDirectory) return;
+    let current = true;
+    fileStatus(gitDirectory).then(status => {
+      if (current) setRepository({ sessionId: gitDirectory, root: status.repoRoot,
+        error: status.isRepo ? undefined : 'Not a Git repository.' });
+    }).catch(err => {
+      if (current) setRepository({ sessionId: gitDirectory, error: errorMessage(err) });
+    });
+    return () => { current = false; };
+  }, [gitDirectory, gitRetry]);
+  const gitRepository = repository?.sessionId === gitDirectory ? repository : undefined;
+
   const loadDiff = useCallback(async (sid: string, full: boolean) => {
     if (sid !== activeSessionIdRef.current) return;
     diffRequestRef.current?.abort();
@@ -2183,17 +2220,25 @@ export default function App() {
       return;
     }
     try {
+      if (directorySession) {
+        const status = await fileStatus(sid);
+        if (!current()) return;
+        if (!status.isRepo) throw new Error('Not a Git repository.');
+      }
       const res = await hubFetch<{ diff: string }>(`/api/sessions/${encodeURIComponent(sid)}/diff`, { signal: request.signal });
       if (current()) setDiffSnapshot({ sessionId: sid, text: res.diff || '' });
     } catch (err) {
-      if (full && current()) setFullDiffError(errorMessage(err));
+      if (current()) {
+        if (directorySession) setDiffSnapshot(null);
+        setFullDiffError(errorMessage(err));
+      }
     } finally {
       if (current()) {
         setFullDiffLoading(false);
         setChatDiffLoading(false);
       }
     }
-  }, []);
+  }, [directorySession]);
 
   const hasPageNotes = ['pty', 'tmux', 'skills', 'automation', 'providers', 'routing', 'plugins'].includes(activeNav);
   const inChatDiffDrawer = activeNav === 'workspace' && activeView === 'chat' && chatDiffOpen;
@@ -2488,16 +2533,13 @@ export default function App() {
   };
 
   const openNewSessionModal = (projectId?: string) => {
-    const targetId = projectId || activeProject?.id || projects[0]?.id || '';
-    if (!targetId) {
-      notifyError('No project available to create a session');
-      return;
-    }
+    const targetId = projectId ?? activeProject?.id ?? '';
+    setNewSessionMachineId(projectId ? projects.find(p => p.id === projectId)?.machineId : undefined);
     setNewSessionError(null);
     setNewSessionModalProjectId(targetId);
   };
 
-  const handleCreateSession = async ({ projectId, description, worktree, lead, mcpConnections }: NewSessionPayload) => {
+  const handleCreateSession = async ({ description, lead, mcpConnections, ...location }: NewSessionPayload) => {
     if (newSessionBusy) return;
     setNewSessionBusy(true);
     setNewSessionError(null);
@@ -2506,16 +2548,15 @@ export default function App() {
       created = await hubFetch<SessionRecord>('/api/sessions', {
         method: 'POST',
         body: JSON.stringify({
-          projectId,
+          ...location,
           description: description || undefined,
-          worktree,
           provider: lead?.provider,
           model: lead?.model,
           ...(mcpConnections && mcpConnections.length > 0 ? { mcpConnections } : {}),
         }),
       });
     } catch (err) {
-      const msg = formatMcpError(err, 'create');
+      const msg = 'directory' in location ? errorMessage(err) : formatMcpError(err, 'create');
       setNewSessionError(msg);
       notifyError(`New session failed: ${msg}`);
       setNewSessionBusy(false);
@@ -2531,7 +2572,7 @@ export default function App() {
     setActiveNav('workspace');
     setActiveView('chat');
     selectSession(created.id);
-    flashPill(created.worktree_enabled ? `New session on ${created.worktree_branch}` : 'New session (no worktree: project dir)');
+    flashPill(created.workspace_mode === 'directory' ? 'No workspace · ' + directoryLabel(created, machines) : created.worktree_enabled ? `New session on ${created.worktree_branch}` : 'New session (no worktree: project dir)');
   };
 
   const handleArchiveSession = async (sess: SessionRecord, archived: boolean) => {
@@ -2599,7 +2640,9 @@ export default function App() {
         `/api/sessions/${encodeURIComponent(target.id)}`,
         {
           method: 'DELETE',
-          body: JSON.stringify({ removeWorktree: deleteRemoveWorktree, skipWikiSummary: deleteSkipSummary }),
+          body: JSON.stringify(target.workspace_mode === 'directory' ? {} : {
+            removeWorktree: deleteRemoveWorktree, skipWikiSummary: deleteSkipSummary,
+          }),
         }
       );
       const remaining = sessions.filter((x) => x.id !== target.id);
@@ -2682,6 +2725,10 @@ export default function App() {
 
   const handleSwitchOrchestrator = async (provider: ProviderId, model: string) => {
     if (!activeSessionId) return;
+    if (remoteDirectory && provider === 'codex') {
+      notifyError('Codex is unavailable for SSH directory sessions.');
+      return;
+    }
     let res: { node: AgentNode; reused?: boolean; handoffSent?: boolean };
     try {
       res = await hubFetch<{ node: AgentNode; reused?: boolean; handoffSent?: boolean }>(
@@ -2872,6 +2919,7 @@ export default function App() {
   useEffect(() => {
     if (activeNav !== 'workspace' || !activeSessionId) return;
     let cancelled = false;
+    setGitStatus(null);
     const loadGitStatus = () => {
       void hubFetch<{
         status: {
@@ -2914,23 +2962,37 @@ export default function App() {
       .catch(() => {});
   }, [activeSessionId, leadAgent?.herdr_id]);
 
-  // On-demand fetch for any already-blocked agent in the active session
+  // Fetch the prompt for any blocked agent in the active session that has no card. The hub pushes each
+  // prompt only once, so a card lost to an answer's own cleanup (multi-question dialogs) or to a missed
+  // event is restored by checking again while the agent stays blocked.
+  const blockedPromptsRef = useRef(blockedPromptsByKey);
+  blockedPromptsRef.current = blockedPromptsByKey;
   useEffect(() => {
     if (!activeSessionId) return;
     const blockedHere = agents.filter((a) => a.status === 'blocked');
-    for (const ag of blockedHere) {
-      const k = `${activeSessionId}:${ag.herdr_id}`;
-      if (blockedPromptsByKey[k]) continue;
-      void hubFetch<{ blocked: boolean; prompt: ActiveBlockedPrompt | null }>(
-        `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(ag.herdr_id)}/prompt`
-      )
-        .then((res) => {
-          if (res.blocked && res.prompt) {
-            setBlockedPromptsByKey((prev) => ({ ...prev, [k]: res.prompt! }));
-          }
-        })
-        .catch(() => {});
-    }
+    if (!blockedHere.length) return;
+    let cancelled = false;
+    const load = () => {
+      for (const ag of blockedHere) {
+        const k = `${activeSessionId}:${ag.herdr_id}`;
+        if (blockedPromptsRef.current[k]) continue;
+        void hubFetch<{ blocked: boolean; prompt: ActiveBlockedPrompt | null }>(
+          `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(ag.herdr_id)}/prompt`
+        )
+          .then((res) => {
+            if (!cancelled && res.blocked && res.prompt) {
+              setBlockedPromptsByKey((prev) => ({ ...prev, [k]: res.prompt! }));
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    load();
+    const id = window.setInterval(load, 3_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
   }, [activeSessionId, agents]);
 
   const handleApproveBlock = (herdrId: string, block: NiuTranscriptBlock, decision: 'approved' | 'denied') => {
@@ -2983,7 +3045,7 @@ export default function App() {
   const runWikiUpdate = async () => {
     const session = sessions.find((entry) => entry.id === activeSessionId);
     const project = projects.find((entry) => entry.id === session?.project_id);
-    if (!session || !project) {
+    if (!session || session.workspace_mode === 'directory' || !project) {
       notifyError('Wiki update requires an active session with a project');
       return;
     }
@@ -2998,7 +3060,7 @@ export default function App() {
   const runWikiBootstrap = async () => {
     const session = sessions.find((entry) => entry.id === activeSessionId);
     const project = projects.find((entry) => entry.id === session?.project_id);
-    if (!session || !project) {
+    if (!session || session.workspace_mode === 'directory' || !project) {
       notifyError('Wiki bootstrap requires an active session with a project');
       return;
     }
@@ -3796,8 +3858,10 @@ export default function App() {
 
   const allPaletteCommands: PaletteCommand[] = [
     { id: 'sys-brief', label: '/brief', desc: 'Report a summary to the Discord Briefs webhook (DISCORD_WEBHOOK_BRIEFS)', run: () => { setActiveNav('workspace'); setActiveView('chat'); setPromptValue('/brief '); } },
-    { id: 'wiki-update', label: WIKI_UPDATE_COMMAND, desc: 'Queue a wiki update for this session’s project', run: runWikiUpdate },
-    { id: 'wiki-bootstrap', label: WIKI_BOOTSTRAP_COMMAND, desc: 'Bootstrap modules/ and gotchas/ memory from the repository and recent git history', run: runWikiBootstrap },
+    ...(directorySession ? [] : [
+      { id: 'wiki-update', label: WIKI_UPDATE_COMMAND, desc: 'Queue a wiki update for this session’s project', run: runWikiUpdate },
+      { id: 'wiki-bootstrap', label: WIKI_BOOTSTRAP_COMMAND, desc: 'Bootstrap modules/ and gotchas/ memory from the repository and recent git history', run: runWikiBootstrap },
+    ]),
     {
       id: 'v-ade',
       label: '/view ade',
@@ -3948,8 +4012,10 @@ export default function App() {
       desc: 'Add additional context to Lead without interrupting current work',
       run: () => setPromptValue('/btw '),
     },
-    { id: 's-new', label: '/session new', desc: 'Create new isolated worktree session', run: () => openNewSessionModal(activeProject?.id) },
-    { id: 's-instructions', label: '/instructions', desc: 'Edit and approve per-project agent instructions', run: () => openProjectInstructions(activeProject) },
+    { id: 's-new', label: '/session new', desc: 'Create a project session or start without a workspace', run: () => openNewSessionModal() },
+    ...(directorySession ? [] : [
+      { id: 's-instructions', label: '/instructions', desc: 'Edit and approve per-project agent instructions', run: () => openProjectInstructions(activeProject) },
+    ]),
     { id: 's-spawn', label: '/spawn', desc: 'Spawn a routed sub-agent', run: () => setSpawnModalOpen(true) },
     {
       id: 'sys-providers',
@@ -4100,7 +4166,7 @@ export default function App() {
   const isMobile = useIsMobile();
   const keyboardOpen = useVirtualKeyboardOpen();
   const mobileVh = useMobileViewportHeight();
-  const sessionDomain = sessionProject?.domain;
+  const sessionDomain = selectedSession?.workspace_mode === 'directory' ? selectedSession.project_domain : sessionProject?.domain;
   const previousSessionDomain = useRef(sessionDomain);
 
   useLayoutEffect(() => {
@@ -4136,9 +4202,13 @@ export default function App() {
     for (const p of projects) {
       if (p.domain) seen.add(p.domain);
     }
-    if (seen.size === 0) seen.add(activeDomain);
+    for (const session of sessions) {
+      if (session.workspace_mode === 'directory' && session.project_domain) seen.add(session.project_domain);
+    }
+    seen.add(activeDomain);
+    seen.add('EXTRAS');
     return Array.from(seen);
-  }, [projects, activeDomain]);
+  }, [projects, sessions, activeDomain]);
 
   const mobileSessionAttention = useMemo<Record<string, MobileSessionAttention>>(() => {
     const out: Record<string, MobileSessionAttention> = {};
@@ -4178,6 +4248,10 @@ export default function App() {
     [researchTopics, selectedResearchTopicId]
   );
 
+  const sshNotice = activeNav === 'workspace' && !workspaceProject && activeSession && sessionLocation?.type === 'ssh' && (
+    <SshAgentNotice agents={agents.filter(a => a.session_id === activeSession.id)} onRestart={handleRestartAgent} />
+  );
+
   return (
     <PluginProvider runtime={runtime}>
     <WikiJobsContext.Provider value={sessionWikiJobs}>
@@ -4189,7 +4263,7 @@ export default function App() {
         {mobileNav === 'workspace' && (
           <MobileHeader
             title={activeSession?.title || activeProject?.name || 'Workspace'}
-            subtitle={activeSession?.worktree_branch || activeProject?.name || null}
+            subtitle={activeLocationLabel || null}
             statusDotColor={activeSessionDot.color}
             statusPulse={activeSessionDot.pulse}
             onMenuClick={() => setMobileDrawerOpen(true)}
@@ -4200,7 +4274,7 @@ export default function App() {
               <>
                 <button
                   type="button"
-                  onClick={() => openNewSessionModal(activeProject?.id)}
+                  onClick={() => openNewSessionModal()}
                   aria-label="New session"
                   className="w-10 h-10 rounded-md flex items-center justify-center niu-hover-surface active:opacity-80"
                   style={{ color: t.textPrimary }}
@@ -4275,6 +4349,7 @@ export default function App() {
         )}
 
         <main className="flex-1 min-h-0 flex flex-col overflow-hidden relative" style={{ backgroundColor: t.bgMain }}>
+          {sshNotice}
           {mobileNav === 'workspace' && bootState === 'error' && (
             <div className="flex-1 flex items-center justify-center p-4" style={{ backgroundColor: t.bgMain }}>
               <div
@@ -4397,7 +4472,7 @@ export default function App() {
                       <div className="flex items-center gap-2 min-w-0">
                         {(() => {
                           const branchLabel =
-                            activeSession?.worktree_branch || activeProject?.name || 'workspace';
+                            activeLocationLabel || 'workspace';
                           return (
                             <>
                               <span
@@ -4407,6 +4482,7 @@ export default function App() {
                                 <GitBranch className="w-3 h-3 shrink-0" style={{ color: t.textMuted }} />
                                 <span className="truncate">{branchLabel}</span>
                               </span>
+                              {remoteDirectory && <span className="shrink-0" title="Agents run on the hub and access this directory over SSH. Codex is unavailable.">Hub → SSH</span>}
                               {leadAgent && (() => {
                                 const leadKey = `${activeSessionId}:${leadAgent.herdr_id}`;
                                 const blocks = transcriptsByKey[leadKey] || [];
@@ -4490,11 +4566,13 @@ export default function App() {
                             <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: t.borderSubtle }} />
                             <LeadModelSelector
                               isMobile
+                              domain={activeDomain}
                               currentProvider={leadAgent.provider}
                               currentModel={leadAgent.model}
                               herdrId={leadAgent.herdr_id}
                               primaryLead={primaryLead}
                               secondaryLead={secondaryLead}
+                              remoteDirectory={remoteDirectory}
                               providers={providers}
                               onSelect={(prov, mod) => void handleSwitchOrchestrator(prov, mod)}
                               t={t}
@@ -4602,6 +4680,7 @@ export default function App() {
             t={t}
           >
             <MobileSessionsList
+              machines={machines}
               domains={mobileDomains}
               activeDomain={mobileDomain}
               onSelectDomain={setMobileDomain}
@@ -4617,7 +4696,7 @@ export default function App() {
               onNewSession={(projectId) => {
                 setMobileDrawerOpen(false);
                 openNewSessionModal(
-                  projectId ?? projects.find((p) => p.domain === mobileDomain)?.id ?? activeProject?.id
+                  projectId ?? projects.find((p) => p.domain === mobileDomain)?.id ?? ''
                 );
               }}
               t={t}
@@ -4692,6 +4771,8 @@ export default function App() {
         {newSessionModalProjectId !== null && (
           <NewSessionModal
             projects={projects}
+            machines={machines} sessions={sessions} machineStatus={machineStatus}
+            initialMachineId={newSessionMachineId}
             initialProjectId={newSessionModalProjectId}
             worktreeByDefault={worktreeByDefault}
             routing={routing}
@@ -5052,7 +5133,7 @@ export default function App() {
           <Suspense fallback={<ViewLoading t={t} />}>
             <NotesVaultView
               active={activeNav === 'notes'}
-              sessions={sessionsWithDomain}
+              sessions={vaultSessions}
               activeDomain={activeDomain}
               sessionId={notesSessionId}
               projectId={activeProject?.id}
@@ -5659,7 +5740,7 @@ export default function App() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => openNewSessionModal(activeProject?.id)}
+                        onClick={() => openNewSessionModal()}
                         className="p-1 rounded niu-hover-surface transition-colors"
                         style={{ color: t.textMuted }}
                         title={
@@ -5688,7 +5769,7 @@ export default function App() {
                               (isAct && leadAgent?.status === 'working'),
                             recentDone: recentDoneTs > 0 && Date.now() - recentDoneTs < 180_000,
                           });
-                          const proj = projects.find((p) => p.id === s.project_id);
+                          const proj = projectForSession(s, projects, machines);
                           const iconProvider: ProviderId =
                             (isAct && leadAgent?.provider) ||
                             s.lead_provider ||
@@ -5718,7 +5799,7 @@ export default function App() {
                               }}
                               onContextMenu={(e) => openSessionContextMenu(e, s.id)}
                               title={
-                                getSessionBrief(s) ||
+                                s.workspace_mode === 'directory' ? s.worktree_path || s.title : getSessionBrief(s) ||
                                 `${s.title}${proj ? ` (${proj.domain} · ${proj.name})` : ''} · ${statusLabel}`
                               }
                               className="group rounded-lg flex items-center gap-2 px-2 py-1.5 transition-colors niu-hover-surface cursor-pointer text-left"
@@ -5761,7 +5842,7 @@ export default function App() {
                                   )}
                                 </div>
                                 <div className="text-[10px] truncate" style={{ color: t.textMuted }}>
-                                  {proj?.name || s.title.replace(/^Session\s*·?\s*/i, '')}
+                                  {s.workspace_mode === 'directory' ? directoryLabel(s, machines) : proj?.name || s.title.replace(/^Session\s*·?\s*/i, '')}
                                 </div>
                                 {getSessionBrief(s) && (
                                   <div className="text-[10px] truncate italic" style={{ color: t.textMuted }}>
@@ -5810,7 +5891,7 @@ export default function App() {
                       {archivedOpen && (
                         <div className="mt-1 space-y-1">
                           {archivedSessions.map((s) => {
-                            const proj = projects.find((p) => p.id === s.project_id);
+                            const proj = projectForSession(s, projects, machines);
                             const isAct = s.id === activeSessionId;
                             const isMenuTarget = sessionMenu?.sessionId === s.id;
                             const busy = sessionActionBusyId === s.id;
@@ -5829,13 +5910,13 @@ export default function App() {
                                   type="button"
                                   onClick={() => selectSession(s.id, { source: 'user' })}
                                   className="flex-1 min-w-0 text-left flex items-center gap-1.5"
-                                  title={getSessionBrief(s) || s.title}
+                                  title={s.workspace_mode === 'directory' ? s.worktree_path || s.title : getSessionBrief(s) || s.title}
                                 >
                                   <SessionCheckoutIcon session={s} projectPath={proj?.path} />
                                   <Archive className="w-3 h-3 shrink-0" style={{ color: t.textMuted }} />
                                   <span className="min-w-0 flex-1 leading-tight">
                                     <span className="block text-[11px] truncate" style={{ color: t.textSecondary }}>
-                                      {s.title}
+                                      {s.workspace_mode === 'directory' ? directoryLabel(s, machines) : s.title}
                                     </span>
                                     {getSessionBrief(s) && (
                                       <span className="block text-[10px] truncate italic" style={{ color: t.textMuted }}>
@@ -5997,6 +6078,7 @@ export default function App() {
           {activeNav === 'workspace' && (
           <>
           <main data-app-main className="relative flex-1 flex flex-col min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
+            {sshNotice}
             {activeSessionId && !workspaceProject && bootState !== 'error' && (
               <SessionMcpBar
                 pendingOnly
@@ -6128,11 +6210,18 @@ export default function App() {
               const mcpById = new Map(mcpServers.map((m) => [m.id, m]));
               const rows: Array<[string, string]> = [
                 ['ID', target.id],
-                ['Project', proj ? `${proj.name} (${proj.domain})` : target.project_id],
+                ...(target.workspace_mode === 'directory' ? [
+                  ['Workspace', 'No workspace'],
+                  ['Machine', sessionMachine(target, machines)?.name || (target.machine_target || target.machine_id) + ' (unavailable)'],
+                  ['Directory', target.worktree_path || 'Unavailable'],
+                  ['Domain', target.project_domain || 'Unknown'],
+                  ['Automatic wiki and memory', 'Off'],
+                  ...(target.machine_target !== 'local' ? [['Agents', 'Run on the hub and access files over SSH. Codex is unavailable.']] : []),
+                ] : [['Project', proj ? `${proj.name} (${proj.domain})` : target.project_id]]) as Array<[string, string]>,
                 ['Status', target.status],
                 ['Lead', [target.lead_provider, target.lead_model].filter(Boolean).join(' / ') || 'default'],
                 ...(target.worktree_branch ? [['Branch', target.worktree_branch] as [string, string]] : []),
-                ...(target.worktree_path ? [['Worktree', target.worktree_path] as [string, string]] : []),
+                ...(target.workspace_mode !== 'directory' && target.worktree_path ? [['Worktree', target.worktree_path] as [string, string]] : []),
                 ['Created', target.created_at],
                 ['Last active', target.last_active_at || target.updated_at],
               ];
@@ -6305,7 +6394,7 @@ export default function App() {
                       <div className="flex items-center gap-2 min-w-0">
                         {(() => {
                           const branchLabel =
-                            activeSession?.worktree_branch || activeProject?.name || 'workspace';
+                            activeLocationLabel || 'workspace';
                           const editedCount = (gitStatus?.modified || 0) + (gitStatus?.untracked || 0);
                           return (
                             <>
@@ -6337,6 +6426,7 @@ export default function App() {
                                   )}
                                 </button>
                               )}
+                              {remoteDirectory && <span className="shrink-0" title="Agents run on the hub and access this directory over SSH. Codex is unavailable.">Hub → SSH</span>}
                               {leadAgent && (() => {
                                 const leadKey = `${activeSessionId}:${leadAgent.herdr_id}`;
                                 const blocks = transcriptsByKey[leadKey] || [];
@@ -6432,11 +6522,13 @@ export default function App() {
                             </select>
                             <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: t.borderSubtle }} />
                             <LeadModelSelector
+                              domain={activeDomain}
                               currentProvider={leadAgent.provider}
                               currentModel={leadAgent.model}
                               herdrId={leadAgent.herdr_id}
                               primaryLead={primaryLead}
                               secondaryLead={secondaryLead}
+                              remoteDirectory={remoteDirectory}
                               providers={providers}
                               onSelect={(prov, mod) => void handleSwitchOrchestrator(prov, mod)}
                               t={t}
@@ -6462,6 +6554,7 @@ export default function App() {
                     <LiveSessionDiffDrawer
                       diffText={diffText}
                       loading={chatDiffLoading}
+                      error={fullDiffError}
                       onRefresh={() => void loadDiff(activeSessionId, false)}
                       onOpenFullDiff={() => {
                         setChatDiffOpen(false);
@@ -6534,7 +6627,7 @@ export default function App() {
                 loading={fullDiffLoading}
                 error={fullDiffError}
                 hasWorktree={Boolean(
-                  activeSession?.worktree_path && activeSession.worktree_path !== activeProject?.path
+                  !directorySession && activeSession?.worktree_path && activeSession.worktree_path !== activeProject?.path
                 )}
                 revealPath={diffReveal?.sessionId === activeSessionId ? diffReveal.path : null}
                 onRevealed={clearDiffReveal}
@@ -6543,9 +6636,16 @@ export default function App() {
             )}
 
             {activeView === 'git' && activeSessionId && (
-              <GitVcsPluginPane
+              directorySession && (!gitRepository || gitRepository.error) ? (
+                <div className="p-5 text-sm" style={{ color: t.textSecondary }}>
+                  {gitRepository?.error || 'Checking repository…'}
+                  {gitRepository?.error && <button className="ml-3 underline" onClick={() => setGitRetry(n => n + 1)}>Retry</button>}
+                </div>
+              ) : <GitVcsPluginPane
+                directory={activeSession?.workspace_mode === 'directory'}
+                repoRoot={gitRepository?.root}
                 sessionId={activeSessionId}
-                project={activeProject}
+                project={sessionLocation}
                 branch={activeSession?.worktree_branch || 'main'}
                 onNotify={flashPill}
                 onVcsChanged={() => void refreshVcsBadges()}
@@ -6590,7 +6690,7 @@ export default function App() {
             return (
               <aside ref={floatInsetRef.right} className="w-[360px] shrink-0 overflow-hidden">
                 <SubAgentsContextPanel
-                  sessions={sessionsWithDomain}
+                  sessions={vaultSessions}
                   leadWaiting={sessionAttention[activeSessionId]?.waiting}
                   ptySlots={ptySlots}
                   resolvedSlotIds={resolvedSlotIds}
@@ -6773,6 +6873,8 @@ export default function App() {
       {newSessionModalProjectId !== null && (
         <NewSessionModal
           projects={projects}
+          machines={machines} sessions={sessions} machineStatus={machineStatus}
+          initialMachineId={newSessionMachineId}
           initialProjectId={newSessionModalProjectId}
           worktreeByDefault={worktreeByDefault}
           routing={routing}
@@ -6937,15 +7039,20 @@ export default function App() {
                 Permanently delete <strong style={{ color: t.textPrimary }}>{deleteSessionTarget.title}</strong>? Any
                 running agent terminals and shell PTYs for this session will be stopped.
               </p>
-              <p style={{ color: t.textSecondary }}>Any new activity will be summarized in the project wiki.</p>
-              {deleteSummaryError && <p role="alert" style={{ color: t.red }}>{deleteSummaryError}</p>}
-              <label className="flex items-center gap-2" style={{ color: t.textPrimary }}>
-                <input type="checkbox" checked={deleteSkipSummary} disabled={deleteBusy}
-                  onChange={(e) => setDeleteSkipSummary(e.target.checked)} />
-                Delete without a wiki summary
-              </label>
+              {deleteSessionTarget.workspace_mode === 'directory' && (
+                <p className="break-all" style={{ color: t.textSecondary }}>The directory and its files will be kept. {deleteSessionTarget.worktree_path}</p>
+              )}
+              {deleteSessionTarget.workspace_mode !== 'directory' && <>
+                <p style={{ color: t.textSecondary }}>Any new activity will be summarized in the project wiki.</p>
+                {deleteSummaryError && <p role="alert" style={{ color: t.red }}>{deleteSummaryError}</p>}
+                <label className="flex items-center gap-2" style={{ color: t.textPrimary }}>
+                  <input type="checkbox" checked={deleteSkipSummary} disabled={deleteBusy}
+                    onChange={(e) => setDeleteSkipSummary(e.target.checked)} />
+                  Delete without a wiki summary
+                </label>
+              </>}
               {Boolean(
-                deleteSessionTarget.worktree_enabled &&
+                deleteSessionTarget.workspace_mode !== 'directory' && deleteSessionTarget.worktree_enabled &&
                   deleteSessionTarget.worktree_path &&
                   deleteSessionTarget.worktree_path.includes('/.worktrees/')
               ) && (
@@ -7020,6 +7127,7 @@ export default function App() {
                 onRunInTerminal={runDependencyInTerminal}
                 activeTab={settingsTab}
                 setActiveTab={setSettingsTab}
+                sessions={sessions}
                 initialAddMachineOpen={settingsOpenAddMachine}
                 onClose={() => {
                   setSettingsOpen(false);
@@ -7080,7 +7188,7 @@ export default function App() {
         open={quakeOpen}
         onClose={() => setQuakeOpen(false)}
         sessionId={dependencyCommand ? 'Updates' : activeSessionId}
-        branchName={dependencyCommand ? 'Hub' : activeSession?.worktree_branch || activeProject?.name}
+        branchName={dependencyCommand ? 'Hub' : activeLocationLabel}
         worktreePath={dependencyCommand ? null : activeSession?.worktree_path || activeProject?.path}
         fontSize={fontSize}
         fontFamily={activeFontStack}

@@ -6,6 +6,8 @@ import type { ConflictMode, UploadFile, WorkspaceService } from './workspace.js'
 
 export interface FileRouteDeps {
   getSession(id: string): SessionRecord | undefined;
+  readyDirectory?(session: SessionRecord): Promise<unknown>;
+  projectForSession?(session: SessionRecord): ProjectConfig | undefined;
   getProject(id: string): ProjectConfig | undefined;
   workspace: WorkspaceService;
 }
@@ -50,12 +52,17 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
       ? ({ id: req.params.id, project_id: req.params.id.slice(8), status: 'active' } as SessionRecord)
       : deps.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
-    const project = deps.getProject(sess.project_id);
+    const project = deps.projectForSession ? deps.projectForSession(sess) : deps.getProject(sess.project_id);
+    if (!project && sess.workspace_mode === 'directory') {
+      reply.code(409).send({ error: 'Session machine unavailable' });
+      return null;
+    }
     if (!project) return reply.code(404).send({ error: 'Project not found' });
     if (mutation && sess.status === 'archived') {
       const reason = 'Session is archived; its files are read-only';
       return reply.code(403).send({ error: reason, reason });
     }
+    if (mutation && sess.workspace_mode === 'directory') await deps.readyDirectory!(sess);
     const audit = mutation && { sessionId: sess.id, domain: project.domain, op: mutation.op, path: mutation.path };
     try {
       const result = await run({ project, root: sess.worktree_path || project.path });

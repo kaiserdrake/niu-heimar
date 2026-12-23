@@ -5,6 +5,8 @@ import { VcsError, type WorkspaceService } from './workspace.js';
 
 export interface VcsRouteDeps {
   getSession(id: string): SessionRecord | undefined;
+  readyDirectory?(session: SessionRecord): Promise<unknown>;
+  projectForSession?(session: SessionRecord): ProjectConfig | undefined;
   getProject(id: string): ProjectConfig | undefined;
   workspace: WorkspaceService;
 }
@@ -20,17 +22,21 @@ function isValidPathList(paths: unknown): paths is string[] {
 export function registerVcsRoutes(app: FastifyInstance, deps: VcsRouteDeps): void {
   const { workspace } = deps;
 
-  function resolveSession(
+  async function resolveSession(
     id: string,
     reply: FastifyReply,
     mutation: boolean
-  ): { sess: SessionRecord; project: ProjectConfig } | null {
+  ): Promise<{ sess: SessionRecord; project: ProjectConfig } | null> {
     const sess = deps.getSession(id);
     if (!sess) {
       reply.code(404).send({ error: 'Session not found' });
       return null;
     }
-    const project = deps.getProject(sess.project_id);
+    const project = deps.projectForSession ? deps.projectForSession(sess) : deps.getProject(sess.project_id);
+    if (!project && sess.workspace_mode === 'directory') {
+      reply.code(409).send({ error: 'Session machine unavailable' });
+      return null;
+    }
     if (!project) {
       reply.code(404).send({ error: 'Project not found' });
       return null;
@@ -40,19 +46,20 @@ export function registerVcsRoutes(app: FastifyInstance, deps: VcsRouteDeps): voi
       reply.code(403).send({ error: reason, reason });
       return null;
     }
+    if (mutation && sess.workspace_mode === 'directory') await deps.readyDirectory!(sess);
     return { sess, project };
   }
 
   app.get<{ Params: { id: string } }>('/api/sessions/:id/vcs/status', async (req, reply) => {
-    const ctx = resolveSession(req.params.id, reply, false);
+    const ctx = await resolveSession(req.params.id, reply, false);
     if (!ctx) return;
-    return workspace.getVcsOverview(ctx.project, ctx.sess.worktree_path || undefined);
+    return workspace.getVcsOverview(ctx.project, ctx.sess.worktree_path || undefined, ctx.sess.workspace_mode === 'directory');
   });
 
   app.post<{ Params: { id: string }; Body: { paths?: unknown } }>(
     '/api/sessions/:id/vcs/stage',
     async (req, reply) => {
-      const ctx = resolveSession(req.params.id, reply, true);
+      const ctx = await resolveSession(req.params.id, reply, true);
       if (!ctx) return;
       const paths = req.body?.paths;
       if (!isValidPathList(paths)) {
@@ -72,7 +79,7 @@ export function registerVcsRoutes(app: FastifyInstance, deps: VcsRouteDeps): voi
   app.post<{ Params: { id: string }; Body: { paths?: unknown; all?: unknown } }>(
     '/api/sessions/:id/vcs/unstage',
     async (req, reply) => {
-      const ctx = resolveSession(req.params.id, reply, true);
+      const ctx = await resolveSession(req.params.id, reply, true);
       if (!ctx) return;
       const all = req.body?.all === true;
       const paths = req.body?.paths;

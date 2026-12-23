@@ -6,6 +6,11 @@ import Fastify from 'fastify';
 import { registerSessionMcps } from '../src/vault/mcp.js';
 import { registerVaultRoutes } from '../src/vault/routes.js';
 import { wikiEventMarker } from '../src/vault/wikiPage.js';
+import { createSessionContext } from '../src/sessionContext.js';
+import { buildVaultBrief } from '../src/vault/brief.js';
+import { buildMemoryBootBrief } from '../src/vault/memoryBrief.js';
+import type { VaultRetrievalService } from '../src/vault/retrieval.js';
+import { ProjectInstructions } from '../src/projectInstructions.js';
 import { WikiJobs } from '../src/vault/wikiJobs.js';
 import { captureWikiSession } from '../src/vault/wikiSnapshot.js';
 import type { SessionRecord } from '../src/types.js';
@@ -60,6 +65,18 @@ function env(t: TestContext, overrides: Partial<ConstructorParameters<typeof Wik
     .map(row => [row.state, row.attempts]);
   return { ...e, app, opts, jobs, propose, approve, prompts, states };
 }
+
+test('directory archive and delete never stage wiki jobs, even skipped ones', t => {
+  const e = env(t);
+  const session = e.db.createSession({
+    id: 'sess-folder', title: 'Folder', workspaceMode: 'directory', projectDomain: 'PERSONAL',
+    machineId: 'midgard', machineTarget: 'local', worktreePath: '/scratch',
+  });
+  for (const action of ['archive', 'delete'] as const) {
+    e.jobs.stageSession(session, e.jobs.sessionEvent(session, action));
+  }
+  assert.deepEqual(e.states(), []);
+});
 
 function sessionRow(e: ReturnType<typeof env>, id = 's1', projectId = 'p1', projectDomain: SessionRecord['project_domain'] = 'PERSONAL') {
   return e.db.createSession({ id, title: 'Implement release', projectId, projectDomain: projectDomain ?? undefined,
@@ -988,4 +1005,29 @@ test('an approved long source supplies verified spec quotes and a trashed spec i
   assert.match(e.vault.detail('wiki-p1').markdown, /wiki-p1\/PERSONAL-2\/specs\/snapshot-contract/);
   assert.throws(() => e.vault.restore(original.id, undefined, p1.domain), /wiki was replaced/);
   assert.deepEqual(e.states(), [['succeeded', 0], ['succeeded', 0], ['succeeded', 0]]);
+});
+
+test('SSH project retains vault, memory, instructions and wiki capture', async t => {
+  const project = { ...pw, type: 'ssh', machineId: 'remote', host: 'server', path: '~/repo',
+    vcs: 'gitlab', allowPersonalMcps: false } as const;
+  const e = env(t, { project: () => project });
+  const session = sessionRow(e, 'w1', 'pw', 'WORK');
+  const projects = new Map([[project.id, project]]);
+  const ctx = createSessionContext(projects, () => [], id => e.db.getSession(id));
+  const info = ctx.vaultSessionInfo(session.id)!;
+  const scope = { sessionId: info.id, projectId: info.projectId, domain: info.domain };
+  assert.match(buildVaultBrief({ ...scope, vaultDir: e.vaultDir }), /WORK\/.*write notes/);
+  const retrieval = {
+    projectStaleness: async () => ({}),
+    search: async () => ({ hits: [{ id: 'ssh-note', summary: 'Remote memory' }] }),
+  } as unknown as VaultRetrievalService;
+  const memory = await buildMemoryBootBrief({ ...scope, vault: e.vault, retrieval, activePaths: ['src/app.ts'] });
+  assert.match(memory.text, /Remote memory/);
+  const instructions = new ProjectInstructions(e.db, e.vault, { runCommand: async () => ({
+    stdout: '__NIU_DEVNOTES__\0# Summary\none\n<!-- END_SUMMARY -->\n\n# Instructions\ntwo\n<!-- END_INSTRUCTIONS -->\n',
+    stderr: '', exitCode: 0,
+  }) });
+  assert.match(await instructions.brief(session.id, projects), /SSH copy/);
+  await stage(e, session, 'archive', 'Documented remote project conventions and preserved project memory.');
+  assert.deepEqual(e.states(), [['captured', 0]]);
 });

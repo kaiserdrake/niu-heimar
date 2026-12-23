@@ -17,6 +17,25 @@ function createTempDirs(prefix: string): { rootDir: string; stateDir: string } {
   return { rootDir, stateDir };
 }
 
+test('lead provider permission requires explicit WORK access and ignores enablement', (t) => {
+  const { rootDir, stateDir } = createTempDirs('niu-prov-work-');
+  t.after(() => fs.rmSync(path.dirname(rootDir), { recursive: true, force: true }));
+  fs.writeFileSync(path.join(rootDir, 'config/providers.json'), JSON.stringify({
+    schemaVersion: 1,
+    providers: [
+      { id: 'claude', name: 'Claude', transport: 'cli', enabled: false, allowInWorkDomain: true, cachedModels: [] },
+      { id: 'codex', name: 'Codex', transport: 'cli', enabled: true, allowInWorkDomain: false, cachedModels: [] },
+    ],
+  }));
+  const registry = new ProviderRegistry(rootDir, {} as never, true, new ProviderSecretStore(stateDir));
+  assert.equal(registry.isProviderAllowed('claude', 'WORK'), true);
+  for (const id of ['codex', 'unknown-provider']) {
+    assert.equal(registry.isProviderAllowed(id, 'WORK'), false);
+    assert.equal(registry.isProviderAllowed(id, 'PERSONAL'), true);
+    assert.equal(registry.isProviderAllowed(id, 'EXTRAS'), true);
+  }
+});
+
 test('gemini-api auto-seeds without colliding with retired gemini -> gemini-neon migration', (t) => {
   const { rootDir, stateDir } = createTempDirs('niu-prov-seed-');
   t.after(() => fs.rmSync(path.dirname(rootDir), { recursive: true, force: true }));

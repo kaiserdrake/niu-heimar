@@ -893,7 +893,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading.size > 0 ? 'animate-spin' : ''}`} />
         </button>
-        {moreButton(null, 'Actions for the space root')}
+        {moreButton(null, 'Actions for the root folder')}
       </div>
 
       <div ref={toolbarRef} className="relative p-2 flex items-center gap-1.5 shrink-0" style={{ borderBottom: `1px solid ${t.borderSubtle}` }}>
@@ -914,7 +914,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
           style={{ color: t.red, backgroundColor: `${t.red}14` }}
         >
           <span className="min-w-0 break-words">
-            {problem.gone ? 'Space not found — the worktree may have been removed' : problem.message}
+            {problem.gone ? 'Folder unavailable. It may have been moved or removed.' : problem.message}
           </span>
           <button type="button" onClick={refresh} className="underline shrink-0">
             Retry

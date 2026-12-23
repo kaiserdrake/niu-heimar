@@ -65,7 +65,7 @@ export async function downloadFile(sessionId: string, path: string, name: string
 }
 
 export const fileStatus = (sessionId: string) =>
-  request<{ isRepo: boolean; entries: FileStatusEntry[] }>(`${base(sessionId)}/status`);
+  request<{ isRepo: boolean; repoRoot?: string; entries: FileStatusEntry[] }>(`${base(sessionId)}/status`);
 
 export const makeDir = (sessionId: string, path: string) =>
   request<{ path: string }>(`${base(sessionId)}/mkdir`, {

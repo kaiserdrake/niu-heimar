@@ -7,17 +7,19 @@ import {
   MoreHorizontal,
   Star,
 } from 'lucide-react';
-import { LEAD_PROVIDER_PRESETS, displayModelName, mergeProviderModels } from '../lib/providers';
+import { LEAD_PROVIDER_PRESETS, allowedLeadProviders, displayModelName, mergeProviderModels } from '../lib/providers';
 import { getProviderColor, type ThemeTokens } from '../theme';
-import type { ProviderEntry, ProviderId, RouteTarget } from '../types';
+import type { DomainName, ProviderEntry, ProviderId, RouteTarget } from '../types';
 
 export interface LeadModelSelectorProps {
+  domain: DomainName | undefined;
   currentProvider: ProviderId;
   currentModel: string;
   herdrId?: string;
   primaryLead: RouteTarget;
   secondaryLead: RouteTarget;
   providers: ProviderEntry[];
+  remoteDirectory?: boolean;
   onSelect: (provider: ProviderId, model: string) => void;
   /** Which side of the trigger the menu opens on. */
   placement?: 'top' | 'bottom';
@@ -28,12 +30,14 @@ export interface LeadModelSelectorProps {
 }
 
 export function LeadModelSelector({
+  domain,
   currentProvider,
   currentModel,
   herdrId,
   primaryLead,
   secondaryLead,
   providers,
+  remoteDirectory,
   onSelect,
   placement = 'top',
   isMobile = false,
@@ -66,6 +70,9 @@ export function LeadModelSelector({
     };
   }, [open]);
 
+  const allowed = useMemo(() => allowedLeadProviders(providers, domain), [providers, domain]);
+  const canSelect = (id: ProviderId) => !(remoteDirectory && id === 'codex') &&
+    (domain !== 'WORK' || allowed.some(p => p.id === id));
   const isPrimary =
     currentProvider === primaryLead.provider && currentModel === primaryLead.model;
   const isSecondary =
@@ -74,9 +81,9 @@ export function LeadModelSelector({
   const providerColor = getProviderColor(currentProvider, t);
 
   const otherGroups = useMemo(() => {
-    const enabled = providers.filter((p) => p.enabled);
+    const enabled = allowed.filter((p) => p.enabled);
     const source: Array<{ id: ProviderId; name: string; models: Array<{ value: string; label: string }> }> =
-      enabled.length > 0
+      enabled.length > 0 || domain === 'WORK'
         ? enabled.map((p) => ({
             id: p.id as ProviderId,
             name: p.name,
@@ -89,6 +96,7 @@ export function LeadModelSelector({
           }));
 
     return source
+      .filter(g => !remoteDirectory || g.id !== 'codex')
       .map((g) => ({
         ...g,
         models: g.models.filter(
@@ -99,7 +107,7 @@ export function LeadModelSelector({
         ),
       }))
       .filter((g) => g.models.length > 0);
-  }, [providers, primaryLead, secondaryLead, currentProvider, currentModel, isPrimary, isSecondary]);
+  }, [allowed, domain, remoteDirectory, primaryLead, secondaryLead, currentProvider, currentModel, isPrimary, isSecondary]);
 
   const pick = (provider: ProviderId, model: string) => {
     setOpen(false);
@@ -144,55 +152,59 @@ export function LeadModelSelector({
           }}
         >
           {/* Top 1: Primary */}
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => pick(primaryLead.provider, primaryLead.model)}
-            title={`${primaryLead.model} (${primaryLead.provider})`}
-            className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 niu-hover-surface transition-colors"
-            style={{ color: t.textPrimary }}
-          >
-            <span className="flex items-center gap-2 min-w-0">
-              <Star className="w-3.5 h-3.5 shrink-0" style={{ color: t.yellow }} />
-              <span className="truncate">{displayModelName(primaryLead.model)}</span>
-            </span>
-            <span className="flex items-center gap-1.5 shrink-0">
-              <span
-                className="px-1.5 py-0.5 rounded text-[9.5px]"
-                style={{ backgroundColor: `${t.yellow}20`, color: t.yellow }}
-              >
-                Primary
+          {canSelect(primaryLead.provider) && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => pick(primaryLead.provider, primaryLead.model)}
+              title={`${primaryLead.model} (${primaryLead.provider})`}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 niu-hover-surface transition-colors"
+              style={{ color: t.textPrimary }}
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Star className="w-3.5 h-3.5 shrink-0" style={{ color: t.yellow }} />
+                <span className="truncate">{displayModelName(primaryLead.model)}</span>
               </span>
-              {isPrimary && <Check className="w-3 h-3" style={{ color: t.green }} />}
-            </span>
-          </button>
+              <span className="flex items-center gap-1.5 shrink-0">
+                <span
+                  className="px-1.5 py-0.5 rounded text-[9.5px]"
+                  style={{ backgroundColor: `${t.yellow}20`, color: t.yellow }}
+                >
+                  Primary
+                </span>
+                {isPrimary && <Check className="w-3 h-3" style={{ color: t.green }} />}
+              </span>
+            </button>
+          )}
 
           {/* Top 2: Secondary */}
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => pick(secondaryLead.provider, secondaryLead.model)}
-            title={`${secondaryLead.model} (${secondaryLead.provider})`}
-            className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 niu-hover-surface transition-colors"
-            style={{ color: t.textPrimary }}
-          >
-            <span className="flex items-center gap-2 min-w-0">
-              <Layers className="w-3.5 h-3.5 shrink-0" style={{ color: t.cyan }} />
-              <span className="truncate">{displayModelName(secondaryLead.model)}</span>
-            </span>
-            <span className="flex items-center gap-1.5 shrink-0">
-              <span
-                className="px-1.5 py-0.5 rounded text-[9.5px]"
-                style={{ backgroundColor: `${t.cyan}1e`, color: t.cyan }}
-              >
-                Secondary
+          {canSelect(secondaryLead.provider) && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => pick(secondaryLead.provider, secondaryLead.model)}
+              title={`${secondaryLead.model} (${secondaryLead.provider})`}
+              className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 niu-hover-surface transition-colors"
+              style={{ color: t.textPrimary }}
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Layers className="w-3.5 h-3.5 shrink-0" style={{ color: t.cyan }} />
+                <span className="truncate">{displayModelName(secondaryLead.model)}</span>
               </span>
-              {isSecondary && !isPrimary && <Check className="w-3 h-3" style={{ color: t.green }} />}
-            </span>
-          </button>
+              <span className="flex items-center gap-1.5 shrink-0">
+                <span
+                  className="px-1.5 py-0.5 rounded text-[9.5px]"
+                  style={{ backgroundColor: `${t.cyan}1e`, color: t.cyan }}
+                >
+                  Secondary
+                </span>
+                {isSecondary && !isPrimary && <Check className="w-3 h-3" style={{ color: t.green }} />}
+              </span>
+            </button>
+          )}
 
           {/* Current: shown only when it is neither Primary nor Secondary */}
-          {!isPrimary && !isSecondary && (
+          {canSelect(currentProvider) && !isPrimary && !isSecondary && (
             <button
               type="button"
               role="menuitem"

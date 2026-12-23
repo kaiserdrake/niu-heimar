@@ -1,3 +1,4 @@
+import { usesVault } from './sessionContext.js';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -273,8 +274,9 @@ export class ProjectInstructions {
 
   async brief(sessionId: string, projects: ReadonlyMap<string, ProjectConfig>) {
     const session = this.db.getSession(sessionId);
-    const project = session && projects.get(session.project_id);
-    if (!session || !project || (session.project_domain && session.project_domain !== project.domain)) return '';
+    if (!session || !usesVault(session)) return '';
+    const project = projects.get(session.project_id);
+    if (!project || (session.project_domain && session.project_domain !== project.domain)) return '';
     return (await this.select(project, session.worktree_path)).block;
   }
 
@@ -303,7 +305,7 @@ export class ProjectInstructions {
             const { sessionId } = req.query;
             const session = typeof sessionId === 'string' && sessionId ? this.db.getSession(sessionId) : undefined;
             // A session can scope a read to its domain. Its worktree belongs only to its own project.
-            if (sessionId !== undefined && (!session || session.project_domain !== project.domain ||
+            if (sessionId !== undefined && (!session || !usesVault(session) || session.project_domain !== project.domain ||
                 projects.get(session.project_id)?.domain !== project.domain ||
                 (action !== 'read' && session.project_id !== project.id))) {
               throw new VaultError(404, 'Session not found for project domain');

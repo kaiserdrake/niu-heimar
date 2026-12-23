@@ -292,7 +292,7 @@ export function MachineProjectsModal({
                         handleAddCustom();
                       }
                     }}
-                    placeholder="~/path/to/repo"
+                    placeholder="folder name or ~/path/to/repo"
                     className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none"
                     style={{
                       backgroundColor: t.bgMain,

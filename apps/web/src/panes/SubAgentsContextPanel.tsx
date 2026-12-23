@@ -390,7 +390,8 @@ export function SubAgentsContextPanel({
           )}
           {!compact && mcpInfo.hasAny && (
             <div className="mt-1 flex items-center flex-wrap gap-1 text-[9.5px] font-mono">
-              {mcpInfo.warnings.map((w) => (
+              {/* Standing WORK isolation notices are left to the hover text and agent details. */}
+              {mcpInfo.warnings.filter((w) => !/strict MCP mode|MCP isolation not (verified|enforced)/i.test(w)).map((w) => (
                 <span
                   key={w}
                   className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded"

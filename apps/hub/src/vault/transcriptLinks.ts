@@ -10,6 +10,7 @@ import type { VaultService } from './service.js';
 
 export interface LinkableSession {
   id: string;
+  usesVault?: boolean;
   /** Host cwd for the brief-based fallback scan, including the home fallback for SSH projects. */
   cwd: string;
   startedAt: number;
@@ -102,7 +103,7 @@ export class TranscriptLinker {
     }
 
     const byCwd = new Map<string, LinkableSession[]>();
-    for (const s of sessions) byCwd.set(s.cwd, [...(byCwd.get(s.cwd) ?? []), s]);
+    for (const s of sessions) if (s.cwd) byCwd.set(s.cwd, [...(byCwd.get(s.cwd) ?? []), s]);
     for (const [cwd, group] of byCwd) {
       const since = Math.min(...group.map((s) => s.startedAt));
       for (const file of this.transcripts(cwd)) {
@@ -140,6 +141,10 @@ export class TranscriptLinker {
       try {
         stat = fs.statSync(file);
       } catch {
+        continue;
+      }
+      if (session.usesVault === false) {
+        this.offsets.set(file, stat.size);
         continue;
       }
       const born = stat.birthtimeMs || stat.mtimeMs;

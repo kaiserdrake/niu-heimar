@@ -20,7 +20,7 @@ import {
   validateName,
 } from './filemgr.js';
 import { checkCommandGuard, checkFilePathGuard, redactSecrets } from './guard.js';
-import type { FileEntry, FileStatusEntry, ProjectConfig } from './types.js';
+import type { DomainName, FileEntry, FileStatusEntry, ProjectConfig, WorkspaceConfigFile } from './types.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -336,8 +336,7 @@ export class WorkspaceService {
 
   /**
    * Creates an isolated git worktree branch for a session.
-   * Returns `null` when the project is not a git repository or the worktree could not be
-   * created, so the caller can fall back to running in the project directory itself.
+   * Only non-repositories and local failures may fall back to the shared folder.
    */
   async ensureWorktree(
     project: ProjectConfig,
@@ -350,12 +349,21 @@ export class WorkspaceService {
     const worktreePath = `${parentDir}/.worktrees/${project.name}/${sessionId}`;
     const q = project.type === 'local' ? shellQuote : shellQuotePath;
 
+    const checkRepo = project.type === 'local'
+      ? 'git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo NIU_NON_REPO; exit 3; }; '
+      : `repo=$(LC_ALL=C GIT_DISCOVERY_ACROSS_FILESYSTEM=1 git rev-parse --is-inside-work-tree 2>&1) || { ` +
+        `if [[ "$repo" == 'fatal: not a git repository (or any of the parent directories): .git' && ! -e .git && ! -L .git ]]; ` +
+        `then echo NIU_NON_REPO; exit 3; fi; echo "$repo" >&2; exit 1; }; `;
     const res = await this.runCommand(
       project,
-      `git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo 'not a git repository' >&2; exit 3; }; ` +
+      checkRepo +
         `mkdir -p ${q(path.posix.dirname(worktreePath))} && git worktree add -b ${shellQuote(branch)} ${q(worktreePath)} >&2 && echo NIU_WORKTREE_OK`
     );
-    if (!res.stdout.includes('NIU_WORKTREE_OK')) {
+    if (res.exitCode === 3 && res.stdout.trimEnd().endsWith('NIU_NON_REPO')) return null;
+    if (res.exitCode || !res.stdout.includes('NIU_WORKTREE_OK')) {
+      if (project.type === 'ssh') {
+        throw new VcsError(502, `Cannot create worktree on ${project.machineId}. ${res.stderr.trim() || 'Git exited with code ' + res.exitCode}. Retry or turn off worktrees.`);
+      }
       console.warn(`[workspace] worktree not created for ${project.id}: ${res.stderr.trim() || `exit ${res.exitCode}`}`);
       return null;
     }
@@ -480,7 +488,8 @@ export class WorkspaceService {
 
   async getVcsOverview(
     project: ProjectConfig,
-    cwdOverride?: string
+    cwdOverride?: string,
+    directory = false
   ): Promise<{
     remoteUrl: string | null;
     currentBranch: string;
@@ -528,7 +537,7 @@ export class WorkspaceService {
 
     const rawRemoteUrl = remoteRes.stdout.trim() || null;
     const remoteUrl = rawRemoteUrl ? rawRemoteUrl.replace(/(https?:\/\/)[^@\s/]+@/i, '$1***@') : null;
-    const currentBranch = branchRes.stdout.trim() || 'main';
+    const currentBranch = branchRes.stdout.trim() || (directory ? '' : 'main');
     const defaultBranch = defBranchRes.stdout.trim() || 'main';
     const inProgressOp = parseInProgressOp(opRes.stdout);
 
@@ -654,7 +663,7 @@ export class WorkspaceService {
       unstagedFiles,
       unstagedCount,
       unpushedCommits,
-      pushProposals,
+      pushProposals: directory ? pushProposals.filter(p => currentBranch && p.targetBranch === currentBranch) : pushProposals,
     };
   }
 
@@ -909,13 +918,22 @@ export class WorkspaceService {
     action: 'commit' | 'push' | 'merge',
     branch: string,
     message?: string,
-    cwdOverride?: string
+    cwdOverride?: string,
+    requireCurrentBranch = false
   ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
     if (action === 'commit') {
       // Commits only what is staged; git itself refuses an empty index.
       return this.runCommand(project, 'git commit -F -', cwdOverride, { input: message || 'chore: update' });
     }
     if (action === 'push') {
+      if (requireCurrentBranch) {
+        const ref = shellQuote('refs/heads/' + branch);
+        return this.runCommand(project, `current=$(git symbolic-ref -q HEAD) && [[ "$current" == ${ref} ]] || {
+          echo 'Branch changed or HEAD detached. Refresh Git status before pushing.' >&2
+          exit 1
+        }
+        git push -u origin -- ${ref}:${ref}`, cwdOverride);
+      }
       return this.runCommand(project, `git push -u origin -- ${shellQuote(branch)}`, cwdOverride);
     }
     const mergeCmd =
@@ -989,7 +1007,7 @@ export class WorkspaceService {
   async getFileStatus(
     project: ProjectConfig,
     root: string
-  ): Promise<{ isRepo: boolean; entries: FileStatusEntry[] }> {
+  ): Promise<{ isRepo: boolean; repoRoot?: string; entries: FileStatusEntry[] }> {
     const out = await this.runFileScript(
       project,
       root,
@@ -1002,7 +1020,12 @@ export class WorkspaceService {
     );
     if (!out) return { isRepo: false, entries: [] };
     const cut = out.indexOf('\0');
-    return { isRepo: true, entries: parsePorcelainV2(out.slice(cut + 1), out.slice(0, cut)) };
+    const prefix = out.slice(0, cut);
+    // Directory sessions have canonical absolute roots, including on SSH machines.
+    const repoRoot = path.posix.isAbsolute(root)
+      ? prefix.split('/').filter(Boolean).reduce(parent => path.posix.dirname(parent), root)
+      : undefined;
+    return { isRepo: true, repoRoot, entries: parsePorcelainV2(out.slice(cut + 1), prefix) };
   }
 
   async makeDir(project: ProjectConfig, root: string, relInput: string): Promise<{ path: string }> {
@@ -1294,5 +1317,272 @@ export class WorkspaceService {
       child.stdin?.on('error', () => {});
       child.stdin?.end(data);
     });
+  }
+}
+
+type SpaceMachine = WorkspaceConfigFile['machines'][number];
+
+export function hiddenProjectDomains(machine: SpaceMachine, paths: string[]): Record<string, DomainName> {
+  const key = (p: string) => machine.type === 'local' ? path.resolve(expandHome(p)) : p.trim();
+  const known = new Map<string, DomainName>();
+  for (const [p, domain] of Object.entries(machine.hiddenProjectDomains ?? {})) known.set(key(p), domain);
+  for (const domain of machine.domains) {
+    for (const project of domain.projects) known.set(key(project.path), domain.name);
+  }
+  const root = machine.workspaceRoot || (machine.type === 'local' && process.env.NIU_WORKSPACE_ROOT) || '~/WORKSPACE';
+  return Object.fromEntries(paths.flatMap(p => {
+    const previous = known.get(key(p));
+    if (!previous && machine.hiddenProjects?.includes(p)) return [];
+    const domain = previous ?? machine.domains.find(d =>
+      path.posix.dirname(key(p)) === key(path.posix.join(root, d.name)))?.name;
+    return domain ? [[p, domain]] : [];
+  }));
+}
+
+// NUL-framed stdin and stdout. Never interpolate user paths or send a Git URL back to a browser.
+const DIRECTORY_MARK = 'directory-v1\0';
+const DIRECTORY_PROBE = `
+emulate -L zsh
+printf 'directory-v1\\0'
+# SSH and login warnings precede the frame or stay on the transport stderr.
+# Diagnostics from this script must invalidate the frame.
+exec 2>&1
+SECONDS=0
+export LC_ALL=C GIT_DISCOVERY_ACROSS_FILESYSTEM=1
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+expand_dir() {
+  case "$1" in
+    '~') REPLY="$HOME" ;;
+    '~/'*) REPLY="$HOME/\${1#??}" ;;
+    /*) REPLY="$1" ;;
+    *) exit 46 ;;
+  esac
+}
+# Git resolves relative remotes at the worktree root. Canonicalize on the
+# selected machine, including when the hub cannot see that filesystem.
+remote_lines() {
+  local folder="$1" urls="$2" line url base resolved
+  local pattern=$'^[^\\t]+\\t(.+) \\\\((fetch|push)\\\\)( \\\\[blob:none\\\\])?$'
+  for line in "\${(@f)urls}"; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ $pattern ]] || return 1
+    url="$match[1]"
+    case "$url" in
+      file://localhost/*) url="/\${url#file://localhost/}" ;;
+      file:///*) url="\${url#file://}" ;;
+      file:*) return 1 ;;
+      /*|./*|../*|'~/'*) ;;
+      *://*) printf '%s\\n' "$line"; continue ;;
+      */*:*) ;;
+      *:*) printf '%s\\n' "$line"; continue ;;
+    esac
+    if [[ "$line" == *$'\\t'file://* ]]; then
+      [[ "$url" != *'\\'* && "$url" != *%00* ]] || return 1
+      printf -v url '%b' "\${url//\\%/\\\\x}" || return 1
+    fi
+    if [[ "$url" == '~/'* ]]; then
+      expand_dir "$url"
+      url="$REPLY"
+    elif [[ "$url" != /* ]]; then
+      base=$(git -C "$folder" rev-parse --show-toplevel) || return 1
+      url="$base/$url"
+    fi
+    IFS= read -rd '' resolved < <(realpath -mz -- "$url") || return 1
+    [[ "$resolved" != *[[:cntrl:]]* ]] || return 1
+    printf 'local\\t%s (fetch)\\n' "$resolved"
+  done
+}
+git_facts() {
+  local folder="$1" common actual cursor urls
+  if ! actual=$(git -C "$folder" rev-parse --absolute-git-dir 2>&1); then
+    [[ "$actual" == 'fatal: not a git repository (or any of the parent directories): .git' ]] || return 1
+    cursor=$(realpath -e -- "$folder") || return 1
+    while true; do
+      [[ ! -e "$cursor/.git" && ! -L "$cursor/.git" ]] || return 1
+      [[ "$cursor" == / ]] && break
+      cursor="\${cursor:h}"
+    done
+    printf '\\0\\0'
+    return 0
+  fi
+  common=$(git -C "$folder" rev-parse --path-format=absolute --git-common-dir) || return 1
+  if [[ "$browse_mode" == project && "$common" != */.git ]]; then
+    # Bare repositories and submodule gitdirs need not have a .git basename.
+    # Check the real common directory itself, including for an unlinked submodule.
+    realpath -ez -- "$common" || return 1
+  elif [[ "$actual" != "$common" ]]; then
+    [[ "$common" == */.git ]] || return 1
+    realpath -ez -- "\${common:h}" || return 1
+  else
+    printf '\\0'
+  fi
+  if [[ "$browse_mode" == project ]]; then
+    printf '\\0'
+    return 0
+  fi
+  urls=$(git -C "$folder" remote -v) || return 1
+  urls=$(remote_lines "$folder" "$urls") || return 1
+  printf '%s\\0' "$urls"
+}
+IFS= read -rd '' requested || exit 46
+expand_dir "$requested"
+dir="$REPLY"
+[[ -e "$dir" ]] || exit 44
+[[ -d "$dir" && -r "$dir" && -x "$dir" ]] || exit 45
+realpath -ez -- "$dir" || exit 45
+if [[ -w "$dir" ]]; then printf 'rw\\0'; else printf 'ro\\0'; fi
+typeset -a blocked root_paths root_kinds
+while IFS= read -rd '' kind; do
+  [[ "$kind" == end ]] && break
+  IFS= read -rd '' item || exit 46
+  expand_dir "$item"
+  root_paths+=("$REPLY")
+  root_kinds+=("$kind")
+done
+[[ "$kind" == end ]] || exit 46
+# Resolve all roots in one process. Require one complete result per input.
+integer idx=0
+while IFS= read -rd '' root; do
+  (( ++idx ))
+  kind="$root_kinds[idx]"
+  printf '%s\\0' "$root"
+  if [[ "$kind" == protected ]]; then
+    blocked+=("$root")
+  elif [[ "$kind" == work ]]; then
+    # Only remote URLs matter here. Bound the scan so it cannot starve
+    # the selected directory, and mark incomplete evidence explicitly.
+    if (( SECONDS >= 5 )) || [[ ! -d "$root" ]]; then
+      printf 'unknown\\0\\0'
+    elif work_urls=$(git -C "$root" remote -v </dev/null 2>&1); then
+      printf '\\0%s\\0' "$work_urls"
+    elif [[ "$work_urls" == 'fatal: not a git repository (or any of the parent directories): .git' ]]; then
+      printf '\\0\\0'
+    else
+      printf 'unknown\\0\\0'
+    fi
+  fi
+done < <(realpath -mz -- "\${root_paths[@]}")
+(( idx == \${#root_paths[@]} )) || exit 46
+if [[ "$browse_mode" == list* ]]; then
+  IFS= read -rd '' base < <(realpath -ez -- "$dir") || exit 45
+  allowed() {
+    local excluded
+    for excluded in "\${blocked[@]}"; do
+      [[ "$excluded" == / || "$1" == "$excluded" || "$1" == "$excluded"/* ]] && return 1
+    done
+    return 0
+  }
+  allowed "$base" || exit 47
+  integer total=0
+  find "$base" -mindepth 1 -maxdepth 1 \\( -type d -o -type l \\) -print0 |
+  while IFS= read -rd '' child; do
+    name="\${child:t}"
+    [[ "$browse_mode" == list-all || "$name" != .* ]] || continue
+    [[ -d "$child" && "$name" != *[[:cntrl:]]* ]] || continue
+    resolved="$child"
+    if [[ -L "$child" ]]; then
+      IFS= read -rd '' resolved < <(realpath -ez -- "$child" 2>/dev/null) || continue
+    fi
+    allowed "$resolved" || continue
+    printf '%s\\0' "$name"
+    (( ++total >= 501 )) && break
+  done
+  printf '\\0'
+fi
+git_facts "$dir" || exit 46
+printf 'end\\0'
+`;
+
+export interface DirectoryInspection {
+  folders?: string[];
+  path: string;
+  readOnly: boolean;
+  roots: string[];
+  mainRepository?: string;
+  remotes: string[];
+  workRemotes: string[];
+  incompleteWorkScan: boolean;
+}
+
+export async function inspectDirectory(
+  workspace: Pick<WorkspaceService, 'runCommand'>,
+  machine: SpaceMachine,
+  directory: string,
+  roots: { path: string; work?: boolean; kind?: string }[],
+  showHidden?: boolean,
+  projectOnly = false
+): Promise<DirectoryInspection | 'directory_blocked' | 'directory_missing' | 'directory_invalid' | 'machine_unreachable' | 'domain_uncertain'> {
+  const target = machine.sshAlias || machine.host;
+  if (machine.type === 'ssh' && (!target || !isValidSshTarget(target))) return 'machine_unreachable';
+  if ([directory, ...roots.map(r => r.path)].some(p => p.includes('\0'))) return 'directory_invalid';
+  const mode = projectOnly ? 'project' : showHidden === undefined ? 'check' : showHidden ? 'list-all' : 'list';
+  const input = [directory, ...roots.flatMap(r => [
+    r.work && !projectOnly ? 'work' : mode !== 'check' && r.kind === 'protected' ? 'protected' : 'root', r.path,
+  ]), 'end', ''].join('\0');
+  const result = await workspace.runCommand({
+    id: '', name: machine.name, machineId: machine.id, type: machine.type, host: machine.host,
+    sshAlias: machine.sshAlias, domain: 'WORK', allowPersonalMcps: false, vcs: 'gitlab', path: '/',
+  }, 'browse_mode=' + mode + '\n' + DIRECTORY_PROBE, '/', { input, timeout: 10_000, rawStdout: true });
+  if (result.exitCode === 44) return 'directory_missing';
+  if (result.exitCode === 45) return 'directory_invalid';
+  if (result.exitCode === 47) return 'directory_blocked';
+  if (result.exitCode === 46) return 'domain_uncertain';
+  if (result.exitCode) return 'machine_unreachable';
+
+  const start = result.stdout.indexOf(DIRECTORY_MARK);
+  if (start < 0) return 'domain_uncertain';
+  const fields = result.stdout.slice(start + DIRECTORY_MARK.length).split('\0');
+  let i = 0;
+  const take = () => {
+    const value = fields[i++];
+    if (value === undefined || value.includes('\uFFFD')) throw Error();
+    return value;
+  };
+  const absolute = (p: string) => {
+    if (!p.startsWith('/') || p.length > 4096 || /\p{Cc}/u.test(p) || path.posix.resolve(p) !== p) throw Error();
+    return p;
+  };
+  let incompleteWorkScan = false;
+  const git = (urls: string[], work = false) => {
+    const main = take();
+    const lines = take();
+    if (lines) for (const line of lines.split('\n')) {
+      const match = /^[^\t]+\t(.+) \((?:fetch|push)\)(?: \[blob:none\])?$/.exec(line);
+      if (!match) {
+        if (!work) throw Error();
+        incompleteWorkScan = true;
+        continue;
+      }
+      urls.push(match[1]);
+    }
+    if (work && main === 'unknown') {
+      incompleteWorkScan = true;
+      return;
+    }
+    return main ? absolute(main) : undefined;
+  };
+  try {
+    const canonical = absolute(take());
+    const access = take();
+    if (access !== 'rw' && access !== 'ro') return 'domain_uncertain';
+    const workRemotes: string[] = [], remotes: string[] = [];
+    const resolved = roots.map(r => {
+      const root = absolute(take());
+      if (r.work && !projectOnly) git(workRemotes, true);
+      return root;
+    });
+    const folders: string[] = [];
+    if (showHidden !== undefined) {
+      for (let name = take(); name; name = take()) {
+        if (folders.length >= 501 || name === '.' || name === '..' || /[\/\p{Cc}]/u.test(name) ||
+            (!showHidden && name.startsWith('.'))) throw Error();
+        folders.push(name);
+      }
+    }
+    const mainRepository = git(remotes);
+    if (take() !== 'end' || take() !== '' || i !== fields.length) return 'domain_uncertain';
+    return { path: canonical, folders, readOnly: access === 'ro', roots: resolved, mainRepository, remotes, workRemotes, incompleteWorkScan };
+  } catch {
+    return 'domain_uncertain';
   }
 }

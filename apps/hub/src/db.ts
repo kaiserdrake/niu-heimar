@@ -403,6 +403,9 @@ export class HubDatabase {
         description_locked INTEGER NOT NULL DEFAULT 0,
         project_id TEXT NOT NULL,
         project_domain TEXT,
+        workspace_mode TEXT NOT NULL DEFAULT 'project',
+        machine_id TEXT,
+        machine_target TEXT,
         worktree_enabled INTEGER NOT NULL DEFAULT 1,
         worktree_branch TEXT,
         worktree_path TEXT,
@@ -656,6 +659,11 @@ export class HubDatabase {
         COMMIT;
       `);
     }
+    if (!sessionColNames.has('workspace_mode')) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN workspace_mode TEXT NOT NULL DEFAULT 'project'");
+    }
+    if (!sessionColNames.has('machine_id')) this.db.exec('ALTER TABLE sessions ADD COLUMN machine_id TEXT');
+    if (!sessionColNames.has('machine_target')) this.db.exec('ALTER TABLE sessions ADD COLUMN machine_target TEXT');
     if (!sessionColNames.has('project_domain')) {
       this.db.exec('ALTER TABLE sessions ADD COLUMN project_domain TEXT');
     }
@@ -965,30 +973,48 @@ export class HubDatabase {
     id: string;
     title: string;
     description?: string;
+    mcpConnections?: string[];
+  } & ({
+    workspaceMode?: 'project';
     projectId: string;
     projectDomain?: DomainName;
-    mcpConnections?: string[];
     worktreeEnabled: boolean;
     worktreeBranch: string | null;
     worktreePath: string | null;
-  }): SessionRecord {
+  } | {
+    workspaceMode: 'directory';
+    machineId: string;
+    machineTarget: string;
+    projectDomain: DomainName;
+    worktreePath: string;
+    worktreeEnabled?: false;
+    worktreeBranch?: null;
+  })): SessionRecord {
+    const directory = input.workspaceMode === 'directory';
+    if (directory && (!input.machineId || !input.machineTarget || !input.projectDomain ||
+        !path.isAbsolute(input.worktreePath) || input.worktreeEnabled || input.worktreeBranch)) {
+      throw new Error('Invalid directory session');
+    }
     const desc = (input.description || '').trim();
     const locked = desc.length > 0 ? 1 : 0;
     this.db
       .prepare(
-        `INSERT INTO sessions (id, title, description, description_locked, project_id, project_domain, mcp_connections_json, worktree_enabled, worktree_branch, worktree_path)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO sessions (id, title, description, description_locked, project_id, project_domain, workspace_mode, machine_id, machine_target, mcp_connections_json, worktree_enabled, worktree_branch, worktree_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.id,
         input.title,
         desc,
         locked,
-        input.projectId,
+        directory ? `dir:${input.id}` : input.projectId,
         input.projectDomain ?? null,
+        input.workspaceMode ?? 'project',
+        directory ? input.machineId : null,
+        directory ? input.machineTarget : null,
         JSON.stringify(input.mcpConnections ?? []),
         input.worktreeEnabled ? 1 : 0,
-        input.worktreeBranch,
+        directory ? null : input.worktreeBranch,
         input.worktreePath
       );
     return this.getSession(input.id)!;

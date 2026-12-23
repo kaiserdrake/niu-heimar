@@ -451,7 +451,7 @@ export function UsageView({ isMobile = false, sessions = [], agents = [], skills
           {
             label: 'Sessions',
             value: String(sessions.length),
-            sub: `${sessions.filter((s) => Boolean(s.worktree_branch)).length} worktree-backed`,
+            sub: `${sessions.filter((s) => Boolean(s.worktree_branch)).length} worktree-backed · ${sessions.filter(s => s.workspace_mode === 'directory').length} without workspace`,
             icon: Layers,
             color: t.blue,
           },
@@ -543,7 +543,12 @@ export function UsageView({ isMobile = false, sessions = [], agents = [], skills
           <div className={`grid gap-4 [&>div]:min-w-0 ${cardGrid}`}>
             <BarList title="Tokens by Agent Type" rows={data.byRole ?? []} color={() => t.purple} t={t} />
             <BarList title="Tokens by Model" rows={data.byModel ?? []} color={(r) => getProviderColor(r.provider ?? '', t)} t={t} />
-            <BarList title="Tokens by Session (top 8)" rows={data.bySession ?? []} color={() => t.cyan} t={t} />
+            <BarList title="Tokens by Session (top 8)" rows={(data.bySession ?? []).map(row => {
+              const session = sessions.find(s => s.id === row.key);
+              if (session?.workspace_mode !== 'directory') return row;
+              const location = [session.project_domain, session.machine_id, session.worktree_path].join(' · ');
+              return { ...row, label: row.label + ' · No workspace · ' + session.machine_id, detail: location };
+            })} color={() => t.cyan} t={t} />
           </div>
         </div>
       )}

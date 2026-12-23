@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Archive, ChevronDown, ChevronRight, Folder, GitBranch, Plus, Search, X } from 'lucide-react';
 import type { ThemeTokens } from '../../theme';
-import type { DomainName, ProjectConfig, SessionRecord } from '../../types';
+import { directoryLabel } from '../../lib/sessionProject';
+import type { DomainName, ProjectConfig, SessionRecord, WorkspaceMachine } from '../../types';
 
 export interface MobileSessionAttention {
   waiting?: boolean;
@@ -14,6 +15,7 @@ export interface MobileSessionsListProps {
   activeDomain: DomainName;
   onSelectDomain: (domain: DomainName) => void;
   projects: ProjectConfig[];
+  machines?: WorkspaceMachine[];
   sessions: SessionRecord[];
   activeSessionId: string | null;
   sessionAttention?: Record<string, MobileSessionAttention>;
@@ -70,6 +72,7 @@ export function MobileSessionsList({
   activeDomain,
   onSelectDomain,
   projects,
+  machines = [],
   sessions,
   activeSessionId,
   sessionAttention = {},
@@ -93,25 +96,28 @@ export function MobileSessionsList({
 
   const archivedCount = useMemo(() => {
     const ids = new Set(domainProjects.map((p) => p.id));
-    return sessions.filter((s) => s.status === 'archived' && ids.has(s.project_id)).length;
-  }, [sessions, domainProjects]);
+    return sessions.filter((s) => s.status === 'archived' && (s.workspace_mode === 'directory' ? s.project_domain === activeDomain : ids.has(s.project_id))).length;
+  }, [sessions, domainProjects, activeDomain]);
 
   const projectGroups = useMemo(() => {
     const sessionsByProject = new Map<string, SessionRecord[]>();
     for (const session of sessions) {
       // The open session stays listed, so the current selection is never missing.
       if (session.status === 'archived' && !showArchived && session.id !== activeSessionId) continue;
-      const list = sessionsByProject.get(session.project_id);
+      const directory = session.workspace_mode === 'directory';
+      if (directory && session.project_domain !== activeDomain) continue;
+      const groupId = directory ? '' : session.project_id;
+      const list = sessionsByProject.get(groupId);
       if (list) {
         list.push(session);
       } else {
-        sessionsByProject.set(session.project_id, [session]);
+        sessionsByProject.set(groupId, [session]);
       }
     }
 
-    const groups: Array<{ project: ProjectConfig; sessions: SessionRecord[] }> = [];
+    const groups: Array<{ project: Pick<ProjectConfig, 'id' | 'name'>; sessions: SessionRecord[] }> = [];
 
-    for (const project of domainProjects) {
+    for (const project of [...domainProjects, { id: '', name: 'No workspace' }]) {
       const projectSessions = (sessionsByProject.get(project.id) || []).slice().sort((a, b) => {
         return getSessionTimestamp(b) - getSessionTimestamp(a);
       });
@@ -129,6 +135,7 @@ export function MobileSessionsList({
             const desc = getSessionDescription(s).toLowerCase();
             const branch = (s.worktree_branch || '').toLowerCase();
             return (
+              (s.workspace_mode === 'directory' && [s.worktree_path, directoryLabel(s, machines)].join(' ').toLowerCase().includes(normalizedQuery)) ||
               title.includes(normalizedQuery) ||
               desc.includes(normalizedQuery) ||
               branch.includes(normalizedQuery)
@@ -141,7 +148,7 @@ export function MobileSessionsList({
     }
 
     return groups;
-  }, [domainProjects, sessions, normalizedQuery, showArchived, activeSessionId]);
+  }, [domainProjects, sessions, normalizedQuery, showArchived, activeSessionId, activeDomain, machines]);
 
   const toggleProject = (projectId: string) => {
     setCollapsedProjects((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
@@ -351,6 +358,11 @@ export function MobileSessionsList({
                               >
                                 {session.title || 'Untitled session'}
                               </div>
+                              {session.workspace_mode === 'directory' && (
+                                <div className="truncate text-[11px]" style={{ color: t.textMuted }} title={session.worktree_path || undefined}>
+                                  {directoryLabel(session, machines)}
+                                </div>
+                              )}
                               {description && (
                                 <div
                                   className="mt-0.5 truncate text-[11px] leading-snug italic"

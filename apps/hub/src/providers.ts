@@ -855,6 +855,10 @@ export class ProviderRegistry {
     };
   }
 
+  isProviderAllowed(providerId: string, domain: DomainName): boolean {
+    return domain !== 'WORK' || this.config.providers.find(p => p.id === providerId)?.allowInWorkDomain === true;
+  }
+
   getProvider(id: string): ProviderEntry | undefined {
     const p = this.config.providers.find((x) => x.id === id);
     return p ? this.toEntry(p) : undefined;

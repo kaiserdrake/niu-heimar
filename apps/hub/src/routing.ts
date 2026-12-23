@@ -216,8 +216,9 @@ export class AgentRouter {
     primary: RouteTarget,
     domain?: DomainName,
     explicitOnly = false,
+    excludedProvider?: ProviderId,
   ): RouteTarget | undefined {
-    const fallback = this.enabledTarget(rule.fallback, domain);
+    const fallback = this.enabledTarget(rule.fallback, domain, excludedProvider);
     if (explicitOnly || (fallback && fallback.provider !== primary.provider)) return fallback;
     const candidates = [
       rule.byComplexity?.high,
@@ -227,7 +228,7 @@ export class AgentRouter {
     ];
     for (const candidate of candidates) {
       if (candidate && candidate.provider !== primary.provider) {
-        const enabled = this.enabledTarget(candidate, domain);
+        const enabled = this.enabledTarget(candidate, domain, excludedProvider);
         if (enabled) return enabled;
       }
     }
@@ -259,29 +260,31 @@ export class AgentRouter {
     return [`Effort levels are unknown for ${target.provider}/${target.model}; using "${target.effort}".`];
   }
 
-  private enabledTarget(target?: RouteTarget, domain?: DomainName): RouteTarget | undefined {
-    return target && this.targetStatus(target, domain) === 'ok' ? this.canonicalTarget(target) : undefined;
+  private enabledTarget(target?: RouteTarget, domain?: DomainName, excludedProvider?: ProviderId): RouteTarget | undefined {
+    return target && target.provider !== excludedProvider && this.targetStatus(target, domain) === 'ok' ? this.canonicalTarget(target) : undefined;
   }
 
   private resolveTarget(
     route: ResolvedRoute,
-    params: { domain?: DomainName; effort?: string; exhaustedProviders?: Set<ProviderId> },
+    params: { domain?: DomainName; effort?: string; exhaustedProviders?: Set<ProviderId>; excludedProvider?: ProviderId },
     rule?: RoleRoutingRule,
   ): AgentRoute {
     const effortOverride = this.config.allowAgentOverride ? params.effort : undefined;
     if (effortOverride !== undefined) route = { ...route, effort: effortOverride };
-    const status = this.targetStatus(route, params.domain);
+    const excluded = route.provider === params.excludedProvider;
+    const status = excluded ? 'disabled' : this.targetStatus(route, params.domain);
     const primary = this.canonicalTarget(route);
     const fallback = rule
-      ? this.pickFallbackTarget(rule, primary, params.domain, status !== 'ok')
-      : this.enabledTarget(route.fallback, params.domain);
+      ? this.pickFallbackTarget(rule, primary, params.domain, !excluded && status !== 'ok', params.excludedProvider)
+      : this.enabledTarget(route.fallback, params.domain, params.excludedProvider);
     const explicit = route.source === 'override' || effortOverride !== undefined;
     if (status !== 'ok') {
-      if (explicit || !fallback) {
+      if ((explicit && !excluded) || !fallback) {
         const supported = status === 'unsupported-effort' ? this.providers?.supportedEfforts(primary.provider, primary.model) : undefined;
         throw new RouteTargetError(primary, route.normalizedRole, status, explicit, supported);
       }
-      const fallbackReason = status === 'disabled' ? `${route.model} disabled`
+      const fallbackReason = excluded ? `${route.provider} unavailable for this session`
+        : status === 'disabled' ? `${route.model} disabled`
         : `${formatTarget(primary)} unavailable because ${targetProblem(primary, status)}`;
       return {
         ...route,
@@ -342,6 +345,7 @@ export class AgentRouter {
     model?: string;
     effort?: string;
     domain?: DomainName;
+    excludedProvider?: ProviderId;
     exhaustedProviders?: Set<ProviderId>;
   }): AgentRoute {
     const rawRole = params.taskType || params.role;
@@ -356,7 +360,7 @@ export class AgentRouter {
       if (this.config.roles[mapped]) normalizedRole = mapped;
     }
 
-    if (this.config.allowAgentOverride && params.provider && VALID_PROVIDERS.has(params.provider)) {
+    if (this.config.allowAgentOverride && params.provider && params.provider !== params.excludedProvider && VALID_PROVIDERS.has(params.provider)) {
       const model = typeof params.model === 'string' ? params.model.trim() : '';
       if (model) {
         return this.resolveTarget({
@@ -494,7 +498,7 @@ export class AgentRouter {
     throw new Error('No Research default provider is configured. Select a Research provider in Agent Routing.');
   }
 
-  renderDelegationPolicy(sessionId: string, hubUrl: string, domain?: DomainName): string {
+  renderDelegationPolicy(sessionId: string, hubUrl: string, domain?: DomainName, excludedProvider?: ProviderId): string {
     const formatRule = ([k, r]: [string, RoleRoutingRule]) => {
       const tiers = r.byComplexity && (r.byComplexity.low || r.byComplexity.medium || r.byComplexity.high);
       const targets: [string, RouteTarget | undefined][] = tiers
@@ -506,14 +510,14 @@ export class AgentRouter {
         : [['Primary', r.default]];
       targets.push(['Fallback', r.fallback]);
       const enabled = targets.flatMap(([label, target]) => {
-        const model = this.enabledTarget(target, domain);
+        const model = this.enabledTarget(target, domain, excludedProvider);
         return model ? [`${label} \`${formatTarget(model)}\``] : [];
       });
       return enabled.length ? [`- \`${k}\` (${r.label}): ${enabled.join(' | ')}`] : [];
     };
     const workflowLines = Object.entries(this.config.roles).filter(([key]) => !this.isHubOnlyRole(key)).flatMap(formatRule);
     const taskLines = Object.entries(this.config.taskRoutes || {}).filter(([key]) => !this.isHubOnlyRole(key)).flatMap(formatRule);
-    const modelLines = Object.entries(this.providers?.getEnabledRoutingModels(domain) ?? {}).flatMap(([provider, models]) =>
+    const modelLines = Object.entries(this.providers?.getEnabledRoutingModels(domain) ?? {}).filter(([provider]) => provider !== excludedProvider).flatMap(([provider, models]) =>
       models.map(({ value, alias, effort, usage, variantId }) => {
         const note = usage?.replace(/\s+/g, ' ').trim() ?? '';
         const brief = note.length > 160 ? `${note.slice(0, 159).trimEnd()}…` : note;

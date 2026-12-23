@@ -41,7 +41,7 @@ import type {
   ProjectConfig,
   SkillsConfigFile,
   SkillsSyncStatus,
-  WorkspaceMachine, IdeLayout } from '../types';
+  SessionRecord, WorkspaceMachine, IdeLayout } from '../types';
 
 export interface HealthcheckFixOptions {
   installDeps: boolean;
@@ -56,6 +56,7 @@ export interface SettingsViewProps {
   initialAddMachineOpen?: boolean;
   onClose?: () => void;
   machines?: WorkspaceMachine[];
+  sessions?: SessionRecord[];
   onWorkspacesChange?: (machines: WorkspaceMachine[], projects: ProjectConfig[]) => void;
   healthReport: HealthcheckReport | null;
   healthBusy: 'check' | 'fix' | null;
@@ -160,6 +161,7 @@ export function SettingsView({
   initialAddMachineOpen = false,
   onClose,
   machines = [],
+  sessions = [],
   onWorkspacesChange,
   healthReport,
   healthBusy,
@@ -940,7 +942,8 @@ export function SettingsView({
                             type="button"
                             disabled={machineBusy !== null}
                             onClick={async () => {
-                              if (!window.confirm(`Remove SSH machine "${m.name}" from Spaces?`)) return;
+                              const count = sessions.filter(s => s.workspace_mode === 'directory' && s.machine_id === m.id).length;
+                              if (!window.confirm(`Remove SSH machine "${m.name}" from Spaces? ${count} directory session(s) use this machine. Their history will remain available.`)) return;
                               setMachineBusy(m.id);
                               setSettingsError(null);
                               try {
@@ -1056,7 +1059,7 @@ export function SettingsView({
 
           {activeTab === 'worktrees' && (
             <div className="space-y-6">
-              <WorktreeUsage t={t} />
+              <WorktreeUsage machines={machines} t={t} />
               <section className="space-y-3 max-w-2xl">
                 <h2 className="text-[15px] font-semibold" style={{ color: t.textPrimary }}>Commit Message Formats</h2>
                 <p className="text-xs leading-relaxed" style={{ color: t.textSecondary }}>

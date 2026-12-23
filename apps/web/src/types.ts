@@ -47,6 +47,10 @@ export interface ProjectConfig {
 }
 
 export interface SessionRecord {
+  workspace_mode?: 'project' | 'directory';
+  machine_id?: string | null;
+  machine_target?: string | null;
+  project_domain?: DomainName | null;
   id: string;
   title: string;
   description?: string;
@@ -75,6 +79,7 @@ export interface AgentNode {
   model: string;
   status: 'idle' | 'working' | 'blocked' | 'done' | 'error';
   hc_state?: string;
+  restartRequired?: boolean;
   tokens_in: number;
   tokens_out: number;
   summary: string;

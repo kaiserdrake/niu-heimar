@@ -6,10 +6,11 @@ import { shellQuotePath, type WorkspaceService } from './workspace.js';
 interface Dependencies {
   projects(): ProjectConfig[];
   sessions(): SessionRecord[];
+  projectForSession?(session: SessionRecord): ProjectConfig | undefined;
   workspace: WorkspaceService;
 }
 
-async function scan(project: ProjectConfig, sessions: SessionRecord[], workspace: WorkspaceService) {
+async function scan(project: ProjectConfig, sessions: SessionRecord[], { workspace, projectForSession }: Dependencies) {
   const directory = posix.join(posix.dirname(project.path), '.worktrees', project.name);
   const listing = await workspace.runCommand(project, [
     'printf "%s\\0" "$HOME" "$PWD"',
@@ -41,6 +42,13 @@ async function scan(project: ProjectConfig, sessions: SessionRecord[], workspace
     if (current && field.startsWith('branch ')) current.branch = field.slice(7).replace(/^refs\/heads\//, '');
   }
 
+  // Directory sessions can occupy an existing worktree without owning it.
+  for (const session of sessions) {
+    if (session.workspace_mode !== 'directory' || !session.worktree_path) continue;
+    const entry = paths.get(session.worktree_path);
+    if (entry && projectForSession?.(session)?.machineId === project.machineId) entry.sessions.push(session);
+  }
+
   // Send filenames as NUL-separated data in one round trip per project.
   const sizes = paths.size ? await workspace.runCommand(project, `
     while IFS= read -r -d '' folder; do
@@ -64,6 +72,7 @@ async function scan(project: ProjectConfig, sessions: SessionRecord[], workspace
     totalBytes += sizeBytes ?? 0;
     return (entry.sessions.length ? entry.sessions : [null]).map(session => ({
       sessionId: session?.id ?? null,
+      directorySession: session?.workspace_mode === 'directory',
       title: session?.title ?? null,
       status: session?.status ?? 'orphaned',
       archivedAt: session?.archived_at ?? null,
@@ -82,7 +91,7 @@ export function registerWorktreeRoutes(app: FastifyInstance, deps: Dependencies)
     const projects = await Promise.all(deps.projects().map(async project => {
       const { id, name, domain } = project;
       try {
-        return { id, name, domain, ...await scan(project, sessions, deps.workspace) };
+        return { id, name, domain, ...await scan(project, sessions, deps) };
       } catch (err) {
         return { id, name, domain, worktrees: [], totalBytes: 0, error: (err as Error).message };
       }

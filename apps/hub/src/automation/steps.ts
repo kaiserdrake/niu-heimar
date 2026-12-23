@@ -1,3 +1,4 @@
+import { usesVault } from '../sessionContext.js';
 import type { HubDatabase } from '../db.js';
 import type { createDiscord } from '../discord.js';
 import { redactSecrets } from '../guard.js';
@@ -190,9 +191,12 @@ function sessionDomain(sessions: SessionControlFacade, session: SessionRecord): 
   return session.project_domain ?? sessions.getProject(session.project_id)?.domain ?? 'PERSONAL';
 }
 
-function staticSessionDomain(sessions: SessionControlFacade, sessionId?: string): DomainName {
+function staticSessionScope(sessions: SessionControlFacade, sessionId?: string) {
   const session = sessionId && !isTemplateString(sessionId) ? sessions.getSession(sessionId) : null;
-  return session ? sessionDomain(sessions, session) : 'PERSONAL';
+  return {
+    domain: session ? sessionDomain(sessions, session) : 'PERSONAL' as DomainName,
+    vaultEnabled: !session || usesVault(session),
+  };
 }
 
 function isTemplateString(value?: string): boolean {
@@ -345,9 +349,9 @@ export function validateAutomationDefinition(
         if (!step.skillSlug?.trim()) {
           errors.push({ stepId: step.id, field: 'skillSlug', message: 'skillSlug is required.', code: 'validation' });
         } else {
-          const domain = step.target === 'headless' ? 'PERSONAL' : staticSessionDomain(deps.sessions, step.sessionId);
+          const { domain, vaultEnabled } = staticSessionScope(deps.sessions, step.target === 'headless' ? undefined : step.sessionId);
           const picked = withPickedSkill('', step.skillSlug, domain, deps.skillsService.listSkills(domain),
-            mcpServers, undefined, step.target === 'headless');
+            mcpServers, undefined, step.target === 'headless', vaultEnabled);
           if (picked === null) {
             errors.push({
               stepId: step.id,
@@ -382,7 +386,7 @@ export function validateAutomationDefinition(
         if (step.execution === 'session_worker') {
           if (!step.sessionId?.trim()) {
             errors.push({ stepId: step.id, field: 'sessionId', message: 'sessionId is required for session_worker execution.', code: 'validation' });
-          } else if (staticSessionDomain(deps.sessions, step.sessionId) === 'WORK' && !isProviderAllowedInWork(step.provider, router)) {
+          } else if (staticSessionScope(deps.sessions, step.sessionId).domain === 'WORK' && !isProviderAllowedInWork(step.provider, router)) {
             errors.push({ stepId: step.id, field: 'provider', message: `Provider "${step.provider}" is not allowed in WORK domain.`, code: 'domain_isolation' });
           }
         }
@@ -415,10 +419,10 @@ export function validateAutomationDefinition(
           errors.push({ stepId: step.id, field: 'projectId', message: 'projectId is required for this targetMode.', code: 'validation' });
         }
         if (step.skillSlug) {
-          const domain = step.targetMode === 'by_id'
-            ? staticSessionDomain(deps.sessions, step.sessionId)
-            : (effectiveProjectId && deps.sessions.getProject(effectiveProjectId)?.domain) || 'PERSONAL';
-          const picked = withPickedSkill('', step.skillSlug, domain, deps.skillsService.listSkills(domain), mcpServers);
+          const scope = step.targetMode === 'by_id' ? staticSessionScope(deps.sessions, step.sessionId) : undefined;
+          const domain = scope?.domain || (effectiveProjectId && deps.sessions.getProject(effectiveProjectId)?.domain) || 'PERSONAL';
+          const picked = withPickedSkill('', step.skillSlug, domain, deps.skillsService.listSkills(domain),
+            mcpServers, undefined, false, scope?.vaultEnabled);
           if (picked === null) {
             errors.push({
               stepId: step.id,
@@ -698,11 +702,13 @@ export async function executeStep(
     case 'skill.invoke': {
       const sessionId = step.target === 'headless' ? '' : render(step.sessionId ?? '', ctx, logs).trim();
       let domain: DomainName = 'PERSONAL';
+      let vaultEnabled = true;
       if (step.target !== 'headless') {
         if (!sessionId) throw new Error(`sessionId is required for skill.invoke target "${step.target}".`);
         const sess = deps.sessions.getSession(sessionId);
         if (!sess) throw new Error(`Session "${sessionId}" not found.`);
         domain = sessionDomain(deps.sessions, sess);
+        vaultEnabled = usesVault(sess);
       }
       const skills = deps.skillsService.listSkills(domain);
       const mcpServers = deps.getMcpServers();
@@ -715,7 +721,7 @@ export async function executeStep(
             ids.some(id => !selected.includes(id))) {
           throw new Error('Automation skill requires an MCP connection outside the active session selection.');
         }
-      }, step.target === 'headless');
+      }, step.target === 'headless', vaultEnabled);
       if (composed === null) {
         throw new Error(`Skill "${step.skillSlug}" is unavailable, unverified, or blocked in domain "${domain}".`);
       }

@@ -6,7 +6,7 @@ import type { WebSocket } from 'ws';
 import { expandHome } from './db.js';
 import { buildHcEnv } from './herdr.js';
 import type { ProjectConfig } from './types.js';
-import { buildSshArgs } from './workspace.js';
+import { buildSshArgs, shellQuotePath } from './workspace.js';
 
 interface ActivePty {
   write: (data: string) => void;
@@ -20,12 +20,38 @@ export class TerminalManager {
   private readonly ptys = new Map<string, ActivePty>();
   private readonly hcBin = process.env.HERDR_BIN || 'hc';
 
-  async attachHerdrTerminal(herdrId: string, ws: WebSocket): Promise<void> {
+  async attachHerdrTerminal(herdrId: string, ws: WebSocket, inputGuard: () => Promise<() => boolean>): Promise<void> {
     if (!/^[a-zA-Z0-9._:/-]+$/.test(herdrId)) {
       ws.send(JSON.stringify({ type: 'data', data: `\r\n[invalid hc terminal id: ${herdrId}]\r\n` }));
       ws.close(1008, 'Invalid terminal id');
       return;
     }
+
+    // The browser sends its first resize as soon as the socket opens, before hc get resolves.
+    type Frame = { type: 'resize'; cols: number; rows: number } | { type: 'input'; data: string };
+    const pending: Frame[] = [];
+    let queuedBytes = 0;
+    let processFrame = (frame: Frame) => {
+      if (frame.type === 'input') queuedBytes += Buffer.byteLength(frame.data);
+      if (pending.length >= 512 || queuedBytes > 1024 * 1024) {
+        ws.close(1009, 'Too much input before terminal attach');
+        return;
+      }
+      pending.push(frame);
+    };
+    ws.on('message', raw => {
+      try {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.type === 'input' && typeof msg.data === 'string') {
+          processFrame({ type: 'input', data: msg.data });
+        } else if (msg.type === 'resize' && Number.isFinite(msg.cols) && Number.isFinite(msg.rows)) {
+          processFrame({ type: 'resize', cols: Math.max(20, Math.min(400, Math.floor(msg.cols))),
+            rows: Math.max(5, Math.min(200, Math.floor(msg.rows))) });
+        }
+      } catch {
+        // Ignore malformed frames.
+      }
+    });
 
     const env = {
       ...buildHcEnv(),
@@ -34,7 +60,8 @@ export class TerminalManager {
     } as Record<string, string>;
 
     try {
-      const nodePty = await import('node-pty');
+      const [nodePty, canWrite] = await Promise.all([import('node-pty'), inputGuard()]);
+      if (ws.readyState !== 1) return;
       const ptyProc = nodePty.spawn(this.hcBin, ['attach', '--history', '5000', herdrId], {
         name: 'xterm-256color',
         cols: 120,
@@ -66,23 +93,14 @@ export class TerminalManager {
         }
       });
 
-      ws.on('message', (raw) => {
-        try {
-          const msg = JSON.parse(raw.toString('utf8'));
-          if (msg.type === 'input' && typeof msg.data === 'string') {
-            ptyProc.write(msg.data);
-          } else if (msg.type === 'resize' && msg.cols && msg.rows) {
-            const cols = Math.max(20, Math.min(400, Math.floor(Number(msg.cols))));
-            const rows = Math.max(5, Math.min(200, Math.floor(Number(msg.rows))));
-            ptyProc.resize(cols, rows);
-          }
-        } catch {
-          // Ignore malformed frames
-        }
-      });
-
+      processFrame = (frame) => {
+        if (frame.type === 'resize') ptyProc.resize(frame.cols, frame.rows);
+        else if (canWrite()) ptyProc.write(frame.data);
+      };
       ws.on('close', cleanup);
       ws.on('error', cleanup);
+      for (const frame of pending) processFrame(frame);
+      pending.length = 0;
     } catch (err) {
       if (ws.readyState === 1) {
         ws.send(
@@ -92,15 +110,16 @@ export class TerminalManager {
           })
         );
       }
+      if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'exit', exitCode: 1 }));
       ws.close(1011, 'PTY attach failed');
     }
   }
 
-  async attachSession(sessionId: string, project: ProjectConfig, cwdOverride: string | null, ws: WebSocket): Promise<void> {
+  async attachSession(sessionId: string, project: ProjectConfig, cwdOverride: string | null, ws: WebSocket, launchCwd?: string): Promise<void> {
     const key = `sess:${sessionId}`;
     let entry = this.ptys.get(key);
     if (!entry) {
-      entry = await this.spawnShellPty(key, project, cwdOverride);
+      entry = await this.spawnShellPty(key, project, cwdOverride, launchCwd);
       this.ptys.set(key, entry);
     }
     this.wireSocket(entry, ws);
@@ -110,12 +129,13 @@ export class TerminalManager {
     sessionId: string,
     project: ProjectConfig,
     cwdOverride: string | null,
-    data: string
+    data: string,
+    launchCwd?: string
   ): Promise<void> {
     const key = `sess:${sessionId}`;
     let entry = this.ptys.get(key);
     if (!entry) {
-      entry = await this.spawnShellPty(key, project, cwdOverride);
+      entry = await this.spawnShellPty(key, project, cwdOverride, launchCwd);
       this.ptys.set(key, entry);
       // Give the newly spawned login shell a brief moment to initialize before writing.
       await new Promise((r) => setTimeout(r, 250));
@@ -238,15 +258,16 @@ export class TerminalManager {
     ws.on('close', () => entry.listeners.delete(ws));
   }
 
-  private async spawnShellPty(key: string, project: ProjectConfig, cwdOverride: string | null): Promise<ActivePty> {
+  private async spawnShellPty(key: string, project: ProjectConfig, cwdOverride: string | null, launchCwd?: string): Promise<ActivePty> {
     const targetPath = cwdOverride || project.path;
     const localCwd = expandHome(targetPath);
-    const cwd = fs.existsSync(localCwd) ? localCwd : os.homedir();
+    if (project.type === 'ssh' && !launchCwd) throw new Error('SSH launch folder required');
+    const cwd = launchCwd ?? (fs.existsSync(localCwd) ? localCwd : os.homedir());
     const cmd = project.type === 'local' ? process.env.SHELL || 'zsh' : 'ssh';
     const args =
       project.type === 'local'
         ? ['-l', '-i']
-        : ['-tt', ...buildSshArgs(project.sshAlias || project.host), `cd ${targetPath} && exec zsh -l -i`];
+        : ['-tt', ...buildSshArgs(project.sshAlias || project.host), `cd ${shellQuotePath(targetPath)} && exec zsh -l -i`];
     return this.createProcessPty(key, cmd, args, cwd);
   }
 
@@ -285,6 +306,10 @@ export class TerminalManager {
     } catch {
       scrollback = `[notice] node-pty unavailable; using stdio fallback for ${cmd}\r\n`;
       const child = spawn(cmd, args, { cwd, env: { ...process.env, TERM: 'xterm-256color' } });
+      child.on('error', () => {
+        broadcast('\r\n[Shell unavailable]\r\n');
+        this.ptys.delete(key);
+      });
       child.stdout.on('data', (b: Buffer) => broadcast(b.toString('utf8')));
       child.stderr.on('data', (b: Buffer) => broadcast(b.toString('utf8')));
       child.on('exit', () => this.ptys.delete(key));

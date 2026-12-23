@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DomainName } from './types.js';
+import type { WorkspaceService } from './workspace.js';
+import type { ProjectConfig, DomainName } from './types.js';
 
 export interface DomainCommitFormat {
   label: string;
@@ -14,6 +15,7 @@ export interface ResolvedCommitFormat extends DomainCommitFormat {
   source: 'gitmessage' | 'domain' | 'default';
   domain: DomainName;
   hasGitmessage: boolean;
+  warning?: string;
 }
 
 const domains = ['WORK', 'PERSONAL', 'EXTRAS'] as const;
@@ -99,7 +101,33 @@ export function readGitmessage(cwd: string): string | null {
 }
 
 export function resolveCommitFormat(cwd: string, domain: DomainName, configDir: string): ResolvedCommitFormat {
-  const template = readGitmessage(cwd);
+  return formatForTemplate(readGitmessage(cwd), domain, configDir);
+}
+
+export async function remoteCommitFormat(workspace: Pick<WorkspaceService, 'runCommand'>,
+  project: ProjectConfig, folder: string, configDir: string): Promise<ResolvedCommitFormat> {
+  const marker = '__NIU_GITMESSAGE__\0';
+  const command = [
+    '[[ ! -L .gitmessage ]] || exit 45',
+    '[[ -e .gitmessage ]] || exit 44',
+    '[[ -f .gitmessage ]] || exit 45',
+    'zmodload zsh/system || exit 45',
+    'sysopen -r -o nofollow,nonblock -u fd .gitmessage || exit 45',
+    "printf '__NIU_GITMESSAGE__\\000'",
+    `head -c ${maxBytes + 1} <&$fd`,
+  ].join('\n');
+  const result = await workspace.runCommand(project, command, folder,
+    { timeout: 10_000, maxBuffer: maxBytes + 1024, rawStdout: true }).catch(() => null);
+  const fallback = formatForTemplate(null, project.domain, configDir);
+  if (result?.exitCode === 44) return fallback;
+  if (result?.exitCode === 0 && result.stdout.includes(marker)) {
+    const text = result.stdout.slice(result.stdout.indexOf(marker) + marker.length);
+    if (Buffer.byteLength(text) <= maxBytes) return formatForTemplate(text.trim(), project.domain, configDir);
+  }
+  return { ...fallback, warning: `Could not read remote .gitmessage safely. Using ${fallback.label}.` };
+}
+
+function formatForTemplate(template: string | null, domain: DomainName, configDir: string): ResolvedCommitFormat {
   if (template) return { source: 'gitmessage', domain, label: '.gitmessage', template, hasGitmessage: true };
   const cfg = loadCommitFormats(configDir)[domain];
   if (cfg.template.trim()) {
