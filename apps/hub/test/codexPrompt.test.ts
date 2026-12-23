@@ -26,3 +26,15 @@ test('answered prompts and quoted wording are not', () => {
   assert.equal(codexApprovalPrompt('• Codex asks "Would you like to grant these permissions?" here.\n› 1. Yes'), null);
   assert.equal(codexApprovalPrompt('Would you like to grant these permissions?\n  1. Yes\n  2. No'), null);
 });
+
+test('detects the folder trust screen', () => {
+  const screen = [
+    '  Folder access',
+    '  /home/user/project',
+    '  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings.',
+    '› 1. Trust and continue',
+    '  2. Back to Agent Command Center',
+    '  enter continue · esc back · ^c quit',
+  ].join('\n');
+  assert.equal(codexApprovalPrompt(screen), 'Trust this folder?');
+});

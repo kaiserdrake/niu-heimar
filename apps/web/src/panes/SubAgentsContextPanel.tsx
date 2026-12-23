@@ -45,6 +45,11 @@ function useNow(intervalMs = 60_000) {
   return now;
 }
 
+/** Stopped on purpose, usually by the lead. A restarted agent is no longer 'done', so the label clears. */
+function isTerminated(ag: AgentNode): boolean {
+  return ag.summary === 'Terminated' && (ag.status === 'done' || ag.status === 'idle');
+}
+
 function useAgentStatus(agents: AgentNode[], now: number) {
   const [tick, setTick] = useState(0);
 
@@ -291,11 +296,12 @@ export function SubAgentsContextPanel({
     const groupOpen = !compact && openGroups.has(ag.id);
     const completed = groupOpen ? foldedKids : [];
     const dot = agentDot(displayedStatus(ag), lead ? leadWaiting : undefined);
-    const color = dot.color === 'gray' ? t.textSecondary : t[dot.color];
+    const terminated = isTerminated(ag);
+    const color = terminated || dot.color === 'gray' ? t.textSecondary : t[dot.color];
     const pColor = getProviderColor(ag.provider, t);
     const returning = status === 'done' || status === 'idle' || status === 'error';
-    const symbol = status === 'error' ? '✕' : status === 'blocked' ? '▲' : status === 'done' || node.folded ? '✓' : '●';
-    const label = status === 'blocked' ? 'needs input' : status === 'idle' && lead && leadWaiting ? 'waiting' : status;
+    const symbol = terminated ? '■' : status === 'error' ? '✕' : status === 'blocked' ? '▲' : status === 'done' || node.folded ? '✓' : '●';
+    const label = terminated ? 'terminated' : status === 'blocked' ? 'needs input' : status === 'idle' && lead && leadWaiting ? 'waiting' : status;
     const isWorker = ag.role !== 'orchestrator';
     const inSlot1 = isWorker && resolvedSlotIds[0] === ag.herdr_id;
     const inSlot2 = isWorker && resolvedSlotIds[1] === ag.herdr_id;
@@ -719,7 +725,7 @@ export function SubAgentsContextPanel({
                           {alert}{ag.status === 'error' && ag.error_acked_at && ' · known'}
                         </strong>
                       )}
-                      {ag.provider}/{ag.model}{!alert && ` · ${displayedStatus(ag)}`}
+                      {ag.provider}/{ag.model}{!alert && ` · ${isTerminated(ag) ? 'terminated' : displayedStatus(ag)}`}
                     </div>
                     {ag.status === 'error' && <div className="mb-1">{errorAction(ag)}</div>}
                     {(() => {

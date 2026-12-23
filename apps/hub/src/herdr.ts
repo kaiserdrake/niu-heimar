@@ -1,4 +1,5 @@
 import { buildMcpLaunch, type McpLaunch, type McpLaunchManager } from './mcp/launch.js';
+import type { WorktreePolicy } from './worktreePolicy.js';
 import { resolveMcpName, vaultBuiltin } from './mcp/builtins.js';
 import { compactImages, imageMarkdown, toolImages, type SaveImage } from './traceImages.js';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
@@ -38,6 +39,8 @@ export interface HcTerminalInfo {
   status_ms?: number | null;
   title?: string;
   exit_code?: number | null;
+  /** How a finished terminal ended: "killed" when it was stopped on purpose, "exited" otherwise. */
+  reason?: string | null;
   created_ms?: number;
   finished_ms?: number | null;
   turn?: number;
@@ -148,6 +151,7 @@ export function withPickedSkill(
 
 export function mapHcTerminalStatus(term: Partial<HcTerminalInfo>): AgentStatus {
   if (term.state === 'finished') {
+    if (term.reason === 'killed') return 'done';
     return term.exit_code && term.exit_code !== 0 ? 'error' : 'done';
   }
   const rawStatus = term.status as HcTerminalStatus | string | null | undefined;
@@ -208,6 +212,8 @@ export function providerToCliBinary(
     bypassPermissions?: boolean;
     permissionMode?: PermissionMode;
     addDirs?: string[];
+    /** Claude Code hooks passed with --settings. */
+    claudeHooks?: Record<string, unknown>;
   },
 ): string[] {
   const trimmed = (model || '').trim();
@@ -218,7 +224,9 @@ export function providerToCliBinary(
 
   switch (provider) {
     case 'claude': {
-      const args = ['claude', ...providerEffortArgs(provider, options?.effort)];
+      // Seasonal screen animations redraw constantly and garble what the hub reads from the terminal.
+      const args = ['claude', ...providerEffortArgs(provider, options?.effort), '--settings',
+        JSON.stringify({ prefersReducedMotion: true, ...(options?.claudeHooks ? { hooks: options.claudeHooks } : {}) })];
       if (hasExplicitModel) args.push('--model', trimmed);
       if (mode === 'auto') args.push('--dangerously-skip-permissions');
       else if (mode === 'accept-edits') args.push('--permission-mode', 'acceptEdits');
@@ -766,6 +774,8 @@ export function interactiveAgentCwd(requested: string): string {
 export class HerdrCoreBridge {
   mcpLauncher?: McpLaunchManager;
   /** Called only for a new process, including retries and headless fallback. */
+  /** Worktree rules for a session's agents; set by the hub. */
+  worktreePolicy?: (sessionId: string) => WorktreePolicy | undefined;
   sessionLaunch?: (id: string, provider: ProviderId, role?: string, purpose?: 'commit') => Promise<{ cwd: string; brief?: string; remoteProject?: boolean } | undefined>;
   private readonly bin: string;
 
@@ -1037,9 +1047,11 @@ export class HerdrCoreBridge {
     const cwd = launch?.cwd ?? interactiveAgentCwd(params.cwd);
     const mcp = params.preparedMcp ?? buildMcpLaunch(params, this.mcpLauncher);
     const task = launch?.brief ? [launch.brief, params.task].filter(Boolean).join('\n\n') : params.task;
+    const worktrees = this.worktreePolicy?.(params.sessionId);
+    // The lead gets these rules in its delegation brief; workers get them with their task.
     const fullTask = task?.trim()
       ? params.parentHerdrId
-        ? `${task.trim()}\n\nWhen finished, report back with: ${this.bin} send ${params.parentHerdrId} "<summary>"`
+        ? `${[task.trim(), ...(worktrees?.rules ?? [])].join('\n')}\n\nWhen finished, report back with: ${this.bin} send ${params.parentHerdrId} "<summary>"`
         : task.trim()
       : undefined;
 
@@ -1051,6 +1063,7 @@ export class HerdrCoreBridge {
       bypassPermissions: params.bypassPermissions,
       permissionMode: params.permissionMode,
       addDirs: params.addDirs?.filter((dir) => fs.existsSync(dir)),
+      claudeHooks: worktrees?.claudeHooks,
     });
 
     const args: string[] = [

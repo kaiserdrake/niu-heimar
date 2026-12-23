@@ -111,6 +111,7 @@ import { registerSessionDirectoryRoutes } from './sessionDirectoryRoutes.js';
 import { createRemoteLaunchFolder, createSessionDirectory, DirectoryError, removeRemoteLaunchFolder } from './sessionDirectory.js';
 import { isDomain } from './vaultfs.js';
 import { shellQuotePath, WorkspaceService, hiddenProjectDomains, isValidSshTarget } from './workspace.js';
+import { worktreePolicy } from './worktreePolicy.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '../../..');
@@ -288,6 +289,10 @@ function delegationPolicy(id: string) {
   return router.renderDelegationPolicy(id, hubUrl, sessionScope(session)?.domain, excludedProvider(session));
 }
 
+function routingSignature(sessionId: string) {
+  return delegationPolicy(sessionId).split('\n## Available Models')[0];
+}
+
 function checkDirectoryProvider(remote: boolean, provider: ProviderId) {
   if (remote && provider === 'codex') {
     throw new DirectoryError('provider_unavailable', 'Codex SSH access is unverified. Choose another provider.');
@@ -348,6 +353,13 @@ const activePtyStreamRuns = new Map<
   string,
   { runId: string; startedAt: number; lastSummary: string; actSeq: number }
 >();
+
+/** The web app shows agents with this summary as terminated rather than done. */
+const TERMINATED_SUMMARY = 'Terminated';
+
+function wasTerminated(term: { state?: string; reason?: string | null } | undefined): boolean {
+  return term?.state === 'finished' && term.reason === 'killed';
+}
 
 function extractTerminalStatusSummary(term: { status?: unknown } | null | undefined): string {
   if (!term || !term.status || typeof term.status !== 'object') return '';
@@ -781,6 +793,8 @@ function stripAnsiForHandoff(raw: string): string {
 
 /** Leads that already received the delegation brief (key: `${sessionId}:${herdrId}`). */
 const briefedAgents = new Set<string>();
+/** The routing each briefed lead last received, so a later change reaches it with its next message. */
+const sentRouting = new Map<string, string>();
 
 const DELEGATION_BRIEF_OPEN = '<niu-delegation-policy>';
 const DELEGATION_BRIEF_CLOSE = '</niu-delegation-policy>';
@@ -806,19 +820,19 @@ async function sessionMemoryBrief(sessionId: string, role: string, activePaths?:
   }
 }
 
-/** Where agents must put any git worktree they create: the same `<parent>/.worktrees/<project>` folder niu-heimar uses for session worktrees. */
-function worktreeRuleLines(sessionId: string): string[] {
+/** Agents keep extra worktrees in the same `<parent>/.worktrees/<project>` folder niu-heimar uses for session worktrees. */
+function sessionWorktreePolicy(sessionId: string) {
   const sess = db.getSession(sessionId);
-  if (sess?.workspace_mode === 'directory') return ['- Do not create worktrees unless the user asks. Pass this rule on to workers.'];
-  const project = sess ? projectForSession(sess) : undefined;
-  if (!project) return [];
-  const rawPath = project.type === 'local' ? expandHome(project.path) : project.path;
-  const base = `${path.posix.dirname(rawPath)}/.worktrees/${project.name}`;
-  return [
-    ...(project.type === 'ssh' ? [`- Run all git worktree commands over SSH on ${project.machineId}.`] : []),
-    `- Git worktrees: if you or a worker needs an isolated worktree, always create it under ${base}/ (for example \`git worktree add -b <branch> ${base}/<name>\`). Never create one inside the project folder, reuse the project folder as a "worktree", or use a tool's default location such as .claude/worktrees. Pass this rule on to every worker you delegate to.`,
-  ];
+  if (!sess) return undefined;
+  const project = sess.workspace_mode === 'directory' ? undefined : projectForSession(sess);
+  const rawPath = project && (project.type === 'local' ? expandHome(project.path) : project.path);
+  return worktreePolicy({
+    enabled: !!sess.worktree_enabled,
+    base: project && rawPath ? `${path.posix.dirname(rawPath)}/.worktrees/${project.name}` : null,
+    remoteMachine: project?.type === 'ssh' ? project.machineId : undefined,
+  });
 }
+herdr.worktreePolicy = sessionWorktreePolicy;
 
 async function buildLeadDelegationBrief(sessionId: string, header?: string) {
   const session = db.getSession(sessionId);
@@ -832,7 +846,7 @@ async function buildLeadDelegationBrief(sessionId: string, header?: string) {
     '- Do minor work yourself when that costs fewer tokens than briefing a worker: small edits, quick lookups, short answers and coordination.',
     '- If you spawn workers, say which ones and summarize their results to the user.',
     "- Do NOT run the project's test harness (full test suites, typecheck/build loops) after every change. Only when the user requests /git-stage, first suggest running the test harness and run it before staging if they agree.",
-    ...worktreeRuleLines(sessionId),
+    ...(sessionWorktreePolicy(sessionId)?.rules ?? []),
     ...(hasVault ? [
       '- When the user clearly approves or rejects a proposal in this chat, record it right away so the Notes and Proposals view matches:',
       `  curl -sS -X POST ${hubUrl}/api/vault/notes/<note id>/decision -H 'Content-Type: application/json' -d '{"sessionId":"${sessionId}","decision":"approved|rejected","baseVersion":<version the user saw>}'`,
@@ -1003,7 +1017,7 @@ async function syncHcTerminalToSession(term: HcTerminalInfo): Promise<void> {
       ? 'done'
       : rawStatus;
   const parentNode = term.parent ? nodes.find((n) => n.herdr_id === term.parent) : undefined;
-  const summary =
+  const summary = wasTerminated(term) ? TERMINATED_SUMMARY :
     term.status?.msg ||
     term.title ||
     (term.state === 'finished'
@@ -1195,6 +1209,7 @@ async function ensureSessionLeadTerminal(
     briefedAgents.delete(node.id);
     if (handoff && !spawned.simulated) {
       briefedAgents.add(node.id);
+      sentRouting.set(node.id, routingSignature(sessionId));
       db.deleteSessionHandoff(sessionId);
     }
     emitEvent('session:agents:refresh', { sessionId, lead: node });
@@ -2709,6 +2724,7 @@ async function sessionAgentGraph(sess: SessionRecord | undefined, id: string) {
       restartRequired,
       hc_state: t?.state ?? 'missing',
       status: t ? mapHcTerminalStatus(t) : n.status,
+      ...(wasTerminated(t) ? { summary: TERMINATED_SUMMARY } : {}),
     };
   }));
   return { nodes, edges: data.edges };
@@ -3324,7 +3340,10 @@ app.patch<{
       addDirs: sessionVaultDirs(sess.id),
     }));
     if (replaceFirst && spawned.simulated) return reply.code(502).send({ error: spawned.output });
-    if (handoffTask && !spawned.simulated) briefedAgents.add(`${sess.id}:${spawned.herdrId}`);
+    if (handoffTask && !spawned.simulated) {
+      briefedAgents.add(`${sess.id}:${spawned.herdrId}`);
+      sentRouting.set(`${sess.id}:${spawned.herdrId}`, routingSignature(sess.id));
+    }
 
     const node = db.upsertAgentRun({
       id: `${sess.id}:${spawned.herdrId}`,
@@ -3590,8 +3609,19 @@ app.post<{
         const brief = await buildLeadDelegationBrief(sess.id, mcpLaunches.leadHeader(agent));
         headlessMessage = `${brief.headless}\n\n${promptText}`;
         promptText = `${brief.interactive}\n\n${promptText}`;
+      } else if (sentRouting.has(briefKey) && sentRouting.get(briefKey) !== routingSignature(sess.id)) {
+        const update = [
+          DELEGATION_BRIEF_OPEN,
+          'Agent routing has changed. The policy below replaces the routing policy you were given earlier; your other instructions still apply.',
+          '',
+          delegationPolicy(sess.id),
+          DELEGATION_BRIEF_CLOSE,
+        ].join('\n');
+        headlessMessage = `${update}\n\n${promptText}`;
+        promptText = headlessMessage;
       }
     }
+    const routing = agent.role === 'orchestrator' ? routingSignature(sess.id) : undefined;
     const runId = req.body.runId || `run-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
     const startedAt = Date.now();
     // Legacy session roots can predate the orchestrator role.
@@ -3672,7 +3702,10 @@ app.post<{
       if (res instanceof DirectoryError || res instanceof LeadProviderError) throw res;
       return reply.code(502).send({ error: res.message });
     }
-    if (!slashCommand && !req.body.btw && res.deliveredVia === 'hc-pty') briefedAgents.add(composerKey);
+    if (!slashCommand && !req.body.btw && res.deliveredVia === 'hc-pty') {
+      briefedAgents.add(composerKey);
+      if (routing) sentRouting.set(composerKey, routing);
+    }
     if (req.body.skillSlug) skillsService.recordRun(req.body.skillSlug, true);
     const workingNode = db.upsertAgentRun({
       id: agent.id,

@@ -4,9 +4,9 @@
  */
 
 const TITLE =
-  /^[\s│┃▌]*(Would you like to (?:grant these permissions|run the following command|make the following edits|send input to [^?]*terminal)\b[^?]*\?|Do you want to approve network access\b[^?]*\?|Do you trust the contents of this (?:directory|folder)\?)/;
+  /^[\s│┃▌]*(Would you like to (?:grant these permissions|run the following command|make the following edits|send input to [^?]*terminal)\b[^?]*\?|Do you want to approve network access\b[^?]*\?|Do you trust the contents of this (?:directory|folder)\?|Trust this folder\?)/;
 /** A highlighted menu entry. Quoted text in a conversation rarely has both this and a title above it. */
-const SELECTED = /^[\s│┃▌]*[›❯]\s*[1-9]\.\s+(Yes|No|Allow|Deny|Grant|Decline)\b/i;
+const SELECTED = /^[\s│┃▌]*[›❯]\s*[1-9]\.\s+(Yes|No|Allow|Deny|Grant|Decline|Trust|Back)\b/i;
 /** Shown only while the composer is up, so a prompt above it has already been answered. */
 const COMPOSER = /Ask Codex to do|\? for shortcuts/;
 
