@@ -49,14 +49,6 @@ async function projectIndex(opts: MemoryBriefOptions, projectId: string): Promis
     return row?.domain === domain && row.project_id === projectId && !row.deleted_at && !isArchivedPath(row.rel_path)
       ? row : undefined;
   };
-  const index = current(wikiPageId(projectId, '_index')) ?? current(wikiPageId(projectId, '_index', domain));
-  if (index) {
-    // A deleted or archived note can outlive its source in the generated index.
-    const ids = [...index.markdown.matchAll(/^- \[\[([^|\]]+)/gm)].map(match => match[1]);
-    if (ids.length && ids.every(id => current(id)?.memory_status === 'active')) return index.markdown;
-    if (!ids.length && !index.markdown.includes('more active notes')) return index.markdown;
-  }
-
   // The scoped staleness map lists active memory IDs without writing a wiki page on boot.
   const active = await retrieval.projectStaleness(domain, projectId);
   const notes: MemoryIndexInput[] = [];
@@ -64,6 +56,19 @@ async function projectIndex(opts: MemoryBriefOptions, projectId: string): Promis
     const row = current(id);
     if (row?.memory_type && row.memory_status === 'active') notes.push({ ...row, memory_type: row.memory_type });
   }
+
+  const index = current(wikiPageId(projectId, '_index')) ?? current(wikiPageId(projectId, '_index', domain));
+  if (index) {
+    // A deleted or archived note can outlive its source in the generated index.
+    const ids = [...index.markdown.matchAll(/^- \[\[([^|\]]+)/gm)].map(match => match[1]);
+    // The index is only rebuilt by wiki jobs, so an invariant saved since then is not in it yet.
+    const listed = new Set(ids);
+    if (!notes.some(note => note.memory_type === 'invariant' && !listed.has(note.id))) {
+      if (ids.length && ids.every(id => current(id)?.memory_status === 'active')) return index.markdown;
+      if (!ids.length && !index.markdown.includes('more active notes')) return index.markdown;
+    }
+  }
+
   return compileMemoryIndex(opts.projectName || projectId, notes).markdown;
 }
 

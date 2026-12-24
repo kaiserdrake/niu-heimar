@@ -95,13 +95,13 @@ test('empty-repo bootstrap seeds 4 starter skills and pushes to bare remote', as
   assert.ok(sync.headSha);
 
   const slugs = skills.map((s) => s.slug).sort();
-  assert.deepEqual(slugs, ['/build-check', '/develop', '/dual-review', '/git-stage', '/ui-audit']);
+  assert.deepEqual(slugs, ['/build-check', '/develop', '/dual-review', '/git-stage', '/remember', '/ui-audit']);
 
-  // Verify bare remote received the bootstrap commit with all 5 SKILL.md files
+  // Verify bare remote received the bootstrap commit with all 6 SKILL.md files
   const tree = execFileSync('git', ['--git-dir', env.bareRepo, 'ls-tree', '-r', '--name-only', 'main'], {
     encoding: 'utf8',
   });
-  for (const dir of ['build-check', 'develop', 'dual-review', 'git-stage', 'ui-audit']) {
+  for (const dir of ['build-check', 'develop', 'dual-review', 'git-stage', 'remember', 'ui-audit']) {
     assert.match(tree, new RegExp(`^skills/${dir}/SKILL\\.md$`, 'm'));
   }
 });
