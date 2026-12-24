@@ -52,61 +52,202 @@
 <nav aria-label="Help"><a href="./index.html">Help index</a></nav>
 <main>
 <h1>Plugins</h1>
+<h2 id="overview">Overview</h2>
+<p>A 9hub plugin is a folder of static web files with a <code>manifest.json</code>, built in its own repository with SDK 2.0 (<code>apiVersion</code> 2). You add it on the Plugins page. 9hub is never rebuilt or restarted to add, update or remove a plugin, and it does not run the plugin&#39;s npm install, build or server process. Everything in this guide is available in 9hub and the SDK.</p>
+<p>To build one: get the SDK archive, create the project below, then check, pack and add it.</p>
 <h2 id="create-a-framework-plugin">Create a framework plugin</h2>
-<p>Start a standalone repository. Follow <code>packages/plugin-sdk/README.md</code> to verify and pin the SDK archive in your development dependencies and commit the lockfile. Declare React and the SDK as peers so production uses the host copies. See the first-party builtin AnnotateImg in <code>apps/web/src/plugins/builtin/annotateimg/</code> for a working example using SDK v1.1 APIs.</p>
-<pre><code>import { definePlugin } from &#39;@9hub/plugin-sdk&#39;;
+<p>Use your own repository, dependencies and lockfile. Bundle the SDK and any UI framework into the static files. The working example with a card, settings, storage and tests is <code>packages/plugin-sdk/sample/</code> in the 9hub checkout.</p>
+<h3 id="1-get-the-sdk">1. Get the SDK</h3>
+<p>The archive is <code>packages/plugin-sdk/dist/9hub-plugin-sdk-2.0.0.tgz</code> in the 9hub checkout. Copy it to <code>vendor/</code> in your repository. If the archive is missing, run <code>npm run pack</code> in <code>packages/plugin-sdk</code>; this builds only the SDK, not 9hub.</p>
+<h3 id="2-create-the-project">2. Create the project</h3>
+<pre><code>vendor/9hub-plugin-sdk-2.0.0.tgz
+package.json
+public/manifest.json
+public/index.html
+src/main.ts</code></pre>
+<p><code>package.json</code>:</p>
+<pre><code>{
+  &quot;name&quot;: &quot;niu-plugin-hello&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;private&quot;: true,
+  &quot;type&quot;: &quot;module&quot;,
+  &quot;scripts&quot;: {
+    &quot;build&quot;: &quot;rm -rf dist &amp;&amp; cp -r public dist &amp;&amp; esbuild src/main.ts --bundle --format=iife --target=es2022 --outfile=dist/assets/main.js&quot;,
+    &quot;check&quot;: &quot;npm run build &amp;&amp; 9hub-plugin check dist&quot;,
+    &quot;pack&quot;: &quot;npm run build &amp;&amp; 9hub-plugin pack dist --out release&quot;
+  },
+  &quot;dependencies&quot;: {
+    &quot;@9hub/plugin-sdk&quot;: &quot;file:./vendor/9hub-plugin-sdk-2.0.0.tgz&quot;
+  },
+  &quot;devDependencies&quot;: {
+    &quot;esbuild&quot;: &quot;^0.28.2&quot;
+  }
+}</code></pre>
+<p><code>public/manifest.json</code>:</p>
+<pre><code>{
+  &quot;id&quot;: &quot;hello&quot;,
+  &quot;name&quot;: &quot;Hello&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;apiVersion&quot;: 2,
+  &quot;entry&quot;: &quot;index.html&quot;,
+  &quot;domains&quot;: [&quot;PERSONAL&quot;],
+  &quot;capabilities&quot;: [&quot;ade:cards&quot;],
+  &quot;commands&quot;: [{ &quot;id&quot;: &quot;hello&quot;, &quot;slash&quot;: &quot;/hello&quot;, &quot;title&quot;: &quot;Say hello&quot;, &quot;args&quot;: { &quot;hint&quot;: &quot;[name]&quot; } }]
+}</code></pre>
+<p><code>public/index.html</code>:</p>
+<pre><code>&lt;!doctype html&gt;
+&lt;html lang=&quot;en&quot;&gt;
+&lt;head&gt;&lt;meta charset=&quot;utf-8&quot;&gt;&lt;title&gt;Hello&lt;/title&gt;&lt;/head&gt;
+&lt;body&gt;&lt;script src=&quot;assets/main.js&quot; defer&gt;&lt;/script&gt;&lt;/body&gt;
+&lt;/html&gt;</code></pre>
+<p><code>src/main.ts</code>:</p>
+<pre><code>import { connectPlugin } from &#39;@9hub/plugin-sdk/client&#39;;
 
-export default definePlugin({
-  id: &#39;hello&#39;, name: &#39;Hello&#39;, version: &#39;1.0.0&#39;, apiVersion: 1,
-  domains: [&#39;PERSONAL&#39;], capabilities: [&#39;storage&#39;],
-  commands: [{
-    id: &#39;open&#39;, title: &#39;Say hello&#39;, slash: &#39;/hello&#39;, shortcut: &#39;Alt+H&#39;,
-    run({ host }) {
-      host.openDialog(() =&gt; String(host.storage.get(&#39;greeting&#39;) ?? &#39;Hello&#39;));
+void connectPlugin({
+  commands: {
+    async hello({ rawArgs }, hub) {
+      await hub.cards.publish({ id: &#39;hello&#39;, title: &#39;Hello&#39;, bodyMarkdown: `Hello, ${rawArgs || &#39;world&#39;}`, defaultExpanded: true });
     },
-  }],
+  },
 });</code></pre>
-<p>Add image chip buttons with <code>imageActions</code>, sidebar tabs with <code>panels</code>, or lazy preferences with <code>settings: () =&gt; import(&#39;./Settings&#39;)</code>. Export a default React component receiving <code>{ host }</code>. Keep large editors behind dynamic imports.</p>
-<p>After review, maintainers register the package in <code>apps/web/src/plugins/registry.ts</code> and reserve its ID in the hub&#39;s <code>BUILTIN_PLUGIN_IDS</code>. For a local package the registry change looks like this.</p>
-<pre><code>import hello from &#39;./builtin/hello&#39;;
-export const BUILTINS: readonly PluginManifest[] = [annotateimg, hello];</code></pre>
-<p>AnnotateImg ships as <strong>Built in</strong> through <strong>Settings → Updates</strong>. For vendored plugins, <code>scripts/verify-vendor.mjs</code> verifies each <code>vendor/*.lock.json</code> against its source files, revision, manifest and SDK compatibility, and fails on a <code>vendor/&lt;name&gt;</code> directory without a lockfile.</p>
-<h2 id="host-api-and-security">Host API and security</h2>
-<p>Framework code runs with the app&#39;s privileges. The host rejects undeclared calls to catch mistakes. Code review protects the app because a permission prompt cannot isolate JavaScript running inside it.</p>
-<div class="table"><table><thead><tr><th scope="col">Capability</th><th scope="col">Access</th></tr></thead><tbody>
-<tr><td><code>agents:send</code></td><td><code>agents()</code> and <code>sendToAgent()</code> for the current session</td></tr>
-<tr><td><code>attachments</code></td><td><code>uploadAttachment()</code> and <code>deleteAttachment()</code></td></tr>
-<tr><td><code>skills:read</code></td><td><code>skills()</code> for enabled skills allowed in this domain</td></tr>
-<tr><td><code>storage</code></td><td><code>storage.get()</code> and <code>storage.set()</code> for preferences</td></tr>
-<tr><td><code>ade:cards</code></td><td>Publish and manage ADE cards</td></tr>
-<tr><td><code>windows</code></td><td>Open and manage floating plugin windows</td></tr>
-<tr><td><code>prompt:attach</code></td><td>Append text and attachments to an ADE prompt</td></tr>
+<h3 id="3-build-and-pack">3. Build and pack</h3>
+<pre><code>npm install
+npm run check
+npm run pack</code></pre>
+<p><code>pack</code> writes <code>release/hello-1.0.0.tgz</code> and prints its SHA-256; the archive holds the files at its root. Add the <code>dist</code> folder or an HTTPS link to the archive on the Plugins page, enable it, then type <code>/hello Ada</code>.</p>
+<h3 id="rules-for-the-built-files">Rules for the built files</h3>
+<ul>
+<li><p>All frames load the same <code>entry</code>. Inspect <code>client.frame</code> to choose background, card, window, panel or settings UI. A background frame handles commands and actions; each surface has its own memory, so share data through storage or messages.</p></li>
+<li><p>Scripts must be files in the package. Inline scripts, inline event handlers, <code>eval</code> and scripts from other hosts are blocked. Inline styles work.</p></li>
+<li><p>Bundle a classic script (<code>--format=iife</code>), so the sandboxed frame needs no CORS to load it. Use relative paths.</p></li>
+<li><p>The frame has no origin: do not use <code>localStorage</code>, <code>sessionStorage</code>, IndexedDB or cookies; use <code>hub.storage</code>. Form submission, <code>alert</code>, <code>confirm</code>, pop-ups and direct downloads are blocked.</p></li>
+<li><p>For React, add <code>react</code> and <code>react-dom</code> to your dependencies and build with <code>--jsx=automatic --define:process.env.NODE_ENV=&#39;&quot;production&quot;&#39;</code>.</p></li>
+</ul>
+<h2 id="add-update-and-remove-a-plugin">Add, update and remove a plugin</h2>
+<p>Changing plugins needs a paired browser. With browser pairing turned off (<code>NIU_PAIRING_MODE=off</code>) the Plugins page lists plugins but refuses every change.</p>
+<ul>
+<li><p><strong>Add:</strong> choose <strong>Add plugin</strong> and enter an HTTPS <code>.tgz</code> link, or a folder on the hub machine. A folder is copied, or linked with <strong>Link for development</strong>. The plugin is added switched off.</p></li>
+<li><p><strong>Review:</strong> the review screen shows the name, version, source, fingerprint, capabilities, network hosts, commands, domains and name conflicts, and says when a plugin is linked and therefore not pinned. Nothing runs until you select <strong>Enable</strong>. WORK is a separate checkbox, off by default.</p></li>
+<li><p><strong>Update:</strong> started by you. A release link must stay on the same site, and a copied folder must be the same folder. A new plugin name, release address (even with identical files), capability, host, domain, command name, shortcut or image button waits for your approval; approving does not switch on a domain. A linked plugin serves the folder&#39;s new files at once, without the new permissions until you approve them.</p></li>
+<li><p><strong>Rollback:</strong> an updated copy keeps the previous version, which one click restores.</p></li>
+<li><p><strong>Remove:</strong> deletes 9hub&#39;s copy, never your folder, and asks whether to delete saved preferences. Other browsers delete theirs when they next open 9hub.</p></li>
+</ul>
+<p>A settings surface appears under <strong>Plugin Configuration</strong> while the plugin runs in the current domain.</p>
+<h2 id="manifest">Manifest</h2>
+<p><code>manifest.json</code> is data only. The strict <code>parseManifestV2</code> and <code>parseManifestText</code> exports from <code>@9hub/plugin-sdk/v2</code> are the reference; unknown fields are rejected.</p>
+<pre><code>{
+  &quot;id&quot;: &quot;kanjilearn&quot;,
+  &quot;name&quot;: &quot;Kanji Learn&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;apiVersion&quot;: 2,
+  &quot;entry&quot;: &quot;index.html&quot;,
+  &quot;domains&quot;: [&quot;PERSONAL&quot;],
+  &quot;capabilities&quot;: [&quot;ade:cards&quot;, &quot;storage&quot;],
+  &quot;network&quot;: [&quot;https://media.kanjialive.com&quot;],
+  &quot;commands&quot;: [{
+    &quot;id&quot;: &quot;kanji&quot;, &quot;slash&quot;: &quot;/kanji&quot;, &quot;title&quot;: &quot;Study kanji&quot;,
+    &quot;args&quot;: { &quot;hint&quot;: &quot;[show|next|quiz]&quot;, &quot;choices&quot;: [{ &quot;value&quot;: &quot;next&quot;, &quot;title&quot;: &quot;Next kanji&quot; }] }
+  }],
+  &quot;surfaces&quot;: [{ &quot;id&quot;: &quot;card&quot;, &quot;type&quot;: &quot;card&quot; }, { &quot;id&quot;: &quot;settings&quot;, &quot;type&quot;: &quot;settings&quot; }]
+}</code></pre>
+<div class="table"><table><thead><tr><th scope="col">Field</th><th scope="col">Rules</th></tr></thead><tbody>
+<tr><td><code>id</code>, <code>name</code>, <code>version</code>, <code>apiVersion</code></td><td>Required. ID: lowercase ASCII letters/digits separated by single hyphens, max 64 characters; name: display text, max 64; version: semantic version, max 64; API version: number <code>2</code>.</td></tr>
+<tr><td><code>entry</code></td><td>Required safe relative <code>.html</code> path inside the package; the file must exist.</td></tr>
+<tr><td><code>domains</code></td><td>Required, nonempty, unique values from <code>PERSONAL</code>, <code>WORK</code>, <code>EXTRAS</code>.</td></tr>
+<tr><td><code>capabilities</code></td><td>Required unique list from <code>agents:send</code>, <code>attachments</code>, <code>skills:read</code>, <code>storage</code>, <code>ade:cards</code>, <code>windows</code>, <code>prompt:attach</code>, <code>files:save</code>, <code>links:open</code>; it may be empty.</td></tr>
+<tr><td><code>description</code>, <code>network</code></td><td>Optional description up to 280 characters; up to 10 HTTPS origins. The validator requires plain HTTPS origins with DNS names, no IPs or local names, at most 200 characters each. Host-specific address checks remain the host&#39;s responsibility.</td></tr>
+<tr><td><code>commands</code></td><td>Optional, up to 20. Each has <code>id</code>, <code>title</code>, optional <code>slash</code>, <code>aliases</code>, <code>shortcut</code>, <code>args</code>. IDs are unique; title max 80; up to 4 aliases.</td></tr>
+<tr><td><code>imageActions</code></td><td>Optional, up to 10 unique IDs, each with <code>id</code> and display <code>label</code> up to 40 characters.</td></tr>
+<tr><td><code>surfaces</code></td><td>Optional, up to 10 unique IDs, each with <code>id</code>, <code>type</code> (<code>card</code>, <code>window</code>, <code>panel</code>, <code>settings</code>), optional <code>title</code> up to 80. Panels require a title; at most one settings surface. Card and window surfaces require their matching capability.</td></tr>
 </tbody></table></div>
-<p>Framework plugins also receive <code>session()</code>, <code>theme</code>, <code>notify()</code>, <code>openDialog()</code> and <code>closeDialog()</code>. A host belongs to its opening session and domain. Switching sessions prevents sends through the old host. Blocked agents must receive your answer first. Sending a skill requires both agent and skill capabilities.</p>
-<p><code>@9hub/plugin-sdk</code> v1.1.0 adds these capabilities while retaining <code>API_VERSION = 1</code>. <code>host.theme</code> provides <code>tokens</code>, <code>fontSize</code>, <code>viewScale</code> and optional <code>fontFamily</code>. In addition to the existing colors, <code>ThemeTokens</code> includes optional <code>bgPty</code>, <code>borderSubtle</code>, <code>cyan</code>, <code>green</code>, <code>purple</code> and <code>isLight</code>.</p>
-<h2 id="ade-status-and-content-cards">ADE status and content cards</h2>
-<p>Declare <code>ade:cards</code> and call <code>host.publishCard(card)</code> to get a handle with <code>id</code>, <code>update(patch)</code> and <code>remove()</code>. <code>host.updateCard(id, patch)</code>, <code>removeCard(id)</code> and <code>clearCards()</code> manage the plugin&#39;s cards. Publishing the same ID again updates it in place. Cards belong to the opening session and domain; display is scoped to the active <code>(sessionId, domain)</code>.</p>
-<p>An <code>AdeCardInput</code> requires <code>id</code> and <code>title</code>. It can include a curated <code>icon</code>, <code>accent</code>, <code>badge</code>, <code>subtitle</code>, <code>status</code> (<code>idle</code>, <code>working</code>, <code>ready</code>, <code>done</code>, <code>warning</code>, or <code>error</code>), <code>statusLabel</code>, and <code>actions</code> with IDs, labels and callbacks. Its body can contain <code>bodyMarkdown</code>, <code>images</code>, <code>meta</code> label/value items, or a custom React <code>renderBody</code> for reviewed in-process plugins. <code>collapsible</code>, <code>defaultExpanded</code>, <code>dismissible</code>, <code>onDismiss</code>, and <code>targetHerdrId</code> control presentation and behavior. Cards with body content are collapsible by default and start collapsed; dismiss is enabled by default. The target defaults to the session&#39;s Lead ADE stream.</p>
-<p><code>placement</code> defaults to <code>bottom</code>, snapped to the stream bottom as chat appears above it. <code>sticky</code> uses a viewport-pinned tray; the pin toggle switches non-inline cards between bottom and sticky by default. <code>inline</code> places a card chronologically in the stream. A session holds at most 12 cards and each plugin at most 5 per session; adding beyond a limit evicts the oldest applicable card. Images are sanitized: only base64 PNG, JPEG, JPG, WebP or GIF data images up to 2 MB and same-origin <code>blob:</code> URLs are accepted. Other URLs are removed.</p>
-<h2 id="floating-plugin-windows">Floating plugin windows</h2>
-<p>Declare <code>windows</code> and use <code>host.openWindow(options)</code> with a stable <code>id</code>, <code>title</code> and <code>render(controls)</code> callback. Options include header fields, default and minimum sizes, <code>minimized</code>, <code>onBeforeClose</code> and <code>onStateChange</code>. Reopening an existing ID focuses and restores it. The returned handle offers <code>minimize</code>, <code>restore</code>, <code>focus</code>, <code>close</code> and <code>setHeader</code>; the host also offers <code>focusWindow(id)</code>, <code>minimizeWindow(id)</code> and <code>closeWindow(id)</code>. <code>onBeforeClose</code> can return false to cancel a close.</p>
-<p>Windows can be dragged and collapsed, share the floating-window z-stack, and stack in the bottom-right dock alongside Quick Edit note bars. Double Escape minimizes visible windows. Switching sessions hides windows outside the active <code>(sessionId, domain)</code> and restores them when returning, keeping their mounted canvas or editor state.</p>
-<h2 id="prompt-attachment-bridge">Prompt attachment bridge</h2>
-<p>Declare <code>prompt:attach</code> to use the optional <code>host.attachToPrompt?.(input)</code>. Pass <code>text</code> and/or uploaded <code>ChatAttachment</code> objects in <code>attachments</code> to append them to the active session ADE prompt bar. <code>targetHerdrId</code> defaults to the Lead agent; <code>focusPrompt</code> can request focus. Upload files first with <code>host.uploadAttachment(file)</code> and the <code>attachments</code> capability.</p>
-<p>Keep preferences small. Browser storage uses <code>niu:plugin:&lt;id&gt;:&lt;domain&gt;:</code> to separate plugins and domains. Keep images out of preferences.</p>
-<h2 id="test-a-plugin">Test a plugin</h2>
-<p>Use the SDK testing entry point in your isolated harness. Run the example command and check the rendered greeting.</p>
-<pre><code>import { createFakeHost } from &#39;@9hub/plugin-sdk/testing&#39;;
-import hello from &#39;./src&#39;;
+<p>Display text must be nonempty and excludes control characters, line separators and direction controls. Command shortcuts use modifiers plus an ASCII alphanumeric key, require Ctrl, Alt or Meta, must be unique and cannot claim a 9hub shortcut. Package limits are 25 MiB compressed, 100 MiB unpacked, 5,000 files, 240 UTF-8 bytes per path and 64 KiB for the manifest. Paths cannot escape the package or contain backslashes, empty, dot or dot-dot components. The packer refuses symlinks and special files.</p>
+<p>A <code>name</code> or <code>id</code> that reads as 9hub or Niu-Heimar is refused (case, spaces and punctuation are ignored), and so is the name of a built-in plugin. Look-alike letters from other scripts are not detected, so 9hub also shows the plugin&#39;s ID where you confirm a link or a message.</p>
+<h2 id="commands-and-arguments">Commands and arguments</h2>
+<p>The SDK exports <code>parseCommandArgs</code>, <code>matchSlashCommand</code>, <code>normalizeLabel</code>, <code>labelHead</code> and <code>commandClaims</code> from <code>/v2</code>. The matcher is available in the SDK, the test host and 9hub&#39;s prompts and palette. Installed plugins declare their commands in the manifest and handle them in the background frame.</p>
+<p>Declare <code>args: {}</code> to accept trailing text. Without <code>args</code>, only the exact label matches: <code>/annotate some text</code> remains an ordinary prompt. A command with <code>args</code> must have a <code>slash</code>; optional <code>hint</code> is display text up to 80 characters. Up to 20 optional choices have a one-word <code>value</code> up to 32 characters (no whitespace or double quotes) and display <code>title</code> up to 80; values are unique ignoring case. Choices are suggestions, not validation. Labels are at most 64 characters: slash followed by ASCII letters, digits, <code>_</code> or <code>-</code>, optionally followed by further words of those characters. Labels and each label-plus-choice claim must not collide within the manifest after whitespace and case normalization.</p>
+<p>Matching trims the input, requires a leading slash and a single line, compares whole words case-insensitively with whitespace as separator, and picks the matching label with the most words. A word boundary is required: <code>/kanjix</code> does not match <code>/kanji</code>. <code>rawArgs</code> is the remaining trimmed text with case and quotes preserved. <code>args</code> splits whitespace; double quotes around a whole argument group words, with <code>\&quot;</code> and <code>\\</code> escapes inside. Unclosed or misplaced quotes, single quotes and flags have no special meaning. For example <code>/KANJI add &quot;hello world&quot;</code> yields <code>rawArgs: &#39;add &quot;hello world&quot;&#39;</code> and <code>args: [&#39;add&#39;, &#39;hello world&#39;]</code>.</p>
+<p>Handlers receive <code>CommandInvocation</code>: <code>source</code> is <code>prompt</code>, <code>palette</code> or <code>shortcut</code>; <code>label</code> is the declared matched slash or alias, and may be absent for a command without a slash; <code>rawArgs</code> and <code>args</code> are always present. Shortcuts use empty arguments. 9hub reserves the first word for 9hub and agent CLI commands, then enabled skills, then the first enabled plugin; the SDK matcher alone does not resolve cross-plugin or host ownership. On desktop, Enter runs a matching single-line command; Shift+Enter adds a line. On phones Enter adds a line and Send runs it. After Escape, Enter follows the existing Lead or worker behavior. Prompt text is restored on failure.</p>
+<h2 id="client-and-surfaces">Client and surfaces</h2>
+<pre><code>import { connectPlugin } from &#39;@9hub/plugin-sdk/client&#39;;
 
-const host = createFakeHost({
-  pluginId: hello.id, domain: &#39;PERSONAL&#39;,
-  capabilities: hello.capabilities, enforceCapabilities: true,
-});
-hello.commands[0].run({ host });
-if (host.dialog?.() !== &#39;Hello&#39;) throw new Error(&#39;Unexpected greeting&#39;);</code></pre>
-<p>Try blocked agents, failed sends and a session switch with synthetic data. In the example repo run <code>npm ci</code>, <code>npm run dev</code>, then <code>npm run typecheck</code>, <code>npm test</code> and <code>npm run build</code>. Repeat the checks in 9hub against the host SDK before shipping.</p>
-<p>In the app, check shortcuts and slash commands, disabling, and switching into WORK. Verify that a conflicting shortcut or unsupported API version leaves the plugin listed with a reason and no active contributions.</p>
+const client = await connectPlugin({
+  commands: {
+    async kanji(invocation, hub) {
+      await hub.cards.publish({
+        id: &#39;study&#39;, title: &#39;Study kanji&#39;,
+        surface: { id: &#39;card&#39;, data: { query: invocation.rawArgs }, height: 120 },
+        actions: [{ id: &#39;next&#39;, label: &#39;Next&#39; }],
+      });
+    },
+  },
+  cardActions: { async next({ cardId }, hub) { await hub.cards.update(cardId, { badge: &#39;Next&#39; }); } },
+  setup(client) { client.on(&#39;context&#39;, ({ context }) =&gt; console.log(context.session)); },
+});</code></pre>
+<p>The example requires <code>ade:cards</code> and a declared <code>card</code> surface. <code>connectPlugin</code> waits for the parent handshake, registers handlers before events begin, and returns a <code>PluginClient</code>. Commands, <code>imageActions</code> and <code>cardActions</code> are maps keyed by IDs and run in the background. Image handlers receive <code>{ name, mimeType, data: Blob, attachmentId?, targetHerdrId? }</code>. <code>setup</code> registers listeners; <code>beforeClose</code> can return false for a guarded window. Calls reject with <code>HubError</code> and a <code>code</code> on failure.</p>
+<p><code>client.frame</code> identifies the background or <code>{ role: &#39;surface&#39;, surface: { id, type }, instance }</code>. <code>client.context</code> contains session, authorized agents and skills, theme, <code>networkAllowed</code> and forwarded shortcuts. <code>client.data</code> contains surface data; <code>client.viewState</code> is restored state. Use <code>client.on(event, listener)</code> for <code>context</code>, <code>surface.data</code>, <code>visibility</code>, <code>window.state</code>, <code>card.dismiss</code>, <code>message</code>, <code>storage.changed</code> or <code>ping</code>; it returns an unsubscribe function. The listener and each action handler receive a <code>hub</code> bound to their starting session. A call after a session or domain change is refused; <code>client.for(session)</code> explicitly binds operations. <code>client.close()</code> closes the connection.</p>
+<div class="table"><table><thead><tr><th scope="col">Interface</th><th scope="col">Purpose and capability</th></tr></thead><tbody>
+<tr><td><code>hub.cards.publish(card)</code>, <code>update(id, patch)</code>, <code>remove(id)</code>, <code>clear()</code></td><td><code>ade:cards</code>. Card requires <code>id</code> and <code>title</code>; optional badge, status, placement, Markdown, images, metadata, actions and a declared card surface with data. Actions are IDs handled in the background, not callbacks or React nodes.</td></tr>
+<tr><td><code>hub.windows.open(input)</code>, <code>update</code>, <code>focus</code>, <code>minimize</code>, <code>close</code></td><td><code>windows</code>. Open needs <code>id</code>, <code>title</code>, <code>surfaceId</code>; it can carry header, sizes and data. Reopening an ID focuses it. In the window frame, <code>client.setCloseGuard(true)</code> invokes <code>beforeClose</code> for user close; programmatic close does not.</td></tr>
+<tr><td><code>hub.storage.get/set/delete/keys</code></td><td><code>storage</code>. Asynchronous JSON values scoped by plugin and domain, in the browser. Other frames receive <code>storage.changed</code>.</td></tr>
+<tr><td><code>hub.attachments.upload(blob, name)</code>, <code>delete(id)</code></td><td><code>attachments</code>. Returned metadata includes ID, name, MIME type, size and image flag, never a hub path. Only attachments uploaded or given to the plugin may be used or deleted.</td></tr>
+<tr><td><code>hub.prompt.attach({ text, attachmentIds, targetHerdrId, focusPrompt })</code></td><td><code>prompt:attach</code>. Adds to the prompt; the user sends it. 9hub announces the addition and marks added text in the prompt.</td></tr>
+<tr><td><code>hub.agents.send(herdrId, { message, attachmentIds, skillSlug })</code></td><td><code>agents:send</code>; returns false if the user declines. Each message requires user confirmation; the dialog shows the plugin ID, and lets you view each attachment and see which ones the plugin created. Agent and skill context is empty without <code>agents:send</code> and <code>skills:read</code> respectively; sending a <code>skillSlug</code> also requires <code>skills:read</code>.</td></tr>
+<tr><td><code>hub.notify(message, kind)</code>, <code>hub.messages.send(data, to?)</code></td><td>Notifications and messages to other frames in the same session; messages return the number delivered. Target can specify <code>role: &#39;background&#39;</code>, <code>surface</code> and <code>instance</code>.</td></tr>
+<tr><td><code>hub.files.save(name, blob)</code>, <code>hub.links.open(url)</code></td><td><code>files:save</code> and <code>links:open</code>. Return a boolean. Both require user activation where reported, and must come from the surface that has the keyboard, or from the background frame while it runs a command, card action or image action the user started. Otherwise they fail with <code>gesture</code>. Links must be HTTPS and require confirmation.</td></tr>
+</tbody></table></div>
+<p><code>hub.prompt.attach</code> and <code>hub.agents.send</code> turn CRLF and CR line endings into LF, and refuse text that contains invisible characters (control, format and similar characters other than newline and tab; single emoji joiners and variation selectors are allowed) with <code>bad_request</code>. <code>hub.agents.send</code> also fails with <code>unavailable</code> while the agent is waiting for your answer. The test host does neither the line-ending change nor the invisible-character check, and does not check where a file save or link comes from.</p>
+<p>A <code>panel</code> surface appears in the right sidebar and a <code>window</code> surface in a floating window; 9hub draws the header with the plugin&#39;s name. A manifest&#39;s <code>imageActions</code> appear as buttons on image attachments in the prompts.</p>
+<h3 id="keyboard-focus">Keyboard focus</h3>
+<p>A surface frame has the keyboard only after the user chose it: a mouse click in it, a tap, or Tab. 9hub marks the frame that has it. A script that takes the keyboard by itself, or in a frame that is hidden or scrolled out of sight, loses it again, and after three times in a minute the frame is closed with a Restart option. 9hub lays a transparent cover over each frame until the mouse reaches it; on a touch screen the first tap only chooses the frame. A card is at least 24 CSS pixels high. Do not rely on <code>autofocus</code> or <code>focus()</code> before the user is in your frame, and save files or open links from the frame the user clicked, not by passing a message to another one.</p>
+<h3 id="card-and-window-fields">Card and window fields</h3>
+<p>Unknown fields are refused, and TypeScript reports them with <code>tsc --noEmit</code> (esbuild does not).</p>
+<div class="table"><table><thead><tr><th scope="col">Object</th><th scope="col">Fields</th></tr></thead><tbody>
+<tr><td>Card</td><td><code>id</code>, <code>title</code>, <code>badge</code>, <code>subtitle</code>, <code>icon</code>, <code>accent</code>, <code>status</code>, <code>statusLabel</code>, <code>placement</code>, <code>pinnable</code>, <code>collapsible</code>, <code>defaultExpanded</code>, <code>dismissible</code>, <code>targetHerdrId</code>, <code>bodyMarkdown</code>, <code>images</code>, <code>meta</code>, <code>actions</code>, <code>surface</code></td></tr>
+<tr><td><code>status</code></td><td><code>idle</code>, <code>working</code>, <code>ready</code>, <code>done</code>, <code>warning</code>, <code>error</code></td></tr>
+<tr><td><code>placement</code></td><td><code>inline</code>, <code>bottom</code>, <code>sticky</code></td></tr>
+<tr><td><code>accent</code></td><td><code>blue</code>, <code>cyan</code>, <code>green</code>, <code>yellow</code>, <code>red</code>, <code>purple</code></td></tr>
+<tr><td><code>images</code> item</td><td><code>source</code> (raster <code>Blob</code>, <code>data:image/...;base64,</code> URL or <code>{ attachmentId }</code>), <code>alt</code>, <code>caption</code>, <code>width</code>, <code>height</code></td></tr>
+<tr><td><code>meta</code> item</td><td><code>label</code>, <code>value</code></td></tr>
+<tr><td><code>actions</code> item</td><td><code>id</code>, <code>label</code>, <code>icon</code>, <code>variant</code> (<code>default</code>, <code>primary</code>, <code>danger</code>), <code>disabled</code></td></tr>
+<tr><td><code>surface</code></td><td><code>id</code> (a declared <code>card</code> surface), <code>data</code>, <code>height</code></td></tr>
+<tr><td>Window</td><td><code>id</code>, <code>surfaceId</code>, <code>title</code>, <code>subtitle</code>, <code>icon</code>, <code>badge</code>, <code>badgeTone</code> (<code>muted</code>, <code>blue</code>, <code>yellow</code>, <code>green</code>, <code>red</code>), <code>defaultSize</code> and <code>minSize</code> (<code>{ width, height }</code>), <code>minimized</code>, <code>data</code></td></tr>
+</tbody></table></div>
+<p>Card and window <code>icon</code> values are the SDK&#39;s <code>AdeCardIcon</code> names; your editor lists them.</p>
+<p><code>client.setViewState(json)</code> saves per-surface state across reloads; <code>null</code> clears it. Card frames automatically report height, and can call <code>client.resize(height)</code>. The browser client reports activity, forwards host shortcuts and applies theme CSS variables <code>--hub-*</code>; <code>applyTheme: false</code> disables theme application. Call <code>preventDefault()</code> on a key event to retain a forwarded shortcut locally. 9hub acts on the listed shortcut, not on the key values the frame reports, and only shortly after the user clicked or typed; this includes Escape.</p>
+<p>Limits include 5 cards and 4 windows per session, 3 actions and 8 raster images per card, 2 MiB per card image, 16 KiB card Markdown, 32 KiB JSON frame data, 8 KiB view state, 16 KiB prompt or agent message, and 10 attachments per message. A plugin may upload 100 MiB of attachments per hour in each open 9hub page; deleting does not give any back. Storage allows 200 keys, 128 characters per key, 192 KiB per value and 1 MiB per plugin/domain. Requests allow 256 KiB JSON plus blobs up to 25 MiB, with depth 16 and 10,000 payload nodes; rate and pending-request limits also apply. See <code>LIMITS</code>, <code>TIMEOUTS</code> and <code>RATE_LIMITS</code> in <code>/v2</code> for the exact checks.</p>
+<h2 id="react-and-testing">React and testing</h2>
+<p><code>@9hub/plugin-sdk/react</code> exports <code>PluginClientProvider</code>, <code>useHub</code>, <code>useHubContext</code>, <code>useSurfaceData</code>, <code>useHubEvent</code>, <code>useStorage</code> and <code>useViewState</code>. Wrap the UI in <code>&lt;PluginClientProvider client={client}&gt;</code>. <code>useStorage(key, initial)</code> returns <code>[value, set, { loading, error }]</code>; updates are optimistic and errors are reported. <code>useViewState(initial)</code> returns <code>[value, set]</code>. Bundle React with the plugin.</p>
+<pre><code>import { createTestHost } from &#39;@9hub/plugin-sdk/test-host&#39;;
+import { background } from &#39;./plugin&#39;;
+import manifest from &#39;./manifest.json&#39;;
+
+const host = createTestHost({ manifest });
+await host.start(background);
+await host.runCommandText(&#39;/kanji next&#39;);
+console.log(host.cards.get(&#39;study&#39;));
+host.close();</code></pre>
+<p>Use the actual manifest and handlers for your plugin, with <code>background</code> being the options you pass to <code>connectPlugin</code>, exported from a module without DOM code. The test host simulates the protocol; it does not replace trying the plugin in 9hub. <code>runCommandText</code> returns false when no command matches; <code>runCommand</code> accepts an explicit invocation. <code>openSurface</code>, <code>clickCardAction</code>, <code>runImageAction</code>, <code>requestWindowClose</code> and <code>switchSession</code> exercise other paths. Inspect <code>cards</code>, <code>windows</code>, <code>storage</code>, <code>sends</code>, <code>prompts</code>, <code>notifications</code>, <code>events</code> and <code>refused</code>. Supply fixtures and a <code>confirm</code> callback to test declined sends. Rate limiting is off by default; pass a limiter from <code>createRateLimiter</code> to test it. See the SDK sample tests for a complete example.</p>
+<h2 id="security-and-work">Security and WORK</h2>
+<p>9hub uses sandboxed frames and a private message channel, checks requests for shape, size, rate, capability, session and domain, and gives each surface separate memory. You review a plugin&#39;s declared capabilities, hosts and domains before enabling it. A declared network origin can receive data the plugin sees. A page can also ask the browser to look up or connect to a host early with <code>rel=dns-prefetch</code> or <code>rel=preconnect</code>; whether the frame policy stops that has not been tested. A plugin cannot assume access to the hub page, API, cookies, credentials or terminals. These limits are not airtight: they have been checked in Chromium only, not in Firefox, Safari or iOS. Add only plugins whose author you trust.</p>
+<p>WORK requires a separate user opt-in and a <code>WORK</code> domain declaration; the declared network hosts are removed in WORK. That narrows what a plugin can send; it does not guarantee that nothing leaves. Keep personal MCPs <code>github</code> and <code>notebooklm-mcp</code> and the <code>gh</code> CLI blocked in WORK. Agent sends require confirmation of the full message and target each time. No plugin server process is managed by 9hub.</p>
+<p>Browser limits plugin authors will meet:</p>
+<ul>
+<li><p>There is no WebRTC. 9hub adds a short guard to every package script that removes it, because a content security policy does not stop it. The guard is a mitigation, not a guarantee. A <code>&lt;script crossorigin&gt;</code> without <code>type=&quot;module&quot;</code> does not run.</p></li>
+<li><p>The background frame is hidden and must not take the keyboard focus; 9hub stops a frame that does.</p></li>
+<li><p>The screen lock removes every frame. Surfaces load again after unlocking and the background starts again on its next use, so keep anything that must survive in storage or view state.</p></li>
+<li><p>A frame that stops responding is removed along with the plugin&#39;s other frames.</p></li>
+<li><p>A frame cannot leave the plugin&#39;s files: 9hub&#39;s page policy blocks it, and the hub refuses <code>/api</code>, <code>/mcp</code> and <code>/ws</code> requests from a sandboxed frame where the browser says so (HTTPS or localhost).</p></li>
+</ul>
+<h2 id="migrating-from-the-v1-vendored-plan">Migrating from the v1 vendored plan</h2>
+<ol>
+<li><p>Move plugin source, data and build to its own repository. Replace the host registration, <code>vendor/</code> lock and host rebuild plan with a static package added on the Plugins page.</p></li>
+<li><p>Depend on the SDK 2.0 archive as a normal dependency and bundle it and the plugin&#39;s framework. Do not use a host React or SDK peer as the runtime contract.</p></li>
+<li><p>Replace <code>definePlugin</code> functions and React <code>renderBody</code>/window render callbacks with <code>manifest.json</code>, background handlers and surface frames. Replace <code>host.publishCard</code> with <code>hub.cards.publish</code>, window handles with <code>hub.windows</code> methods, and component settings with a declared settings surface.</p></li>
+<li><p>Replace synchronous preferences or direct <code>localStorage</code> with asynchronous <code>hub.storage</code>; use surface view state for transient reload state. Move image and prompt operations to the typed attachment bridge. Declare network origins needed for media and handle WORK without them.</p></li>
+<li><p>Declare <code>args</code> on commands that accept text, use <code>invocation.rawArgs</code> or <code>invocation.args</code>, and validate plugin-specific values. Test with <code>createTestHost</code>, then check and pack the static directory. Then add the folder or archive on the Plugins page and check it in 9hub; the test host does not stand in for that.</p></li>
+</ol>
+<h2 id="built-in-plugins-api-v1">Built-in plugins: API v1</h2>
+<p>AnnotateImg remains built in and runs inside the 9hub page with <code>apiVersion: 1</code>; v1 is closed to new external plugins. Its in-process <code>definePlugin</code>, <code>PluginHost</code>, React render functions and <code>@9hub/plugin-sdk/testing</code> fake host remain separate from the v2 frame interface. In-page code has the app&#39;s privileges, so capability wrappers catch mistakes but do not replace code review.</p>
 </main>
 </body>
 </html>

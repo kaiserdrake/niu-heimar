@@ -6,7 +6,8 @@
     "moduleResolution": "Bundler",
     "paths": {
       "@9hub/plugin-sdk": ["../../packages/plugin-sdk/src/index.ts"],
-      "@9hub/plugin-sdk/testing": ["../../packages/plugin-sdk/src/testing.ts"]
+      "@9hub/plugin-sdk/testing": ["../../packages/plugin-sdk/src/testing.ts"],
+      "@9hub/plugin-sdk/v2": ["../../packages/plugin-sdk/src/v2/index.ts"]
     },
     "jsx": "react-jsx",
     "strict": true,

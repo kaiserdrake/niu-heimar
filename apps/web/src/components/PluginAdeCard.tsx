@@ -31,6 +31,8 @@ import { MarkdownText } from './notes/Markdown';
 import { SearchRevealContext } from '../lib/transcriptSearch';
 import { traceImageUrl } from '../lib/traceImages';
 import { PluginBoundary } from '../plugins/PluginBoundary';
+import { PluginMarkdown } from '../plugins/frame/PluginMarkdown';
+import { PluginSurface } from '../plugins/frame/PluginSurface';
 import { validatePluginImageSrc, type PluginCardRecord } from '../plugins/pluginCards';
 import type { ThemePalette } from '../theme';
 
@@ -256,7 +258,9 @@ export function PluginAdeCard({
   const hasMarkdown = Boolean(card.bodyMarkdown && card.bodyMarkdown.trim().length > 0);
   const hasMeta = Boolean(card.meta && card.meta.length > 0);
   const hasCustomBody = typeof card.renderBody === 'function';
-  const hasBody = safeImages.length > 0 || hasMarkdown || hasMeta || hasCustomBody;
+  const installed = record.installed;
+  const surface = installed?.input.surface;
+  const hasBody = safeImages.length > 0 || hasMarkdown || hasMeta || hasCustomBody || Boolean(surface);
   const collapsible = card.collapsible !== false;
 
   const searchRevealed = Boolean(
@@ -315,6 +319,7 @@ export function PluginAdeCard({
   };
 
   const handleDismiss = () => {
+    installed?.onDismiss();
     if (onDismiss) {
       onDismiss(record);
     } else {
@@ -345,6 +350,16 @@ export function PluginAdeCard({
         {/* Left cluster: icon + plugin title + mono badge + subtitle */}
         <div className="flex items-center gap-2 min-w-0">
           {renderCardIcon(card.icon, accentHex)}
+          {/* Drawn by 9hub, so that an installed plugin cannot pass for it. */}
+          {installed && (
+            <span
+              className="text-[length:calc(var(--niu-font-size)*0.9)] font-mono px-1.5 rounded shrink-0"
+              style={{ border: `1px solid ${t.borderSubtle}`, color: t.textMuted }}
+              title="From an installed plugin"
+            >
+              {installed.pluginName}
+            </span>
+          )}
           <span className="font-semibold truncate" style={{ color: t.textPrimary }}>
             {card.title}
           </span>
@@ -496,7 +511,9 @@ export function PluginAdeCard({
 
           {hasMarkdown && card.bodyMarkdown && (
             <div className="min-w-0 leading-relaxed" style={{ color: t.textPrimary }}>
-              <MarkdownText text={card.bodyMarkdown} t={t} />
+              {installed
+                ? <PluginMarkdown text={card.bodyMarkdown} t={t} pluginName={installed.pluginName} pluginId={record.pluginId} />
+                : <MarkdownText text={card.bodyMarkdown} t={t} />}
             </div>
           )}
 
@@ -516,6 +533,19 @@ export function PluginAdeCard({
                 </span>
               ))}
             </div>
+          )}
+
+          {surface && (
+            <PluginSurface
+              key={surface.id}
+              t={t}
+              pluginId={record.pluginId}
+              surfaceId={surface.id}
+              type="card"
+              instance={card.id}
+              data={surface.data}
+              height={surface.height}
+            />
           )}
 
           {hasCustomBody && card.renderBody && (

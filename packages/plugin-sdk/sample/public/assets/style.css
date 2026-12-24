@@ -1,0 +1,17 @@
+body {
+  margin: 0;
+  color: var(--hub-text-primary);
+  font: var(--hub-font-size, 14px) var(--hub-font-family, sans-serif);
+}
+#app { padding: 8px; }
+ul { margin: 0; padding: 0; list-style: none; }
+li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 0; }
+button, input {
+  font: inherit;
+  color: var(--hub-text-primary);
+  background: var(--hub-bg-main);
+  border: 1px solid var(--hub-border);
+  border-radius: 4px;
+  padding: 2px 8px;
+}
+input { width: 6em; }

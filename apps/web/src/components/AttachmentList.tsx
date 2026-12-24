@@ -76,9 +76,9 @@ export function AttachmentList({
           )}
           {att.isImage && imageTarget && imageFile && actions.map(action => (
             <button type="button" className="text-[11px] hover:underline" style={{ color: t.cyan }}
-              key={action.id} onClick={() => {
+              key={action.id} title={`${action.pluginName} plugin`} onClick={() => {
                 const file = imageFile(att.id);
-                if (file) action.run({ file, name: att.name, attachmentId: att.id }, imageTarget, onRemove);
+                if (file) action.run({ file, name: att.name, attachmentId: att.id }, imageTarget, onRemove, att);
               }}>
               {action.label}
             </button>

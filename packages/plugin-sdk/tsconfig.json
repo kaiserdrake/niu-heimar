@@ -1,12 +1,19 @@
 {
   "compilerOptions": {
     "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "NodeNext",
+    "moduleResolution": "NodeNext",
     "strict": true,
     "skipLibCheck": true,
-    "declaration": true,
-    "rootDir": "src",
-    "outDir": "dist/lib"
+    "noEmit": true,
+    "types": ["node"],
+    "paths": {
+      "@9hub/plugin-sdk/client": ["./src/v2/client.ts"],
+      "@9hub/plugin-sdk/react": ["./src/v2/react.ts"],
+      "@9hub/plugin-sdk/test-host": ["./src/v2/testHost.ts"],
+      "@9hub/plugin-sdk/v2": ["./src/v2/index.ts"]
+    }
   },
-  "include": ["src"]
+  "include": ["src", "test", "sample/src"]
 }

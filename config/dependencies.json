@@ -56,6 +56,18 @@
       "authHint": "Install the hub workspace dependencies from the repository root."
     },
     {
+      "id": "hub-plugins",
+      "name": "Plugin installer (tar reader and built plugin SDK)",
+      "category": "runtime",
+      "required": true,
+      "checkCmd": "node -e \"require('tar').Parser\" && test -f packages/plugin-sdk/dist/lib/v2/pack.js",
+      "install": {
+        "linux": "npm install --workspace apps/hub && npm --workspace apps/hub run build:sdk",
+        "darwin": "npm install --workspace apps/hub && npm --workspace apps/hub run build:sdk"
+      },
+      "authHint": "Install the hub workspace dependencies and build the plugin SDK from the repository root."
+    },
+    {
       "id": "tailscale",
       "name": "Tailscale (optional tailnet access)",
       "category": "runtime",

@@ -4,11 +4,19 @@ import type {
   PluginWindowHeaderPatch,
   PluginWindowOptions,
 } from '@9hub/plugin-sdk';
+import type { Payload } from '@9hub/plugin-sdk/v2';
 
 export interface PluginWindowOwner {
   pluginId: string;
   sessionId: string;
   domain: DomainName;
+}
+
+/** What only a window of an installed plugin (protocol v2) carries: it is drawn around a surface frame. */
+export interface InstalledWindowInfo {
+  pluginName: string;
+  surfaceId: string;
+  data?: Payload;
 }
 
 export interface PluginWindowRecord {
@@ -23,6 +31,7 @@ export interface PluginWindowRecord {
   focusSeq: number;
   minimizeSeq: number;
   openedAt: number;
+  installed?: InstalledWindowInfo;
 }
 
 export interface PluginWindowFilter {
@@ -63,6 +72,7 @@ function notifyState(record: PluginWindowRecord, open: boolean): void {
 export function openPluginWindow(
   owner: PluginWindowOwner,
   options: PluginWindowOptions,
+  installed?: InstalledWindowInfo,
 ): PluginWindowRecord {
   const key = pluginWindowKey(owner.pluginId, options.id, owner.sessionId);
   const existingIdx = windows.findIndex((w) => w.key === key);
@@ -74,6 +84,7 @@ export function openPluginWindow(
     const updated: PluginWindowRecord = {
       ...existing,
       options: { ...options },
+      installed,
       minimized,
       focused,
       focusSeq: focused ? existing.focusSeq + 1 : existing.focusSeq,
@@ -100,6 +111,7 @@ export function openPluginWindow(
     focusSeq: focused ? 1 : 0,
     minimizeSeq: 0,
     openedAt: Date.now(),
+    installed,
   };
 
   const next = focused
@@ -128,6 +140,42 @@ export function updatePluginWindow(
   next[idx] = updated;
   setWindows(next);
   return updated;
+}
+
+/** Changes the header and data of an installed plugin's window. A header field set to undefined is cleared. */
+export function updateInstalledPluginWindow(
+  owner: Pick<PluginWindowOwner, 'pluginId' | 'sessionId'>,
+  windowId: string,
+  patch: PluginWindowHeaderPatch & { data?: Payload },
+): PluginWindowRecord | null {
+  const key = pluginWindowKey(owner.pluginId, windowId, owner.sessionId);
+  const existing = windows.find((w) => w.key === key);
+  if (!existing?.installed) return null;
+
+  const { data, ...header } = patch;
+  const updated: PluginWindowRecord = {
+    ...existing,
+    // A window cannot lose its title.
+    options: { ...existing.options, ...header, title: header.title ?? existing.options.title },
+    installed: 'data' in patch ? { ...existing.installed, data } : existing.installed,
+  };
+  setWindows(windows.map((w) => (w.key === key ? updated : w)));
+  return updated;
+}
+
+/**
+ * Records that the user is inside a window, without moving the keyboard: `focusPluginWindow` would
+ * take it back from the window's frame.
+ */
+export function markPluginWindowFocused(
+  owner: Pick<PluginWindowOwner, 'pluginId' | 'sessionId'>,
+  windowId: string,
+): void {
+  const key = pluginWindowKey(owner.pluginId, windowId, owner.sessionId);
+  const existing = windows.find((w) => w.key === key);
+  if (!existing || existing.focused || existing.minimized) return;
+  setWindows(windows.map((w) => (w.key === key ? { ...w, focused: true } : w.focused ? { ...w, focused: false } : w)));
+  notifyState({ ...existing, focused: true }, true);
 }
 
 export function focusPluginWindow(

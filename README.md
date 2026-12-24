@@ -16,7 +16,7 @@ Self-hosted Multi-LLM Agentic IDE built on **`herdr-core` (`hc`)**, Fastify, SQL
   - `research` (projectless) -> Gemini (`gemini-4-hydrogen`), auto-deleted after 7 days unless archived
 - **Obsidian-Style Notes & Proposals Vault**: Markdown notes with `[[wikilinks]]`, backlinks, revision diffs, and proposal approval gates.
 - **Installable Skills**: `/slug` triggers in chat, 4-step Creation Wizard, Hub guard & static review verification, and usage statistics.
-- **Custom Right-Sidebar UI Plugins**: Register any local/remote web app in `config/plugins.json` with `postMessage` tab-title alert forwarding (see `docs/PLUGIN_SPEC.md`).
+- **Plugins**: Add a sandboxed plugin on the Plugins page from an HTTPS `.tgz` link or a folder on the hub machine, review what it asks for, then enable it, without rebuilding 9hub. AnnotateImg is built in. See `docs/PLUGIN_SPEC.md` for what is implemented and tested.
 - **Command Palette (`Ctrl+Space`)**: Switch views (`/view chat`, `/view terminal`, `/view diff`, `/view git`, `/view tmux`, `/view proposals`, `/skills`, `/research`) or annotate a screenshot (`/annotate`) while leaving `/` free for skills and terminal paths.
 - **Screenshot annotation**: In an active session outside Research, press `Alt+A` and paste, drop, or choose an image. Click for a pin or drag for a box, add comments, choose a live agent, and press `Ctrl+Enter`. You can also choose **Annotate** on an image in a lead or worker prompt. Sending removes that image and keeps your draft.
 

@@ -13,6 +13,8 @@ import { PtySessions, addTab, fail, isPty, missing, newId, panes, pending, slug,
 
 export function allowedOrigin(origin?: string) {
   if (!origin) return true;
+  // Sandboxed frames send "null". A NIU_PUBLIC_URL without a web origin must not admit them.
+  if (origin === 'null') return false;
   try {
     if (process.env.NIU_PUBLIC_URL && new URL(process.env.NIU_PUBLIC_URL).origin === origin) return true;
   } catch { /* Ignore an invalid public URL. */ }

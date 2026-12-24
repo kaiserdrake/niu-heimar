@@ -87,7 +87,8 @@ export interface SettingsViewProps {
 }
 
 /** Help is not a tab: it opens the static pages in a browser tab. */
-const HELP_URL = `${import.meta.env.BASE_URL}help/`;
+// The file is named: neither Vite nor an older hub serves index.html for a folder.
+const HELP_URL = `${import.meta.env.BASE_URL}help/index.html`;
 
 const SETTINGS_NAV: Array<{ id: SettingsTabId; label: string; icon: typeof Palette }> = [
   { id: 'look', label: 'Look', icon: Palette },

@@ -1,0 +1,18 @@
+{
+  "name": "niu-plugin-tally",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node build.mjs",
+    "pack": "npm run build && 9hub-plugin pack dist --out release"
+  },
+  "dependencies": {
+    "@9hub/plugin-sdk": "file:../dist/9hub-plugin-sdk-2.0.0.tgz"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "typescript": "^5.7.2"
+  }
+}

@@ -523,6 +523,7 @@ export function SubAgentsContextPanel({
                 key={pl.id}
                 type="button"
                 onClick={() => setMode(tabKey)}
+                title={'pluginName' in pl ? `${pl.pluginName} plugin` : undefined}
                 className="px-2 py-0.5 rounded-md font-medium shrink-0 flex items-center gap-1"
                 style={{
                   backgroundColor: isAct ? t.bgElevated : 'transparent',

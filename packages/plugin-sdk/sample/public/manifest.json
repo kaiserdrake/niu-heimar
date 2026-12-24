@@ -1,0 +1,26 @@
+{
+  "id": "tally",
+  "name": "Tally",
+  "version": "1.0.0",
+  "apiVersion": 2,
+  "description": "Count things from the prompt bar",
+  "entry": "index.html",
+  "domains": ["PERSONAL", "EXTRAS"],
+  "capabilities": ["ade:cards", "storage"],
+  "commands": [{
+    "id": "tally",
+    "slash": "/tally",
+    "title": "Count something",
+    "args": {
+      "hint": "[show|reset|name]",
+      "choices": [
+        { "value": "show", "title": "Show counts" },
+        { "value": "reset", "title": "Reset counts" }
+      ]
+    }
+  }],
+  "surfaces": [
+    { "id": "card", "type": "card" },
+    { "id": "settings", "type": "settings" }
+  ]
+}

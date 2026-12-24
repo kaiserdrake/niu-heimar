@@ -38,11 +38,13 @@ import {
   type GeometryBounds,
   type Size,
 } from '../lib/windowGeometry';
+import { PluginSurface } from './frame/PluginSurface';
 import { PluginBoundary } from './PluginBoundary';
 import { usePlugins } from './PluginProvider';
 import {
   closePluginWindow,
   focusPluginWindow,
+  markPluginWindowFocused,
   minimizePluginWindow,
   requestMinimizeVisiblePluginWindows,
   restorePluginWindow,
@@ -224,7 +226,27 @@ function PluginWindowItem({
     [handleMinimize, handleRestore, handleFocus, owner, record.windowId],
   );
 
-  const icon = renderWindowIcon(record.options.icon, t.blue);
+  const { installed } = record;
+  const session = useMemo(
+    () => ({ id: record.sessionId, domain: record.domain }),
+    [record.sessionId, record.domain],
+  );
+  // A click inside a frame reaches neither the window nor the page.
+  const handleFrameFocus = useCallback(() => {
+    raiseFloatingWindow(windowKey);
+    markPluginWindowFocused(owner, record.windowId);
+  }, [owner, record.windowId, windowKey]);
+
+  const windowIcon = renderWindowIcon(record.options.icon, t.blue);
+  // An installed plugin is named next to its own title, so that it cannot pass for 9hub.
+  const icon = installed ? (
+    <>
+      {windowIcon}
+      <span className="text-[11px] shrink-0 whitespace-nowrap" style={{ color: t.textMuted }}>
+        {installed.pluginName}
+      </span>
+    </>
+  ) : windowIcon;
   const badgeColor = resolveBadgeColor(record.options.badgeTone, t);
 
   return (
@@ -250,7 +272,11 @@ function PluginWindowItem({
         rootRef={rootRef}
         onRaise={() => {
           if (isActive && !record.focused && !record.minimized) {
-            focusPluginWindow(owner, record.windowId);
+            const focused = document.activeElement;
+            // Focusing the window would take the keyboard back from the frame the user just entered.
+            if (focused?.tagName === 'IFRAME' && rootRef.current?.contains(focused))
+              markPluginWindowFocused(owner, record.windowId);
+            else focusPluginWindow(owner, record.windowId);
           }
         }}
         onMinimize={handleMinimize}
@@ -260,11 +286,25 @@ function PluginWindowItem({
         }}
       >
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-          <PluginBoundary name={pluginName} disable={disablePlugin}>
-            <Suspense fallback={null}>
-              <RenderPluginWindow render={record.options.render} controls={controls} />
-            </Suspense>
-          </PluginBoundary>
+          {installed ? (
+            <PluginSurface
+              t={t}
+              pluginId={record.pluginId}
+              surfaceId={installed.surfaceId}
+              type="window"
+              instance={record.windowId}
+              data={installed.data}
+              session={session}
+              visible={isActive && !record.minimized}
+              onFocus={handleFrameFocus}
+            />
+          ) : (
+            <PluginBoundary name={pluginName} disable={disablePlugin}>
+              <Suspense fallback={null}>
+                <RenderPluginWindow render={record.options.render} controls={controls} />
+              </Suspense>
+            </PluginBoundary>
+          )}
         </div>
       </FloatingWindowFrame>
     </div>
@@ -285,7 +325,12 @@ export function PluginWindowLayer({ sessionId, domain, t }: PluginWindowLayerPro
     [rows],
   );
 
-  const windows = usePluginWindows({ pluginIds: activePluginIds });
+  const all = usePluginWindows();
+  // Windows of installed plugins are closed by the frame manager once their plugin is off.
+  const windows = useMemo(
+    () => all.filter((w) => w.installed || activePluginIds.has(w.pluginId)),
+    [all, activePluginIds],
+  );
 
   useEffect(() => ensureFocusTracking(), []);
 

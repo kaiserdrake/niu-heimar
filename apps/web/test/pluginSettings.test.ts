@@ -31,7 +31,7 @@ test('the guide renders headings, a capability table and escaped fenced examples
   assert.match(html, /font-bold[^>]*>Create a framework plugin/);
   assert.match(html, /<table/);
   assert.match(html, /agents:send/);
-  assert.equal((html.match(/<pre /g) ?? []).length, 3);
-  assert.match(html, /\(\) =&gt;/); // the guide has no <script> example, so check escaping on an arrow function
+  assert.equal((html.match(/<pre /g) ?? []).length, 9);
+  assert.match(html, /=&gt;/); // the guide has no <script> example, so check escaping on an arrow function
   assert.doesNotMatch(html, /<script>/);
 });

@@ -1,4 +1,5 @@
-import { useSlashCommands } from '../plugins/PluginProvider';
+import { usePluginCommands } from '../plugins/PluginProvider';
+import type { CommandRun } from '../plugins/hostCommands';
 import React, { useCallback, useState, useEffect, useMemo, useRef } from 'react';
 import {
   Loader2,
@@ -14,6 +15,10 @@ import { ActivitySprite } from './ActivitySprite';
 import { AttachmentList } from '../components/AttachmentList';
 import { INLINE_MENTION, INLINE_SLASH, isCompletedSlash, matchesQuery, modelMentions } from '../lib/suggest';
 import { getPromptTokenStyle, tokenizePrompt } from '../lib/promptHighlight';
+import {
+  enterRunsCommand, promptCommand, promptRows, startPromptCommand, suggestPluginRows, type PluginCommandRow,
+} from '../lib/pluginSuggest';
+import { dropPluginTextMarks, usePluginTextSources } from '../plugins/frame/promptMarks';
 
 export interface PromptSlashCommand {
   id: string;
@@ -26,6 +31,7 @@ export interface PromptSlashCommand {
 
 type SlashSuggestion =
   | { kind: 'command'; id: string; label: string; desc: string; badge: string; insert?: string; run: () => void }
+  | { kind: 'plugin'; id: string; label: string; desc: string; badge: string; row: PluginCommandRow }
   | { kind: 'route'; id: string; label: string; desc: string; badge: string; insert: string }
   | { kind: 'skill'; id: string; label: string; desc: string; badge: string; skill: SkillRecord }
   | { kind: 'model'; id: string; label: string; desc: string; badge: string; insert: string };
@@ -94,7 +100,8 @@ export function HerdrTerminalPromptBar({
   onQueuedAttachmentsConsumed?: (seq: number) => void;
   t: ThemeTokens;
 }) {
-  const pluginCommands = useSlashCommands();
+  const pluginCommands = usePluginCommands();
+  const pluginText = usePluginTextSources(value);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -155,7 +162,7 @@ export function HerdrTerminalPromptBar({
       tokenizePrompt(value, {
         skills: enabledSkills,
         routing,
-        commandLabels: [...pluginCommands, ...slashCommands].map((cmd) => cmd.label),
+        commandLabels: [...promptRows(pluginCommands), ...slashCommands].map((cmd) => cmd.label),
       }),
     [value, enabledSkills, routing, pluginCommands, slashCommands],
   );
@@ -219,6 +226,13 @@ export function HerdrTerminalPromptBar({
     const { isStart, query: q, queryNoSlash: qNoSlash } = slashContext;
     const items: SlashSuggestion[] = [];
 
+    const plugin = value.startsWith('/') && !value.includes('\n') ? suggestPluginRows(pluginCommands, value) : null;
+    const pluginItems = (plugin?.rows ?? []).map((row): SlashSuggestion => (
+      { kind: 'plugin', id: `cmd:${row.id}`, label: row.label, desc: row.desc, badge: 'CMD', row }
+    ));
+    // Once a plugin command has its arguments, nothing else applies.
+    if (plugin?.exclusive) return pluginItems.slice(0, 14);
+
     if (slashContext.mention) {
       for (const m of modelMentions(routing)) {
         if (!matchesQuery(`${m.name} ${m.provider} ${m.roles.join(' ')}`, qNoSlash)) continue;
@@ -236,7 +250,8 @@ export function HerdrTerminalPromptBar({
 
     // CMD suggestions only when "/" is at the start of the prompt
     if (isStart) {
-      for (const cmd of [...pluginCommands, ...slashCommands]) {
+      items.push(...pluginItems);
+      for (const cmd of slashCommands) {
         const hay = `${cmd.label} ${cmd.desc}`.toLowerCase();
         if (matchesQuery(hay, qNoSlash) || cmd.label.toLowerCase().startsWith(q)) {
           items.push({
@@ -290,9 +305,30 @@ export function HerdrTerminalPromptBar({
     // Entries that start with what was typed come first, so Enter picks them.
     const startsWithQuery = (item: SlashSuggestion) => Number(item.label.toLowerCase().startsWith(q));
     return items.sort((a, b) => startsWithQuery(b) - startsWithQuery(a)).slice(0, 14);
-  }, [slashContext, pluginCommands, slashCommands, routing, enabledSkills]);
+  }, [slashContext, value, pluginCommands, slashCommands, routing, enabledSkills]);
 
-  const applySuggestion = (item: SlashSuggestion) => {
+  const runPluginCommand = async (run: () => CommandRun) => {
+    setPromptError(null);
+    const started = await startPromptCommand(run, {
+      text: value,
+      set: onChange,
+      current: () => textareaRef.current?.value,
+    });
+    if (!started) setPromptError('The command did not start because the session or plugin changed.');
+  };
+
+  const applySuggestion = (item: SlashSuggestion, viaTab = false) => {
+    if (item.kind === 'plugin') {
+      const { complete } = item.row;
+      if (viaTab && complete) {
+        onChange(complete);
+        setCaretPos(complete.length);
+        textareaRef.current?.focus();
+        return;
+      }
+      void runPluginCommand(() => item.row.run('prompt'));
+      return;
+    }
     if (item.kind === 'command') {
       if (item.insert) {
         onChange(item.insert);
@@ -390,10 +426,9 @@ export function HerdrTerminalPromptBar({
   const triggerSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!canSend) return;
-    const command = pluginCommands.find(cmd => cmd.label.toLowerCase() === value.trim().toLowerCase());
+    const command = promptCommand(pluginCommands, value);
     if (command) {
-      onChange('');
-      command.run();
+      await runPluginCommand(command);
       return;
     }
     const toSend = attachments.map(item => item.attachment);
@@ -402,7 +437,7 @@ export function HerdrTerminalPromptBar({
     // Session prompts clear optimistically. Research manages its own draft.
     if (sessionId) onChange('');
     try {
-      if (await onSubmit(e, value, toSend) !== false) return;
+      if (await onSubmit(e, value, toSend) !== false) return dropPluginTextMarks(value);
     } catch (err) {
       setPromptError(err instanceof Error ? err.message : String(err));
     }
@@ -436,12 +471,14 @@ export function HerdrTerminalPromptBar({
         const picked = slashSuggestions[selectedSuggestIdx] || slashSuggestions[0];
         if (picked) {
           e.preventDefault();
-          applySuggestion(picked);
+          applySuggestion(picked, e.key === 'Tab');
           return;
         }
       }
     }
-    if ((e.ctrlKey || e.metaKey || (compact && !e.shiftKey && !e.altKey)) && e.key === 'Enter') {
+    const runsCommand = slashSuggestions.length === 0
+      && enterRunsCommand(e, { mobile: isMobile, dismissed: slashDismissed }, pluginCommands, value);
+    if (runsCommand || ((e.ctrlKey || e.metaKey || (compact && !e.shiftKey && !e.altKey)) && e.key === 'Enter')) {
       e.preventDefault();
       if (canSend) triggerSubmit();
     }
@@ -505,7 +542,7 @@ export function HerdrTerminalPromptBar({
             {slashSuggestions.map((item, idx) => {
               const active = idx === selectedSuggestIdx;
               const badgeColor =
-                item.kind === 'command' ? t.cyan : item.kind === 'route' ? t.blue : item.kind === 'model' ? t.green : t.purple;
+                item.kind === 'command' || item.kind === 'plugin' ? t.cyan : item.kind === 'route' ? t.blue : item.kind === 'model' ? t.green : t.purple;
               return (
                 <button
                   key={item.id}
@@ -649,6 +686,11 @@ export function HerdrTerminalPromptBar({
             border: `1px solid ${isDragging ? accentColor || t.blue : t.border}`,
           }}
         >
+          {pluginText && (
+            <div role="status" className="text-[11px]" style={{ color: t.yellow }}>
+              Includes text added by {pluginText}. Read it before sending.
+            </div>
+          )}
           {(attachments.length > 0 || uploading || promptError) && (
             <div className="space-y-1.5 pb-1" style={{ borderBottom: `1px solid ${t.borderSubtle}` }}>
               <AttachmentList

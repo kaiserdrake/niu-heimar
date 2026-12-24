@@ -12,6 +12,7 @@ import { agentToken, registerSessionMcpRoutes } from './mcp/sessionRoutes.js';
 import { redactSecrets } from './guard.js';
 import { parseBlockedTerminalPrompt } from './promptParse.js';
 import { registerPluginRoutes } from './pluginRoutes.js';
+import { appPageCsp, ASSET_PREFIX, hubCors, registerInstalledPlugins } from './plugins/index.js';
 import { latestLeadRun, sessionAttention, statusDrifted } from './sessionWaiting.js';
 import { createProjectSession, missingWorktreeError } from './sessionWorktree.js';
 import crypto from 'node:crypto';
@@ -1299,15 +1300,7 @@ const app = Fastify({
   // Vault note ids contain `/` and arrive URL-encoded in one segment.
   routerOptions: { maxParamLength: 1024 },
 });
-await app.register(cors, {
-  origin: (origin, cb) => {
-    if (allowedOrigin(origin)) {
-      cb(null, true);
-      return;
-    }
-    cb(new Error("Origin not allowed by niu-heimar CORS"), false);
-  },
-});
+await app.register(cors, () => hubCors());
 await app.register(websocket);
 registerPairing(app);
 instructions.register(app, projectsById);
@@ -2483,6 +2476,10 @@ function checkAutomationConnections(sessionId: string) {
 }
 
 registerPluginRoutes(app, path.join(ROOT_DIR, 'config'));
+registerInstalledPlugins(app, {
+  stateDir: expandHome(process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide'),
+  onChange: id => emitEvent('plugins:changed', { id }),
+});
 
 app.get('/api/sessions', async () => ({ sessions: db.listSessions() }));
 
@@ -5188,12 +5185,22 @@ const MIME_TYPES: Record<string, string> = {
 
 if (fs.existsSync(WEB_DIST_DIR)) {
   app.setNotFoundHandler((req, reply) => {
-    if (req.method !== "GET" || req.url.startsWith("/api/") || req.url.startsWith("/ws/")) {
+    // A missing plugin file is a 404, never the app page.
+    if (req.method !== "GET" || req.url.startsWith("/api/") || req.url.startsWith("/ws/") ||
+        req.url.startsWith(ASSET_PREFIX.slice(0, -1))) {
       return reply.code(404).send({ error: "Not found" });
     }
     const urlPath = req.url.split("?")[0] || "/";
     const relPath = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
     const resolved = path.resolve(WEB_DIST_DIR, relPath);
+    // A static folder such as help/ has its own index; without this it would open the app.
+    const folderIndex = path.join(resolved, "index.html");
+    if (resolved.startsWith(WEB_DIST_DIR + path.sep) && fs.existsSync(folderIndex)) {
+      // The trailing slash keeps the page's relative links inside the folder.
+      if (!urlPath.endsWith("/")) return reply.redirect(`/${path.relative(WEB_DIST_DIR, resolved)}/`);
+      return reply.code(200).header("Content-Security-Policy", appPageCsp(req))
+        .type(MIME_TYPES[".html"]).send(fs.readFileSync(folderIndex));
+    }
     const target =
       resolved.startsWith(WEB_DIST_DIR + path.sep) &&
       fs.existsSync(resolved) &&
@@ -5201,6 +5208,7 @@ if (fs.existsSync(WEB_DIST_DIR)) {
         ? resolved
         : path.join(WEB_DIST_DIR, "index.html");
     const ext = path.extname(target).toLowerCase();
+    if (ext === ".html") reply.header("Content-Security-Policy", appPageCsp(req));
     return reply
       .code(200)
       .type(MIME_TYPES[ext] || "application/octet-stream")

@@ -1,18 +1,65 @@
 {
   "name": "@9hub/plugin-sdk",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "type": "module",
   "main": "src/index.ts",
   "types": "src/index.ts",
   "exports": {
-    ".": { "types": "./dist/lib/index.d.ts", "import": "./dist/lib/index.js" },
-    "./testing": { "types": "./dist/lib/testing.d.ts", "import": "./dist/lib/testing.js" }
+    ".": {
+      "types": "./dist/lib/index.d.ts",
+      "import": "./dist/lib/index.js"
+    },
+    "./testing": {
+      "types": "./dist/lib/testing.d.ts",
+      "import": "./dist/lib/testing.js"
+    },
+    "./v2": {
+      "types": "./dist/lib/v2/index.d.ts",
+      "import": "./dist/lib/v2/index.js"
+    },
+    "./pack": {
+      "types": "./dist/lib/v2/pack.d.ts",
+      "import": "./dist/lib/v2/pack.js"
+    },
+    "./client": {
+      "types": "./dist/lib/v2/client.d.ts",
+      "import": "./dist/lib/v2/client.js"
+    },
+    "./react": {
+      "types": "./dist/lib/v2/react.d.ts",
+      "import": "./dist/lib/v2/react.js"
+    },
+    "./test-host": {
+      "types": "./dist/lib/v2/testHost.d.ts",
+      "import": "./dist/lib/v2/testHost.js"
+    }
   },
-  "files": ["src", "dist/lib"],
-  "peerDependencies": { "react": "^18.3.1" },
+  "bin": {
+    "9hub-plugin": "./dist/lib/v2/cli.js"
+  },
+  "files": [
+    "src",
+    "dist/lib"
+  ],
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.18",
+    "react": "^18.3.1",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -p tsconfig.json",
     "test": "tsx --test test/*.test.ts",
-    "pack": "tsc && npm pack --pack-destination dist"
+    "build": "tsc -p tsconfig.build.json",
+    "pack": "node scripts/pack-sdk.mjs"
   }
 }

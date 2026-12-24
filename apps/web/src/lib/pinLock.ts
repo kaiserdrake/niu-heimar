@@ -75,14 +75,18 @@ function emit(): void {
   listeners.forEach((l) => l());
 }
 
+export function subscribeLock(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/** True unless the screen is locked or waiting for a first PIN. */
+export const isUnlocked = (): boolean => snapshot.mode === 'open';
+
 export function useLock(): LockSnapshot {
-  return useSyncExternalStore(
-    (l) => {
-      listeners.add(l);
-      return () => listeners.delete(l);
-    },
-    () => snapshot
-  );
+  return useSyncExternalStore(subscribeLock, () => snapshot);
 }
 
 export async function refreshAuth(): Promise<void> {
@@ -201,6 +205,11 @@ function activity(): boolean {
   return false;
 }
 
+/** Input that the page cannot see, i.e. inside a plugin frame. Counts against the idle lock. */
+export function noteActivity(): void {
+  activity();
+}
+
 function installGuards(): void {
   window.addEventListener(
     'keydown',
@@ -212,7 +221,8 @@ function installGuards(): void {
         return;
       }
       const lockShortcut = (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.code === 'KeyL';
-      if (lockShortcut || activity()) {
+      // A key event made by script (e.g. a shortcut passed on from a plugin frame) is not activity.
+      if (lockShortcut || (e.isTrusted && activity())) {
         e.preventDefault();
         e.stopImmediatePropagation();
         if (lockShortcut) lockNow();

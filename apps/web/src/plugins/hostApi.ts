@@ -50,6 +50,55 @@ export function preferences(id: string, domain: DomainName, storage: Pick<Storag
   };
 }
 
+type Scope = NonNullable<HostState['session']>;
+
+/** The agents of one session, the preferred one first. Shared by both plugin APIs. */
+export function sessionAgents(agents: readonly AgentNode[], scope: Scope, preferred?: string) {
+  return agents.filter(a => a.session_id === scope.id && a.role !== 'orchestrator-parked')
+    .map(a => ({ herdrId: a.herdr_id, name: a.name, role: a.role, provider: a.provider,
+      model: a.model, status: a.status, live: a.hc_state === 'live', blocked: a.status === 'blocked' }))
+    .sort((a, b) => Number(b.herdrId === preferred) - Number(a.herdrId === preferred));
+}
+
+/** The skills switched on in the session's domain. */
+export function domainSkills(skills: readonly SkillRecord[], scope: Scope) {
+  return skills.filter(sk => {
+    if (sk.enabled !== 1) return false;
+    try {
+      const domains = JSON.parse(sk.domains_json);
+      return Array.isArray(domains) && domains.includes(scope.domain);
+    } catch { return false; }
+  }).map(({ id, name, slug }) => ({ id, name, slug }));
+}
+
+/** Only the colours and sizes a plugin may see. */
+export function pluginTheme(theme: HostState['theme']): HostState['theme'] {
+  const t = theme.tokens;
+  return {
+    fontSize: theme.fontSize,
+    viewScale: theme.viewScale,
+    fontFamily: theme.fontFamily,
+    tokens: {
+      bgMain: t.bgMain,
+      bgChrome: t.bgChrome,
+      bgElevated: t.bgElevated,
+      bgPty: t.bgPty,
+      border: t.border,
+      borderSubtle: t.borderSubtle,
+      textPrimary: t.textPrimary,
+      textSecondary: t.textSecondary,
+      textMuted: t.textMuted,
+      blue: t.blue,
+      cyan: t.cyan,
+      green: t.green,
+      purple: t.purple,
+      yellow: t.yellow,
+      red: t.red,
+      isLight: t.isLight,
+    },
+  };
+}
+
 export function createHost(manifest: PluginManifest, current: () => HostState,
   dialog: Pick<PluginHost, 'openDialog' | 'closeDialog'>, preferred?: string,
   storage = localStorage): PluginHost {
@@ -69,22 +118,11 @@ export function createHost(manifest: PluginManifest, current: () => HostState,
   }
   function agents() {
     const scope = session();
-    if (!scope) return [];
-    return current().agents.filter(a => a.session_id === scope.id && a.role !== 'orchestrator-parked')
-      .map(a => ({ herdrId: a.herdr_id, name: a.name, role: a.role, provider: a.provider,
-        model: a.model, status: a.status, live: a.hc_state === 'live', blocked: a.status === 'blocked' }))
-      .sort((a, b) => Number(b.herdrId === preferred) - Number(a.herdrId === preferred));
+    return scope ? sessionAgents(current().agents, scope, preferred) : [];
   }
   function skills() {
     const scope = session();
-    if (!scope) return [];
-    return current().skills.filter(sk => {
-      if (sk.enabled !== 1) return false;
-      try {
-        const domains = JSON.parse(sk.domains_json);
-        return Array.isArray(domains) && domains.includes(scope.domain);
-      } catch { return false; }
-    }).map(({ id, name, slug }) => ({ id, name, slug }));
+    return scope ? domainSkills(current().skills, scope) : [];
   }
   return wrapHost({
     ...dialog, session, agents, skills,
@@ -113,33 +151,7 @@ export function createHost(manifest: PluginManifest, current: () => HostState,
     },
     notify: (...args) => current().notify(...args),
     storage: preferences(manifest.id, owner.domain, storage),
-    get theme() {
-      const theme = current().theme;
-      const t = theme.tokens;
-      return {
-        fontSize: theme.fontSize,
-        viewScale: theme.viewScale,
-        fontFamily: theme.fontFamily,
-        tokens: {
-          bgMain: t.bgMain,
-          bgChrome: t.bgChrome,
-          bgElevated: t.bgElevated,
-          bgPty: t.bgPty,
-          border: t.border,
-          borderSubtle: t.borderSubtle,
-          textPrimary: t.textPrimary,
-          textSecondary: t.textSecondary,
-          textMuted: t.textMuted,
-          blue: t.blue,
-          cyan: t.cyan,
-          green: t.green,
-          purple: t.purple,
-          yellow: t.yellow,
-          red: t.red,
-          isLight: t.isLight,
-        },
-      };
-    },
+    get theme() { return pluginTheme(current().theme); },
     publishCard(card: AdeCardInput): AdeCardHandle {
       const scope = requireSessionScope();
       publishPluginCard({ pluginId: manifest.id, sessionId: scope.id, domain: scope.domain }, card);

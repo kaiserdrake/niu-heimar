@@ -83,7 +83,9 @@ import { ArcSpinner } from './components/ArcSpinner';
 import { CommandPalette, filterPaletteCommands, type PaletteCommand, type PaletteMode } from './components/CommandPalette';
 import { LeadModelSelector } from './components/LeadModelSelector';
 import { shortcutBlocked } from './plugins/registry';
+import { pluginPaletteRows } from './lib/pluginSuggest';
 import { PluginProvider, usePluginRuntime } from './plugins/PluginProvider';
+import { refreshInstalledPlugins } from './plugins/installedApi';
 import { PluginWindowLayer } from './plugins/PluginWindowLayer';
 import {
   clearSessionPluginCards,
@@ -1596,6 +1598,8 @@ export default function App() {
       }
       if (event === 'pty:changed') {
         emitPtyChanged(p as PtyChangedPayload);
+      } else if (event === 'plugins:changed') {
+        void refreshInstalledPlugins();
       } else if (event === 'skills:updated') {
         void loadSkills();
       } else if (event === 'skills:sync') {
@@ -1943,6 +1947,7 @@ export default function App() {
       setActiveRunsByKey({});
       setResearchRefreshingIds({});
       setRunningAutomationIds({});
+      void refreshInstalledPlugins();
       void loadResearchTopics();
       void loadAutomations();
       setFilesDirtySeq((n) => n + 1);
@@ -4049,7 +4054,8 @@ export default function App() {
     },
   ];
   const paletteCommands = useMemo(() => {
-    const base = filterPaletteCommands([...runtime.commands, ...allPaletteCommands], paletteQuery);
+    const plugins = pluginPaletteRows(runtime.commands, paletteQuery);
+    const base = filterPaletteCommands([...plugins.rows, ...allPaletteCommands], paletteQuery);
     const trimmed = paletteQuery.trim();
     const runMatch = /^\/?run(?:\s+([\s\S]*))?$/i.exec(trimmed);
     if (runMatch) {
@@ -4067,7 +4073,7 @@ export default function App() {
       }
     }
     const resMatch = /^\/?research(?:\s+([\s\S]*))?$/i.exec(trimmed);
-    if (!resMatch) return base;
+    if (!resMatch) return plugins.typed ? [plugins.typed, ...base] : base;
 
     const arg = (resMatch[1] || '').trim();
     const argLower = arg.toLowerCase();

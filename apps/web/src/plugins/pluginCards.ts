@@ -6,6 +6,7 @@ import type {
   AdeCardPlacement,
   DomainName,
 } from '@9hub/plugin-sdk';
+import type { CardInput } from '@9hub/plugin-sdk/v2';
 
 export const MAX_CARDS_PER_PLUGIN = 5;
 export const MAX_CARDS_PER_SESSION = 12;
@@ -17,6 +18,14 @@ export interface PluginCardOwner {
   domain: DomainName;
 }
 
+/** What only a card of an installed plugin (protocol v2) carries. */
+export interface InstalledCardInfo {
+  pluginName: string;
+  /** What the plugin sent, with later updates merged in. */
+  input: CardInput;
+  onDismiss(): void;
+}
+
 export interface PluginCardRecord {
   key: string;
   pluginId: string;
@@ -26,6 +35,8 @@ export interface PluginCardRecord {
   placement: AdeCardPlacement;
   userPinned?: boolean;
   anchorBlockId?: string;
+  /** Set for installed plugins: the card is drawn with their limits. */
+  installed?: InstalledCardInfo;
   createdAt: number;
   updatedAt: number;
 }
@@ -136,7 +147,7 @@ function enforceCardinality(
 export function publishPluginCard(
   owner: PluginCardOwner,
   input: AdeCardInput,
-  opts?: { anchorBlockId?: string },
+  opts?: { anchorBlockId?: string; installed?: InstalledCardInfo },
 ): PluginCardRecord {
   const key = pluginCardKey(owner.pluginId, owner.sessionId, input.id);
   const now = Date.now();
@@ -155,6 +166,7 @@ export function publishPluginCard(
     const transitioningToInline = nextPlacement === 'inline' && existing.placement !== 'inline';
     const updated: PluginCardRecord = {
       ...existing,
+      installed: opts?.installed,
       card: { ...sanitizedCard, placement: nextPlacement },
       placement: nextPlacement,
       userPinned: nextPlacement === 'inline' ? false : existing.userPinned,
@@ -178,6 +190,7 @@ export function publishPluginCard(
     card: sanitizedCard,
     placement,
     anchorBlockId: placement === 'inline' ? opts?.anchorBlockId : undefined,
+    installed: opts?.installed,
     createdAt: now,
     updatedAt: now,
   };

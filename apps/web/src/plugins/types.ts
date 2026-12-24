@@ -18,9 +18,8 @@ export interface PluginRow {
   capabilities: PluginManifest['capabilities'];
   domains: DomainName[];
 }
-export interface RegisteredPanel {
-  id: string;
-  title: string;
-  row: PluginRow;
-  panel: { type: 'react'; render: Extract<PluginPanel, { type: 'component' }>['render'] };
-}
+/** A sidebar panel: of a built-in plugin, or a surface frame of an installed one. */
+export type RegisteredPanel = { id: string; title: string } & (
+  | { row: PluginRow; panel: { type: 'react'; render: Extract<PluginPanel, { type: 'component' }>['render'] } }
+  | { pluginId: string; pluginName: string; surfaceId: string }
+);

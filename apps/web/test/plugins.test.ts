@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { matchSlashCommand } from '@9hub/plugin-sdk';
 import { createFakeHost } from '@9hub/plugin-sdk/testing';
 import type { AgentMessage, PluginManifest } from '@9hub/plugin-sdk';
-import { activePlugins, BUILTINS, BUILTIN_PLUGIN_IDS, matchesShortcut, mergePlugins, shortcutBlocked, slashCommands } from '../src/plugins/registry';
+import { activePlugins, BUILTINS, BUILTIN_PLUGIN_IDS, matchesShortcut, mergePlugins, shortcutBlocked } from '../src/plugins/registry';
 import { createHost, type HostState } from '../src/plugins/hostApi';
 import { guardPlugin, PluginBoundary } from '../src/plugins/PluginBoundary';
 import type { PluginConfig } from '../src/plugins/types';
@@ -60,10 +61,10 @@ test('both slash names and the image action open the editor', async () => {
   const agent = { herdrId: 't1', role: 'lead', provider: 'codex', name: 'Lead', model: '',
     status: 'working', live: true, blocked: false };
   const host = createFakeHost({ agents: [agent] });
-  const commands = slashCommands([...editor.commands!], '/ANNO');
-  assert.deepEqual(commands.map(c => c.label), ['/annotate', '/annotateimg']);
-  for (const command of commands) {
-    await command.run({ host });
+  for (const text of ['/ANNOTATE', '/annotateimg']) {
+    const match = matchSlashCommand(text, editor.commands!);
+    assert.ok(match);
+    await match.command.run({ host });
     assert.ok(host.windows.has('editor'));
     host.closeWindow('editor');
   }

@@ -1,29 +1,39 @@
 import type { ComponentType, ReactNode } from 'react';
+import { commandErrors, MAX_COMMAND_TITLE, type CommandInvocation, type PluginCommandArgs } from './commands.js';
+import {
+  CAPABILITIES,
+  DOMAINS,
+  isDisplayText,
+  isSemver,
+  PLUGIN_ID,
+  shortcutKey,
+  type AdeCardAccent,
+  type AdeCardIcon,
+  type AdeCardPlacement,
+  type AdeCardStatus,
+  type AgentTarget,
+  type Capability,
+  type DomainName,
+  type SkillRecord,
+  type ThemeInfo,
+} from './shared.js';
+
+export * from './commands.js';
+export { isDisplayText, shortcutKey } from './shared.js';
+export type {
+  AdeCardAccent,
+  AdeCardIcon,
+  AdeCardPlacement,
+  AdeCardStatus,
+  AgentTarget,
+  Capability,
+  DomainName,
+  SkillRecord,
+  ThemeInfo,
+  ThemeTokens,
+} from './shared.js';
 
 export const API_VERSION = 1;
-const domains = ['PERSONAL', 'WORK', 'EXTRAS'] as const;
-const capabilities = [
-  'agents:send',
-  'attachments',
-  'skills:read',
-  'storage',
-  'ade:cards',
-  'windows',
-  'prompt:attach',
-] as const;
-export type DomainName = typeof domains[number];
-export type Capability = typeof capabilities[number];
-
-export interface AgentTarget {
-  herdrId: string;
-  name: string;
-  role: string;
-  provider: string;
-  model: string;
-  status: string;
-  live: boolean;
-  blocked: boolean;
-}
 
 export interface ChatAttachment {
   id: string;
@@ -34,47 +44,6 @@ export interface ChatAttachment {
   url: string;
   isImage: boolean;
 }
-
-export interface SkillRecord {
-  id: string;
-  slug: string;
-  name: string;
-}
-
-export interface ThemeTokens {
-  bgMain: string;
-  bgChrome: string;
-  bgElevated: string;
-  bgPty?: string;
-  border: string;
-  borderSubtle?: string;
-  textPrimary: string;
-  textSecondary: string;
-  textMuted: string;
-  blue: string;
-  cyan?: string;
-  green?: string;
-  purple?: string;
-  yellow: string;
-  red: string;
-  isLight?: boolean;
-}
-
-export type AdeCardStatus = 'idle' | 'working' | 'ready' | 'done' | 'warning' | 'error';
-export type AdeCardPlacement = 'inline' | 'bottom' | 'sticky';
-export type AdeCardAccent = 'blue' | 'cyan' | 'green' | 'yellow' | 'red' | 'purple';
-
-/** Curated icon keys mapped by host to lucide-react icons so cards stay crisp and theme-safe. */
-export type AdeCardIcon =
-  | 'sparkles'
-  | 'image'
-  | 'pencil'
-  | 'terminal'
-  | 'file'
-  | 'check'
-  | 'alert'
-  | 'puzzle'
-  | 'layers';
 
 export interface AdeCardAction {
   id: string;
@@ -214,7 +183,7 @@ export interface PluginHost {
   openDialog(render: () => ReactNode): void;
   closeDialog(): void;
   storage: { get(key: string): unknown; set(key: string, value: unknown): void };
-  theme: { tokens: ThemeTokens; fontSize: number; viewScale: number; fontFamily?: string };
+  theme: ThemeInfo;
   publishCard(card: AdeCardInput): AdeCardHandle;
   updateCard(id: string, patch: AdeCardPatch): void;
   removeCard(id: string): void;
@@ -240,7 +209,17 @@ export interface PluginCommand {
   aliases?: readonly string[];
   title: string;
   shortcut?: string;
-  run(ctx: PluginContext): void | Promise<void>;
+  /**
+   * Opts the command into text after its label. `{}` is enough. Without it the command runs only
+   * when the label is typed alone, and `/label some text` stays an ordinary prompt.
+   */
+  args?: PluginCommandArgs;
+  run(ctx: PluginCommandContext): void | Promise<void>;
+}
+
+export interface PluginCommandContext extends PluginContext {
+  /** Always set by hosts on SDK 1.2.0 or later. Absent on older hosts. */
+  invocation?: CommandInvocation;
 }
 
 export interface ImageAction {
@@ -280,28 +259,17 @@ export function isCompatible(manifest: Pick<PluginManifest, 'apiVersion'>): bool
   return manifest.apiVersion === API_VERSION;
 }
 
-const slug = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\w.-]+))?(?:\+([\w.-]+))?$/;
-
-function validVersion(version: string) {
-  const match = semver.exec(version);
-  if (!match) return false;
-  const [, , , , pre, build] = match;
-  return [pre, build].every(part => !part || part.split('.').every(id => /^[A-Za-z0-9-]+$/.test(id)))
-    && !pre?.split('.').some(id => /^0\d+$/.test(id));
-}
-
 export function validateManifest(manifest: unknown): string[] {
   if (!manifest || typeof manifest !== 'object') return ['Expected a manifest object'];
   const m = manifest as PluginManifest;
   const errors: string[] = [];
-  if (typeof m.id !== 'string' || !slug.test(m.id)) errors.push('Invalid plugin id');
+  if (typeof m.id !== 'string' || !PLUGIN_ID.test(m.id)) errors.push('Invalid plugin id');
   if (typeof m.name !== 'string' || !m.name.trim()) errors.push('Missing plugin name');
-  if (typeof m.version !== 'string' || !validVersion(m.version)) errors.push('Expected a semantic version');
+  if (typeof m.version !== 'string' || !isSemver(m.version)) errors.push('Expected a semantic version');
   if (!isCompatible(m)) errors.push('Unsupported apiVersion');
-  if (!Array.isArray(m.domains) || !m.domains.length || m.domains.some(d => !domains.includes(d)))
+  if (!Array.isArray(m.domains) || !m.domains.length || m.domains.some(d => !DOMAINS.includes(d)))
     errors.push('Invalid domains');
-  if (!Array.isArray(m.capabilities) || m.capabilities.some(c => !capabilities.includes(c)))
+  if (!Array.isArray(m.capabilities) || m.capabilities.some(c => !CAPABILITIES.includes(c)))
     errors.push('Invalid capabilities');
 
   if (m.panels !== undefined && (!Array.isArray(m.panels) ||
@@ -323,18 +291,13 @@ export function validateManifest(manifest: unknown): string[] {
   for (const cmd of m.commands ?? []) {
     claim('command id', cmd?.id);
     if (cmd?.shortcut !== undefined) {
-      const shortcut = typeof cmd.shortcut === 'string'
-        ? cmd.shortcut.toLowerCase().split('+').map((s: string) => s.trim()).sort().join('+')
-        : cmd.shortcut;
-      claim('shortcut', shortcut);
+      claim('shortcut', typeof cmd.shortcut === 'string' ? shortcutKey(cmd.shortcut) : cmd.shortcut);
     }
-    if (cmd?.slash !== undefined) claim('slash', cmd.slash);
-    if (cmd?.aliases !== undefined) {
-      if (!Array.isArray(cmd.aliases)) errors.push('Invalid aliases');
-      else for (const alias of cmd.aliases) claim('slash', alias);
-    }
+    if (cmd?.title !== undefined && !isDisplayText(cmd.title, MAX_COMMAND_TITLE))
+      errors.push('Invalid command title');
+    if (cmd?.aliases !== undefined && !Array.isArray(cmd.aliases)) errors.push('Invalid aliases');
   }
-  return errors;
+  return [...errors, ...commandErrors(m.commands ?? [])];
 }
 
 // Capability checks catch mistakes in reviewed code. They provide no sandbox.
