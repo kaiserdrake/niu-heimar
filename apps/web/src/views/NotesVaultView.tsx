@@ -102,9 +102,11 @@ export function NotesVaultView({
   const contextKey = JSON.stringify([activeDomain, sessionId]);
   const okRef = useRef({ key: contextKey, ids: new Set<string>() });
   if (okRef.current.key !== contextKey) okRef.current = { key: contextKey, ids: new Set() };
-  if (data.tree && isAllowedNote(selectedId, data.tree.notes, data.tree.archived)) okRef.current.ids.add(selectedId);
+  // "For review" can list proposals from domains that are not selected.
+  const review = data.tree?.review ?? [];
+  if (data.tree && isAllowedNote(selectedId, [...data.tree.notes, ...review], data.tree.archived)) okRef.current.ids.add(selectedId);
   const allowed = okRef.current.ids.has(selectedId);
-  const selectedDomain = notes.find(n => n.id === selectedId)?.domain;
+  const selectedDomain = [...notes, ...review].find(n => n.id === selectedId)?.domain;
   const readSid = readSession(selectedDomain && selectedDomain !== 'UNASSIGNED' ? selectedDomain : activeDomain, sessionId, activeDomain);
   const graphKey = JSON.stringify([contextKey, data.domains]);
   const reading = mode === 'Note' && Boolean(selectedId && allowed && !compare);

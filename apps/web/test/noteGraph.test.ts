@@ -273,7 +273,7 @@ test('only a project folder index is a project hub', () => {
   const sidebar = buildRows(merged, review, '', undefined, false, {});
   assert.equal(sidebar.counts.live, 1);
   const proposalFolder = sidebar.rows.find(row => row.type === 'folder' && row.path === 'Wiki/Projects/app/proposals');
-  const proposalRow = sidebar.rows.find(row => row.type === 'note' && row.note.id === proposal.id);
+  const proposalRow = sidebar.rows.find(row => row.type === 'note' && !row.review && row.note.id === proposal.id);
   assert.ok(proposalFolder && proposalRow);
   assert.equal(proposalRow.level, proposalFolder.level + 1);
 });

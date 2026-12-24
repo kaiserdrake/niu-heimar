@@ -330,6 +330,7 @@ const UI_AUTHOR = 'kaiserdrake';
 const COALESCE_MS = 10_000;
 const DAY_MS = 24 * 60 * 60_000;
 const KEEP_ALL_MS = 30 * DAY_MS;
+const TRASH_KEEP_MS = 30 * DAY_MS;
 const MAX_REVISIONS = 200;
 const RECONCILE_MS = 60_000;
 const TOO_LARGE = 'The note is larger than the 1 MiB limit';
@@ -553,6 +554,9 @@ export class VaultService {
       this.reconcile();
     });
     every(DAY_MS, () => this.prune());
+    // Also at start: a hub restarted more than once a day would otherwise never purge.
+    this.guard(() => this.purgeExpiredTrash());
+    every(DAY_MS, () => this.purgeExpiredTrash());
   }
 
   public stop(): void {
@@ -2875,6 +2879,28 @@ export class VaultService {
     const trash = this.dropTrashCopies(n);
     this.changedDomain(domain);
     return { id, assets, trash };
+  }
+
+  /**
+   * Permanently deletes what has been in Trash for more than 30 days. It goes through `purge`, so
+   * items that cannot be purged by hand (a returned file, an unresolved conflict) stay in Trash.
+   */
+  public purgeExpiredTrash(): string[] {
+    if (this.detached()) return [];
+    const expired = this.db.db
+      .prepare('SELECT id, domain FROM vault_notes WHERE deleted_at IS NOT NULL AND deleted_at < ?')
+      .all(new Date(this.now() - TRASH_KEEP_MS).toISOString()) as unknown as Array<{ id: string; domain: DomainName }>;
+    const done: string[] = [];
+    for (const { id, domain } of expired) {
+      try {
+        this.purge(id, domain);
+        done.push(id);
+      } catch (err) {
+        this.log(`Could not purge expired Trash item ${id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (done.length) this.log(`Purged ${done.length} item(s) that were in Trash for more than 30 days`);
+    return done;
   }
 
   /**

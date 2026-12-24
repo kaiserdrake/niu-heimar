@@ -5,6 +5,7 @@ import { directoryLabel } from '../../lib/sessionProject';
 import type { DomainName, ProjectConfig, SessionRecord, WorkspaceMachine } from '../../types';
 
 export interface MobileSessionAttention {
+  terminated?: boolean;
   waiting?: boolean;
   working?: boolean;
   error?: boolean;
@@ -60,6 +61,9 @@ function resolveStatusDot(
   }
   if (attention?.waiting) {
     return { color: t.yellow, pulse: false, label: 'Waiting for input' };
+  }
+  if (attention?.terminated) {
+    return { color: t.yellow, pulse: false, label: 'Agent terminated, restart needed' };
   }
   if (attention?.working) {
     return { color: t.blue, pulse: true, label: 'Working' };

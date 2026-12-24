@@ -210,3 +210,21 @@ test('mergeTrees merges Trash and sync state over permitted domains only, taggin
   const partial = mergeTrees('PERSONAL', new Map([['PERSONAL', withTrash(note('p', 'PERSONAL'), [], true)]]));
   assert.deepEqual(partial.sync, [{ domain: 'PERSONAL', running: true }, { domain: 'EXTRAS', running: null }]);
 });
+
+test('For review spans unselected domains, ignores filters, and stays WORK-only in a WORK session', () => {
+  const pending = (id: string, domain: TreeNote['domain']) => ({ ...note(id, domain), isProposal: true });
+  const trees = new Map([['PERSONAL', tree(pending('p', 'PERSONAL'))], ['WORK', tree(pending('w', 'WORK'))]] as const);
+  const merged = mergeTrees('PERSONAL', new Map(trees), ['PERSONAL']);
+  assert.deepEqual(merged.notes.map(n => n.id), ['p']);
+  assert.deepEqual(merged.review.map(n => n.id), ['p', 'w']);
+  assert.deepEqual(mergeTrees('WORK', new Map(trees)).review.map(n => n.id), ['w']);
+  const view = normalizeView({ scope: 'all', type: 'notes', group: 'folder', statuses: [], domains: ['PERSONAL'] });
+  const rows = build(merged, view, '', undefined, false, {}).rows;
+  assert.deepEqual(rows.slice(0, 3).map(r => r.key), ['review', 'review/note:p', 'review/note:w']);
+  // Folders keep the proposal in place too (keys stay unique); Recent lists it only at the top.
+  for (const group of ['folder', 'recent'] as const) {
+    const built = build(merged, { ...view, type: 'both', group }, '', undefined, false, {}).rows;
+    assert.equal(new Set(built.map(r => r.key)).size, built.length);
+    assert.equal(built.filter(r => r.type === 'note' && r.note.id === 'p').length, group === 'folder' ? 2 : 1);
+  }
+});

@@ -39,7 +39,10 @@ export interface HcTerminalInfo {
   status_ms?: number | null;
   title?: string;
   exit_code?: number | null;
-  /** How a finished terminal ended: "killed" when it was stopped on purpose, "exited" otherwise. */
+  /**
+   * How a finished terminal ended: "killed" when it was stopped on purpose, "exited" otherwise.
+   * "lost" is set by the hub, not hc: see `markLostAgent`.
+   */
   reason?: string | null;
   created_ms?: number;
   finished_ms?: number | null;
@@ -149,9 +152,30 @@ export function withPickedSkill(
   return `${message}\n\n---\n[Skill ${skill.slug} — ${skill.name}]\n${skill.prompt_template}`;
 }
 
+export const LOST_AGENT_ERROR = 'This agent has terminated and its terminal is now a plain shell. Restart the agent first.';
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'nu', 'pwsh']);
+const AGENT_CLIS = ['claude', 'codex', 'opencode', 'agy', 'gemini', 'ollama'];
+const programName = (arg?: string | null) => path.basename(arg || '').replace(/^-/, '').toLowerCase();
+
+/**
+ * Agents run in `--keep` terminals. After a reboot hc brings those back in place, with the same address
+ * and labels and state "live", but with a plain shell instead of the agent. Report such a terminal as
+ * finished, so nothing takes the shell for the agent. Needs `hc get` or event data: `hc ls` has no argv.
+ */
+export function markLostAgent<T extends HcTerminalInfo>(term: T): T {
+  if (term.state !== 'live' || !term.labels?.session || !term.labels.provider || term.status) return term;
+  const [bin, ...args] = term.argv ?? [];
+  // Agents are never launched as a bare shell. A shell with a command may be hc resuming the agent.
+  if (!SHELLS.has(programName(bin)) || args.some(a => !/^(-l|-i|-il|-li|--login)$/.test(a))) return term;
+  // The user may have started an agent again by hand in the recovered shell.
+  const running = [term.foreground?.name, ...(term.foreground?.argv ?? []).slice(0, 2)].map(programName);
+  if (running.some(name => AGENT_CLIS.some(cli => name.startsWith(cli)))) return term;
+  return { ...term, state: 'finished', reason: 'lost' };
+}
+
 export function mapHcTerminalStatus(term: Partial<HcTerminalInfo>): AgentStatus {
   if (term.state === 'finished') {
-    if (term.reason === 'killed') return 'done';
+    if (term.reason === 'killed' || term.reason === 'lost') return 'done';
     return term.exit_code && term.exit_code !== 0 ? 'error' : 'done';
   }
   const rawStatus = term.status as HcTerminalStatus | string | null | undefined;
@@ -797,16 +821,41 @@ export class HerdrCoreBridge {
       });
       const parsed = JSON.parse(stdout) as { terminals?: Array<HcTerminalInfo & { status?: HcTerminalStatus | string | null }> };
       if (!Array.isArray(parsed.terminals)) throw new Error('Invalid terminal snapshot');
-      return this.markCodexPrompts(
+      const terms = await this.markLostAgents(
         parsed.terminals.map((t) => ({
           ...t,
           status: typeof t.status === 'string' ? { state: t.status } : t.status,
         }))
       );
+      return this.markCodexPrompts(terms);
     } catch (error) {
       if (strict) throw error;
       return [];
     }
+  }
+
+  /** The last `hc get` check of each terminal that `hc ls` shows running a shell. */
+  private readonly shellChecks = new Map<string, { at: number; lost?: HcTerminalInfo }>();
+
+  /** `hc ls` rows lack argv and labels, so terminals showing a shell are looked up, at most every 10 s. */
+  private async markLostAgents(terms: HcTerminalInfo[]): Promise<HcTerminalInfo[]> {
+    return Promise.all(terms.map(async (t) => {
+      if (t.state !== 'live' || t.status) {
+        this.shellChecks.delete(t.address);
+        return t;
+      }
+      let check = this.shellChecks.get(t.address);
+      if (!check && !SHELLS.has(programName(t.agent))) return t;
+      if (!check || Date.now() - check.at > 10_000) {
+        const term = await this.getTerminal(t.address, { timeout: 5_000, inspectPrompt: false });
+        // A failed lookup proves nothing: keep the last known answer.
+        if (term) {
+          check = { at: Date.now(), lost: term.reason === 'lost' ? term : undefined };
+          this.shellChecks.set(t.address, check);
+        }
+      }
+      return check?.lost ?? t;
+    }));
   }
 
   /** The last screen check of each Codex terminal, refreshed at most this often. */
@@ -857,7 +906,7 @@ export class HerdrCoreBridge {
         timeout: options?.timeout ?? 5_000,
         env: buildHcEnv(),
       });
-      const parsed = JSON.parse(stdout) as HcTerminalInfo;
+      const parsed = markLostAgent(JSON.parse(stdout) as HcTerminalInfo);
       if (options?.inspectPrompt === false) return parsed;
       const [term] = await this.markCodexPrompts([parsed], true);
       return term;
@@ -1355,6 +1404,11 @@ export class HerdrCoreBridge {
         await startup;
         await this.acceptClaudeBypassPromptIfPresent(herdrId);
       }
+    }
+
+    // Sending to a recovered shell would run the message as shell commands.
+    if ((await this.getTerminal(herdrId, { timeout: 5_000, inspectPrompt: false }))?.reason === 'lost') {
+      throw new Error(LOST_AGENT_ERROR);
     }
 
     try {

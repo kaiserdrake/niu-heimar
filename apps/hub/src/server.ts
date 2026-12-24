@@ -70,7 +70,9 @@ import {
   extractPtyTurnOutput,
   formatBlockedStreamNotice,
   inferProviderFromArgv,
+  LOST_AGENT_ERROR,
   mapHcTerminalStatus,
+  markLostAgent,
   type HcTerminalInfo,
   isAutoModeArgv,
   providerEffortArgs,
@@ -358,7 +360,12 @@ const activePtyStreamRuns = new Map<
 const TERMINATED_SUMMARY = 'Terminated';
 
 function wasTerminated(term: { state?: string; reason?: string | null } | undefined): boolean {
-  return term?.state === 'finished' && term.reason === 'killed';
+  return term?.state === 'finished' && (term.reason === 'killed' || term.reason === 'lost');
+}
+
+/** The terminal state sent to the web app. "lost": the agent died and hc brought its terminal back as a shell. */
+function hcStateOf(term: { state: string; reason?: string | null } | undefined): string {
+  return term ? (term.reason === 'lost' ? 'lost' : term.state) : 'missing';
 }
 
 function extractTerminalStatusSummary(term: { status?: unknown } | null | undefined): string {
@@ -461,6 +468,9 @@ const leadPtyStreamPoller = setInterval(() => {
         const term = byAddr.get(agent.herdr_id);
         if (term?.state === 'live' && (!term.labels?.session || term.labels.session === agent.session_id)
           && statusDrifted(agent.status, mapHcTerminalStatus(term), Boolean(term.status?.state))) {
+          await syncHcTerminalToSession(term);
+        } else if (term?.reason === 'lost' && term.labels?.session === agent.session_id
+          && (agent.summary !== TERMINATED_SUMMARY || agent.status !== 'done')) {
           await syncHcTerminalToSession(term);
         }
       }
@@ -636,7 +646,7 @@ const leadPtyStreamPoller = setInterval(() => {
         const agents = db.listAllActiveAgents();
         const attention = sessionAttention(agents.map(agent => {
           const term = byAddr.get(agent.herdr_id);
-          return { ...agent, hc_state: term?.state ?? 'missing', status: term ? mapHcTerminalStatus(term) : 'idle' };
+          return { ...agent, hc_state: hcStateOf(term), status: term ? mapHcTerminalStatus(term) : 'idle' };
         }), latestRuns);
         // Statuses go along because an agent list fetched just before a change can reach the browser after it.
         const statuses = Object.fromEntries(agents.map(agent => [agent.id, agent.status]).sort());
@@ -999,7 +1009,8 @@ async function cleanupSessionProcesses(sessionId: string): Promise<void> {
   );
 }
 
-async function syncHcTerminalToSession(term: HcTerminalInfo): Promise<void> {
+async function syncHcTerminalToSession(raw: HcTerminalInfo): Promise<void> {
+  const term = markLostAgent(raw);
   const sessionId =
     term.labels?.session ||
     (term.parent ? db.findAgentByHerdrId(term.parent)?.session_id : undefined);
@@ -1009,6 +1020,7 @@ async function syncHcTerminalToSession(term: HcTerminalInfo): Promise<void> {
 
   const { nodes, edges } = db.listSessionAgents(sessionId, { includeParked: true });
   const existing = nodes.find((n) => n.herdr_id === term.address);
+  if (!existing && term.reason === 'lost') return;
   const inferred = inferProviderFromArgv(term.argv, term.labels);
   const rawStatus = mapHcTerminalStatus(term);
   // For interactive CLIs without herdr-core status hooks (e.g. opencode), preserve 'done' once completed.
@@ -1058,7 +1070,25 @@ async function syncHcTerminalToSession(term: HcTerminalInfo): Promise<void> {
     }
     emitEvent('agent:spawned', { sessionId, node, edge });
   } else if (existing.status !== node.status || existing.summary !== node.summary) {
-    emitEvent('agent:updated', { sessionId, node });
+    emitEvent('agent:updated', { sessionId, node: { ...node, hc_state: hcStateOf(term) } });
+  }
+}
+
+/** Agents recorded as busy whose terminal hc no longer has. Only call with a complete snapshot from hc. */
+function reconcileMissingAgents(terminals: HcTerminalInfo[]): void {
+  const known = new Set(terminals.map(t => t.address));
+  for (const agent of db.listAllActiveAgents()) {
+    // An address on another hc machine is absent when that machine is unreachable, which proves nothing.
+    if (known.has(agent.herdr_id) || agent.herdr_id.includes('/')) continue;
+    if (agent.status !== 'working' && agent.status !== 'blocked') continue;
+    // The agent may have been spawned after the snapshot was taken.
+    if (Date.now() - Date.parse(`${agent.updated_at.replace(' ', 'T')}Z`) < 15_000) continue;
+    const node = db.upsertAgentRun({
+      id: agent.id, sessionId: agent.session_id, herdrId: agent.herdr_id, parentAgentId: agent.parent_agent_id,
+      name: agent.name, role: agent.role, provider: agent.provider, model: agent.model, effort: agent.effort,
+      status: 'done', summary: TERMINATED_SUMMARY,
+    });
+    emitEvent('agent:updated', { sessionId: agent.session_id, node: { ...node, hc_state: 'missing' } });
   }
 }
 
@@ -1164,6 +1194,10 @@ async function ensureSessionLeadTerminal(
       emitEvent('session:agents:refresh', { sessionId, lead: node });
       return labeledLead.address;
     }
+
+    // Opening a session must not silently replace a lead that died with its context, e.g. in a reboot.
+    // The web app reports it and offers Restart agent.
+    if (lead && (await ownedTerminal(sessionId, lead.herdr_id))?.reason === 'lost') return null;
 
     // 3. Spawn a real hc PTY for this session's lead
     const { provider, model } = resolveLead(sessionScope(sess)?.domain ?? 'WORK', lead && {
@@ -2712,8 +2746,9 @@ async function checkRemoteInput(sess: SessionRecord, address: string) {
 
 async function sessionAgentGraph(sess: SessionRecord | undefined, id: string) {
   const data = db.listSessionAgents(id);
-  const hcTerminals = await herdr.listTerminals(true);
-  const byAddr = new Map(hcTerminals.map(t => [t.address, t]));
+  // When hc does not answer, the agents' state is unknown, not missing.
+  const hcTerminals = await herdr.listTerminals(true, true).catch(() => null);
+  const byAddr = new Map(hcTerminals?.map(t => [t.address, t]));
   const nodes = await Promise.all(data.nodes.map(async n => {
     const t = byAddr.get(n.herdr_id);
     const restartRequired = !!sess && isRemoteSession(sess) && t?.state === 'live' &&
@@ -2722,7 +2757,7 @@ async function sessionAgentGraph(sess: SessionRecord | undefined, id: string) {
       ...n,
       ...mcpLaunches.status(n),
       restartRequired,
-      hc_state: t?.state ?? 'missing',
+      hc_state: hcTerminals ? hcStateOf(t) : 'unknown',
       status: t ? mapHcTerminalStatus(t) : n.status,
       ...(wasTerminated(t) ? { summary: TERMINATED_SUMMARY } : {}),
     };
@@ -2806,6 +2841,10 @@ app.post<{
     return reply.code(403).send({ error: 'This role is reserved for the hub' });
   }
   const lead = getSessionLead(sess.id);
+  // The worker would report to the lead's address, where a shell now runs what it is sent.
+  if (!req.body.fromHerdrId && lead && (await ownedTerminal(sess.id, lead.herdr_id))?.reason === 'lost') {
+    return reply.code(409).send({ error: LOST_AGENT_ERROR });
+  }
   const parentHerdrId = req.body.fromHerdrId || lead?.herdr_id || (await ensureSessionLeadTerminal(sess.id)) || undefined;
   if (isRemoteSession(sess)) {
     if (!parentHerdrId) throw new DirectoryError('directory_changed', 'Restart the lead before spawning a worker.');
@@ -3558,6 +3597,7 @@ app.post<{
     const terminal = nodes.some(n => n.herdr_id === target) ? await herdr.getTerminal(target) : null;
     const agent = sessionSendTarget(nodes, sess.id, project.domain, target, terminal);
     if (!agent) return reply.code(404).send({ error: 'Agent not found in this session' });
+    if (terminal?.reason === 'lost') return reply.code(409).send({ error: LOST_AGENT_ERROR });
     checkAgentFolder(sess, terminal);
     if (terminal && mapHcTerminalStatus(terminal) === 'blocked') {
       return reply.code(409).send({ error: 'Cannot send. The agent is waiting for your answer in the terminal.' });
@@ -5109,6 +5149,7 @@ if (fs.existsSync(WEB_DIST_DIR)) {
 const startHcEvents = () => herdr.startEventStream((ev) => {
   onPtyEvent(ev);
   if (ev.type === 'snapshot' && ev.terminals) {
+    reconcileMissingAgents(ev.terminals);
     for (const term of ev.terminals) {
       void syncHcTerminalToSession(term);
     }
@@ -5118,7 +5159,7 @@ const startHcEvents = () => herdr.startEventStream((ev) => {
     void syncHcTerminalToSession(ev.data as unknown as HcTerminalInfo);
     return;
   }
-  if (ev.terminal && (ev.type === 'status' || ev.type === 'finished' || ev.type === 'title' || ev.type === 'labels')) {
+  if (ev.terminal && (ev.type === 'status' || ev.type === 'finished' || ev.type === 'restarted' || ev.type === 'title' || ev.type === 'labels')) {
     void herdr.getTerminal(ev.terminal).then((term) => {
       if (term) return syncHcTerminalToSession(term);
     });

@@ -85,7 +85,7 @@ export function TuiPane({
 
   const meta = getProviderMeta(agent.provider, t, agent.model, agent.role);
   const isBlocked = agent.status === 'blocked';
-  const isFinished = agent.hc_state === 'finished' || agent.hc_state === 'exited' || agent.hc_state === 'missing';
+  const isFinished = agent.hc_state === 'finished' || agent.hc_state === 'lost' || agent.hc_state === 'exited' || agent.hc_state === 'missing';
   const paneTitle = isLead ? meta.displayName : agent.name || agent.role || agent.herdr_id;
 
   const borderColor = isBlocked

@@ -54,7 +54,7 @@ export function workerRunStatus(
   return worker?.status === 'error' ? 'error' : 'done';
 }
 
-export type SessionAttention = Record<string, { waiting?: string; error?: boolean; blocked?: boolean; working?: boolean }>;
+export type SessionAttention = Record<string, { waiting?: string; error?: boolean; blocked?: boolean; working?: boolean; terminated?: boolean }>;
 
 // A complete replacement snapshot, independent of the browser's selected session or transcript cache.
 export function sessionAttention(
@@ -69,6 +69,13 @@ export function sessionAttention(
     sessions.set(agent.session_id, group);
   }
   const result: SessionAttention = {};
+  for (const agent of agents) {
+    // Not when another lead is running in the same session.
+    if (agent.role === 'orchestrator' && agent.hc_state === 'lost'
+      && !sessions.get(agent.session_id)?.some(a => a.role === 'orchestrator')) {
+      result[agent.session_id] = { terminated: true };
+    }
+  }
   for (const [sid, group] of sessions) {
     const lead = group.find(a => a.role === 'orchestrator') ?? group.find(a => !a.parent_agent_id);
     if (!lead) continue;

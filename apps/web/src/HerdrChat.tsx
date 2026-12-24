@@ -433,6 +433,15 @@ export function NiuStatusGlyph({
   size?: number;
   t: HerdrThemeTokens;
 }) {
+  if (hcState === 'lost') {
+    return (
+      <span
+        className="inline-block shrink-0"
+        style={{ width: Math.max(7, size - 5), height: Math.max(7, size - 5), backgroundColor: t.textSecondary }}
+        title="Terminated"
+      />
+    );
+  }
   if (status === 'working') {
     return <NiuCrescentSpinner size={size} color={t.yellow} />;
   }
@@ -2605,6 +2614,25 @@ export function LiveSessionDiffDrawer({
           ))
         )}
       </div>
+    </div>
+  );
+}
+
+/** Agents whose process died while hc brought their terminal back as a shell, e.g. after a machine restart. */
+export function TerminatedLeadNotice({ agents, onRestart }: {
+  agents: Array<{ herdr_id: string; name: string; role: string; hc_state?: string }>;
+  onRestart: (id: string) => void;
+}) {
+  const lost = agents.filter(a => a.role === 'orchestrator' && a.hc_state === 'lost');
+  if (!lost.length) return null;
+  return (
+    <div role="status" className="shrink-0 px-3 py-1 text-xs bg-amber-500/10">
+      {lost.map(a => (
+        <div key={a.herdr_id}>
+          {a.name} ({a.herdr_id}) has terminated, for example because the machine restarted. Its terminal is now a plain shell.{' '}
+          <button type="button" className="underline" onClick={() => onRestart(a.herdr_id)}>Restart agent</button>
+        </div>
+      ))}
     </div>
   );
 }

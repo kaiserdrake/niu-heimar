@@ -27,6 +27,13 @@ export const selectableDomains = (_active: DomainName): DomainName[] => [...ALL_
 /** What a session shows until the user chooses otherwise (unsorted notes arrive with PERSONAL and EXTRAS; a WORK session gets only their Wiki). */
 export const defaultDomains = (active: DomainName): DomainName[] => active === 'WORK' ? [...ALL_DOMAINS] : ['PERSONAL', 'EXTRAS'];
 
+/**
+ * A proposal awaiting review, as counted by the Notes badge and listed under "For review". It spans every
+ * domain, except that a WORK session stays isolated to WORK.
+ */
+export const isPendingReview = (isProposal: boolean, status: string, domain: string, active: DomainName) =>
+  isProposal && status === 'review' && (active !== 'WORK' || domain === 'WORK');
+
 export const sameDomains = (a: DomainName[], b: DomainName[]) => a.length === b.length && a.every((d) => b.includes(d));
 
 /** Canonical order, deduplicated, limited to what this session may select; empty falls back to the default. */

@@ -214,3 +214,18 @@ test('a WORK session id is enforced on purge, restore and the preview', async (t
   assert.equal((await e.call('GET', `/notes/${n.id}/restore-preview?domain=WORK&sessionId=w1`)).status, 200);
   assert.ok(e.vault.row(n.id)?.deleted_at, 'nothing changed');
 });
+
+test('Trash older than 30 days is purged automatically; newer items and live notes stay', async (t) => {
+  const e = await env(t);
+  const day = 24 * 60 * 60_000;
+  const old = await e.trashed('Old');
+  e.clock.now += 20 * day;
+  const recent = await e.trashed('Recent');
+  const live = e.vault.create({ title: 'Live', folder: '', domain: 'PERSONAL', isProposal: false });
+  assert.deepEqual(e.vault.purgeExpiredTrash(), []);
+  e.clock.now += 11 * day;
+  assert.deepEqual(e.vault.purgeExpiredTrash(), [old.id]);
+  assert.equal(e.vault.row(old.id), undefined);
+  assert.ok(e.vault.row(recent.id));
+  assert.ok(e.vault.row(live.id));
+});

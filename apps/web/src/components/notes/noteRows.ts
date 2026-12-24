@@ -2,7 +2,7 @@ import type { DomainName } from '../../types';
 import type { NoteDomain, NoteSummary, NoteTree, TreeNote } from '../../lib/vaultApi';
 import { isWikiRoot, noteStem } from '../../lib/noteImages';
 
-import { defaultDomains, effectiveDomains, normalizeView, type NoteScope, type ViewState } from '../../lib/notesView';
+import { defaultDomains, effectiveDomains, isPendingReview, normalizeView, type NoteScope, type ViewState } from '../../lib/notesView';
 
 export type Scope = NoteScope;
 export type Filter = 'all' | 'proposals' | 'notes' | 'review';
@@ -10,7 +10,8 @@ export type Filter = 'all' | 'proposals' | 'notes' | 'review';
 export type Row =
   | { type: 'group'; key: string; level: number; label: string; count: number; open: boolean }
   | { type: 'folder'; editable: boolean; key: string; level: number; label: string; open: boolean; path: string; archived: boolean }
-  | { type: 'note'; key: string; level: number; note: TreeNote };
+  /** `review` marks the row listed under "For review". */
+  | { type: 'note'; key: string; level: number; note: TreeNote; review?: boolean };
 
 // The hub's folder metadata defaults to Notes even for files at the domain root.
 export function noteFolder(note: NoteSummary): string {
@@ -77,13 +78,16 @@ export interface MergedTree extends NoteTree {
    */
   home: DomainName;
   sections: Map<NoteDomain, NoteTree>;
+  /** Proposals awaiting review in every loaded tree, selected or not, newest first. */
+  review: TreeNote[];
   /** LiveSync state per selected domain; `null` when that domain's tree did not load. */
   sync: Array<{ domain: DomainName; running: boolean | null }>;
 }
 
 /**
  * Merges the trees of the selected domains. `selected` is clamped to what `active` may see, so a WORK
- * session can never list another domain even if handed one; trees outside the selection are ignored.
+ * session can never list another domain even if handed one; trees outside the selection are ignored,
+ * except that their pending proposals are collected into `review`.
  */
 export function mergeTrees(
   active: DomainName,
@@ -95,8 +99,15 @@ export function mergeTrees(
   const order = [home, ...selected.filter((d) => d !== home)];
   const sections = new Map<NoteDomain, NoteTree>();
   const seen = new Set<string>();
+  const pending = new Map<string, TreeNote>();
+  for (const domain of new Set([active, ...trees.keys()])) {
+    for (const note of trees.get(domain)?.notes ?? []) {
+      if (pending.has(note.id) || !isPendingReview(note.isProposal, note.status, note.domain, active)) continue;
+      pending.set(note.id, domain === active ? note : { ...note, inSession: false, inProject: false });
+    }
+  }
   const merged: MergedTree = {
-    ...trees.get(home), active, home, sections, folders: trees.get(home)?.folders ?? [], notes: [], archived: [],
+    ...trees.get(home), active, home, sections, review: [...pending.values()].sort(newestFirst), folders: trees.get(home)?.folders ?? [], notes: [], archived: [],
     deleted: [], pendingDeletes: [], sync: [],
   };
   // The Wiki is one tree: every selected domain's wiki pages and folders are shown under the home section.
@@ -146,6 +157,8 @@ export interface BuiltRows {
   rows: Row[];
   /** Notes passing every filter, before any archive collapsing. */
   counts: { live: number; archived: number };
+  /** Proposals listed under "For review" that `counts.live` leaves out. */
+  reviewOnly: number;
   /** Conflicted notes that scope/type/status/search currently hide. */
   hiddenConflicts: number;
 }
@@ -153,10 +166,14 @@ export interface BuiltRows {
 const matchesQuery = (n: TreeNote, query: string, hits: Set<string> | undefined) =>
   !query || n.title.toLowerCase().includes(query) || !!hits?.has(n.id);
 
-/** Flat, newest first; ties break on title then id. */
+/** Newest first; ties break on title then id. */
+const newestFirst = (a: TreeNote, b: TreeNote) =>
+  b.updatedAt.localeCompare(a.updatedAt) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id);
+
+/** Flat, newest first. */
 export function buildRecentRows(notes: TreeNote[], domain: NoteDomain): Row[] {
   return [...notes]
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id))
+    .sort(newestFirst)
     .map((note) => ({ type: 'note', key: `${domain}/note:${note.id}`, level: 0, note }));
 }
 
@@ -175,18 +192,29 @@ export function buildRows(
   const match = (n: TreeNote) => inScope(n, scope) && matchesType(n, view.type) &&
     matchesStatus(n, view.statuses) && matchesQuery(n, query, hits);
   const counts = { live: tree.notes.filter(match).length, archived: tree.archived.filter(match).length };
-  const hiddenConflicts = [...tree.notes, ...(showArchive ? tree.archived : [])].filter((n) => n.conflict && !match(n)).length;
+
+  // "For review" leads both layouts. It mirrors the badge, so only the text search narrows it.
+  const review = tree.review.filter((n) => matchesQuery(n, query, hits));
+  const listed = new Set(review.map((n) => n.id));
+  const counted = new Set(tree.notes.filter(match).map((n) => n.id));
+  const reviewOnly = review.filter((n) => !counted.has(n.id)).length;
+  const hiddenConflicts = [...tree.notes, ...(showArchive ? tree.archived : [])]
+    .filter((n) => n.conflict && !match(n) && !listed.has(n.id)).length;
+  if (review.length) {
+    const open = isOpen('review');
+    rows.push({ type: 'group', key: 'review', level: 0, label: 'For review', count: review.length, open });
+    if (open) rows.push(...review.map((note): Row => ({ type: 'note', key: `review/note:${note.id}`, level: 1, note, review: true })));
+  }
 
   function append(notes: TreeNote[], archived: boolean, domain: NoteDomain, level: number) {
     const root = new Branch();
     if (!archived && !narrowed) {
       const folders = tree.sections.get(domain)?.folders ?? [];
       if (scope === 'all') {
-        for (const folder of folders) root.ensure(folder);
-      } else {
-        for (const folder of ['Proposals', 'Notes']) {
-          if (folders.includes(folder)) root.ensure(folder);
-        }
+        // Proposals is only the inbox for unfiled proposals, so it shows only while it holds one.
+        for (const folder of folders) if (folder !== 'Proposals') root.ensure(folder);
+      } else if (folders.includes('Notes')) {
+        root.ensure('Notes');
       }
     }
     for (const note of notes) root.ensure(noteFolder(note)).notes.push(note);
@@ -229,10 +257,13 @@ export function buildRows(
     if (grouped) {
       if (!notes.length && (narrowed || domain !== tree.home)) continue;
       const open = isOpen(domain);
-      rows.push({ type: 'group', key: domain, label: domain, level: 0, count: notes.length, open });
+      const count = view.group === 'recent' ? notes.filter((n) => !listed.has(n.id)).length : notes.length;
+      if (!count && notes.length) continue;
+      rows.push({ type: 'group', key: domain, label: domain, level: 0, count, open });
       if (!open) continue;
     }
-    if (view.group === 'recent') rows.push(...buildRecentRows(notes, domain));
+    // Recent moves pending proposals to the top; folders keep them in place as well.
+    if (view.group === 'recent') rows.push(...buildRecentRows(notes.filter((n) => !listed.has(n.id)), domain));
     else append(notes, false, domain, level);
   }
 
@@ -258,5 +289,5 @@ export function buildRows(
       }
     }
   }
-  return { rows, counts, hiddenConflicts };
+  return { rows, counts, reviewOnly, hiddenConflicts };
 }

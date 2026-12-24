@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AgentRunRecord, SkillRecord } from '../src/types.js';
-import { HerdrCoreBridge, sessionSendTarget, withPickedSkill, type HcTerminalInfo } from '../src/herdr.js';
+import { HerdrCoreBridge, mapHcTerminalStatus, markLostAgent, sessionSendTarget, withPickedSkill, type HcTerminalInfo } from '../src/herdr.js';
 
 test('a live terminal refusing hc send never launches headless', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-send-'));
@@ -52,5 +52,28 @@ test('only an enabled, explicitly picked skill in the session domain expands', (
     assert.equal(withPickedSkill(text, skill.slug, 'PERSONAL', [skill]), text + '\n\n---\n[Skill /develop — Dev]\nexpanded');
     assert.equal(withPickedSkill(text, skill.slug, 'WORK', [skill]), null);
     assert.equal(withPickedSkill(text, skill.slug, 'PERSONAL', [{ ...skill, enabled: 0 }]), null);
+  }
+});
+
+test('an agent terminal recovered as a plain shell counts as terminated', () => {
+  const shell = {
+    address: 't1', state: 'live', status: null, cwd: '/', argv: ['/usr/bin/zsh'],
+    labels: { session: 'one', provider: 'claude', role: 'orchestrator' },
+    foreground: { name: 'zsh', argv: ['/usr/bin/zsh'] },
+  } as HcTerminalInfo;
+  const lost = markLostAgent(shell);
+  assert.equal(lost.state, 'finished');
+  assert.equal(lost.reason, 'lost');
+  assert.equal(mapHcTerminalStatus(lost), 'done');
+  for (const change of [
+    { argv: ['claude', '--model', 'x'] },
+    { argv: ['/usr/bin/zsh', '-c', 'claude --resume x'] },
+    { labels: { 'niu.pty': 'x' } },
+    { status: { state: 'idle' } },
+    { foreground: { name: 'claude', argv: ['claude'] } },
+    { foreground: { name: 'node', argv: ['node', '/usr/bin/codex'] } },
+  ]) {
+    const term = { ...shell, ...change } as HcTerminalInfo;
+    assert.equal(markLostAgent(term), term);
   }
 });

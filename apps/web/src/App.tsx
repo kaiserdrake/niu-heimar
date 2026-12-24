@@ -47,7 +47,7 @@ import {
 import { setTabStatus, type TabStatus } from './lib/tabStatus';
 import type { HealthcheckReport } from './components/HealthcheckPanel';
 import type { SettingsTabId } from './views/SettingsView';
-import { LiveSessionDiffDrawer, SshAgentNotice, ProviderIcon, TerminalSendContext, parseUnifiedDiffFiles } from './HerdrChat';
+import { LiveSessionDiffDrawer, SshAgentNotice, TerminatedLeadNotice, ProviderIcon, TerminalSendContext, parseUnifiedDiffFiles } from './HerdrChat';
 import { HerdrPtyGrid, resolvePtySlotWorkers, type LeadLoadState } from './HerdrPtyGrid';
 import { XtermPane } from './XtermPane';
 import { MachineProjectsModal } from './components/MachineProjectsModal';
@@ -134,6 +134,7 @@ import { PtySidebar } from './components/PtySidebar';
 import { PtyView, type PtyCommandAction, type PtyCommandHandle } from './views/PtyView';
 import { emitPtyChanged, usePtySessions, type PtyChangedPayload } from './hooks/usePtySessions';
 import { workspaceRoute } from './lib/workspaceRoute';
+import { isPendingReview } from './lib/notesView';
 import { TuiView } from './views/TuiView';
 import { useIsMobile, useMobileViewportHeight, useVirtualKeyboardOpen } from './hooks/useIsMobile';
 import { MobileHeader } from './components/mobile/MobileHeader';
@@ -2141,7 +2142,7 @@ export default function App() {
   const transcriptKey = `${activeSessionId}:${currentAgent?.herdr_id || 't1'}`;
   const sessionRunningCount = Object.keys(activeRunsByKey).filter((k) => k.startsWith(`${activeSessionId}:`)).length;
   const isSessionRunning = sessionRunningCount > 0 || agents.some((a) => a.status === 'working');
-  const pendingProposalsCount = vaultNotes.filter((n) => n.is_proposal && n.status === 'review').length;
+  const pendingProposalsCount = vaultNotes.filter((n) => isPendingReview(!!n.is_proposal, n.status, n.domain, activeDomain)).length;
 
   const chatDiffStats = useMemo(() => {
     if (!diffText.trim()) return null;
@@ -4216,6 +4217,7 @@ export default function App() {
       out[sid] = {
         error: Boolean(att?.error),
         waiting: Boolean(att?.blocked),
+        terminated: Boolean(att?.terminated),
         working: Boolean(att?.working || att?.waiting),
       };
     }
@@ -4227,7 +4229,7 @@ export default function App() {
     let hasWorking = false;
     for (const att of Object.values(sessionAttention)) {
       if (att?.error) return t.red;
-      if (att?.blocked) hasBlocked = true;
+      if (att?.blocked || att?.terminated) hasBlocked = true;
       if (att?.working || att?.waiting) hasWorking = true;
     }
     if (hasBlocked) return t.yellow;
@@ -4239,6 +4241,7 @@ export default function App() {
     const att = activeSessionId ? sessionAttention[activeSessionId] : undefined;
     if (att?.error) return { color: t.red, pulse: false };
     if (att?.blocked) return { color: t.yellow, pulse: true };
+    if (att?.terminated) return { color: t.yellow, pulse: false };
     if (att?.working || att?.waiting) return { color: t.blue, pulse: true };
     return { color: null, pulse: false };
   }, [activeSessionId, sessionAttention, t.red, t.yellow, t.blue]);
@@ -4248,8 +4251,13 @@ export default function App() {
     [researchTopics, selectedResearchTopicId]
   );
 
-  const sshNotice = activeNav === 'workspace' && !workspaceProject && activeSession && sessionLocation?.type === 'ssh' && (
-    <SshAgentNotice agents={agents.filter(a => a.session_id === activeSession.id)} onRestart={handleRestartAgent} />
+  const agentNotice = activeNav === 'workspace' && !workspaceProject && activeSession && (
+    <>
+      <TerminatedLeadNotice agents={agents.filter(a => a.session_id === activeSession.id)} onRestart={handleRestartAgent} />
+      {sessionLocation?.type === 'ssh' && (
+        <SshAgentNotice agents={agents.filter(a => a.session_id === activeSession.id)} onRestart={handleRestartAgent} />
+      )}
+    </>
   );
 
   return (
@@ -4349,7 +4357,7 @@ export default function App() {
         )}
 
         <main className="flex-1 min-h-0 flex flex-col overflow-hidden relative" style={{ backgroundColor: t.bgMain }}>
-          {sshNotice}
+          {agentNotice}
           {mobileNav === 'workspace' && bootState === 'error' && (
             <div className="flex-1 flex items-center justify-center p-4" style={{ backgroundColor: t.bgMain }}>
               <div
@@ -6078,7 +6086,7 @@ export default function App() {
           {activeNav === 'workspace' && (
           <>
           <main data-app-main className="relative flex-1 flex flex-col min-w-0 overflow-hidden" style={{ backgroundColor: t.bgMain }}>
-            {sshNotice}
+            {agentNotice}
             {activeSessionId && !workspaceProject && bootState !== 'error' && (
               <SessionMcpBar
                 pendingOnly

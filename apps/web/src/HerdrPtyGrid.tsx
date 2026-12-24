@@ -300,7 +300,7 @@ function NiuAgentPane({
   const stickyPluginCards = panePluginCards.filter((c) => c.placement === 'sticky');
 
   const meta = getProviderMeta(agent.provider, t, agent.model, agent.role);
-  const isFinished = agent.hc_state === 'finished';
+  const isFinished = agent.hc_state === 'finished' || agent.hc_state === 'lost';
 
   const handleSubmit = async (text: string, attachments: ChatAttachment[]) => {
     return onSubmitPrompt(text, attachments);

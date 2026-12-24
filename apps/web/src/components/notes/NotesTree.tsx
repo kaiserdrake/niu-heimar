@@ -40,7 +40,7 @@ import { copyTextToClipboard } from '../../lib/clipboard';
 import { TerminalContextMenu, type TerminalContextMenuGroup } from '../TerminalContextMenu';
 import { Modal } from '../Modal';
 import { buildRows, isLocal, mergeTrees, type MergedTree, inScope, noteFolder, type Row } from './noteRows';
-import { effectiveDomains, effectiveScope, loadView, saveView, sameDomains, type NotesSurface, type ViewState } from '../../lib/notesView';
+import { ALL_DOMAINS, effectiveDomains, effectiveScope, loadView, saveView, sameDomains, type NotesSurface, type ViewState } from '../../lib/notesView';
 import {
   deleteNoteBody, emptyKind, isMenuKey, emptyMessage, isRestricted, loadState, membershipContext, resultAnnouncement,
   domainOptions, resetFilters, scopeOptions, secondaryText, showEverything, archivedLabel, ARCHIVE_NO_HEARTBEAT,
@@ -297,12 +297,14 @@ export interface NoteTreeData {
   error: string | null;
   /** Domains whose tree failed to load (all of them = nothing usable; some = a partial list). */
   failed: DomainName[];
+  /** Unselected domains that did not load, so "For review" may be incomplete. */
+  reviewFailed: DomainName[];
   reload: () => void;
   unseenIds: Set<string>;
   /** The effective view (a saved scope or domain choice this context cannot honour is substituted). */
   view: ViewState;
   changeView: (next: ViewState) => void;
-  /** The selected domains: the only ones fetched, searched, counted and listed. */
+  /** The selected domains: the only ones listed and counted, apart from "For review". */
   domains: DomainName[];
 }
 
@@ -336,18 +338,20 @@ export function useNotesView(surface: NotesSurface, domain: DomainName, sessionI
 
 /**
  * The note tree of the selected domains, with session flags only in the session's own domain, refreshed on
- * vault events. A domain that is not selected is never requested (a WORK session only ever requests WORK).
+ * vault events. Unselected domains are also requested for their pending proposals; a WORK session adds only
+ * WORK for that.
  */
 export function useNoteTree(domain: DomainName, sessionId?: string, surface: NotesSurface = 'sidebar'): NoteTreeData {
   const vaultSessionId = sessionId && !sessionId.startsWith('project:') ? sessionId : undefined;
   const { view, changeView, domains } = useNotesView(surface, domain, vaultSessionId);
   const domainsKey = domains.join();
   const key = `${domain}\n${vaultSessionId || ''}\n${domainsKey}`;
-  const [state, setState] = useState<{ key: string; tree: MergedTree | null; error: string | null; failed: DomainName[] }>({
+  const [state, setState] = useState<{ key: string; tree: MergedTree | null; error: string | null; failed: DomainName[]; reviewFailed: DomainName[] }>({
     key,
     tree: null,
     error: null,
     failed: [],
+    reviewFailed: [],
   });
   const seqRef = useRef(0);
   const currentKey = useRef(key);
@@ -356,21 +360,24 @@ export function useNoteTree(domain: DomainName, sessionId?: string, surface: Not
   const reload = useCallback(() => {
     if (currentKey.current !== key) return;
     const seq = ++seqRef.current;
-    const sources = domainsKey.split(',') as DomainName[];
+    const listed = domainsKey.split(',') as DomainName[];
+    const sources = [...new Set<DomainName>([...listed, ...(domain === 'WORK' ? ['WORK' as const] : ALL_DOMAINS)])];
     void Promise.allSettled(sources.map((d) => fetchNoteTree(d, d === domain ? vaultSessionId : undefined)))
       .then((results) => {
         if (seq !== seqRef.current) return;
         const trees = new Map<DomainName, NoteTree>();
         const errors: string[] = [];
         const failed: DomainName[] = [];
+        const reviewFailed: DomainName[] = [];
         results.forEach((result, i) => {
           if (result.status === 'fulfilled') trees.set(sources[i], result.value);
+          else if (!listed.includes(sources[i])) reviewFailed.push(sources[i]);
           else {
             errors.push(`${sources[i]}: ${String(result.reason)}`);
             failed.push(sources[i]);
           }
         });
-        setState({ key, tree: mergeTrees(domain, trees, sources), error: errors.join(', ') || null, failed });
+        setState({ key, tree: mergeTrees(domain, trees, listed), error: errors.join(', ') || null, failed, reviewFailed });
       });
   }, [domain, vaultSessionId, key, domainsKey]);
 
@@ -395,17 +402,17 @@ export function useNoteTree(domain: DomainName, sessionId?: string, surface: Not
 
   // A note that is on screen in an editor has been read.
   useEffect(() => {
-    for (const note of allTreeNotes(tree)) {
+    for (const note of [...allTreeNotes(tree), ...(tree?.review ?? [])]) {
       if (windows.some((w) => w.id === note.id && !w.minimized)) markNoteSeen(note.id, note.version);
     }
   }, [tree, windows]);
 
   const unseenIds = useMemo(
-    () => new Set(allTreeNotes(tree).filter((n) => isUnseen(n, seenState)).map((n) => n.id)),
+    () => new Set([...allTreeNotes(tree), ...(tree?.review ?? [])].filter((n) => isUnseen(n, seenState)).map((n) => n.id)),
     [tree, seenState]
   );
 
-  return { tree, error: current ? state.error : null, failed: current ? state.failed : [], reload, unseenIds, view, changeView, domains };
+  return { tree, error: current ? state.error : null, failed: current ? state.failed : [], reviewFailed: current ? state.reviewFailed : [], reload, unseenIds, view, changeView, domains };
 }
 
 // ----------------------------------------------------------------------------
@@ -471,8 +478,8 @@ export function NotesTree({
   notify: (message: string, kind?: ToastItem['kind']) => void;
   t: ThemeTokens;
 }) {
-  const { tree, error, failed, reload, unseenIds, view, changeView, domains: selected } = data;
-  const markAllRead = () => { if (!tree || unseenIds.size === 0) return; markAllNotesSeen([...tree.notes, ...tree.archived]); };
+  const { tree, error, failed, reviewFailed, reload, unseenIds, view, changeView, domains: selected } = data;
+  const markAllRead = () => { if (!tree || unseenIds.size === 0) return; markAllNotesSeen([...tree.notes, ...tree.archived, ...tree.review]); };
   const staleness = useMemoryStaleness(
     domain, tree && selected.includes(domain) ? projectId : undefined, readSession(domain, sessionId), tree ?? undefined,
   );
@@ -526,7 +533,11 @@ export function NotesTree({
     let cancelled = false;
     const timer = window.setTimeout(() => {
       // Only selected domains are searched; outside scope `all` only the session's own domain matters.
-      const sources = scope === 'all' ? selected : selected.filter((d) => d === domain);
+      // "For review" can list other domains, which need the same content search.
+      const sources = [...new Set<DomainName>([
+        ...(scope === 'all' ? selected : selected.filter((d) => d === domain)),
+        ...tree.review.map((n) => n.domain === 'UNASSIGNED' ? 'PERSONAL' : n.domain),
+      ])];
       const failedDomains: DomainName[] = [];
       void Promise.all(sources.map((d) => searchNotes(d, q, showArchive, d === domain ? sessionId || undefined : undefined).catch(() => {
         failedDomains.push(d);
@@ -569,7 +580,7 @@ export function NotesTree({
     [tree, scope, view.type, statusKey, view.group, q, currentHits, showArchive, expansion]
   );
   const rows = built?.rows ?? [];
-  const live = built?.counts.live ?? 0;
+  const live = (built?.counts.live ?? 0) + (built?.reviewOnly ?? 0);
   const scopeCounts = useMemo(() => ({
     session: tree?.notes.filter((n) => inScope(n, 'session')).length ?? 0,
     project: tree?.notes.filter((n) => inScope(n, 'project')).length ?? 0,
@@ -1135,6 +1146,18 @@ export function NotesTree({
           </button>
         </div>
       )}
+      {!!reviewFailed.length && (
+        <div
+          role="alert"
+          className="m-2 rounded-lg px-2.5 py-1.5 font-mono text-[11px] flex items-center justify-between gap-2"
+          style={{ backgroundColor: `${t.yellow}18`, border: `1px solid ${t.yellow}55`, color: t.yellow }}
+        >
+          <span className="break-words min-w-0">For review may be incomplete. {reviewFailed.join(', ')} did not load.</span>
+          <button type="button" onClick={reload} className="underline shrink-0">
+            Retry
+          </button>
+        </div>
+      )}
       {!!currentHits?.failed.length && (
         <div
           role="alert"
@@ -1265,8 +1288,9 @@ export function NotesTree({
               .trim();
             return stripped ? stripped.charAt(0).toUpperCase() + stripped.slice(1) : n.title;
           })();
-          const recentSubtitle = view.group === 'recent'
-            ? (projectName ?? (folder ? secondaryText(n, folder, false, false) : ''))
+          // Rows out of their folder say where they live, and which domain when it is not the session's.
+          const subtitle = view.group === 'recent' || row.review
+            ? secondaryText(n, projectName ?? folder, false, !!row.review && n.domain !== domain)
             : '';
           const stale = n.domain === domain ? staleLabel(staleness?.[n.id]) : undefined;
           const primary = n.id === primaryBookmarkId;
@@ -1311,9 +1335,9 @@ export function NotesTree({
                 <span className="truncate" style={{ color: memoryIndex ? t.textMuted : t.textPrimary }}>
                   {displayTitle}
                 </span>
-                {recentSubtitle && (
+                {subtitle && (
                   <span className="shrink-0 max-w-[35%] truncate text-[10px]" style={{ color: t.textMuted }}>
-                    {recentSubtitle}
+                    {subtitle}
                   </span>
                 )}
               </span>

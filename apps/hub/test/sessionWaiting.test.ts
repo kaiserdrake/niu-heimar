@@ -65,3 +65,10 @@ test('a worker card whose done event was lost follows the worker', () => {
   assert.equal(workerRunStatus(card, { status: 'idle' }, 5_000), 'running');
   assert.equal(workerRunStatus({ status: 'error', startedAt: 0 }, { status: 'working' }, 60_000), 'error');
 });
+
+test('a lead whose terminal came back as a shell is reported, unless another lead runs', () => {
+  const lost = { ...lead, hc_state: 'lost', status: 'done' };
+  assert.deepEqual(sessionAttention([lost], new Map()), { background: { terminated: true } });
+  assert.deepEqual(sessionAttention([lost, { ...lead, herdr_id: 't9' }], new Map()), {});
+  assert.deepEqual(sessionAttention([{ ...lost, hc_state: 'missing' }], new Map()), {});
+});
