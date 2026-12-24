@@ -71,7 +71,7 @@ test('one collapsed Archived group holds the domains, not the other way around',
   assert.deepEqual(open.slice(from).filter(r => r.type === 'note').map(r => r.note.id), ['pa', 'ea']);
 });
 
-test('WORK sessions may select every domain (others show their Wiki only); PERSONAL never includes WORK by default', () => {
+test('every session may view every domain; PERSONAL never includes WORK by default', () => {
   assert.deepEqual(selectableDomains('WORK'), ['PERSONAL', 'EXTRAS', 'WORK']);
   assert.deepEqual(defaultDomains('WORK'), ['PERSONAL', 'EXTRAS', 'WORK']);
   assert.deepEqual(selectableDomains('PERSONAL'), ['PERSONAL', 'EXTRAS', 'WORK']);
@@ -80,17 +80,11 @@ test('WORK sessions may select every domain (others show their Wiki only); PERSO
   assert.deepEqual(defaultDomains('EXTRAS'), ['PERSONAL', 'EXTRAS']);
   const work = mergeTrees('WORK', new Map([
     ['WORK', tree(note('w', 'WORK'))],
-    ['PERSONAL', tree(note('p', 'PERSONAL'), shared)], // even if handed in, it is dropped
+    ['PERSONAL', tree(note('p', 'PERSONAL'), shared)],
   ]));
-  assert.deepEqual(work.notes.map(n => n.id), ['w']);
-  // A WORK session cannot be talked into other domains, even by an explicit selection.
-  const forced = mergeTrees('WORK', new Map([
-    ['WORK', tree(note('w', 'WORK'))],
-    ['PERSONAL', tree(note('p', 'PERSONAL'))],
-  ]), ['PERSONAL', 'EXTRAS', 'WORK']);
-  assert.deepEqual(forced.notes.map(n => n.id), ['w']);
-  assert.deepEqual(forced.sync.map(s => s.domain), ['WORK']);
-  assert.deepEqual(effectiveDomains(['PERSONAL', 'EXTRAS'], 'WORK'), ['WORK']);
+  // Unsorted notes are still left out of a WORK session.
+  assert.deepEqual(work.notes.map(n => n.id), ['w', 'p']);
+  assert.deepEqual(effectiveDomains(['PERSONAL', 'EXTRAS'], 'WORK'), ['PERSONAL', 'EXTRAS']);
 });
 
 test('a PERSONAL session can explicitly select WORK; only selected domains are merged, listed and synced', () => {
@@ -176,21 +170,21 @@ test('view storage: defaults, legacy seed, malformed and denied storage', () => 
   store.set(viewKey('sidebar', 'PERSONAL'), JSON.stringify(old));
   assert.deepEqual(loadView('sidebar', 'PERSONAL'), { ...old, domains: ['PERSONAL', 'EXTRAS'] });
   store.set(viewKey('sidebar', 'WORK'), JSON.stringify(old));
-  assert.deepEqual(loadView('sidebar', 'WORK').domains, ['WORK']);
+  assert.deepEqual(loadView('sidebar', 'WORK').domains, ['PERSONAL', 'EXTRAS', 'WORK']);
   // The selection persists per surface, and junk or empty selections fall back to the default.
   saveView('full', 'PERSONAL', { ...defaultView('full'), domains: ['EXTRAS', 'WORK'] });
   assert.deepEqual(loadView('full', 'PERSONAL').domains, ['EXTRAS', 'WORK']);
   assert.deepEqual(loadView('sidebar', 'PERSONAL').domains, ['PERSONAL', 'EXTRAS']);
   assert.deepEqual(parseView({ ...old, domains: ['nope', 7] }, 'PERSONAL')!.domains, ['PERSONAL', 'EXTRAS']);
-  assert.deepEqual(parseView({ ...old, domains: [] }, 'WORK')!.domains, ['WORK']);
+  assert.deepEqual(parseView({ ...old, domains: [] }, 'WORK')!.domains, ['PERSONAL', 'EXTRAS', 'WORK']);
   assert.deepEqual(normalizeView({ ...defaultView('full'), domains: ['WORK', 'PERSONAL', 'WORK'] }).domains, ['PERSONAL', 'WORK']);
-  assert.deepEqual(defaultView('sidebar', { domain: 'WORK' }).domains, ['WORK']);
+  assert.deepEqual(defaultView('sidebar', { domain: 'WORK' }).domains, ['PERSONAL', 'EXTRAS', 'WORK']);
   (globalThis as any).localStorage = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); } };
   assert.equal(loadView('sidebar', 'WORK', { hasProject: true }).scope, 'project');
   assert.doesNotThrow(() => saveView('sidebar', 'WORK', view));
 });
 
-test('mergeTrees merges Trash and sync state over permitted domains only, tagging each item', () => {
+test('mergeTrees merges Trash and sync state over selected domains only, tagging each item', () => {
   const gone = (id: string, relPath: string) => ({ id, title: id, relPath, cameBack: false });
   const withTrash = (n: TreeNote, deleted: NoteTree['deleted'], syncRunning?: boolean): NoteTree => ({ ...tree(n), deleted, syncRunning });
   const m = mergeTrees('PERSONAL', new Map([
@@ -204,20 +198,20 @@ test('mergeTrees merges Trash and sync state over permitted domains only, taggin
     ['WORK', withTrash(note('w', 'WORK'), [gone('dw', 'Notes/w.md')], true)],
     ['PERSONAL', withTrash(note('p', 'PERSONAL'), [gone('d1', 'Notes/a.md')], true)],
   ]));
-  assert.deepEqual(w.deleted!.map((d) => d.id), ['dw']);
-  assert.deepEqual(w.sync, [{ domain: 'WORK', running: true }]);
+  assert.deepEqual(w.deleted!.map((d) => d.id), ['dw', 'd1']);
+  assert.deepEqual(w.sync, [{ domain: 'WORK', running: true }, { domain: 'PERSONAL', running: true }, { domain: 'EXTRAS', running: null }]);
   // A domain that failed to load is reported as unknown, not as stopped.
   const partial = mergeTrees('PERSONAL', new Map([['PERSONAL', withTrash(note('p', 'PERSONAL'), [], true)]]));
   assert.deepEqual(partial.sync, [{ domain: 'PERSONAL', running: true }, { domain: 'EXTRAS', running: null }]);
 });
 
-test('For review spans unselected domains, ignores filters, and stays WORK-only in a WORK session', () => {
+test('For review spans unselected domains, ignores filters, and is the same in a WORK session', () => {
   const pending = (id: string, domain: TreeNote['domain']) => ({ ...note(id, domain), isProposal: true });
   const trees = new Map([['PERSONAL', tree(pending('p', 'PERSONAL'))], ['WORK', tree(pending('w', 'WORK'))]] as const);
   const merged = mergeTrees('PERSONAL', new Map(trees), ['PERSONAL']);
   assert.deepEqual(merged.notes.map(n => n.id), ['p']);
   assert.deepEqual(merged.review.map(n => n.id), ['p', 'w']);
-  assert.deepEqual(mergeTrees('WORK', new Map(trees)).review.map(n => n.id), ['w']);
+  assert.deepEqual(mergeTrees('WORK', new Map(trees)).review.map(n => n.id), ['p', 'w']);
   const view = normalizeView({ scope: 'all', type: 'notes', group: 'folder', statuses: [], domains: ['PERSONAL'] });
   const rows = build(merged, view, '', undefined, false, {}).rows;
   assert.deepEqual(rows.slice(0, 3).map(r => r.key), ['review', 'review/note:p', 'review/note:w']);

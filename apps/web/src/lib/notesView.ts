@@ -19,20 +19,16 @@ export interface ViewState {
 export const ALL_DOMAINS: DomainName[] = ['PERSONAL', 'EXTRAS', 'WORK'];
 
 /**
- * What a session may pick from. Every session may pick every domain. A WORK session is still isolated:
- * for PERSONAL and EXTRAS the hub returns only their Wiki, never their notes or proposals.
+ * What a session may pick from. Every session may pick every domain.
+ * Viewing is not restricted by domain.
  */
 export const selectableDomains = (_active: DomainName): DomainName[] => [...ALL_DOMAINS];
 
-/** What a session shows until the user chooses otherwise (unsorted notes arrive with PERSONAL and EXTRAS; a WORK session gets only their Wiki). */
+/** What a session shows until the user chooses otherwise (unsorted notes arrive with PERSONAL and EXTRAS). */
 export const defaultDomains = (active: DomainName): DomainName[] => active === 'WORK' ? [...ALL_DOMAINS] : ['PERSONAL', 'EXTRAS'];
 
-/**
- * A proposal awaiting review, as counted by the Notes badge and listed under "For review". It spans every
- * domain, except that a WORK session stays isolated to WORK.
- */
-export const isPendingReview = (isProposal: boolean, status: string, domain: string, active: DomainName) =>
-  isProposal && status === 'review' && (active !== 'WORK' || domain === 'WORK');
+/** A proposal awaiting review, whatever its domain: the badge and "For review" share this. */
+export const isPendingReview = (isProposal: boolean, status: string) => isProposal && status === 'review';
 
 export const sameDomains = (a: DomainName[], b: DomainName[]) => a.length === b.length && a.every((d) => b.includes(d));
 
@@ -111,8 +107,7 @@ export function loadView(surface: NotesSurface, domain: DomainName, ctx: ViewCon
   if (saved !== null) {
     try {
       const parsed = parseView(JSON.parse(saved), domain);
-      // Before wikis were shared, a WORK view was always saved as WORK only; show the shared wikis once.
-      if (parsed) return domain === 'WORK' && sameDomains(parsed.domains, ['WORK']) ? { ...parsed, domains: defaultDomains('WORK') } : parsed;
+      if (parsed) return parsed;
     } catch {
       // Malformed JSON falls through to defaults.
     }

@@ -108,6 +108,7 @@ import { SpawnModal } from './components/SpawnModal';
 import { deriveDiffLeadState } from './components/diff/DiffReviewBar';
 import { pruneOrphanDiffComments } from './lib/diffComments';
 import { ToastStack, type ToastItem } from './components/Toast';
+import { CaptureTray } from './components/CaptureTray';
 import { NoteWindowLayer } from './components/notes/NoteWindowLayer';
 import { openNoteEditor, publishNoteEvent, useNoteWindows } from './lib/noteWindows';
 import { getPrimaryBookmarkedNote } from './lib/noteBookmark';
@@ -1335,7 +1336,7 @@ export default function App() {
     setRefreshingSpaces(true);
     try {
       const [ws, sess] = await Promise.all([
-        hubFetch<{ machines: WorkspaceMachine[]; projects: ProjectConfig[] }>('/api/workspaces'),
+        hubFetch<{ machines: WorkspaceMachine[]; projects: ProjectConfig[] }>('/api/workspaces?refresh=true'),
         hubFetch<{ sessions: SessionRecord[] }>('/api/sessions'),
         refreshMachineStatus(true),
       ]);
@@ -2142,7 +2143,7 @@ export default function App() {
   const transcriptKey = `${activeSessionId}:${currentAgent?.herdr_id || 't1'}`;
   const sessionRunningCount = Object.keys(activeRunsByKey).filter((k) => k.startsWith(`${activeSessionId}:`)).length;
   const isSessionRunning = sessionRunningCount > 0 || agents.some((a) => a.status === 'working');
-  const pendingProposalsCount = vaultNotes.filter((n) => isPendingReview(!!n.is_proposal, n.status, n.domain, activeDomain)).length;
+  const pendingProposalsCount = vaultNotes.filter((n) => isPendingReview(!!n.is_proposal, n.status)).length;
 
   const chatDiffStats = useMemo(() => {
     if (!diffText.trim()) return null;
@@ -7356,6 +7357,7 @@ export default function App() {
       />
     </div>
     )}
+    <CaptureTray onNotify={notify} />
     </WikiJobsContext.Provider>
     </PluginProvider>
   );

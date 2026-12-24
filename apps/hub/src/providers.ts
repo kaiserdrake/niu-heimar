@@ -461,6 +461,8 @@ function writeJson(file: string, value: unknown): void {
 
 function foldLegacyModelPrefs(cfg: ProvidersConfigFile): ProvidersConfigFile {
   cfg.providers = cfg.providers.map(({ disabledModels, ...provider }) => {
+    // Hand-written configs may leave the model cache out.
+    provider.cachedModels ??= [];
     if (provider.id === 'claude') {
       provider.cachedModels = provider.cachedModels.filter((m) =>
         !CLAUDE_LEGACY_SYNONYMS.has(m.value) || !m.label.endsWith(' (latest)'));

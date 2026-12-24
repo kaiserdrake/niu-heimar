@@ -34,6 +34,8 @@ import { ProjectInstructions, workerInstructions } from './projectInstructions.j
 import { hasPairedClient, registerPairing, requirePairedBrowser } from './pairing.js';
 import { cleanupAllAgentsAndTasks } from './cleanup.js';
 import { registerFileRoutes } from './fileRoutes.js';
+import { Captures, hcCaptureSource } from './capture.js';
+import { registerCaptureRoutes } from './captureRoutes.js';
 import { registerWorktreeRoutes } from './worktreeRoutes.js';
 import { registerVcsRoutes } from './vcsRoutes.js';
 import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
@@ -142,6 +144,9 @@ const projectsById = new Map<string, ProjectConfig>();
 
 let registeredMachines: WorkspaceConfigFile['machines'] = [];
 
+/** Project folders the last Spaces refresh found deleted on each SSH machine. */
+const missingRemoteDirs = new Map<string, Set<string>>();
+
 function resolveWorkspaces(forInspection = false): WorkspaceConfigFile {
   const raw = loadJson<WorkspaceConfigFile>('config/workspaces.json', 'config/workspaces.example.json');
   const workspaceRoot = expandHome(process.env.NIU_WORKSPACE_ROOT || '~/WORKSPACE');
@@ -150,7 +155,8 @@ function resolveWorkspaces(forInspection = false): WorkspaceConfigFile {
     const resolvedDomains = m.domains.map((d) => {
       if (d.projects.some(p => p.id.startsWith('dir:'))) throw new Error('Project ids starting with dir: are reserved');
       if (m.type !== 'local') {
-        return d;
+        const missing = missingRemoteDirs.get(m.id);
+        return forInspection || !missing ? d : { ...d, projects: d.projects.filter(p => !missing.has(p.path)) };
       }
 
       // 1. Keep only configured local projects that actually exist on disk.
@@ -253,6 +259,7 @@ const herdr = new HerdrCoreBridge(undefined, providerRegistry.getProbedEffortLau
 const workspace = new WorkspaceService();
 const directories = createSessionDirectory(workspace, () => resolveWorkspaces(true));
 const terminals = new TerminalManager();
+const captures = new Captures(path.join(expandHome(process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide'), 'captures'));
 
 class LeadProviderError extends Error {
   readonly statusCode = 422;
@@ -1529,7 +1536,18 @@ app.get('/api/health', async () => ({
   port: HUB_PORT,
   worktreeByDefault,
 }));
-app.get('/api/workspaces', async () => {
+/** An unreachable machine keeps what was last known about it. */
+async function checkRemoteProjectDirs(): Promise<void> {
+  const raw = loadJson<WorkspaceConfigFile>('config/workspaces.json', 'config/workspaces.example.json');
+  await Promise.all(raw.machines.filter(m => m.type !== 'local').map(async m => {
+    const paths = m.domains.flatMap(d => d.projects.map(p => p.path));
+    const missing = await workspace.missingSshDirs(m.sshAlias || m.host, paths);
+    if (missing) missingRemoteDirs.set(m.id, new Set(missing));
+  }));
+}
+
+app.get<{ Querystring: { refresh?: string } }>('/api/workspaces', async (req) => {
+  if (req.query.refresh === 'true') await checkRemoteProjectDirs();
   const ws = resolveWorkspaces();
   return { machines: ws.machines, projects: Array.from(projectsById.values()) };
 });
@@ -2437,7 +2455,10 @@ async function deliverMcpNotices() {
 registerSessionMcpRoutes(app, mcpAccess, mcpProxy, sessionId => emitEvent('session:mcps', { sessionId }),
   id => db.listSessionAgents(id).nodes.map(run => ({ herdrId: run.herdr_id, ...mcpLaunches.status(run) })), notifyMcp);
 // Detached process groups do not receive the hub's termination signals.
-const stopMcpChildren = () => mcpPool.shutdown();
+const stopMcpChildren = () => {
+  captures.dispose();
+  mcpPool.shutdown();
+};
 const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 const handlers = signals.map(signal => {
   const handler = () => {
@@ -5037,18 +5058,25 @@ app.get('/ws/events', { websocket: true }, (socket) => {
   socket.on('close', () => eventClients.delete(socket));
 });
 
+/** Who may attach to an hc terminal. `sess` is set for a remote session's terminal. */
+async function checkHcTarget(address: string) {
+  const terminal = await herdr.getTerminal(address, { timeout: 5000, inspectPrompt: false });
+  if (!terminal || terminal.address !== address) {
+    throw new Error('Could not verify the terminal with hc get. Reconnect to retry.');
+  }
+  const owner = terminal.labels?.session ?? db.findAgentByHerdrId(address)?.session_id;
+  const sess = owner && db.getSession(owner);
+  if (!sess || !isRemoteSession(sess)) return { terminal, sess: undefined };
+  if (!projectForSession(sess)) throw new Error('Session project or machine unavailable');
+  if (terminal.labels?.session !== sess.id) throw new Error('Cannot verify terminal ownership');
+  return { terminal, sess };
+}
+
 app.get<{ Params: { herdrId: string } }>('/ws/hc/:herdrId', { websocket: true }, async (socket, req) => {
   const address = req.params.herdrId;
   await terminals.attachHerdrTerminal(address, socket, async () => {
-    const terminal = await herdr.getTerminal(address, { timeout: 5000, inspectPrompt: false });
-    if (!terminal || terminal.address !== address) {
-      throw new Error('Could not verify the terminal with hc get. Reconnect to retry.');
-    }
-    const owner = terminal.labels?.session ?? db.findAgentByHerdrId(address)?.session_id;
-    const sess = owner && db.getSession(owner);
-    if (!sess || !isRemoteSession(sess)) return () => true;
-    if (!projectForSession(sess)) throw new Error('Session project or machine unavailable');
-    if (terminal.labels?.session !== sess.id) throw new Error('Cannot verify terminal ownership');
+    const { terminal, sess } = await checkHcTarget(address);
+    if (!sess) return () => true;
     if (wrongLaunchFolder(sess, terminal)) return () => false;
     // Spaces may drop the project while the browser keeps this socket open.
     return () => {
@@ -5100,6 +5128,40 @@ app.post<{ Params: { id: string }; Body: { text?: string; execute?: boolean } }>
     return { ok: true };
   }
 );
+
+const refuse = (statusCode: number, message: string): never => {
+  throw Object.assign(new Error(message), { statusCode });
+};
+registerCaptureRoutes(app, {
+  captures,
+  blocked: () => agentsBlocked,
+  // The same checks as the websocket route that shows this terminal.
+  async authorize(kind, id) {
+    if (kind === 'shell') {
+      const sess = db.getSession(id) ?? refuse(404, 'Unknown session');
+      const project = projectForSession(sess) ?? refuse(409, 'Session project or machine unavailable');
+      const missing = usesVault(sess) && project.type === 'local' && missingWorktreeError(sess.worktree_path, sess.worktree_branch);
+      if (missing) refuse(409, missing);
+      if (agentsBlocked) refuse(423, 'Agents blocked');
+      return { pty: false };
+    }
+    const terminal = await herdr.getTerminal(id, { timeout: 5000, inspectPrompt: false });
+    if (!terminal || terminal.address !== id) refuse(404, 'Unknown terminal');
+    if (terminal && isPty(terminal)) {
+      if (agentsBlocked) refuse(423, 'PTY attach is blocked');
+      await onPtyEvent.checkTarget(id);
+      return { pty: true };
+    }
+    await checkHcTarget(id);
+    return { pty: false };
+  },
+  source(kind, id) {
+    if (kind === 'hc') return hcCaptureSource(id, herdr);
+    return async sink => ({
+      stop: terminals.captureSession(id, sink) ?? refuse(409, 'Open the session shell before starting a capture'),
+    });
+  },
+});
 
 app.get('/ws/deps-terminal', { websocket: true }, (socket) => {
   terminals.attachDependencyTerminal(socket, ROOT_DIR, depsManager.terminalCommands());
@@ -5222,6 +5284,7 @@ app.addHook('onClose', async () => {
 });
 
 await app.listen({ host: HUB_HOST, port: HUB_PORT });
+captures.cleanOrphans();
 mcpLaunches.cleanupUnbound();
 stopHcEvents = startHcEvents();
 async function reconcileMcpTerminals() {

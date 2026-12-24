@@ -19,5 +19,5 @@ test('usage breakdowns by model, agent type and session are sorted by tokens', t
   assert.deepEqual(r.byModel.map(m => [m.key, m.label, m.inputTokens + m.outputTokens, m.requests]),
     [['codex/gpt-6.3-astra', 'gpt-6.3-astra', 1400, 2], ['claude/sonnet', 'sonnet', 150, 1], ['claude/opus', 'opus', 15, 1]]);
   assert.deepEqual(r.byRole.map(m => m.key), ['implementer-complex', 'orchestrator', 'unknown']);
-  assert.deepEqual(r.bySession.map(m => m.key), ['s1', 's2', 'none']);
+  assert.deepEqual(r.bySession.map(m => m.key), ['s1', 's2', 'external:other']);
 });

@@ -73,7 +73,7 @@ test('graph cache follows saves to the same autosave revision', (t) => {
   t.after(e.cleanup);
   const note = e.vault.create({ title: 'Source', domain: 'PERSONAL', folder: '', isProposal: false });
   const autosave = (base: typeof note, body: string) =>
-    e.vault.save(base.id, base.version, body, { autosave: true, baseText: base.markdown });
+    e.vault.save(base.id, base.version, body, { autosave: true, baseText: base.markdown, baseHash: base.textHash });
   const first = autosave(note, '[[first]]');
   assert.deepEqual(e.vault.graph('PERSONAL').notes[0].links, ['first']);
   const latest = autosave(first, '[[second]]');

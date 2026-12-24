@@ -64,13 +64,13 @@ test('both slash names and the image action open the editor', async () => {
   assert.deepEqual(commands.map(c => c.label), ['/annotate', '/annotateimg']);
   for (const command of commands) {
     await command.run({ host });
-    assert.ok(host.dialog);
-    host.closeDialog();
+    assert.ok(host.windows.has('editor'));
+    host.closeWindow('editor');
   }
-  // Sending, skills and delete-after-send live in the vendored editor and are tested in vendorAnnotateimg.test.ts.
+  // Opening the editor from an image must not delete the original attachment.
   const file = new File([], 'image.png');
   await editor.imageActions![0].run({ host, image: { file, name: file.name, attachmentId: 'original' } });
-  assert.ok(host.dialog);
+  assert.ok(host.windows.has('editor'));
   assert.deepEqual(host.deletes, []);
 });
 

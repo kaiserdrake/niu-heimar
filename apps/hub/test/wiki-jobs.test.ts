@@ -112,6 +112,7 @@ test('archive copy waits for the lifecycle transition, replay is idempotent, and
   await e.jobs.poll();
   assert.match(e.prompts[0], /Implemented a fallback to maintain compatibility/);
   assert.match(e.vault.detail('wiki-p1/log').markdown, /Session "Implement release" \(s1\)/);
+  assert.match(e.vault.detail('wiki-p1').markdown, /\[\[wiki-p1\/_index\|Memory Index\]\]/);
   assert.equal(e.vault.detail('wiki-p1').version, 1);
 
   e.db.updateSessionStatus(session.id, 'active');
@@ -631,7 +632,7 @@ test('notice and logs identify both failed targets without exposing private data
   await e.jobs.poll();
   const reason = String(e.jobs.list('WORK')[0].reason);
   assert.match(reason, /claude\/sonnet \(update\) Error: operation failed/);
-  assert.match(reason, /gemini-neon\/sonnet \(update\) CuratorError: Output is not valid JSON/);
+  assert.match(reason, /gemini-neon\/sonnet \(merge rejected\) CuratorError: Output is not valid JSON/);
   assert.equal(logs.length, 2);
   assert.doesNotMatch([reason, ...logs].join('\n'), /private|Confidential|approvedProposal/);
 });
@@ -731,7 +732,15 @@ for (const [kind, page] of [
     assert.deepEqual(e.states(), [['succeeded', 0]]);
     assert.equal(calls, 1);
     assert.equal(e.vault.detail('wiki-p1/log').markdown.match(/wiki-event:/g)?.length, 1);
-    for (const note of e.vault.wikiPages(p1)) assert.equal(note.version, 1);
+    // The hub recompiles the memory index after each memory page save, so check its contents instead.
+    const memoryIndex = e.vault.detail('wiki-p1/_index');
+    for (const note of e.vault.wikiPages(p1)) {
+      if (note.id === memoryIndex.id) continue;
+      assert.equal(note.version, 1);
+      if (note.memory_type) assert.equal(memoryIndex.markdown.split(`[[${note.id}|`).length, 2);
+    }
+    e.vault.rebuildProjectMemoryIndex('PERSONAL', p1.id);
+    assert.equal(e.vault.detail(memoryIndex.id).version, memoryIndex.version);
   });
 }
 
@@ -808,6 +817,7 @@ test('bounds long approvals and sends only selected page bodies and scoped note 
     const data = promptData(prompt);
     prompts.push(data);
     if (prompt.startsWith('Summarize')) return JSON.stringify({ summary: 'Approved source summary.' });
+    if (prompt.startsWith('Curate project memory')) return '{}';
     if (prompt.startsWith('Choose')) return JSON.stringify({ pages: [data.event.noteId ? 'index' : 'runbook'] });
     return data.event.noteId ? approvalResponse : JSON.stringify({
       pages: { runbook: technicalPages.runbook }, log: { outcome: 'Wrote deployment guidance.' },
@@ -834,9 +844,16 @@ test('bounds long approvals and sends only selected page bodies and scoped note 
   }));
   await e.jobs.poll();
   assert.deepEqual(e.states(), [['succeeded', 0], ['succeeded', 0]]);
-  assert.deepEqual(Object.keys(prompts[0].pages), ['index']);
-  assert.deepEqual(Object.keys(prompts[1].pages), ['runbook']);
-  assert.match(JSON.stringify(prompts[0].catalogue), /Component overview/);
+  // The approved proposal is part of the project's note evidence, so this source is summarized first.
+  const choiceAt = prompts.findIndex(data => data.available);
+  assert.ok(choiceAt > 0);
+  assert.ok(prompts.slice(0, choiceAt).every(data => !data.pages && data.source.length <= 40_000));
+  const [choice, write, ...memory] = prompts.slice(choiceAt);
+  assert.deepEqual(Object.keys(choice.pages), ['index']);
+  assert.deepEqual(Object.keys(write.pages), ['runbook']);
+  assert.match(JSON.stringify(choice.catalogue), /Component overview/);
+  assert.equal(memory.length, 1);
+  assert.ok(memory[0].candidates);
   assert.doesNotMatch(JSON.stringify(prompts), /PRIVATE_ARCH_BODY|WORK_WIKI_SENTINEL|UNRELATED_NOTE|Use the approved design/);
 });
 
@@ -941,6 +958,9 @@ test('a user-authored spec appears in Pages on first use and stays out of editab
     author: 'user', aliases: ['Transport interface'] }, '# Endpoint notes\n\n## Summary\n\nA custom endpoint inventory.');
   e.put(rel, raw);
   e.vault.reconcile();
+  // Ingest fills in missing header fields; the curator must leave the file alone after that.
+  const ingested = e.read(rel);
+  assert.equal(parseNote(ingested).tail, parseNote(raw).tail);
   e.vault.saveWiki({ ...p1, domain: 'WORK' }, null, '# WORK_ONLY_SPEC_BODY', {
     page: 'specs/work-private-spec', title: 'WORK_ONLY_SPEC_TITLE',
   });
@@ -948,12 +968,15 @@ test('a user-authored spec appears in Pages on first use and stays out of editab
   await e.jobs.queueProject('PERSONAL', p1.id, async () => ({ evidence: [{ source: 'Session', text: specText }], partial: [] }));
   await e.jobs.poll();
   assert.deepEqual(e.states(), [['succeeded', 0]]);
-  assert.equal(seen.length, 2);
+  assert.equal(seen.length, 3);
+  // The spec is also a project note: the memory pass reads it as a source but cannot edit it.
+  assert.deepEqual(seen[2].linkedNotes.map((note: { source: string }) => note.source), ['Note manual-endpoints']);
+  assert.deepEqual(seen[2].candidates, []);
   assert.equal(seen[0].catalogue[0].readOnly, true);
   assert.equal(seen[0].pages['specs/manual-endpoints'], undefined);
   assert.match(seen[1].pages['specs/manual-endpoints'].markdown, /A custom endpoint inventory/);
   assert.doesNotMatch(JSON.stringify(seen), /WORK_ONLY_SPEC|work-private-spec/);
-  assert.equal(e.read(rel), raw);
+  assert.equal(e.read(rel), ingested);
   assert.equal(e.vault.wikiBase(p1, 'specs/transport-interface').note, null);
   assert.match(e.vault.detail('wiki-p1').markdown, /\[\[manual-endpoints\|Endpoint notes\]\]/);
 });
@@ -980,11 +1003,11 @@ test('an approved long source supplies verified spec quotes and a trashed spec i
   const original = e.vault.wikiBase(p1, page).note!;
   const meta = parseNote(e.read(original.relPath)).meta;
   assert.equal(meta.id, 'wiki-p1/specs/snapshot-contract');
-  assert.equal(meta.title, 'Project · Snapshot contract');
+  assert.equal(meta.title, 'Snapshot contract');
   assert.equal(meta.author, 'wiki-curator');
   assert.equal(meta.status, 'evergreen');
   assert.deepEqual(meta.tags, ['wiki', 'spec']);
-  assert.match(original.markdown, /^# Project · Snapshot contract[\s\S]*## Manual notes/);
+  assert.match(original.markdown, /^# Snapshot contract[\s\S]*## Manual notes/);
   e.vault.deleteNote(original.id, p1.domain, original.version, original.textHash);
   const update = async () => {
     await e.jobs.queueProject('PERSONAL', p1.id, async () => ({ evidence: [{ source: 'Session', text: specText }], partial: [] }));

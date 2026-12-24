@@ -1241,16 +1241,16 @@ export class WikiJobs {
       plan.logDone = true;
       persist();
     });
+    // Recompile _index.md first so the project index can list it on the same write.
+    attempt(() => {
+      this.vault.rebuildProjectMemoryIndex(project.domain, project.id);
+    });
     await savePage('index');
     if (!plan.pages.index || plan.pages.index.done) attempt(() => {
       const index = this.vault.wikiBase(project).note;
       const body = index?.markdown ?? mergeWikiSections('', project.name, {}, new Set());
       const markdown = refreshWikiPages(body, this.vault.wikiPageLinks(project, folder), this.vault.wikiProposalLinks(project, folder));
       this.vault.saveWiki(project, index, markdown, { folder, title: index?.title, hubOnly: true });
-    });
-    // Deterministically recompile _index.md after savePlan() completes
-    attempt(() => {
-      this.vault.rebuildProjectMemoryIndex(project.domain, project.id);
     });
     if (conflictFailure) throw conflictFailure;
     if (waitUntil < Infinity) {

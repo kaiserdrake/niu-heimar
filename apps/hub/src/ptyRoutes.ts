@@ -336,7 +336,7 @@ export function registerPtyRoutes(app: FastifyInstance, deps: Dependencies,
 
   // Existing hc events are the only subscription. Coalesce bursts during layout changes.
   const known = new Set<string>();
-  return (event: HcStreamEvent) => {
+  const onEvent = (event: HcStreamEvent) => {
     if (event.type === 'snapshot') {
       if (!event.terminals) return;
       const hadPtys = known.size > 0;
@@ -357,4 +357,6 @@ export function registerPtyRoutes(app: FastifyInstance, deps: Dependencies,
     }
     if (was || known.has(address)) changed();
   };
+  /** The same target check as /ws/pty, for other routes that expose a PTY's output. */
+  return Object.assign(onEvent, { checkTarget: (address: string) => sessions.checkTarget(address) });
 }

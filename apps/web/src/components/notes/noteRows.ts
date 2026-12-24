@@ -85,9 +85,8 @@ export interface MergedTree extends NoteTree {
 }
 
 /**
- * Merges the trees of the selected domains. `selected` is clamped to what `active` may see, so a WORK
- * session can never list another domain even if handed one; trees outside the selection are ignored,
- * except that their pending proposals are collected into `review`.
+ * Merges the trees of the selected domains. Trees outside the selection are ignored, except that their
+ * pending proposals are collected into `review`.
  */
 export function mergeTrees(
   active: DomainName,
@@ -102,7 +101,7 @@ export function mergeTrees(
   const pending = new Map<string, TreeNote>();
   for (const domain of new Set([active, ...trees.keys()])) {
     for (const note of trees.get(domain)?.notes ?? []) {
-      if (pending.has(note.id) || !isPendingReview(note.isProposal, note.status, note.domain, active)) continue;
+      if (pending.has(note.id) || !isPendingReview(note.isProposal, note.status)) continue;
       pending.set(note.id, domain === active ? note : { ...note, inSession: false, inProject: false });
     }
   }

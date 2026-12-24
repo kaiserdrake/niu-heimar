@@ -1,4 +1,12 @@
 import { copyTextToClipboard } from './lib/clipboard';
+import {
+  CAPTURE_STOPPED,
+  captureTarget,
+  deliverCapture,
+  endCapture,
+  startCapture,
+  useCapture,
+} from './lib/captureStore';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
@@ -231,8 +239,13 @@ export function XtermPane({
   fontFamilyRef.current = fontFamily;
   const [attachError, setAttachError] = useState<string | null>(null);
   const [conn, setConn] = useState<'connecting' | 'open' | 'reconnecting' | 'exited'>('connecting');
-  const [capturing, setCapturing] = useState(false);
+  // Terminals the hub holds are captured there. The rest (tmux, dependency installs) end with their
+  // socket, so their capture reads this pane's buffer and ends with the pane.
+  const target = captureTarget(wsPath);
+  const { capture, busy: captureBusy } = useCapture(target, visible);
+  const [localCapturing, setCapturing] = useState(false);
   const captureStartLineRef = useRef<number | null>(null);
+  const capturing = target ? Boolean(capture) : localCapturing;
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchCase, setSearchCase] = useState(false);
@@ -860,9 +873,20 @@ export function XtermPane({
     termRef.current?.focus();
   };
 
+  const captureFailed = (what: string) => (err: unknown) =>
+    onNotifyRef.current?.(`${what}: ${err instanceof Error ? err.message : String(err)}`, 'error');
+
   const startCaptureAction = () => {
     const term = termRef.current;
     if (!term) return;
+    if (target) {
+      term.focus();
+      startCapture(target).then(
+        () => onNotifyRef.current?.('Capture started — run commands, then right-click → End Capture', 'info'),
+        captureFailed('Capture did not start')
+      );
+      return;
+    }
     const buf = term.buffer.active;
     // Record the exact rendered buffer line where the current prompt sits
     captureStartLineRef.current = buf.baseY + buf.cursorY;
@@ -872,6 +896,15 @@ export function XtermPane({
   };
 
   const endCaptureAction = (sendToAde = false) => {
+    if (target) {
+      const send = sendToAde ? onSendSelectionToChat : undefined;
+      endCapture(target).then(async result => {
+        if (!result) return;
+        await deliverCapture(result, onNotifyRef.current, send);
+        if (!send) termRef.current?.focus();
+      }, captureFailed('Capture did not end'));
+      return;
+    }
     const startLine = captureStartLineRef.current;
     captureStartLineRef.current = null;
     setCapturing(false);
@@ -1021,6 +1054,7 @@ export function XtermPane({
                 label: 'Start Capture',
                 icon: <Circle className="w-3 h-3 fill-current" />,
                 accentColor: 'var(--niu-red, #e06c75)',
+                disabled: Boolean(captureBusy),
                 onSelect: startCaptureAction,
               },
             ]
@@ -1030,6 +1064,7 @@ export function XtermPane({
                 label: 'End Capture (Copy)',
                 icon: <Square className="w-3 h-3 fill-current" />,
                 accentColor: 'var(--niu-red, #e06c75)',
+                disabled: Boolean(captureBusy),
                 onSelect: () => endCaptureAction(false),
               },
               ...(onSendSelectionToChat
@@ -1039,6 +1074,7 @@ export function XtermPane({
                       label: 'End Capture & Send to ADE',
                       icon: <MessageSquarePlus className="w-3.5 h-3.5" />,
                       accentColor: 'var(--niu-cyan, #56b6c2)',
+                      disabled: Boolean(captureBusy),
                       onSelect: () => endCaptureAction(true),
                     },
                   ]
@@ -1140,7 +1176,7 @@ export function XtermPane({
       });
     }
     return groups;
-  }, [ctxMenu, readOnly, conn, capturing, onSendSelectionToChat, onOpenPtyPage]);
+  }, [ctxMenu, readOnly, conn, capturing, captureBusy, wsPath, onSendSelectionToChat, onOpenPtyPage]);
 
   return (
     <div className="group/term relative h-full w-full">
@@ -1224,9 +1260,10 @@ export function XtermPane({
           }}
         />
       )}
-      {capturing && (
+      {(capturing || captureBusy) && (
         <button
           type="button"
+          disabled={Boolean(captureBusy)}
           onClick={() => endCaptureAction(false)}
           title="Click to end capture and copy output to clipboard"
           className="absolute top-2 right-2 px-2 py-1 rounded-md text-[11px] font-mono inline-flex items-center gap-1.5 z-10 cursor-pointer hover:opacity-90"
@@ -1236,11 +1273,19 @@ export function XtermPane({
             border: '1px solid rgba(224, 108, 117, 0.5)',
           }}
         >
-          <span className="w-2 h-2 rounded-full bg-current animate-pulse" />
-          <span>Capturing… End &amp; Copy</span>
+          <span className={`w-2 h-2 rounded-full bg-current ${capture?.state === 'ended' ? '' : 'animate-pulse'}`} />
+          <span>
+            {captureBusy === 'starting'
+              ? 'Starting capture…'
+              : captureBusy === 'ending'
+                ? 'Preparing capture…'
+                : capture?.state === 'ended'
+                  ? `Capture stopped${capture.reason ? ` (${CAPTURE_STOPPED[capture.reason]})` : ''} — Copy`
+                  : 'Capturing… End & Copy'}
+          </span>
         </button>
       )}
-      {!capturing && (conn === 'reconnecting' || conn === 'exited') && (
+      {!capturing && !captureBusy && (conn === 'reconnecting' || conn === 'exited') && (
         <div
           role="status"
           className="absolute top-2 right-2 px-2 py-1 rounded text-[11px] font-mono pointer-events-none z-10"

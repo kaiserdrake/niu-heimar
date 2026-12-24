@@ -37,7 +37,7 @@ test('annotateimg manifest is valid and opens floating window from commands and 
   const host = createFakeHost({ domain: 'PERSONAL' });
   await annotateimg.commands![0].run({ host });
   assert.ok(host.windows.has(EDITOR_WINDOW_ID));
-  assert.equal(host.windows.get(EDITOR_WINDOW_ID)?.title, 'AnnotateImg');
+  assert.equal(host.windows.get(EDITOR_WINDOW_ID)?.options.title, 'AnnotateImg');
 });
 
 test('multi-annotation geometry: create, hitTest, move, style update, comment, and remove', () => {

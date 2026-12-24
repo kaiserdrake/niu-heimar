@@ -267,10 +267,13 @@ test('a disk ingest never approves; only the decision endpoint does', async (t) 
   assert.equal((await e.call('POST', `${one('p')}/decision`, { baseVersion: 2, status: 'approved' })).status, 409);
   e.vault.link('p', 's1', 'created');
   await e.call('POST', `${one('p')}/decision`, { baseVersion: 2, status: 'approved' });
-  write('PERSONAL/Proposals/p.md', 'p', 'draft', 'y');
-  check('p', 'PERSONAL/Proposals/p.md', 'approved');
-  write('PERSONAL/Proposals/p.md', 'p', 'approved', 'z');
-  check('p', 'PERSONAL/Proposals/p.md', 'review');
+  // Linking a project session files the proposal under that project.
+  const filed = e.vault.detail('p').relPath!;
+  assert.equal(filed, 'PERSONAL/Wiki/Projects/Project One/proposals/p.md');
+  write(filed, 'p', 'draft', 'y');
+  check('p', filed, 'approved');
+  write(filed, 'p', 'approved', 'z');
+  check('p', filed, 'review');
   // The old POST body cannot approve either.
   const legacy = { id: 'leg', folder: 'Proposals', title: 'L', isProposal: true, status: 'approved', markdown: 'm' };
   assert.equal((await e.call('POST', '/notes', legacy)).body.note.status, 'review');

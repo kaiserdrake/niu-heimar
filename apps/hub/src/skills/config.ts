@@ -286,7 +286,16 @@ export function resolveLocalClonePath(config: SkillsConfigFile): string {
   return path.resolve(expandHomePath(config.localPath));
 }
 
-export function resolveMachineId(_configDir?: string): string {
+/** The local machine `id` in workspaces.json, else the hostname. Names this hub's metrics file. */
+export function resolveMachineId(configDir?: string): string {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(resolveConfigDir(configDir), 'workspaces.json'), 'utf8')) as
+      { machines?: Array<{ id?: unknown; type?: unknown }> };
+    const id = raw.machines?.find((machine) => machine.type === 'local')?.id;
+    if (typeof id === 'string' && id.trim()) return sanitizeMachineId(id);
+  } catch {
+    // No readable workspaces.json.
+  }
   const host = os.hostname();
   if (host && host.trim()) {
     return sanitizeMachineId(host);

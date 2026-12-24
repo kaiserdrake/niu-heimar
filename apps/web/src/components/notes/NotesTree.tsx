@@ -338,8 +338,7 @@ export function useNotesView(surface: NotesSurface, domain: DomainName, sessionI
 
 /**
  * The note tree of the selected domains, with session flags only in the session's own domain, refreshed on
- * vault events. Unselected domains are also requested for their pending proposals; a WORK session adds only
- * WORK for that.
+ * vault events. Unselected domains are also requested for their pending proposals.
  */
 export function useNoteTree(domain: DomainName, sessionId?: string, surface: NotesSurface = 'sidebar'): NoteTreeData {
   const vaultSessionId = sessionId && !sessionId.startsWith('project:') ? sessionId : undefined;
@@ -361,7 +360,7 @@ export function useNoteTree(domain: DomainName, sessionId?: string, surface: Not
     if (currentKey.current !== key) return;
     const seq = ++seqRef.current;
     const listed = domainsKey.split(',') as DomainName[];
-    const sources = [...new Set<DomainName>([...listed, ...(domain === 'WORK' ? ['WORK' as const] : ALL_DOMAINS)])];
+    const sources = [...new Set<DomainName>([...listed, ...ALL_DOMAINS])];
     void Promise.allSettled(sources.map((d) => fetchNoteTree(d, d === domain ? vaultSessionId : undefined)))
       .then((results) => {
         if (seq !== seqRef.current) return;

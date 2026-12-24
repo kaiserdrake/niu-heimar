@@ -73,7 +73,7 @@ test('indexes hidden archived targets before filters, and tolerates a missing gr
   assert.deepEqual(model.edges, []);
 });
 
-test('WORK stays separate even with identical titles and tags; only unsorted joins PERSONAL and EXTRAS', () => {
+test('WORK links stay separate even with identical titles and tags; only unsorted joins PERSONAL and EXTRAS', () => {
   const shared = note('loose', 'UNASSIGNED');
   const trees = new Map([
     ['PERSONAL' as const, tree(note('p', 'PERSONAL', { title: 'Target' }), shared)],
@@ -96,8 +96,10 @@ test('WORK stays separate even with identical titles and tags; only unsorted joi
   assert.ok(extras.edges.some(edge => edge.source === 'note:loose' && edge.target === 'note:e'));
   assert.equal(personal.nodes.get('note:w')?.cluster, 'WORK');
   assert.equal(personal.nodes.get('note:w')?.neighbours.size, 0);
+  // A WORK session sees the other domains' notes, without unsorted ones; links still stay within a domain.
   const work = buildNoteGraph(mergeTrees('WORK', trees, view.domains), entries, view);
-  assert.deepEqual([...work.nodes.keys()], ['note:w']);
+  assert.deepEqual([...work.nodes.keys()], ['note:w', 'note:p', 'note:e']);
+  assert.equal(work.nodes.get('note:w')?.neighbours.size, 0);
   assert.deepEqual(work.edges, []);
 });
 
@@ -180,7 +182,9 @@ test('tags match case-insensitively and OR together without acting as links or l
   const local = buildNoteGraph(merged, entries, view, { showTags: true }, { noteId: 'p', depth: 3 });
   assert.deepEqual([...local.nodes.keys()], ['note:p', 'note:q', 'tag:OTHER:shared', 'tag:OTHER:second']);
   const work = buildNoteGraph(mergeTrees('WORK', trees, view.domains), entries, view, { showTags: true });
-  assert.deepEqual([...work.nodes.keys()], ['note:w', 'tag:WORK:shared']);
+  assert.deepEqual([...work.nodes.keys()],
+    ['note:w', 'note:p', 'note:tag-only', 'note:q', 'note:e', 'tag:WORK:shared', 'tag:OTHER:shared', 'tag:OTHER:second']);
+  assert.deepEqual([...work.nodes.get('tag:WORK:shared')!.neighbours], ['note:w']);
 });
 
 test('missing and archived options preserve resolution, domain isolation and depth', () => {
@@ -232,7 +236,7 @@ test('the shared footer data includes saved incoming and outgoing pairs without 
     links.outgoing.map(link => `note:${link.note?.id}`));
 });
 
-test('a hidden-domain open note stays local only when the session can browse its domain', () => {
+test('a hidden-domain open note stays local in any session that can browse its domain', () => {
   const openNote = note('open', 'EXTRAS');
   const entries = new Map([['PERSONAL' as const, [entry('p', 'open')]], ['WORK' as const, [entry('w', 'open')]]]);
   const trees = new Map([['PERSONAL' as const, tree(note('p'))], ['WORK' as const, tree(note('w', 'WORK'))]]);
@@ -242,7 +246,7 @@ test('a hidden-domain open note stays local only when the session can browse its
   assert.deepEqual([...personal.nodes.keys()], ['note:open']);
   assert.deepEqual(personal.edges, []);
   const work = buildNoteGraph(mergeTrees('WORK', trees, view.domains), entries, view, {}, local);
-  assert.equal(work.nodes.size, 0);
+  assert.deepEqual([...work.nodes.keys()], ['note:open']);
 });
 
 test('only a project folder index is a project hub', () => {

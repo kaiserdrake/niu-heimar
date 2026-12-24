@@ -44,6 +44,18 @@
       "authHint": "Install the hub workspace dependencies from the repository root."
     },
     {
+      "id": "hub-xterm-headless",
+      "name": "Hub headless terminal (terminal capture)",
+      "category": "runtime",
+      "required": true,
+      "checkCmd": "node -e \"require('@xterm/headless')\"",
+      "install": {
+        "linux": "npm install --workspace apps/hub",
+        "darwin": "npm install --workspace apps/hub"
+      },
+      "authHint": "Install the hub workspace dependencies from the repository root."
+    },
+    {
       "id": "tailscale",
       "name": "Tailscale (optional tailnet access)",
       "category": "runtime",

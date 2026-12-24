@@ -28,9 +28,10 @@ test('row domain edits require explicit WORK selection and preserve other domain
 test('the guide renders headings, a capability table and escaped fenced examples', () => {
   const text = readFileSync(new URL('../../../docs/PLUGIN_SPEC.md', import.meta.url), 'utf8');
   const html = renderToStaticMarkup(createElement(Markdown, { text, t: Object.values(ONE_DARK_PRO_THEMES)[0] }));
-  assert.match(html, /font-bold[^>]*>Add a plugin/);
+  assert.match(html, /font-bold[^>]*>Create a framework plugin/);
   assert.match(html, /<table/);
   assert.match(html, /agents:send/);
-  assert.ok((html.match(/<pre /g) ?? []).length >= 5);
+  assert.equal((html.match(/<pre /g) ?? []).length, 3);
+  assert.match(html, /\(\) =&gt;/); // the guide has no <script> example, so check escaping on an arrow function
   assert.doesNotMatch(html, /<script>/);
 });

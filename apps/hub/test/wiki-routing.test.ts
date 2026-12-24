@@ -22,17 +22,22 @@ test('legacy routing configs and presets gain the curator and keep it hub-only o
   const loaded = router.getConfig();
   assert.equal(loaded.roles[WIKI_CURATOR_ROLE].hubOnly, true);
   assert.equal(loaded.presets?.[0].roles[WIKI_CURATOR_ROLE].hubOnly, true);
-  assert.equal(router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity: 'low' }).model, 'sonnet');
-  assert.equal(router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity: 'high' }).model, 'opus');
-  assert.equal(router.resolveRoute({ role: WIKI_CURATOR_ROLE }).fallback?.provider, 'gemini-neon');
+  for (const complexity of ['low', 'medium', 'high'] as const) {
+    const route = router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity });
+    assert.equal(route.provider, 'gemini-neon');
+    assert.equal(route.model, 'gemini-4-neon-low');
+  }
+  const { fallback } = router.resolveRoute({ role: WIKI_CURATOR_ROLE });
+  assert.equal(fallback?.provider, 'opencode');
+  assert.equal(fallback?.model, 'opencode/hy4-flash-free');
   assert.equal(router.isHubOnlyRole(' Wiki_Curator '), true);
   assert.doesNotMatch(router.renderDelegationPolicy('sess', 'http://localhost'), /wiki-curator|Project Wiki Curator/);
 
   loaded.roles[WIKI_CURATOR_ROLE].hubOnly = false;
-  loaded.roles[WIKI_CURATOR_ROLE].byComplexity!.low!.model = 'custom-sonnet';
+  loaded.roles[WIKI_CURATOR_ROLE].byComplexity = { low: { provider: 'gemini-neon', model: 'custom-neon' } };
   loaded.taskRoutes = { [WIKI_CURATOR_ROLE]: { ...loaded.roles[WIKI_CURATOR_ROLE], keywords: ['wiki'] } };
   router.updateConfig(loaded);
   assert.equal(router.isHubOnlyRole(WIKI_CURATOR_ROLE), true);
-  assert.equal(router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity: 'low' }).model, 'custom-sonnet');
+  assert.equal(router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity: 'low' }).model, 'custom-neon');
   assert.notEqual(router.resolveRoute({ task: 'wiki' }).normalizedRole, WIKI_CURATOR_ROLE);
 });

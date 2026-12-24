@@ -210,6 +210,26 @@ export class WorkspaceService {
     }
   }
 
+  /** Which of these folders no longer exist on the machine, or null when that could not be checked. */
+  async missingSshDirs(sshAlias: string, paths: string[]): Promise<string[] | null> {
+    const target = sshAlias.trim();
+    if (!isValidSshTarget(target)) return null;
+    const script = [
+      ...paths.map((p, i) => `[ -d ${shellQuotePath(p)} ] || echo "__NIU_MISSING__${i}"`),
+      'echo __NIU_DONE__',
+    ].join('\n') + '\n';
+    try {
+      const run = execFileAsync('ssh', [...buildSshArgs(target), 'sh'], { timeout: 12_000, maxBuffer: 1024 * 1024 });
+      feedStdin(run.child, script);
+      const lines = (await run).stdout.split('\n');
+      // Without the last line the script did not finish, which proves nothing.
+      if (!lines.includes('__NIU_DONE__')) return null;
+      return paths.filter((_, i) => lines.includes(`__NIU_MISSING__${i}`));
+    } catch {
+      return null;
+    }
+  }
+
   async testSshConnection(
     sshAlias: string,
     workspaceRoot = '~/WORKSPACE'

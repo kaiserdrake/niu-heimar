@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import type { WebSocket } from 'ws';
+import type { CaptureSink } from './capture.js';
 import { expandHome } from './db.js';
 import { buildHcEnv } from './herdr.js';
 import type { ProjectConfig } from './types.js';
@@ -14,6 +15,9 @@ interface ActivePty {
   kill: () => void;
   listeners: Set<WebSocket>;
   getScrollback: () => string;
+  size: () => { cols: number; rows: number };
+  /** Captures that receive the output whether or not a browser is attached. */
+  taps: Set<CaptureSink>;
 }
 
 export class TerminalManager {
@@ -141,6 +145,17 @@ export class TerminalManager {
       await new Promise((r) => setTimeout(r, 250));
     }
     entry.write(data);
+  }
+
+  /** Returns the function that stops the capture, or undefined when the session has no shell. */
+  captureSession(sessionId: string, sink: CaptureSink): (() => void) | undefined {
+    const entry = this.ptys.get(`sess:${sessionId}`);
+    if (!entry) return;
+    sink.size(entry.size());
+    sink.data(entry.getScrollback());
+    sink.mark();
+    entry.taps.add(sink);
+    return () => void entry.taps.delete(sink);
   }
 
   closeSession(sessionId: string): void {
@@ -274,8 +289,15 @@ export class TerminalManager {
   private async createProcessPty(key: string, cmd: string, args: string[], cwd: string): Promise<ActivePty> {
     const listeners = new Set<WebSocket>();
     let scrollback = '';
+    let size = { cols: 120, rows: 30 };
+    const taps = new Set<CaptureSink>();
+    const endCaptures = () => {
+      for (const tap of [...taps]) tap.end('exited');
+      taps.clear();
+    };
     const broadcast = (chunk: string) => {
       scrollback = (scrollback + chunk).slice(-32_000);
+      for (const tap of taps) tap.data(chunk);
       const payload = JSON.stringify({ type: 'data', data: chunk });
       for (const client of listeners) {
         if (client.readyState === 1) client.send(payload);
@@ -286,33 +308,43 @@ export class TerminalManager {
       const nodePty = await import('node-pty');
       const ptyProc = nodePty.spawn(cmd, args, {
         name: 'xterm-256color',
-        cols: 120,
-        rows: 30,
+        ...size,
         cwd,
         env: { ...process.env, TERM: 'xterm-256color' } as Record<string, string>,
       });
       ptyProc.onData(broadcast);
       ptyProc.onExit(() => {
+        endCaptures();
         broadcast('\r\n[PTY exited]\r\n');
         this.ptys.delete(key);
       });
       return {
         write: (d) => ptyProc.write(d),
-        resize: (c, r) => ptyProc.resize(c, r),
+        resize: (c, r) => {
+          ptyProc.resize(c, r);
+          size = { cols: c, rows: r };
+          for (const tap of taps) tap.size(size);
+        },
         kill: () => ptyProc.kill(),
         listeners,
         getScrollback: () => scrollback,
+        size: () => size,
+        taps,
       };
     } catch {
       scrollback = `[notice] node-pty unavailable; using stdio fallback for ${cmd}\r\n`;
       const child = spawn(cmd, args, { cwd, env: { ...process.env, TERM: 'xterm-256color' } });
       child.on('error', () => {
+        endCaptures();
         broadcast('\r\n[Shell unavailable]\r\n');
         this.ptys.delete(key);
       });
       child.stdout.on('data', (b: Buffer) => broadcast(b.toString('utf8')));
       child.stderr.on('data', (b: Buffer) => broadcast(b.toString('utf8')));
-      child.on('exit', () => this.ptys.delete(key));
+      child.on('exit', () => {
+        endCaptures();
+        this.ptys.delete(key);
+      });
       return {
         write: (d) => child.stdin.write(d),
         resize: () => {},
@@ -321,6 +353,8 @@ export class TerminalManager {
         },
         listeners,
         getScrollback: () => scrollback,
+        size: () => size,
+        taps,
       };
     }
   }

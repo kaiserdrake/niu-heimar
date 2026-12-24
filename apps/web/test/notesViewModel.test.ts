@@ -67,7 +67,7 @@ test('Show everything resets scope, type and statuses together but keeps the lay
   assert.deepEqual(reset, { scope: 'all', type: 'both', statuses: [], group: 'recent', domains: ['PERSONAL', 'EXTRAS', 'WORK'] });
   assert.equal(isRestricted(reset), false);
   // Show everything selects every selectable domain; Reset filters returns to the session default.
-  assert.deepEqual(showEverything(view, 'WORK').domains, ['WORK']);
+  assert.deepEqual(showEverything(view, 'WORK').domains, ['PERSONAL', 'EXTRAS', 'WORK']);
   const back = resetFilters(view, 'PERSONAL');
   assert.deepEqual(back, { scope: 'all', type: 'both', statuses: [], group: 'recent', domains: ['PERSONAL', 'EXTRAS'] });
   assert.equal(isRestricted(back, 'PERSONAL'), false);
@@ -359,7 +359,7 @@ test('WORK sends its session id on delete, purge, restore and restore-preview; o
 test('domain options, toggling and chips', () => {
   const opts = domainOptions('PERSONAL', base);
   assert.deepEqual(opts.map((o) => [o.id, o.selected, o.disabled]), [['PERSONAL', true, null], ['EXTRAS', true, null], ['WORK', false, null]]);
-  // A WORK session may pick every domain (the hub limits the others to their Wiki).
+  // A WORK session may pick every domain.
   const work = domainOptions('WORK', { domains: ['WORK'] });
   assert.deepEqual(work.map((o) => [o.id, o.selected, o.disabled]), [['PERSONAL', false, null], ['EXTRAS', false, null], ['WORK', true, null]]);
   assert.deepEqual(toggleDomain({ ...base, domains: ['WORK'] }, 'PERSONAL', 'WORK').domains, ['PERSONAL', 'WORK']);
@@ -375,7 +375,8 @@ test('domain options, toggling and chips', () => {
   assert.deepEqual(viewChips(withWork, 'PERSONAL').map((c) => c.id), ['domain:PERSONAL', 'domain:EXTRAS', 'domain:WORK']);
   assert.deepEqual(viewChips(withWork, 'PERSONAL')[2].remove.domains, ['PERSONAL', 'EXTRAS']);
   assert.deepEqual(viewChips(onlyWork, 'PERSONAL')[0].remove.domains, ['PERSONAL', 'EXTRAS']);
-  assert.deepEqual(viewChips({ ...base, domains: ['WORK'] }, 'WORK'), []);
+  assert.deepEqual(viewChips({ ...base, domains: ['PERSONAL', 'EXTRAS', 'WORK'] }, 'WORK'), []);
+  assert.deepEqual(viewChips({ ...base, domains: ['WORK'] }, 'WORK').map((c) => c.id), ['domain:WORK']);
   assert.deepEqual(viewChips(withWork), []); // without a session domain, nothing to compare to
 });
 
