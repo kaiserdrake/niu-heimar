@@ -9,12 +9,19 @@ import { INTERNAL_PROMPT_MARKER } from './transcriptTailer.js';
 import type { ResearchCitation } from './types.js';
 
 // OpenCode is left out: it stopped responding when its tools were denied, and it must not run with them here.
-export const RESEARCH_CLIS = ['claude', 'codex', 'gemini-neon'] as const;
+// Codex is left out: its read-only sandbox can still read the whole disk.
+export const RESEARCH_CLIS = ['claude', 'gemini-neon'] as const;
 /** CLIs whose web search 9hub can turn on for a turn. */
-const SEARCH_CLIS = new Set<string>(['claude', 'codex', 'gemini-neon']);
+const SEARCH_CLIS = new Set<string>(['claude', 'gemini-neon']);
 /** Linux refuses a single argument above 128 KiB. */
 const MAX_ARG_BYTES = 120_000;
 const TIMEOUT_MS = 300_000;
+
+/** The hub's environment without its secrets. The CLIs' own sign-in variables are kept. */
+export function researchEnv(env: NodeJS.ProcessEnv = buildHcEnv()): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([name]) =>
+    /^(ANTHROPIC|CLAUDE)_/.test(name) || !/API_KEY|TOKEN|SECRET|PASSWORD|WEBHOOK/.test(name)));
+}
 
 export interface CliCommand { cmd: string; args: string[]; stdin?: string }
 
@@ -50,8 +57,8 @@ export function buildResearchCommand(input: ResearchTurnInput): CliCommand {
   const id = input.provider.id;
   const canSearch = input.grounding && SEARCH_CLIS.has(id);
   const model = input.model && input.model !== 'default' && input.model !== 'auto' ? input.model : '';
-  // claude and codex read the prompt from stdin, so only the others have the argument limit.
-  const prompt = buildPrompt(input, canSearch, id === 'claude' || id === 'codex' ? 1_000_000 : MAX_ARG_BYTES);
+  // claude reads the prompt from stdin, so only agy has the argument limit.
+  const prompt = buildPrompt(input, canSearch, id === 'claude' ? 1_000_000 : MAX_ARG_BYTES);
   switch (id) {
     case 'claude':
       return {
@@ -60,13 +67,6 @@ export function buildResearchCommand(input: ResearchTurnInput): CliCommand {
           '--permission-mode', 'dontAsk', '--tools', canSearch ? 'WebSearch,WebFetch' : '',
           ...(canSearch ? ['--allowedTools', 'WebSearch,WebFetch'] : []),
           ...(model ? ['--model', model] : [])],
-        stdin: prompt,
-      };
-    case 'codex':
-      return {
-        cmd: 'codex',
-        args: ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config',
-          '-c', `web_search="${canSearch ? 'live' : 'disabled'}"`, ...(model ? ['--model', model] : []), '-'],
         stdin: prompt,
       };
     case 'gemini-neon':
@@ -82,7 +82,7 @@ export function buildResearchCommand(input: ResearchTurnInput): CliCommand {
 
 function run({ cmd, args, stdin }: CliCommand, cwd: string, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, env: buildHcEnv(), timeout: TIMEOUT_MS, signal });
+    const child = spawn(cmd, args, { cwd, env: researchEnv(), timeout: TIMEOUT_MS, signal });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk) => { stdout += chunk; });

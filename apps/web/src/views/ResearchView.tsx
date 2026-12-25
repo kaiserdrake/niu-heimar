@@ -126,7 +126,7 @@ function isResearchCapable(p: ProviderEntry): boolean {
 }
 
 function providerSupportsNativeGrounding(p: ProviderEntry | undefined): boolean {
-  return p?.transport === 'gemini-http' || ['claude', 'codex', 'gemini-neon'].includes(p?.id ?? '');
+  return p?.transport === 'gemini-http' || ['claude', 'gemini-neon'].includes(p?.id ?? '');
 }
 
 function getDomain(url: string, fallback?: string): string {
