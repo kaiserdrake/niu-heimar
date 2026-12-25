@@ -1,4 +1,90 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import type { ThemeTokens } from '../theme';
+
+export interface TooltipAnchor {
+  x: number;
+  top: number;
+  bottom: number;
+}
+
+/**
+ * Portal-rendered, viewport-clamped tooltip styled with 9hub ThemeTokens.
+ * Never clipped by overflow-hidden / scrollable card containers.
+ */
+export function TooltipPopover({
+  anchor,
+  t,
+  id,
+  children,
+}: {
+  anchor: TooltipAnchor;
+  t: ThemeTokens;
+  id?: string;
+  children: ReactNode;
+}) {
+  const tipRef = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number; placement: 'top' | 'bottom' } | null>(null);
+
+  useLayoutEffect(() => {
+    const el = tipRef.current;
+    if (!el) return;
+    const zoom = Number(getComputedStyle(document.documentElement).zoom) || 1;
+    const vw = window.innerWidth / zoom;
+    const vh = window.innerHeight / zoom;
+    const width = el.offsetWidth;
+    const height = el.offsetHeight;
+    const ax = anchor.x / zoom;
+    const atop = anchor.top / zoom;
+    const abottom = anchor.bottom / zoom;
+    const gap = 8;
+    const pad = 8;
+
+    const fitsTop = atop - gap - height >= pad;
+    const placement: 'top' | 'bottom' = fitsTop || vh - abottom - gap < height ? 'top' : 'bottom';
+    const rawTop = placement === 'top' ? atop - gap : abottom + gap;
+    const clampedTop =
+      placement === 'top'
+        ? Math.max(pad + height, Math.min(vh - pad, rawTop))
+        : Math.max(pad, Math.min(vh - pad - height, rawTop));
+    const left = Math.max(pad, Math.min(vw - width - pad, ax - width / 2));
+
+    setPos(prev =>
+      prev && prev.left === left && prev.top === clampedTop && prev.placement === placement
+        ? prev
+        : { left, top: clampedTop, placement },
+    );
+  }, [anchor.x, anchor.top, anchor.bottom]);
+
+  const zoom = Number(getComputedStyle(document.documentElement).zoom) || 1;
+  const fallbackLeft = Math.max(8, anchor.x / zoom);
+  const fallbackTop = anchor.top / zoom - 8;
+
+  return createPortal(
+    <div
+      ref={tipRef}
+      id={id}
+      role="tooltip"
+      className="fixed z-[100] pointer-events-none px-2.5 py-2 rounded-lg text-[11px] leading-snug w-max max-w-[280px] shadow-lg"
+      style={{
+        left: pos ? pos.left : fallbackLeft,
+        top: pos ? pos.top : fallbackTop,
+        transform: (pos ? pos.placement : 'top') === 'top' ? 'translateY(-100%)' : undefined,
+        visibility: pos ? 'visible' : 'hidden',
+        backgroundColor: t.bgElevated,
+        color: t.textPrimary,
+        border: `1px solid ${t.border}`,
+        backdropFilter: 'blur(8px)',
+        boxShadow: t.isLight
+          ? '0 8px 24px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.08)'
+          : '0 8px 24px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.24)',
+      }}
+    >
+      {children}
+    </div>,
+    document.body,
+  );
+}
 
 interface TooltipState {
   text: string;

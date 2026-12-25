@@ -18,7 +18,7 @@ import { useInstalledPlugins } from './installedApi';
 import { isUnlocked, subscribeLock } from '../lib/pinLock';
 import type { ThemeTokens } from '../theme';
 import { matchesShortcut, mergePlugins } from './registry';
-import { guardPlugin, PluginBoundary, PluginFailure } from './PluginBoundary';
+import { guardPlugin, isStaleBuild, PluginBoundary, PluginFailure } from './PluginBoundary';
 import type { PluginConfig, PluginRow, PluginState, RegisteredPanel } from './types';
 
 type Dialog = { id: string; owner: symbol; render: () => ReactNode };
@@ -32,6 +32,7 @@ export function usePluginRuntime(
   const [config, setConfig] = useState<PluginConfig | null>(null);
   const [slot, setSlot] = useState<Dialog | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const staleBuild = useRef(false);
   const generation = useRef(0);
   const domain = state.session?.domain ?? null;
   const rows = useMemo(() => config ? mergePlugins(config, domain) : [], [config, domain]);
@@ -126,7 +127,7 @@ export function usePluginRuntime(
     const now = live.current.state.session;
     if (!now || now.id !== state.session?.id || now.domain !== domain || !live.current.active.includes(row)) return false;
     let ok = true;
-    return guardPlugin(run, () => { ok = false; setFailure(row.manifest.id); }).then(() => ok);
+    return guardPlugin(run, error => { ok = false; staleBuild.current = isStaleBuild(error); setFailure(row.manifest.id); }).then(() => ok);
   }
   /** A command of an installed plugin runs in its background frame. */
   function invokeInstalled({ plugin }: InstalledRow, commandId: string, invocation: CommandInvocation): CommandRun {
@@ -231,7 +232,7 @@ export function usePluginRuntime(
     }
   }
   return { rows, refresh, patch, setEnabled, setDomains, disable, hostFor,
-    commands, skillConflicts, shortcuts, imageActions, panels, dialog, dispatch, failed, reset: () => setFailure(null),
+    commands, skillConflicts, shortcuts, imageActions, panels, dialog, dispatch, failed, reset: () => staleBuild.current ? window.location.reload() : setFailure(null),
     installed, frames, domain, theme: state.theme, skills: state.skills };
 }
 

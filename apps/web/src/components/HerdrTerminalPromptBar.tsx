@@ -238,6 +238,20 @@ export function HerdrTerminalPromptBar({
     if (plugin?.exclusive) return pluginItems.slice(0, 14);
 
     if (slashContext.mention) {
+      // Route labels reach the lead only, which is who can delegate to them.
+      if (promptsLead) {
+        for (const [rk, rule] of [...Object.entries(routing?.roles || {}), ...Object.entries(routing?.taskRoutes || {})]) {
+          if (rule.hubOnly || !matchesQuery(`${rk} ${rule.label}`, qNoSlash)) continue;
+          items.push({
+            kind: 'route',
+            id: `mention-route:${rk}`,
+            label: `@${rk}`,
+            desc: `${rule.label} → ${rule.default.provider}/${rule.default.model}`,
+            badge: 'ROUTE',
+            insert: `@${rk} `,
+          });
+        }
+      }
       for (const m of modelMentions(routing)) {
         if (!matchesQuery(`${m.name} ${m.provider} ${m.roles.join(' ')}`, qNoSlash)) continue;
         items.push({
@@ -249,7 +263,7 @@ export function HerdrTerminalPromptBar({
           insert: `@${m.name} `,
         });
       }
-      return items.slice(0, 14);
+      return items;
     }
 
     // CMD suggestions only when "/" is at the start of the prompt
@@ -309,7 +323,7 @@ export function HerdrTerminalPromptBar({
     // Entries that start with what was typed come first, so Enter picks them.
     const startsWithQuery = (item: SlashSuggestion) => Number(item.label.toLowerCase().startsWith(q));
     return items.sort((a, b) => startsWithQuery(b) - startsWithQuery(a)).slice(0, 14);
-  }, [slashContext, value, pluginCommands, slashCommands, routing, enabledSkills]);
+  }, [slashContext, value, pluginCommands, slashCommands, routing, enabledSkills, promptsLead]);
 
   const runPluginCommand = async (run: () => CommandRun) => {
     setPromptError(null);
@@ -539,7 +553,7 @@ export function HerdrTerminalPromptBar({
           >
             <span>
               {slashContext?.mention
-                ? 'Models'
+                ? promptsLead ? 'Routes · Models' : 'Models'
                 : slashContext?.isStart
                 ? 'Slash Suggestions · Commands · Routes · Skills'
                 : 'Inline Suggestions · Routes · Skills'}
@@ -555,6 +569,8 @@ export function HerdrTerminalPromptBar({
                 <button
                   key={item.id}
                   type="button"
+                  // Keeps the keyboard selection visible in a long list.
+                  ref={active ? (el) => el?.scrollIntoView({ block: 'nearest' }) : undefined}
                   onMouseEnter={() => setSelectedSuggestIdx(idx)}
                   onMouseDown={(e) => {
                     e.preventDefault();

@@ -285,7 +285,8 @@ function createBlockBuilder(prefix: string) {
       r.outputTokens = (r.outputTokens || 0) + n;
     },
     /** Claude Code records the exact turn length after the turn has ended. */
-    turnDuration(ms: number) {
+    turnDuration(ms: number, ts: number) {
+      finish(ts);
       const last = [...blocks].reverse().find((b) => b.kind === 'run');
       if (last) last.durationMs = ms;
     },
@@ -540,7 +541,7 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage,
     const ts = parseIsoMs(rec.timestamp, Date.now());
     if (typeof rec.cwd === 'string') cwd = rec.cwd;
     if (rec.subtype === 'turn_duration' && typeof rec.durationMs === 'number') {
-      out.turnDuration(rec.durationMs);
+      out.turnDuration(rec.durationMs, ts);
       return;
     }
 

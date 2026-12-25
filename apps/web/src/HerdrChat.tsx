@@ -1,4 +1,5 @@
 import { latestLeadRun, waitingFor, workerRunStatus } from '../../hub/src/sessionWaiting';
+import { workerCardsByLeadRun } from './lib/turnOrder';
 import { tracePaths } from './lib/traceImages';
 import type { ChatAttachment } from './types';
 import React, { createContext, useCallback, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
@@ -1623,6 +1624,7 @@ export const HerdrRunBlock = React.memo(function HerdrRunBlock({
   waitingFor,
   agentState,
   onJumpToWorker,
+  beforeResult,
   t,
 }: {
   status?: 'running' | 'done' | 'error';
@@ -1637,9 +1639,21 @@ export const HerdrRunBlock = React.memo(function HerdrRunBlock({
   /** Set on the latest turn only: the live agent's state, which can be ahead of the transcript. */
   agentState?: string;
   onJumpToWorker?: (herdrId: string) => void;
+  /** Sub-agent cards of this turn, shown above the final answer so the turn ends with it. */
+  beforeResult?: React.ReactNode;
   t: HerdrThemeTokens;
 }) {
-  const isRunning = status === 'running';
+  // The transcript can miss the end of a turn. The live agent wins once it has stayed stopped, since right after
+  // a prompt its state lags behind the transcript.
+  const stopped = agentState === 'idle' || agentState === 'done';
+  const [staleRunning, setStaleRunning] = useState(false);
+  useEffect(() => {
+    setStaleRunning(false);
+    if (!stopped || status !== 'running') return;
+    const timer = window.setTimeout(() => setStaleRunning(true), 8_000);
+    return () => window.clearTimeout(timer);
+  }, [stopped, status]);
+  const isRunning = status === 'running' && !(stopped && staleRunning);
   const toolActivities = activities.filter((a) => a.kind !== 'worker');
   const workerActivities = activities.filter((a) => a.kind === 'worker');
 
@@ -1651,23 +1665,27 @@ export const HerdrRunBlock = React.memo(function HerdrRunBlock({
     !isRunning && a.status === 'running' ? { ...a, status: status === 'error' ? ('error' as const) : ('done' as const) } : a
   );
   const doneAt = formatClockTime(finishedAt);
+  // The answer is the text after the last tool call. While running, any text may still turn out to be commentary.
+  let resultStart = rows.length;
+  if (!isRunning) while (resultStart > 0 && rows[resultStart - 1].kind === 'text') resultStart--;
+  const renderRows = (items: HerdrActivityItem[]) =>
+    items.length > 0 && (
+      <div className="space-y-3">
+        {/* A lone call stays a row, so its description isn't hidden behind "Ran 1 shell command". */}
+        {(isRunning ? items.map((a) => [a]) : groupActivities(items)).map((group) =>
+          !isRunning && group.filter(isFoldable).length >= 2 ? (
+            <HerdrToolGroup key={group[0].id} items={group} showAll={showAll} t={t} />
+          ) : (
+            group.map((a) => <HerdrActivityRow key={a.id} act={a} t={t} />)
+          )
+        )}
+      </div>
+    );
 
   return (
     <div className="space-y-3 text-[length:var(--niu-font-size)] leading-[1.5]">
       {/* Commentary, thinking and tool calls in order; calls fold once the turn has its result */}
-      {rows.length > 0 && (
-        <div className="space-y-3">
-          {/* A lone call stays a row, so its description isn't hidden behind "Ran 1 shell command". */}
-          {(isRunning ? rows.map((a) => [a]) : groupActivities(rows)).map((group) =>
-            !isRunning && group.filter(isFoldable).length >= 2 ? (
-              <HerdrToolGroup key={group[0].id} items={group} showAll={showAll} t={t} />
-            ) : (
-              group.map((a) => <HerdrActivityRow key={a.id} act={a} t={t} />)
-            )
-          )}
-        </div>
-      )}
-
+      {renderRows(rows.slice(0, resultStart))}
       {/* Spawned worker cards */}
       {workerActivities.length > 0 && (
         <div className="space-y-2">
@@ -1685,6 +1703,10 @@ export const HerdrRunBlock = React.memo(function HerdrRunBlock({
           ))}
         </div>
       )}
+
+      {beforeResult}
+
+      {renderRows(rows.slice(resultStart))}
 
       {/* Response of runs without ordered commentary */}
       {text && !toolActivities.some((a) => a.kind === 'text') && (
@@ -1858,6 +1880,8 @@ export function NiuTranscriptStream({
   }, [agents]);
   // "Done." and "Waiting for" belong to the latest turn only; a newer prompt supersedes it.
   const latestRun = useMemo(() => latestLeadRun(blocks), [blocks]);
+  const movedByRun = useMemo(() => workerCardsByLeadRun(blocks), [blocks]);
+  const movedIds = useMemo(() => new Set([...movedByRun.values()].flat().map((i) => blocks[i].id)), [movedByRun, blocks]);
   const latestRunId = latestRun?.id;
   const waitingLabel = waitingFor(isWorker ? [] : agents ?? [], latestRun, coordinatorHerdrId);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -2158,7 +2182,9 @@ export function NiuTranscriptStream({
         </div>
       )}
 
-      {blocks.map((b, blockIndex) => {
+      {blocks.map(function renderBlock(b, blockIndex, topLevel?: unknown): React.ReactNode {
+        // Skipped here when its turn's lead run renders it, above the final answer.
+        if (topLevel && movedIds.has(b.id)) return null;
         const blockNode = (() => {
           if (b.kind === 'prompt') {
           const uploads = b.attachments?.filter(a => a.isImage).map(a => `![${a.name}](upload:${a.id}/${a.name})`) || [];
@@ -2371,6 +2397,7 @@ export function NiuTranscriptStream({
               waitingFor={b.id === latestRunId ? waitingLabel : undefined}
               agentState={b.id === latestRunId ? agentStatus || 'idle' : undefined}
               onJumpToWorker={jumpToWorker}
+              beforeResult={movedByRun.get(b.id)?.map((i) => renderBlock(blocks[i], i))}
               t={t}
             />
           );
@@ -2384,7 +2411,7 @@ export function NiuTranscriptStream({
         })();
 
         const anchored = inlineByAnchor.get(b.id);
-        if (!anchored || anchored.length === 0) return blockNode;
+        if (!anchored || anchored.length === 0) return <React.Fragment key={b.id}>{blockNode}</React.Fragment>;
 
         return (
           <React.Fragment key={b.id}>

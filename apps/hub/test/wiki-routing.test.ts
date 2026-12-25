@@ -41,3 +41,19 @@ test('legacy routing configs and presets gain the curator and keep it hub-only o
   assert.equal(router.resolveRoute({ role: WIKI_CURATOR_ROLE, complexity: 'low' }).model, 'custom-neon');
   assert.notEqual(router.resolveRoute({ task: 'wiki' }).normalizedRole, WIKI_CURATOR_ROLE);
 });
+
+test('@route mentions name the model each route currently points to', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'niu-mention-routing-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'config'));
+  const config: RoutingConfigFile = {
+    version: 1, allowAgentOverride: true,
+    defaultOrchestrator: { provider: 'codex', model: 'default' },
+    researchDefault: { provider: 'claude', model: 'sonnet' },
+    roles: { 'ui-design': { label: 'UI', description: 'UI work', default: { provider: 'gemini-neon', model: 'neon' } } },
+  };
+  fs.writeFileSync(path.join(root, 'config/routing.json'), JSON.stringify(config));
+  const router = new AgentRouter(root);
+  assert.match(router.mentionedRoutes('Ask @ui-design.'), /role "ui-design", currently gemini-neon\/neon/);
+  assert.equal(router.mentionedRoutes('see @ui-design/index.ts, a@ui-design, @wiki-curator and @nobody'), '');
+});

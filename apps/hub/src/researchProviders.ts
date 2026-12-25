@@ -41,7 +41,7 @@ export interface ResearchTurnResult {
 }
 
 export interface ResearchProviderAdapter {
-  readonly transport: Exclude<ProviderTransport, 'cli'>;
+  readonly transport: ProviderTransport;
   readonly supportsNativeGrounding: boolean;
   runTurn(input: ResearchTurnInput): Promise<ResearchTurnResult>;
 }
@@ -109,7 +109,7 @@ interface ResolvedAttachmentData {
   texts: Array<{ name: string; mimeType: string; content: string }>;
 }
 
-function loadMessageAttachments(
+export function loadMessageAttachments(
   attachments: ChatAttachment[] | undefined,
   store: AttachmentStore | undefined,
 ): ResolvedAttachmentData {
@@ -147,7 +147,7 @@ function loadMessageAttachments(
   return result;
 }
 
-function formatTextAttachmentsBlock(texts: ResolvedAttachmentData['texts']): string {
+export function formatTextAttachmentsBlock(texts: ResolvedAttachmentData['texts']): string {
   if (texts.length === 0) return '';
   return texts
     .map((t) => `\n\n[Attached file: ${t.name} (${t.mimeType})]\n\`\`\`\n${t.content}\n\`\`\``)

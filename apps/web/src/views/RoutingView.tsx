@@ -457,8 +457,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
   );
   const researchPrimaryValidation = validationFor('researchDefault', routing.researchDefault);
   const researchFallbackValidation = validationFor('researchDefault.fallback', routing.researchDefault.fallback);
-  const isLegacyAntigravityResearch =
-    routing.researchDefault.provider === 'gemini-neon' || routing.researchDefault.provider === 'gemini';
+  const isLegacyAntigravityResearch = routing.researchDefault.provider === 'gemini';
   const fallbackResearchProviderId =
     researchProviders.find((p) => p.enabled && p.id !== routing.researchDefault.provider)?.id ??
     researchProviders.find((p) => p.enabled)?.id ??
@@ -672,7 +671,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
               >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>
-                  Research now uses direct API-key providers (e.g. Google Gemini API or an OpenAI-compatible provider) instead of Antigravity CLI. Select a Research provider below or configure one in <strong>Providers</strong>.
+                  The saved Research provider no longer exists. Select a Research provider below or configure one in <strong>Providers</strong>.
                 </span>
               </div>
             ) : researchPrimaryValidation.reason === 'api-key-missing' ? (

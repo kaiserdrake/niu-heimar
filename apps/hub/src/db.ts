@@ -12,6 +12,7 @@ import type {
   ProposalStatus,
   ProviderId,
   ResearchAutomationMeta,
+  ResearchModelSlot,
   ResearchCitation,
   ResearchMessageRecord,
   ResearchRunRecord,
@@ -635,6 +636,11 @@ export class HubDatabase {
     }
     if (!agentCols.some(c => c.name === 'effort')) {
       this.db.exec('ALTER TABLE agent_runs ADD COLUMN effort TEXT');
+    }
+
+    const topicCols = this.db.prepare('PRAGMA table_info(research_topics)').all() as Array<{ name: string }>;
+    if (!topicCols.some((c) => c.name === 'model_slot')) {
+      this.db.exec("ALTER TABLE research_topics ADD COLUMN model_slot TEXT NOT NULL DEFAULT ''");
     }
 
     const sessionCols = this.db
@@ -1874,7 +1880,7 @@ export class HubDatabase {
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
       .prepare(
-        `SELECT t.id, t.title, t.query_prompt, t.provider, t.model,
+        `SELECT t.id, t.title, t.query_prompt, t.provider, t.model, t.model_slot,
                 t.grounding_enabled, t.tracking_enabled, t.pinned, t.archived,
                 t.tags_json, t.sources_json, t.last_refreshed_at, t.unread_updates,
                 t.automation_meta_json, t.created_at, t.updated_at,
@@ -1915,6 +1921,7 @@ export class HubDatabase {
         query_prompt: r.query_prompt,
         provider: r.provider,
         model: r.model,
+        model_slot: r.model_slot,
         grounding_enabled: r.grounding_enabled,
         tracking_enabled: r.tracking_enabled,
         pinned: r.pinned,
@@ -1944,6 +1951,7 @@ export class HubDatabase {
     queryPrompt?: string;
     provider: string;
     model: string;
+    modelSlot?: ResearchModelSlot;
     groundingEnabled?: boolean;
     trackingEnabled?: boolean;
     pinned?: boolean;
@@ -1956,8 +1964,8 @@ export class HubDatabase {
       .prepare(
         `INSERT INTO research_topics (
            id, title, query_prompt, provider, model, grounding_enabled, tracking_enabled,
-           pinned, archived, tags_json, brief_markdown, sources_json, automation_meta_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+           pinned, archived, tags_json, brief_markdown, sources_json, automation_meta_json, model_slot
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -1972,6 +1980,7 @@ export class HubDatabase {
         input.briefMarkdown ?? '',
         JSON.stringify(input.sources ?? []),
         JSON.stringify(input.automationMeta ?? {}),
+        input.modelSlot ?? '',
       );
     return this.getResearchTopic(input.id)!;
   }
@@ -1983,6 +1992,7 @@ export class HubDatabase {
       queryPrompt?: string;
       provider?: string;
       model?: string;
+      modelSlot?: ResearchModelSlot;
       groundingEnabled?: boolean;
       trackingEnabled?: boolean;
       pinned?: boolean;
@@ -2017,6 +2027,10 @@ export class HubDatabase {
     if (patch.model !== undefined) {
       sets.push('model = ?');
       params.push(patch.model);
+    }
+    if (patch.modelSlot !== undefined) {
+      sets.push('model_slot = ?');
+      params.push(patch.modelSlot);
     }
     if (patch.groundingEnabled !== undefined) {
       sets.push('grounding_enabled = ?');

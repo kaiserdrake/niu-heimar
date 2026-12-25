@@ -63,6 +63,9 @@ export interface ResearchRouteTarget {
   model: string;
 }
 
+/** Which Agent Routing research target a topic uses: the default or its fallback. */
+export type ResearchModelSlot = 'primary' | 'secondary';
+
 export interface ResearchDefaultConfig extends ResearchRouteTarget {
   fallback?: ResearchRouteTarget;
   grounding?: ResearchGroundingMode;
@@ -485,6 +488,8 @@ export interface ResearchTopicRecord {
   query_prompt: string;
   provider: string;
   model: string;
+  /** Empty only on rows saved before slots existed. */
+  model_slot: ResearchModelSlot | '';
   grounding_enabled: number;
   tracking_enabled: number;
   pinned: number;
@@ -505,6 +510,8 @@ export interface ResearchTopicSummary {
   query_prompt: string;
   provider: string;
   model: string;
+  /** Empty only on rows saved before slots existed. */
+  model_slot: ResearchModelSlot | '';
   grounding_enabled: number;
   tracking_enabled: number;
   pinned: number;

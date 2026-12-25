@@ -30,6 +30,7 @@ import type {
   RoutingModelInfo,
   RoutingProblem,
 } from './types.js';
+import { RESEARCH_CLIS } from './researchCli.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -584,9 +585,13 @@ export class ProviderRegistry {
   }
 
   private getProviderCapabilities(p: ProviderConfig): ProviderCapability[] {
-    return Array.isArray(p.capabilities) && p.capabilities.length > 0
+    const capabilities = Array.isArray(p.capabilities) && p.capabilities.length > 0
       ? p.capabilities
       : defaultCapabilitiesForTransport(p.transport);
+    // Added here so configs saved before Research could run these CLIs pick it up.
+    return p.transport === 'cli' && (RESEARCH_CLIS as readonly string[]).includes(p.id) && !capabilities.includes('research')
+      ? [...capabilities, 'research']
+      : capabilities;
   }
 
   private getProviderApiKeyInfo(p: ProviderConfig): ProviderApiKeyInfo {

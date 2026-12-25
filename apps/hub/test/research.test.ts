@@ -427,7 +427,7 @@ test('ResearchService.refreshTopic handles first curation, delta refresh, 409 co
   assert.match(latestRun.error || '', /\[REDACTED\]/);
 });
 
-test('AgentRouter.resolveResearchRoute resolves override -> default -> fallback and never falls back to gemini-neon', (t) => {
+test('AgentRouter.resolveResearchRoute resolves override -> default -> fallback and accepts Antigravity', (t) => {
   // Case A: primary gemini-api has key + fallback ollama
   const envA = createTestEnv('niu-res-route-a-', {
     geminiKey: 'AIzaSyRouteTestKey123456789012345678901',
@@ -456,14 +456,12 @@ test('AgentRouter.resolveResearchRoute resolves override -> default -> fallback 
   assert.equal(overrideRoute.grounding, 'off');
   assert.equal(overrideRoute.source, 'override');
 
-  // Explicit override to gemini-neon never routes to gemini-neon; falls back to valid configured fallback
-  const rejectedOverride = envA.router.resolveResearchRoute({
+  const antigravity = envA.router.resolveResearchRoute({
     provider: 'gemini-neon',
     model: 'gemini-4-hydrogen-medium',
   });
-  assert.equal(rejectedOverride.provider, 'ollama');
-  assert.equal(rejectedOverride.usedFallback, true);
-  assert.equal(rejectedOverride.source, 'fallback');
+  assert.equal(antigravity.provider, 'gemini-neon');
+  assert.equal(antigravity.source, 'override');
 
   // Case B: primary gemini-api missing key falls back to ollama
   const envB = createTestEnv('niu-res-route-b-', {
@@ -485,7 +483,7 @@ test('AgentRouter.resolveResearchRoute resolves override -> default -> fallback 
   assert.equal(fallbackRoute.usedFallback, true);
   assert.equal(fallbackRoute.source, 'fallback');
 
-  // Case C: legacy gemini-neon researchDefault with no valid fallback throws instead of routing to gemini-neon
+  // Case C: Antigravity as the research default
   const envC = createTestEnv('niu-res-route-c-', {
     routing: {
       schemaVersion: 1,
@@ -496,5 +494,5 @@ test('AgentRouter.resolveResearchRoute resolves override -> default -> fallback 
   });
   t.after(() => fs.rmSync(envC.base, { recursive: true, force: true }));
 
-  assert.throws(() => envC.router.resolveResearchRoute(), /Research default gemini-neon/);
+  assert.equal(envC.router.resolveResearchRoute().provider, 'gemini-neon');
 });

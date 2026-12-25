@@ -150,6 +150,8 @@ export interface RoleRoutingRule {
   rationale?: string;
   keywords?: string[];
   byComplexity?: Partial<Record<'low' | 'medium' | 'high', RouteTarget>>;
+  /** Used by the hub itself, never delegated to. */
+  hubOnly?: boolean;
 }
 
 export type ResearchGroundingMode = 'auto' | 'always' | 'off';
@@ -528,12 +530,15 @@ export interface ResearchAutomationMeta {
   lastAutomationJobId?: string;
 }
 
+export type ResearchModelSlot = 'primary' | 'secondary';
+
 export interface ResearchTopicSummary {
   id: string;
   title: string;
   query_prompt: string;
   provider: string;
   model: string;
+  model_slot: ResearchModelSlot | '';
   grounding_enabled: number;
   tracking_enabled: number;
   pinned: number;

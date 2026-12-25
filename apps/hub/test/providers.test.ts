@@ -95,6 +95,16 @@ test('capabilities filtering separates agent and research providers in validateR
           cachedModels: [{ value: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen Medium', kind: 'model' }],
         },
         {
+          id: 'opencode',
+          name: 'OpenCode',
+          builtIn: true,
+          enabled: true,
+          transport: 'cli',
+          allowInWorkDomain: true,
+          defaultModel: 'opencode/test-free',
+          cachedModels: [{ value: 'opencode/test-free', label: 'Test', kind: 'model' }],
+        },
+        {
           id: 'gemini-api',
           name: 'Google Gemini API',
           builtIn: true,
@@ -123,13 +133,19 @@ test('capabilities filtering separates agent and research providers in validateR
   const secretStore = new ProviderSecretStore(stateDir);
   const registry = new ProviderRegistry(rootDir, {} as never, true, secretStore);
 
-  assert.deepEqual(registry.getProvider('gemini-neon')?.capabilities, ['agent']);
+  // Research can run some CLIs, and they gain the capability even in configs saved before that.
+  assert.deepEqual(registry.getProvider('gemini-neon')?.capabilities, ['agent', 'research']);
+  assert.deepEqual(registry.getProvider('opencode')?.capabilities, ['agent']);
   assert.deepEqual(registry.getProvider('gemini-api')?.capabilities, ['research']);
   assert.deepEqual(registry.getProvider('ollama')?.capabilities, ['agent', 'research']);
 
-  // CLI provider cannot be used for research
   assert.equal(
     registry.validateRouteTarget({ provider: 'gemini-neon', model: 'gemini-4-hydrogen-medium' }, undefined, { capability: 'research' }),
+    'ok',
+  );
+  // A CLI that Research cannot run is still rejected
+  assert.equal(
+    registry.validateRouteTarget({ provider: 'opencode', model: 'opencode/test-free' }, undefined, { capability: 'research' }),
     'research-unsupported',
   );
 

@@ -1,8 +1,15 @@
 import { Component, type ReactNode } from 'react';
 
-export async function guardPlugin(run: () => void | Promise<void>, failed: () => void) {
-  try { await run(); } catch { failed(); }
+export async function guardPlugin(run: () => void | Promise<void>, failed: (error: unknown) => void) {
+  try { await run(); } catch (error) {
+    console.error('Plugin failed', error);
+    failed(error);
+  }
 }
+
+/** A tab opened before a rebuild asks for code files that no longer exist. Only a page reload fetches the new ones. */
+export const isStaleBuild = (error: unknown) =>
+  /dynamically imported module|importing a module script failed|not a valid javascript mime type/i.test(String(error));
 
 type Props = { name: string; disable(): void; children: ReactNode };
 

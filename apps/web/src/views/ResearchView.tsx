@@ -49,6 +49,7 @@ import type {
   ChatAttachment,
   DomainName,
   ProviderEntry,
+  ResearchModelSlot,
   ResearchCitation,
   ResearchGroundingMode,
   ResearchMessageRecord,
@@ -73,8 +74,7 @@ export interface EphemeralResearchMessage {
 
 export interface EphemeralResearchDraft {
   draftTitle: string;
-  provider: string;
-  model: string;
+  modelSlot: ResearchModelSlot;
   grounding: ResearchGroundingMode;
   messages: EphemeralResearchMessage[];
 }
@@ -126,7 +126,7 @@ function isResearchCapable(p: ProviderEntry): boolean {
 }
 
 function providerSupportsNativeGrounding(p: ProviderEntry | undefined): boolean {
-  return p?.transport === 'gemini-http';
+  return p?.transport === 'gemini-http' || ['claude', 'codex', 'gemini-neon'].includes(p?.id ?? '');
 }
 
 function getDomain(url: string, fallback?: string): string {
@@ -387,18 +387,20 @@ export function ResearchView({
 
   const researchProviders = useMemo(() => providers.filter(isResearchCapable), [providers]);
 
-  const activeProviderId = selectedTopicId
-    ? topicDetail?.provider || routing?.researchDefault?.provider || researchProviders[0]?.id || 'gemini-api'
-    : ephemeralDraft.provider || routing?.researchDefault?.provider || researchProviders[0]?.id || 'gemini-api';
+  const activeSlot: ResearchModelSlot =
+    (selectedTopicId ? topicDetail?.model_slot : ephemeralDraft.modelSlot) === 'secondary' &&
+    routing?.researchDefault?.fallback
+      ? 'secondary'
+      : 'primary';
+  const activeTarget = activeSlot === 'secondary' ? routing?.researchDefault?.fallback : routing?.researchDefault;
+  const activeProviderId = activeTarget?.provider || researchProviders[0]?.id || 'gemini-api';
 
   const activeProvider = useMemo(
     () => researchProviders.find((p) => p.id === activeProviderId) || providers.find((p) => p.id === activeProviderId),
     [researchProviders, providers, activeProviderId]
   );
 
-  const activeModel = selectedTopicId
-    ? topicDetail?.model || routing?.researchDefault?.model || activeProvider?.defaultModel || ''
-    : ephemeralDraft.model || routing?.researchDefault?.model || activeProvider?.defaultModel || '';
+  const activeModel = activeTarget?.model || activeProvider?.defaultModel || '';
 
   const activeGroundingOn = selectedTopicId
     ? Boolean(topicDetail?.grounding_enabled ?? 1)
@@ -406,7 +408,7 @@ export function ResearchView({
 
   const hasNativeGrounding = providerSupportsNativeGrounding(activeProvider);
 
-  const isLegacyDefault = routing?.researchDefault?.provider === 'gemini-neon';
+  const isLegacyDefault = routing?.researchDefault?.provider === 'gemini';
   const hasReadyResearchProvider = useMemo(
     () =>
       researchProviders.some((p) => {
@@ -497,13 +499,9 @@ export function ResearchView({
     abortRef.current = null;
   }, []);
 
-  const handleModelChange = async (nextProviderId: string, nextModel: string) => {
+  const handleModelChange = async (modelSlot: ResearchModelSlot) => {
     if (!selectedTopicId) {
-      onEphemeralDraftChange((prev) => ({
-        ...prev,
-        provider: nextProviderId,
-        model: nextModel,
-      }));
+      onEphemeralDraftChange((prev) => ({ ...prev, modelSlot }));
       return;
     }
     try {
@@ -511,7 +509,7 @@ export function ResearchView({
         `/api/research/topics/${encodeURIComponent(selectedTopicId)}`,
         {
           method: 'PATCH',
-          body: JSON.stringify({ provider: nextProviderId, model: nextModel }),
+          body: JSON.stringify({ modelSlot }),
         }
       );
       setTopicDetail(res.topic);
@@ -739,9 +737,6 @@ export function ResearchView({
       setStreamingQueries([]);
 
       const defaults = routing?.researchDefault;
-      const routeOverride = activeProviderId === defaults?.provider && activeModel === defaults.model
-        ? {}
-        : { provider: activeProviderId, model: activeModel };
       const groundingMode: ResearchGroundingMode = !activeGroundingOn
         ? 'off'
         : defaults?.grounding === 'always' ? 'always' : 'auto';
@@ -777,7 +772,7 @@ export function ResearchView({
           await readSseStream(
             '/api/research/ephemeral/stream',
             {
-              ...routeOverride,
+              modelSlot: activeSlot,
               grounding: groundingMode,
               messages: nextHistory.map((m) => ({
                 role: m.role,
@@ -922,7 +917,6 @@ export function ResearchView({
           {
             content: text,
             attachments: attached.length > 0 ? attached : undefined,
-            ...routeOverride,
             grounding: groundingMode,
           },
           controller.signal,
@@ -994,6 +988,7 @@ export function ResearchView({
       ephemeralDraft,
       activeProviderId,
       activeModel,
+      activeSlot,
       onEphemeralDraftChange,
       onDispatchResearchCommand,
       onClearEphemeral,
@@ -1534,7 +1529,7 @@ export function ResearchView({
             <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: t.yellow }} />
             <span className="text-[11.5px]">
               {isLegacyDefault
-                ? 'Research now uses direct API-key providers (e.g. Google Gemini API or an OpenAI-compatible provider). Select a Research provider in Agent Routing.'
+                ? 'The saved Research provider no longer exists. Select a Research provider in Agent Routing.'
                 : 'No research-capable provider with a configured API key is enabled. Configure Google Gemini API or an OpenAI-compatible provider to start researching.'}
             </span>
           </div>
@@ -1647,7 +1642,7 @@ export function ResearchView({
                           {tp.title}
                         </td>
                         <td className="py-1.5 pr-3 whitespace-nowrap" style={{ color: t.textSecondary }}>
-                          {tp.model}
+                          {tp.model_slot === 'secondary' ? 'Secondary' : 'Primary'}
                         </td>
                         <td className="py-1.5 pr-3 whitespace-nowrap">
                           {tp.archived ? (
@@ -2103,9 +2098,8 @@ export function ResearchView({
           <div className={isMobile ? 'flex min-w-0 max-w-full ml-auto' : 'flex items-center gap-1.5 shrink-0'}>
             <ResearchModelSelector
               isMobile={isMobile}
-              current={{ provider: activeProviderId, model: activeModel }}
+              current={activeSlot}
               defaults={routing?.researchDefault}
-              providers={researchProviders}
               onSelect={handleModelChange}
               disabled={streaming || researchProviders.length === 0}
               t={t}

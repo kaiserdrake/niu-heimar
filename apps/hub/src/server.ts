@@ -107,6 +107,7 @@ import type {
   ResearchAutomationMeta,
   ResearchCitation,
   ResearchGroundingMode,
+  ResearchModelSlot,
   ProviderId,
   ProviderPatch,
   RouteTarget,
@@ -744,6 +745,7 @@ const researchService = new ResearchService({
   broadcastEvent: emitEvent,
   vaultDir: vault.store.getVaultDir(),
 });
+researchService.syncTopicModels();
 
 const skillsService = new SkillsService({
   db,
@@ -2378,6 +2380,7 @@ app.post('/api/usage/reset', async () => {
 });
 app.put<{ Body: RoutingConfigFile; Querystring: { domain?: DomainName } }>('/api/routing', async (req) => {
   const routing = router.updateConfig(providerRegistry.normalizeRoutingModels(req.body));
+  researchService.syncTopicModels();
   // Re-embed notes if the embedding model changed.
   vaultEmbeddings.backfill();
   return {
@@ -3705,6 +3708,15 @@ app.post<{
       }
     }
     const routing = agent.role === 'orchestrator' ? delegationPolicy(sess.id) : undefined;
+    const named = agent.role === 'orchestrator' && !slashCommand
+      ? router.mentionedRoutes(req.body.message || '', sessionScope(sess)?.domain, excludedProvider(sess))
+      : '';
+    if (named) {
+      // Wrapped like the brief, so the transcript shows only what the user typed.
+      const block = `\n\n${DELEGATION_BRIEF_OPEN}\n${named}\n${DELEGATION_BRIEF_CLOSE}`;
+      promptText += block;
+      if (headlessMessage) headlessMessage += block;
+    }
     const runId = req.body.runId || `run-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
     const startedAt = Date.now();
     // Legacy session roots can predate the orchestrator role.
@@ -4777,8 +4789,7 @@ registerAutomationRoutes(app, {
 // ---- Research API (Ephemeral Streaming, Saved Topics, Delta Refresh) ----
 app.post<{
   Body: {
-    provider?: string;
-    model?: string;
+    modelSlot?: ResearchModelSlot;
     grounding?: ResearchGroundingMode;
     messages?: Array<{ role: 'user' | 'assistant'; content: string; attachments?: ChatAttachment[] }>;
   };
@@ -4810,8 +4821,7 @@ app.post<{
   try {
     await researchService.streamEphemeralTurn(
       {
-        provider: req.body?.provider,
-        model: req.body?.model,
+        modelSlot: req.body?.modelSlot,
         grounding: req.body?.grounding,
         messages,
       },
@@ -4846,6 +4856,7 @@ app.post<{
   Body: {
     title?: string;
     queryPrompt?: string;
+    modelSlot?: ResearchModelSlot;
     provider?: string;
     model?: string;
     groundingEnabled?: boolean;
@@ -4900,8 +4911,7 @@ app.patch<{
     trackingEnabled?: boolean;
     pinned?: boolean;
     archived?: boolean;
-    provider?: string;
-    model?: string;
+    modelSlot?: ResearchModelSlot;
     groundingEnabled?: boolean;
     tags?: string[];
     briefMarkdown?: string;
@@ -4916,14 +4926,17 @@ app.patch<{
     trackingEnabled: typeof body.trackingEnabled === 'boolean' ? body.trackingEnabled : undefined,
     pinned: typeof body.pinned === 'boolean' ? body.pinned : undefined,
     archived: typeof body.archived === 'boolean' ? body.archived : undefined,
-    provider: typeof body.provider === 'string' ? body.provider : undefined,
-    model: typeof body.model === 'string' ? body.model : undefined,
+    modelSlot: body.modelSlot === 'primary' || body.modelSlot === 'secondary' ? body.modelSlot : undefined,
     groundingEnabled: typeof body.groundingEnabled === 'boolean' ? body.groundingEnabled : undefined,
     tags: Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === 'string') : undefined,
     briefMarkdown: typeof body.briefMarkdown === 'string' ? body.briefMarkdown : undefined,
     automationMeta: body.automationMeta && typeof body.automationMeta === 'object' ? body.automationMeta : undefined,
   });
   if (!updated) return reply.code(404).send({ error: 'Research topic not found' });
+  if (body.modelSlot) {
+    researchService.syncTopicModels();
+    Object.assign(updated, db.getResearchTopic(updated.id));
+  }
   if (previousBrief !== undefined && updated.brief_markdown.trim() && updated.brief_markdown !== previousBrief) {
     discord.brief({
       kind: 'topic_refreshed', topicId: updated.id, title: updated.title,

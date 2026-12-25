@@ -24,10 +24,12 @@ import type {
   ResearchCitation,
   ResearchGroundingMode,
   ResearchMessageRecord,
+  ResearchModelSlot,
   ResearchRunRecord,
   ResearchSourceRecord,
   ResearchTopicRecord,
 } from './types.js';
+import { CliResearchAdapter, RESEARCH_CLIS } from './researchCli.js';
 
 export type ResearchSseEvent =
   | {
@@ -285,15 +287,45 @@ export class ResearchService {
     this.deps = deps;
   }
 
+  /** Route override for a slot. Primary needs none, so it keeps the automatic fallback. */
+  private slotTarget(slot: ResearchModelSlot | ''): { provider?: string; model?: string } {
+    const fallback = this.deps.getRouter().getConfig().researchDefault?.fallback;
+    return slot === 'secondary' && fallback ? { provider: fallback.provider, model: fallback.model } : {};
+  }
+
+  private slotFor(provider?: string, model?: string): ResearchModelSlot {
+    const fallback = this.deps.getRouter().getConfig().researchDefault?.fallback;
+    return fallback && fallback.provider === provider && fallback.model === model ? 'secondary' : 'primary';
+  }
+
+  /**
+   * Copies each topic's routed provider/model onto its row, which lists and briefs display.
+   * Rows saved before slots existed get one from the model they were pinned to.
+   */
+  syncTopicModels(): void {
+    const cfg = this.deps.getRouter().getConfig().researchDefault;
+    if (!cfg?.provider) return;
+    for (const { id } of this.deps.db.listResearchTopics()) {
+      const topic = this.deps.db.getResearchTopic(id)!;
+      const slot = topic.model_slot || this.slotFor(topic.provider, topic.model);
+      const target = slot === 'secondary' && cfg.fallback ? cfg.fallback : cfg;
+      if (slot === topic.model_slot && target.provider === topic.provider && target.model === topic.model) continue;
+      this.deps.db.updateResearchTopic(id, {
+        modelSlot: slot,
+        provider: target.provider,
+        model: target.model,
+        touchUpdatedAt: false,
+      });
+    }
+  }
+
   private getProviderConfig(providerId: string): ProviderConfig {
     const entry = this.deps.providerRegistry.getProvider(providerId);
     if (!entry) {
       throw new Error(`Research provider "${providerId}" is not registered.`);
     }
-    if (entry.transport === 'cli') {
-      throw new Error(
-        `Provider "${providerId}" uses CLI transport and cannot be used for Research. Select a direct HTTP provider (e.g. Google Gemini API or Ollama).`,
-      );
+    if (entry.transport === 'cli' && !(RESEARCH_CLIS as readonly string[]).includes(providerId)) {
+      throw new Error(`Provider "${providerId}" is a CLI that Research cannot run.`);
     }
     return entry;
   }
@@ -339,9 +371,11 @@ export class ResearchService {
       fallbackReason?: string,
     ) => {
       const prov = this.getProviderConfig(targetProviderId);
-      const adapter = getResearchProviderAdapter(prov.transport);
+      const adapter = prov.transport === 'cli'
+        ? new CliResearchAdapter(prov.id)
+        : getResearchProviderAdapter(prov.transport);
       if (!adapter) {
-        throw new Error(`No Research HTTP adapter available for transport "${prov.transport}".`);
+        throw new Error(`No Research adapter available for transport "${prov.transport}".`);
       }
       const apiKey = this.deps.providerSecrets.getKey(prov.id);
       const groundingRequested = resolved.grounding !== 'off';
@@ -393,7 +427,6 @@ export class ResearchService {
       const canFallback =
         resolved.fallback &&
         (resolved.fallback.provider !== resolved.provider || resolved.fallback.model !== resolved.model) &&
-        resolved.fallback.provider !== 'gemini-neon' &&
         (err instanceof ResearchHttpError ? err.retryable || err.status === 401 : false);
 
       if (!canFallback || !resolved.fallback) {
@@ -463,8 +496,7 @@ export class ResearchService {
    */
   async streamEphemeralTurn(
     input: {
-      provider?: string;
-      model?: string;
+      modelSlot?: ResearchModelSlot;
       grounding?: ResearchGroundingMode;
       messages: ResearchTurnMessage[];
     },
@@ -478,8 +510,7 @@ export class ResearchService {
 
     try {
       const { result, provider, model } = await this.executeWithFallback({
-        provider: input.provider,
-        model: input.model,
+        ...this.slotTarget(input.modelSlot ?? 'primary'),
         grounding: input.grounding,
         systemPrompt: RESEARCH_CHAT_SYSTEM_PROMPT,
         messages: input.messages,
@@ -524,6 +555,7 @@ export class ResearchService {
   promoteToTopic(input: {
     title?: string;
     queryPrompt?: string;
+    modelSlot?: ResearchModelSlot;
     provider?: string;
     model?: string;
     groundingEnabled?: boolean;
@@ -547,8 +579,11 @@ export class ResearchService {
     runs: ResearchRunRecord[];
   } {
     const cfg = this.deps.getRouter().getConfig().researchDefault;
-    const provider = (input.provider || cfg?.provider || 'gemini-api').trim();
-    const model = input.model?.trim() || cfg?.model?.trim() || this.getProviderConfig(provider).defaultModel?.trim();
+    const modelSlot = input.modelSlot === 'primary' || input.modelSlot === 'secondary'
+      ? input.modelSlot : this.slotFor(input.provider, input.model);
+    const target = modelSlot === 'secondary' && cfg?.fallback ? cfg.fallback : cfg;
+    const provider = (target?.provider || 'gemini-api').trim();
+    const model = target?.model?.trim() || this.getProviderConfig(provider).defaultModel?.trim();
     if (!model) throw new Error(`No Research model configured for provider "${provider}".`);
     const initialMessages = Array.isArray(input.messages) ? input.messages : [];
     const title = (input.title || '').trim() || defaultTopicTitle(initialMessages, input.queryPrompt);
@@ -572,6 +607,7 @@ export class ResearchService {
       queryPrompt,
       provider,
       model,
+      modelSlot,
       groundingEnabled: input.groundingEnabled !== false,
       trackingEnabled: Boolean(input.trackingEnabled),
       pinned: Boolean(input.pinned),
@@ -664,8 +700,21 @@ export class ResearchService {
     });
 
     const historyRows = this.deps.db.listResearchMessages(topic.id);
-    const llmMessages: ResearchTurnMessage[] = historyRows
-      .filter((m) => m.role === 'user' || m.role === 'assistant')
+    // Once a topic has refreshes, the two latest summaries stand in for the history, plus the last exchange.
+    const latestRuns = this.deps.db
+      .listResearchRuns(topic.id)
+      .filter((r) => (r.status === 'done' || r.status === 'no_changes') && r.delta_summary?.trim())
+      .slice(0, 2)
+      .reverse();
+    const spoken = historyRows.filter((m) => m.role === 'user' || m.role === 'assistant');
+    const chat = spoken.filter((m) => !m.run_id);
+    const contextRows = latestRuns.length
+      ? chat.slice(chat.at(-3)?.role === 'user' && chat.at(-2)?.role === 'assistant' ? -3 : -1)
+      : spoken;
+    const snapshot = latestRuns
+      .map((r) => `### Refresh of ${r.started_at.slice(0, 10)}\n${r.delta_summary!.slice(0, 6000)}`)
+      .join('\n\n');
+    const llmMessages: ResearchTurnMessage[] = contextRows
       .map((m) => ({
         role: m.role as 'user' | 'assistant',
         content: m.content,
@@ -675,14 +724,17 @@ export class ResearchService {
     const groundingMode: ResearchGroundingMode =
       input.grounding ?? (topic.grounding_enabled ? 'auto' : 'off');
 
-    const systemPrompt = topic.brief_markdown.trim()
-      ? `${RESEARCH_CHAT_SYSTEM_PROMPT}\n\nCurrent Living Brief for "${topic.title}":\n${topic.brief_markdown}`
-      : RESEARCH_CHAT_SYSTEM_PROMPT;
+    const systemPrompt = [
+      RESEARCH_CHAT_SYSTEM_PROMPT,
+      topic.brief_markdown.trim() ? `Current Living Brief for "${topic.title}":\n${topic.brief_markdown}` : '',
+      snapshot ? `Latest refresh summaries, oldest first:\n\n${snapshot}` : '',
+    ].filter(Boolean).join('\n\n');
 
     try {
       const { result, provider, model } = await this.executeWithFallback({
-        provider: input.provider || topic.provider,
-        model: input.model || topic.model,
+        ...(input.provider || input.model
+          ? { provider: input.provider, model: input.model }
+          : this.slotTarget(topic.model_slot)),
         grounding: groundingMode,
         systemPrompt,
         messages: llmMessages,
@@ -780,9 +832,11 @@ export class ResearchService {
     const trigger = opts.trigger === 'automation' ? 'automation' : 'manual';
     const controller = new AbortController();
     const router = this.deps.getRouter();
+    const target = opts.provider || opts.model
+      ? { provider: opts.provider, model: opts.model }
+      : this.slotTarget(topic.model_slot);
     const resolved = router.resolveResearchRoute({
-      provider: opts.provider || topic.provider,
-      model: opts.model || topic.model,
+      ...target,
       grounding: topic.grounding_enabled ? 'auto' : 'off',
     });
 
@@ -863,8 +917,7 @@ export class ResearchService {
 
     try {
       const { result, provider, model } = await this.executeWithFallback({
-        provider: opts.provider || topic.provider,
-        model: opts.model || topic.model,
+        ...target,
         grounding: topic.grounding_enabled ? 'auto' : 'off',
         systemPrompt:
           'You are a meticulous research curator maintaining a Living Brief. Always return clean, valid JSON matching the requested schema.',

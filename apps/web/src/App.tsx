@@ -685,11 +685,13 @@ export default function App() {
   // In-memory only ephemeral draft (never localStorage, never DB).
   const [ephemeralResearchDraft, setEphemeralResearchDraft] = useState<EphemeralResearchDraft>({
     draftTitle: '',
-    provider: 'gemini-api',
-    model: '',
+    modelSlot: 'primary',
     grounding: 'auto',
     messages: [],
   });
+  const ephemeralResearchTarget =
+    (ephemeralResearchDraft.modelSlot === 'secondary' ? routing?.researchDefault?.fallback : undefined) ??
+    routing?.researchDefault;
   const [researchRefreshingIds, setResearchRefreshingIds] = useState<Record<string, string>>({});
   const [researchTopicRefreshSeq, setResearchTopicRefreshSeq] = useState(0);
   const pendingResearchSeqRef = useRef(0);
@@ -1241,8 +1243,6 @@ export default function App() {
           prev.messages.length === 0
             ? {
                 ...prev,
-                provider: rd.provider || prev.provider,
-                model: rd.model || prev.model,
                 grounding: rd.grounding || prev.grounding,
               }
             : prev
@@ -1261,12 +1261,6 @@ export default function App() {
     if (res.status === 'fulfilled') setResearchTopics(res.value.topics || []);
     if (prov.status === 'fulfilled') {
       setProviders(prov.value.providers);
-      setEphemeralResearchDraft((prev) => {
-        if (prev.messages.length > 0 || prev.model) return prev;
-        const matched = prov.value.providers.find((p) => p.id === prev.provider);
-        const fallbackModel = matched?.defaultModel || matched?.cachedModels?.[0]?.value || '';
-        return fallbackModel ? { ...prev, model: fallbackModel } : prev;
-      });
       if (!prov.value.onboardingCompleted) {
         setOnboardingOpen(true);
         void handleRecheckProviders();
@@ -3086,8 +3080,7 @@ export default function App() {
           body: JSON.stringify({
             title: resolvedTitle,
             queryPrompt: firstUserMsg.slice(0, 400),
-            provider: ephemeralResearchDraft.provider,
-            model: ephemeralResearchDraft.model,
+            modelSlot: ephemeralResearchDraft.modelSlot,
             groundingEnabled: ephemeralResearchDraft.grounding !== 'off',
             messages: ephemeralResearchDraft.messages.map((m) => ({
               role: m.role,
@@ -4702,8 +4695,8 @@ export default function App() {
                 selectedTopicId={selectedResearchTopicId}
                 ephemeralMessageCount={ephemeralResearchDraft.messages.length}
                 ephemeralTitle={ephemeralResearchDraft.draftTitle}
-                ephemeralProvider={ephemeralResearchDraft.provider}
-                ephemeralModel={ephemeralResearchDraft.model}
+                ephemeralProvider={ephemeralResearchTarget?.provider ?? ''}
+                ephemeralModel={ephemeralResearchTarget?.model ?? ''}
                 refreshingTopicIds={researchRefreshingIds}
                 onSelectEphemeral={() => {
                   setSelectedResearchTopicId(null);
@@ -4813,9 +4806,9 @@ export default function App() {
         <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
           {[
             { id: 'workspace' as const, icon: Code2, label: 'Workspace' },
-            { id: 'research' as const, icon: FlaskConical, label: 'Research' },
             { id: 'notes' as const, icon: BookOpen, label: 'Notes & Proposals Vault', badge: pendingProposalsCount },
             { id: 'pty' as const, icon: LayoutGrid, label: 'PTY' },
+            { id: 'research' as const, icon: FlaskConical, label: 'Research' },
             { id: 'skills' as const, icon: Sparkles, label: 'Skills' },
             {
               id: 'automation' as const,
@@ -5409,8 +5402,8 @@ export default function App() {
                       selectedTopicId={selectedResearchTopicId}
                       ephemeralMessageCount={ephemeralResearchDraft.messages.length}
                       ephemeralTitle={ephemeralResearchDraft.draftTitle}
-                      ephemeralProvider={ephemeralResearchDraft.provider}
-                      ephemeralModel={ephemeralResearchDraft.model}
+                      ephemeralProvider={ephemeralResearchTarget?.provider ?? ''}
+                      ephemeralModel={ephemeralResearchTarget?.model ?? ''}
                       refreshingTopicIds={researchRefreshingIds}
                       onSelectEphemeral={() => setSelectedResearchTopicId(null)}
                       onNewEphemeral={handleNewEphemeralResearch}

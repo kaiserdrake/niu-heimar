@@ -447,7 +447,7 @@ export class AgentRouter {
     const grounding: ResearchGroundingMode = override?.grounding ?? cfg?.grounding ?? 'auto';
 
     const validateResearch = (target: ResearchRouteTarget): RouteTargetStatus => {
-      if (!target.provider || target.provider === 'gemini-neon') return 'research-unsupported';
+      if (!target.provider) return 'research-unsupported';
       return this.providers?.validateRouteTarget(target, domain, { capability: 'research' }) ?? 'ok';
     };
 
@@ -496,6 +496,23 @@ export class AgentRouter {
     }
 
     throw new Error('No Research default provider is configured. Select a Research provider in Agent Routing.');
+  }
+
+  /** Names the current model for each `@route-key` in a prompt, so the lead delegates to it. Empty when there is none. */
+  mentionedRoutes(text: string, domain?: DomainName, excludedProvider?: ProviderId): string {
+    const lines = new Map<string, string>();
+    for (const [, , name] of text.matchAll(/(^|[\s(])@([\w-]+)(?![\w/-]|\.\w)/g)) {
+      const key = name.toLowerCase();
+      if (!(this.config.roles[key] ?? this.config.taskRoutes?.[key]) || this.isHubOnlyRole(key)) continue;
+      try {
+        const route = this.resolveRoute({ role: key, domain, excludedProvider });
+        lines.set(key, `- @${name}: delegate with role "${key}", currently ${formatTarget(route)}.`);
+      } catch (err) {
+        if (!(err instanceof RouteTargetError)) throw err;
+        lines.set(key, `- @${name}: ${err.message}`);
+      }
+    }
+    return lines.size ? ['The user named these Agent Routing routes. Hand the matching work to them:', ...lines.values()].join('\n') : '';
   }
 
   renderDelegationPolicy(sessionId: string, hubUrl: string, domain?: DomainName, excludedProvider?: ProviderId): string {

@@ -136,11 +136,23 @@ function formatForTemplate(template: string | null, domain: DomainName, configDi
   return { source: 'default', domain, label: defaultLabel, template: '', hasGitmessage: false };
 }
 
+/** Keeps the first and last lines, so the total line of a diff stat survives. */
+function clipLines(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const lines = text.split('\n');
+  const head = text.slice(0, maxChars);
+  const kept = head.slice(0, Math.max(0, head.lastIndexOf('\n')));
+  const omitted = lines.length - kept.split('\n').length - 1;
+  return `${kept}\n... (${omitted} more lines)\n${lines.at(-1)!.slice(0, 200)}`;
+}
+
 export function buildCommitMessagePrompt(
   resolved: ResolvedCommitFormat,
   ctx: { status: string; stat: string; diff: string },
 ): string {
+  // The prompt is passed to the CLI as one argument, which Linux limits to 128 KiB (spawn E2BIG).
   const maxDiffChars = 12_000;
+  const maxListChars = 8_000;
   const diffSnippet =
     ctx.diff.length > maxDiffChars
       ? `${ctx.diff.slice(0, maxDiffChars)}\n... (diff truncated)`
@@ -179,10 +191,10 @@ export function buildCommitMessagePrompt(
     '- NEVER add any "Co-Authored-By", "Signed-off-by", "Generated with", or any AI attribution line.',
     '',
     '=== git status --short ===',
-    ctx.status || '(none)',
+    clipLines(ctx.status, maxListChars) || '(none)',
     '',
     '=== git diff --stat ===',
-    ctx.stat || '(none)',
+    clipLines(ctx.stat, maxListChars) || '(none)',
     '',
     '=== git diff ===',
     diffSnippet || '(new/untracked files only — summarize from git status above)',
