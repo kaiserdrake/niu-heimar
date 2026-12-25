@@ -1,4 +1,5 @@
 import { usePluginCommands } from '../plugins/PluginProvider';
+import { hidePromptCards } from '../plugins/pluginCards';
 import type { CommandRun } from '../plugins/hostCommands';
 import React, { useCallback, useState, useEffect, useMemo, useRef } from 'react';
 import {
@@ -60,6 +61,7 @@ export function HerdrTerminalPromptBar({
   rightHint,
   working = false,
   leadAgent = false,
+  promptsLead = leadAgent,
   workingLabel,
   workingProvider,
   workingModel,
@@ -90,6 +92,8 @@ export function HerdrTerminalPromptBar({
   working?: boolean;
   /** The Main Lead's prompt shows the activity animation instead of the provider spinner. */
   leadAgent?: boolean;
+  /** Whether `imageTarget` is the Lead, for a bar that does not take the `leadAgent` layout. */
+  promptsLead?: boolean;
   workingLabel?: string;
   workingProvider?: string;
   workingModel?: string;
@@ -434,11 +438,15 @@ export function HerdrTerminalPromptBar({
     const toSend = attachments.map(item => item.attachment);
     setAttachments([]);
     setPromptError(null);
+    const settleCards = sessionId && imageTarget ? hidePromptCards(sessionId, imageTarget, promptsLead) : undefined;
     // Session prompts clear optimistically. Research manages its own draft.
     if (sessionId) onChange('');
     try {
-      if (await onSubmit(e, value, toSend) !== false) return dropPluginTextMarks(value);
+      const sent = await onSubmit(e, value, toSend) !== false;
+      settleCards?.(sent);
+      if (sent) return dropPluginTextMarks(value);
     } catch (err) {
+      settleCards?.(false);
       setPromptError(err instanceof Error ? err.message : String(err));
     }
     setAttachments(current => [...attachments, ...current]);

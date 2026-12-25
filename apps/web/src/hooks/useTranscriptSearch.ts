@@ -85,7 +85,7 @@ export function useTranscriptSearch(
     let previousStart = previous && { node: previous.startContainer, offset: previous.startOffset };
 
     const scan = (jump: boolean) => {
-      const matches = findTextRanges(content, pattern).slice(-TRANSCRIPT_SEARCH_LIMIT);
+      const matches = findTextRanges(content, pattern, TRANSCRIPT_SEARCH_LIMIT);
       matchesRef.current = matches;
       let index = previousStart
         ? matches.findIndex((m) => m.startContainer === previousStart.node && m.startOffset === previousStart.offset)

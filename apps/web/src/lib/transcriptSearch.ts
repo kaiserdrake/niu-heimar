@@ -18,8 +18,9 @@ export function searchPattern(query: string, caseSensitive: boolean, global = fa
  * Ranges of every match in the rendered text under `root`, in document order.
  * Inline elements (syntax colors, links) are joined so a match can span them.
  * Subtrees marked `data-search-skip` are ignored.
+ * With `keepLast`, only the newest that many matches get a Range.
  */
-export function findTextRanges(root: HTMLElement, pattern: RegExp): Range[] {
+export function findTextRanges(root: HTMLElement, pattern: RegExp, keepLast = Infinity): Range[] {
   const inline = new Map<Element, boolean>();
   const blockOf = (el: Element): Element => {
     let cur = el;
@@ -36,27 +37,17 @@ export function findTextRanges(root: HTMLElement, pattern: RegExp): Range[] {
     return cur;
   };
 
-  const ranges: Range[] = [];
+  let found: Array<{ nodes: Text[]; start: number; end: number }> = [];
   let block: Element | null = null;
   let nodes: Text[] = [];
 
   const flush = () => {
     if (nodes.length === 0) return;
     const text = nodes.map((n) => n.data).join('');
-    let node = 0;
-    let base = 0;
-    const locate = (offset: number, isEnd: boolean): [Text, number] => {
-      while (node < nodes.length - 1 && (isEnd ? offset > base + nodes[node].length : offset >= base + nodes[node].length)) {
-        base += nodes[node].length;
-        node++;
-      }
-      return [nodes[node], offset - base];
-    };
     for (const match of text.matchAll(pattern)) {
-      const range = document.createRange();
-      range.setStart(...locate(match.index, false));
-      range.setEnd(...locate(match.index + match[0].length, true));
-      ranges.push(range);
+      found.push({ nodes, start: match.index, end: match.index + match[0].length });
+      // Trimmed in batches, so a long transcript does not hold every match.
+      if (found.length >= keepLast * 2) found = found.slice(-keepLast);
     }
     nodes = [];
   };
@@ -73,7 +64,29 @@ export function findTextRanges(root: HTMLElement, pattern: RegExp): Range[] {
     nodes.push(n);
   }
   flush();
-  return ranges;
+
+  let current: Text[] | null = null;
+  let node = 0;
+  let base = 0;
+  const locate = (offset: number, isEnd: boolean): [Text, number] => {
+    const list = current!;
+    while (node < list.length - 1 && (isEnd ? offset > base + list[node].length : offset >= base + list[node].length)) {
+      base += list[node].length;
+      node++;
+    }
+    return [list[node], offset - base];
+  };
+  return found.slice(-keepLast).map(({ nodes: list, start, end }) => {
+    if (list !== current) {
+      current = list;
+      node = 0;
+      base = 0;
+    }
+    const range = document.createRange();
+    range.setStart(...locate(start, false));
+    range.setEnd(...locate(end, true));
+    return range;
+  });
 }
 
 /** Center `range` in the transcript, scrolling sideways inside wide code blocks too. */

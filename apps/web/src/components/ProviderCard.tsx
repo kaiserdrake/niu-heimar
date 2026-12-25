@@ -24,6 +24,7 @@ import { errorMessage, HubHttpError, hubFetch } from '../api';
 import { allProviderModels, displayModelName, isModelSentinel } from '../lib/providers';
 import type { ThemeTokens } from '../theme';
 import type { ProviderConfig, ProviderEntry } from '../types';
+import { LiveText } from '../lib/liveText';
 
 export interface ProviderCardProps {
   provider: ProviderEntry;
@@ -446,7 +447,7 @@ export function ProviderCard({
               {provider.modelsFetchedAt && (
                 <>
                   <span>·</span>
-                  <span>{formatRelativeTime(provider.modelsFetchedAt)}</span>
+                  <span><LiveText read={() => formatRelativeTime(provider.modelsFetchedAt)} /></span>
                 </>
               )}
               {isHttp && provider.baseUrl && (

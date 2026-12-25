@@ -94,6 +94,10 @@ export interface AdeCardInput extends AdeCardBody {
   statusLabel?: string;
   /** Default: 'bottom' (snapped to bottom of stream). */
   placement?: AdeCardPlacement;
+  /** Remove the card once the `targetHerdrId` agent has worked and finished its turn. */
+  dismissOnReply?: boolean;
+  /** Close the card when the user sends a prompt to the agent it is shown under. Ignored while pinned. */
+  dismissOnPrompt?: boolean;
   /** Allows user to toggle between 'bottom' (stream-snapped) and 'sticky' (viewport-pinned). Default: true for non-inline cards. */
   pinnable?: boolean;
   /** Default: true when card has body content. */

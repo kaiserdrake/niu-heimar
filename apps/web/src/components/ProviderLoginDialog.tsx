@@ -3,7 +3,7 @@ import { X } from 'lucide-react';
 import { hubFetch } from '../api';
 import { getXtermTheme, type ThemeTokens } from '../theme';
 import type { ProviderEntry } from '../types';
-import { XtermPane } from '../XtermPane';
+import { XtermPane } from './LazyXtermPane';
 
 /** Runs a provider CLI's sign-in command in a terminal. No Esc-to-close: the CLI needs that key. */
 export function ProviderLoginDialog({

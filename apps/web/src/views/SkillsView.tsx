@@ -21,6 +21,7 @@ import { hubFetch } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Modal } from '../components/Modal';
 import { formatRelativeShort, parseJsonArray } from '../lib/format';
+import { LiveText } from '../lib/liveText';
 import type { ThemeTokens } from '../theme';
 import type {
   DomainName,
@@ -1184,7 +1185,7 @@ export function SkillsView({
                   {repoShort} @ {sync.branch || 'main'}
                 </span>
                 <span>·</span>
-                <span>synced {formatRelativeLabel(sync.lastSyncedAt)}</span>
+                <span>synced <LiveText read={() => formatRelativeLabel(sync.lastSyncedAt)} /></span>
               </div>
             )}
           </div>
@@ -1773,7 +1774,7 @@ export function SkillsView({
                 <span>·</span>
                 <span>
                   Last metrics push:{' '}
-                  <strong style={{ color: t.textPrimary }}>{formatRelativeLabel(metricsInfo.lastFlushAt)}</strong>
+                  <strong style={{ color: t.textPrimary }}><LiveText read={() => formatRelativeLabel(metricsInfo.lastFlushAt)} /></strong>
                 </span>
               </div>
             </div>
@@ -2383,7 +2384,7 @@ export function SkillsView({
                             )}
                           </div>
                           <span className="text-[10px] shrink-0" style={{ color: t.textMuted }}>
-                            {formatRelativeLabel(c.date)}
+                            <LiveText read={() => formatRelativeLabel(c.date)} />
                           </span>
                         </div>
                         <div className="text-[11px] leading-snug line-clamp-2" style={{ color: t.textPrimary }}>

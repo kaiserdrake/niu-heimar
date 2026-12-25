@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Bookmark, ChevronRight, Command, CornerDownLeft, FlaskConical, Pin, Sparkles } from 'lucide-react';
 import { formatRelativeShort } from '../lib/format';
+import { LiveText } from '../lib/liveText';
 import { removeBookmarkedNote, setPrimaryBookmarkedNote, useBookmarkedNotes, usePrimaryBookmarkedNote } from '../lib/noteBookmark';
 import { NoteStatusChip } from './notes/NotesTree';
 import type { ThemeTokens } from '../theme';
@@ -124,7 +125,6 @@ export interface CommandPaletteProps {
   researchTopics?: ResearchTopicSummary[];
   onSelectResearchTopic?: (topicId: string) => void;
   onStartResearchQuery?: (query: string) => void;
-  nowTick?: number;
   onOpenNote: (noteId: string, line?: number) => void;
   onEditNote: (noteId: string) => void;
   onClose: () => void;
@@ -250,7 +250,6 @@ function ResearchTopicsPaletteList({
   onSelectTopic,
   onStartResearchQuery,
   onClose,
-  nowTick,
   t,
 }: {
   topics: ResearchTopicSummary[];
@@ -260,7 +259,6 @@ function ResearchTopicsPaletteList({
   onSelectTopic: (topicId: string) => void;
   onStartResearchQuery?: (query: string) => void;
   onClose: () => void;
-  nowTick?: number;
   t: ThemeTokens;
 }) {
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -356,7 +354,7 @@ function ResearchTopicsPaletteList({
         <>
           {filtered.map((tp, idx) => {
             const selected = idx === selectedIdx;
-            const rel = formatRelativeShort(tp.last_refreshed_at || tp.updated_at, nowTick);
+            const rel = formatRelativeShort(tp.last_refreshed_at || tp.updated_at);
             return (
               <button
                 key={tp.id}
@@ -405,7 +403,8 @@ function ResearchTopicsPaletteList({
                 )}
                 {rel && (
                   <span className="text-[10.5px] font-mono shrink-0" style={{ color: t.textMuted }}>
-                    {tp.last_refreshed_at ? `refreshed ${rel}` : rel}
+                    {tp.last_refreshed_at ? 'refreshed ' : ''}
+                    <LiveText read={() => formatRelativeShort(tp.last_refreshed_at || tp.updated_at)} />
                   </span>
                 )}
               </button>
@@ -452,7 +451,6 @@ export function CommandPalette({
   researchTopics = [],
   onSelectResearchTopic,
   onStartResearchQuery,
-  nowTick,
   onOpenNote,
   onEditNote,
   onClose,
@@ -512,7 +510,6 @@ export function CommandPalette({
         onSelectTopic={(id) => onSelectResearchTopic?.(id)}
         onStartResearchQuery={onStartResearchQuery}
         onClose={onClose}
-        nowTick={nowTick}
         t={t}
       />
     );

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronUp, Eraser, Pin, PinOff, RotateCw, Search, Terminal } from 'lucide-react';
-import { XtermPane, type XtermPaneActions } from '../XtermPane';
+import { XtermPane } from './LazyXtermPane';
+import type { XtermPaneActions } from '../XtermPane';
 import { getXtermTheme, type ThemeTokens } from '../theme';
 
 export type QuakeConnState = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'exited';

@@ -37,6 +37,7 @@ import { NotesSidebar } from '../components/notes/NotesSidebar';
 import { Markdown } from '../components/notes/Markdown';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { formatRelativeShort } from '../lib/format';
+import { LiveText, useLiveText } from '../lib/liveText';
 import { ResearchModelSelector } from '../components/ResearchModelSelector';
 import {
   getTopicIdsReferencedByAutomation,
@@ -109,7 +110,6 @@ export interface ResearchViewProps {
   automations?: NormalizedAutomation[];
   onOpenAutomation?: (automationId: string) => void;
   onNotify?: (msg: string) => void;
-  nowTick: number;
   fontSize?: number;
   t: ThemeTokens;
 }
@@ -349,7 +349,6 @@ export function ResearchView({
   automations = [],
   onOpenAutomation,
   onNotify,
-  nowTick,
   fontSize,
   t,
 }: ResearchViewProps) {
@@ -357,6 +356,7 @@ export function ResearchView({
   const openNote = (id: string) => onOpenVaultNote?.(id);
   const [activeTab, setActiveTab] = useState<ResearchTab>('thread');
   const [topicDetail, setTopicDetail] = useState<ResearchTopicRecord | null>(null);
+  const refreshedAge = useLiveText(() => formatRelativeShort(topicDetail?.last_refreshed_at));
   const [topicMessages, setTopicMessages] = useState<ResearchMessageRecord[]>([]);
   const [topicRuns, setTopicRuns] = useState<ResearchRunRecord[]>([]);
   const [loadingTopic, setLoadingTopic] = useState(false);
@@ -1406,7 +1406,7 @@ export function ResearchView({
                     !hasNativeGrounding
                       ? 'Offline model · No live web search (switch to Google Gemini API for live web updates)'
                       : topicDetail.last_refreshed_at
-                        ? `Last refreshed ${formatRelativeShort(topicDetail.last_refreshed_at, nowTick)} ago`
+                        ? `Last refreshed ${refreshedAge} ago`
                         : 'Synthesize Living Brief & check for new updates'
                   }
                 >
@@ -1513,7 +1513,7 @@ export function ResearchView({
             {topicDetail.last_refreshed_at && (
               <span className="inline-flex items-center gap-1">
                 <Clock className="w-3 h-3" />
-                Refreshed {formatRelativeShort(topicDetail.last_refreshed_at, nowTick)}
+                Refreshed <LiveText read={() => formatRelativeShort(topicDetail.last_refreshed_at)} />
               </span>
             )}
           </div>
@@ -1659,7 +1659,7 @@ export function ResearchView({
                           )}
                         </td>
                         <td className="py-1.5 text-right whitespace-nowrap" style={{ color: t.textMuted }}>
-                          {formatRelativeShort(tp.updated_at, nowTick)}
+                          <LiveText read={() => formatRelativeShort(tp.updated_at)} />
                         </td>
                       </tr>
                     ))}
@@ -1926,7 +1926,7 @@ export function ResearchView({
                         <span style={{ color: t.textMuted }}>
                           {linkedRun.status === 'no_changes' ? 'No major changes' : `${linkedRun.provider}/${linkedRun.model}`}
                           {' · '}
-                          {formatRelativeShort(linkedRun.started_at, nowTick)}
+                          <LiveText read={() => formatRelativeShort(linkedRun.started_at)} />
                         </span>
                       </div>
                       <div className="text-xs leading-relaxed" style={{ color: t.textPrimary }}>
@@ -1958,7 +1958,7 @@ export function ResearchView({
                         </>
                       )}
                       <span className="text-[10px] font-normal ml-auto" style={{ color: t.textMuted }}>
-                        {formatRelativeShort(m.created_at, nowTick)}
+                        <LiveText read={() => formatRelativeShort(m.created_at)} />
                       </span>
                       {renderActions(m)}
                     </div>

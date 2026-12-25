@@ -26,6 +26,7 @@ import {
 } from '../components/UsageLimitBar';
 import { getProviderColor, type ThemeTokens } from '../theme';
 import type { AgentNode, DomainName, ProviderId, SessionRecord, SkillRecord, VaultNoteRecord } from '../types';
+import { LiveText } from '../lib/liveText';
 
 type UsageScope = 'all' | 'hub';
 
@@ -421,7 +422,7 @@ export function UsageView({ isMobile = false, sessions = [], agents = [], skills
                             {resetLabel ? (
                               <span className="inline-flex items-center gap-1">
                                 <Clock className="w-3 h-3" />
-                                {resetLabel}
+                                <LiveText read={() => fmtResetCountdown(lim.resetsAt) ?? ''} />
                               </span>
                             ) : lim.note ? (
                               <span className="truncate max-w-[65%]">{lim.note}</span>

@@ -20,6 +20,8 @@ export interface ThemePalette {
   cyan: string;
   diffAddBg: string;
   diffDelBg: string;
+  /** Terminal colors of a theme family that has its own; otherwise the One Dark / One Light set. */
+  ansi?: ITheme;
 }
 
 /** A selectable theme: palette plus metadata shown in Settings. */
@@ -136,6 +138,86 @@ export const ONE_DARK_PRO_THEMES: Record<string, ThemeTokens> = {
   },
 };
 
+// ============================================================================
+// Catppuccin (https://github.com/catppuccin/catppuccin, MIT)
+// ============================================================================
+
+function catppuccin(flavor: string, notes: string, c: Record<
+  'base' | 'mantle' | 'crust' | 'surface0' | 'surface1' | 'surface2' | 'overlay' | 'subtext0' | 'subtext1' |
+  'text' | 'blue' | 'mauve' | 'green' | 'yellow' | 'red' | 'teal' | 'pink' | 'rosewater', string
+>, isLight = false): ThemeTokens {
+  const tint = (hex: string) =>
+    `rgba(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')}, 0.14)`;
+  // The light flavor keeps its grays on the other side of the scale, and its terminal on the base color.
+  const black = isLight ? c.subtext1 : c.surface1;
+  const brightBlack = isLight ? c.subtext0 : c.surface2;
+  const white = isLight ? c.surface2 : c.subtext1;
+  const brightWhite = isLight ? c.surface1 : c.subtext0;
+  return {
+    id: `catppuccin-${flavor.toLowerCase().replace('é', 'e')}`,
+    name: `Catppuccin ${flavor}`,
+    variant: isLight ? 'Light' : 'Dark',
+    notes,
+    isLight,
+    bgMain: c.base,
+    bgChrome: c.mantle,
+    bgElevated: isLight ? c.crust : c.surface0,
+    bgPty: isLight ? c.base : c.crust,
+    border: isLight ? c.surface0 : c.surface1,
+    borderSubtle: isLight ? c.crust : c.surface0,
+    textPrimary: c.text,
+    textSecondary: c.subtext0,
+    textMuted: c.overlay,
+    blue: c.blue,
+    purple: c.mauve,
+    green: c.green,
+    yellow: c.yellow,
+    red: c.red,
+    cyan: c.teal,
+    canvasDot: isLight ? c.surface0 : c.surface1,
+    diffAddBg: tint(c.green),
+    diffDelBg: tint(c.red),
+    ansi: {
+      cursor: c.rosewater,
+      selectionBackground: `${c.surface2}66`,
+      black, brightBlack, white, brightWhite,
+      red: c.red, green: c.green, yellow: c.yellow, blue: c.blue, magenta: c.pink, cyan: c.teal,
+      brightRed: c.red, brightGreen: c.green, brightYellow: c.yellow, brightBlue: c.blue,
+      brightMagenta: c.pink, brightCyan: c.teal,
+    },
+  };
+}
+
+export const CATPPUCCIN_THEMES: Record<string, ThemeTokens> = Object.fromEntries([
+  catppuccin('Latte', 'Soft pastel daylight.', {
+    base: '#eff1f5', mantle: '#e6e9ef', crust: '#dce0e8', surface0: '#ccd0da', surface1: '#bcc0cc',
+    surface2: '#acb0be', overlay: '#7c7f93', subtext0: '#6c6f85', subtext1: '#5c5f77', text: '#4c4f69',
+    blue: '#1e66f5', mauve: '#8839ef', green: '#40a02b', yellow: '#df8e1d', red: '#d20f39',
+    teal: '#179299', pink: '#ea76cb', rosewater: '#dc8a78',
+  }, true),
+  catppuccin('Frappé', 'Muted pastels, the lightest of the dark flavors.', {
+    base: '#303446', mantle: '#292c3c', crust: '#232634', surface0: '#414559', surface1: '#51576d',
+    surface2: '#626880', overlay: '#838ba7', subtext0: '#a5adce', subtext1: '#b5bfe2', text: '#c6d0f5',
+    blue: '#8caaee', mauve: '#ca9ee6', green: '#a6d189', yellow: '#e5c890', red: '#e78284',
+    teal: '#81c8be', pink: '#f4b8e4', rosewater: '#f2d5cf',
+  }),
+  catppuccin('Macchiato', 'Medium-dark with gentle contrast.', {
+    base: '#24273a', mantle: '#1e2030', crust: '#181926', surface0: '#363a4f', surface1: '#494d64',
+    surface2: '#5b6078', overlay: '#8087a2', subtext0: '#a5adcb', subtext1: '#b8c0e0', text: '#cad3f5',
+    blue: '#8aadf4', mauve: '#c6a0f6', green: '#a6da95', yellow: '#eed49f', red: '#ed8796',
+    teal: '#8bd5ca', pink: '#f5bde6', rosewater: '#f4dbd6',
+  }),
+  catppuccin('Mocha', 'The darkest, richest flavor.', {
+    base: '#1e1e2e', mantle: '#181825', crust: '#11111b', surface0: '#313244', surface1: '#45475a',
+    surface2: '#585b70', overlay: '#7f849c', subtext0: '#a6adc8', subtext1: '#bac2de', text: '#cdd6f4',
+    blue: '#89b4fa', mauve: '#cba6f7', green: '#a6e3a1', yellow: '#f9e2af', red: '#f38ba8',
+    teal: '#94e2d5', pink: '#f5c2e7', rosewater: '#f5e0dc',
+  }),
+].map((theme) => [theme.id, theme]));
+
+/** Every theme that can be chosen in Settings. */
+export const THEMES: Record<string, ThemeTokens> = { ...ONE_DARK_PRO_THEMES, ...CATPPUCCIN_THEMES };
+
 /** Returns true if a ThemePalette represents a light surface. */
 export function isLightTheme(t: ThemePalette): boolean {
   const hex = t.bgMain.replace('#', '');
@@ -156,6 +238,10 @@ export function getXtermTheme(
   const bg = overrides?.background || t.bgPty;
   const fg = overrides?.foreground || t.textPrimary;
   const cursor = overrides?.cursor || t.blue;
+
+  if (t.ansi) {
+    return { background: bg, foreground: fg, cursorAccent: bg, ...t.ansi, cursor: overrides?.cursor || t.ansi.cursor };
+  }
 
   if (light) {
     return {

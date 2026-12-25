@@ -15,6 +15,9 @@ import { registerPluginRoutes } from './pluginRoutes.js';
 import { appPageCsp, ASSET_PREFIX, hubCors, registerInstalledPlugins } from './plugins/index.js';
 import { latestLeadRun, sessionAttention, statusDrifted } from './sessionWaiting.js';
 import { createProjectSession, missingWorktreeError } from './sessionWorktree.js';
+import { staticApp } from './staticApp.js';
+import { skipWhileBusy } from './pollGuard.js';
+import { EventClients, type EventSocket } from './eventClients.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -41,7 +44,7 @@ import { registerWorktreeRoutes } from './worktreeRoutes.js';
 import { registerVcsRoutes } from './vcsRoutes.js';
 import { UsageLimitsMonitor, estimateTokens } from './usageLimits.js';
 import { readCodexRuns } from './codexUsage.js';
-import { INTERNAL_PROMPT_MARKER, readClaudePermissionMode, readRichAgentTranscript } from './transcriptTailer.js';
+import { INTERNAL_PROMPT_MARKER, readClaudePermissionMode, TranscriptCache } from './transcriptTailer.js';
 import { TranscriptResolver } from './transcriptResolver.js';
 import { notifyApproval, notifyFeedback, type ApprovalDeps } from './vault/approval.js';
 import { buildVaultBrief } from './vault/brief.js';
@@ -59,7 +62,7 @@ import { CuratorError } from './vault/wikiResponse.js';
 import { copyWikiSession, wikiWorkerEvidence } from './vault/wikiSessionContext.js';
 import type { WikiSessionEvent } from './vault/wikiPage.js';
 import { wikiNoteEvidence, type SessionCapture } from './vault/wikiSnapshot.js';
-import { TranscriptLinker, type LinkableSession } from './vault/transcriptLinks.js';
+import { sessionTranscripts, TranscriptLinker, type LinkableSession } from './vault/transcriptLinks.js';
 import { HubDatabase, expandHome } from './db.js';
 import { getMergeRequestStatus, submitMergeRequest } from './mergeRequest.js';
 import { DependencyManager } from './deps.js';
@@ -357,7 +360,9 @@ async function sessionLaunch(id: string, provider: ProviderId, role?: string, pu
   return { cwd, brief };
 }
 
-const eventClients = new Set<WebSocket>();
+const eventClients = new EventClients((queued) => {
+  app.log.warn({ queued }, 'Dropped a slow event client; it reconnects and resyncs');
+});
 const activeComposerRuns = new Set<string>();
 const activePtyStreamRuns = new Map<
   string,
@@ -420,6 +425,8 @@ const transcriptResolver = new TranscriptResolver({
   stateFile: path.join(expandHome(process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide'), 'transcript-owners.json'),
 });
 
+const transcriptCache = new TranscriptCache();
+
 /**
  * One agent's rich transcript, found through its own terminal's process: other sessions' leads and
  * workers may share a folder, including the hub home directory for SSH projects.
@@ -428,11 +435,16 @@ async function readAgentTranscript(
   sess: SessionRecord | undefined,
   provider: ProviderId,
   herdrId: string
-): Promise<ReturnType<typeof readRichAgentTranscript>> {
+): Promise<ReturnType<TranscriptCache['read']>> {
   const scope = sessionScope(sess);
   if (!scope) return { filePath: null, mtimeMs: 0, blocks: [] };
   const found = await transcriptResolver.resolve(herdrId, provider, { sessionId: scope.id, domain: scope.domain });
-  return readRichAgentTranscript(provider, found?.file ?? null, 24, saveImage(scope.id, scope.domain));
+  const images = imageScope(scope.id, scope.domain);
+  return transcriptCache.read(provider, found?.file ?? null, 24, {
+    scope: images,
+    save: saveImage(scope.id, scope.domain),
+    has: (ref) => traceImages.get(images, ref) !== undefined,
+  });
 }
 
 /** SQLite `datetime('now')` is UTC without a zone suffix. */
@@ -442,7 +454,7 @@ function sessionStartMs(sess?: { created_at: string }): number {
 
 // Keep Lead Stream transcripts continuously synced even when the user works directly in PTY mode.
 let lastAttention: string | undefined;
-let refreshAttention: (() => void) | undefined;
+let refreshAttention: ((joiners?: Set<EventSocket>) => void) | undefined;
 let pollingLeads = false;
 const leadPtyStreamPoller = setInterval(() => {
   if (pollingLeads) return;
@@ -450,7 +462,9 @@ const leadPtyStreamPoller = setInterval(() => {
   pollingLeads = true;
   void (async () => {
     try {
-      const liveTerms = await herdr.listTerminals(false, discord.watchAgents);
+      // Taken now: a client joining during this pass gets its snapshots from the next one.
+      const joiners = eventClients.joiners();
+      const liveTerms = await herdr.sharedTerminals(false, discord.watchAgents);
       const byAddr = new Map(liveTerms.map((t) => [t.address, t]));
       const allActiveAgents = db.listAllActiveAgents();
       if (discord.watchAgents) {
@@ -546,13 +560,14 @@ const leadPtyStreamPoller = setInterval(() => {
             if (run) latestRuns.set(key, run);
             // A quiet run is closed by its age, with no write to the file: sync on that change too.
             const version = `${rich.mtimeMs}:${run?.status}`;
-            if (lastTranscriptSync.get(key) !== version) {
+            const changed = lastTranscriptSync.get(key) !== version;
+            if (changed || joiners.size) {
               lastTranscriptSync.set(key, version);
-              emitEvent('agent:transcript:sync', {
+              eventClients.snapshot(eventMessage('agent:transcript:sync', {
                 sessionId: lead.session_id,
                 herdrId: lead.herdr_id,
                 blocks: rich.blocks,
-              });
+              }), changed, joiners);
             }
             // A screen-tracked run opened before the transcript was found would never be closed.
             const stray = activePtyStreamRuns.get(key);
@@ -650,7 +665,7 @@ const leadPtyStreamPoller = setInterval(() => {
         }
       }
       // Reuse the latest terminal snapshot for immediate acknowledgement updates.
-      refreshAttention = () => {
+      refreshAttention = (joiners: Set<EventSocket> = new Set()) => {
         const agents = db.listAllActiveAgents();
         const attention = sessionAttention(agents.map(agent => {
           const term = byAddr.get(agent.herdr_id);
@@ -659,12 +674,14 @@ const leadPtyStreamPoller = setInterval(() => {
         // Statuses go along because an agent list fetched just before a change can reach the browser after it.
         const statuses = Object.fromEntries(agents.map(agent => [agent.id, agent.status]).sort());
         const signature = JSON.stringify({ attention, statuses });
-        if (signature !== lastAttention) {
-          emitEvent('sessions:attention', { attention, statuses });
+        const changed = signature !== lastAttention;
+        if (changed || joiners.size) {
+          eventClients.snapshot(eventMessage('sessions:attention', { attention, statuses }), changed, joiners);
           lastAttention = signature;
         }
       };
-      refreshAttention();
+      refreshAttention(joiners);
+      eventClients.joined(joiners);
     } catch {
       // best-effort background sync
     } finally {
@@ -679,11 +696,12 @@ discordSummaryTimer.unref();
 
 let automationService: AutomationService | null = null;
 
+function eventMessage(event: string, payload: unknown): string {
+  return JSON.stringify({ event, payload, ts: Date.now() });
+}
+
 function emitEvent(event: string, payload: unknown): void {
-  const msg = JSON.stringify({ event, payload, ts: Date.now() });
-  for (const c of eventClients) {
-    if (c.readyState === 1) c.send(msg);
-  }
+  eventClients.broadcast(eventMessage(event, payload));
   if (automationService && payload && typeof payload === 'object') {
     if (event === 'research:run:done' && (payload as { status?: string }).status !== 'error') {
       automationService.handleInternalEvent('research:topic:refreshed', payload as Record<string, unknown>);
@@ -761,28 +779,22 @@ async function scanTranscriptsForNotes(): Promise<void> {
   if (transcriptScanRunning) return;
   transcriptScanRunning = true;
   try {
-    const sessions: LinkableSession[] = [];
-    for (const sess of db.listSessions()) {
-      const project = projectForSession(sess);
+    const active = db.listSessions().flatMap((sess) => {
       const domain = sessionScope(sess)?.domain;
-      if (!domain || sess.status !== 'active') continue;
-      // The session's terminals: hc's session label, plus the agents the hub recorded for it.
-      const addresses = new Set(db.listSessionAgents(sess.id).nodes.map((n) => n.herdr_id).filter(Boolean));
-      for (const t of (await herdr.listTerminalsByLabel({ session: sess.id })) ?? []) addresses.add(t.address);
-      const transcripts: string[] = [];
-      for (const address of addresses) {
-        const found = await transcriptResolver.resolve(address, undefined, { sessionId: sess.id, domain });
-        if (found) transcripts.push(found.file);
-      }
-      sessions.push({
-        id: sess.id,
-        cwd: project ? (usesVault(sess) && !isRemoteSession(sess) ? path.resolve(interactiveAgentCwd(agentCwd(sess))) : agentCwd(sess)) : '',
-        usesVault: usesVault(sess),
-        startedAt: sessionStartMs(sess),
-        transcripts,
-      });
-    }
-    transcriptLinker.scan(sessions);
+      return domain && sess.status === 'active' ? [{ sess, domain }] : [];
+    });
+    const transcripts = await sessionTranscripts(active.map(({ sess, domain }) => ({
+      id: sess.id,
+      domain,
+      recorded: db.listSessionAgents(sess.id).nodes.map((n) => n.herdr_id).filter(Boolean),
+    })), () => hcRpc.sharedTerminalList(), transcriptResolver);
+    transcriptLinker.scan(active.map(({ sess }): LinkableSession => ({
+      id: sess.id,
+      cwd: projectForSession(sess) ? (usesVault(sess) && !isRemoteSession(sess) ? path.resolve(interactiveAgentCwd(agentCwd(sess))) : agentCwd(sess)) : '',
+      usesVault: usesVault(sess),
+      startedAt: sessionStartMs(sess),
+      transcripts: transcripts.get(sess.id) ?? [],
+    })));
   } finally {
     transcriptScanRunning = false;
   }
@@ -2710,7 +2722,7 @@ app.delete<{
 
 app.get('/api/hc/terminals', async () => {
   // Keep the CLI's compact response, but only for known non-PTY addresses.
-  const [summary, snapshot] = await Promise.all([herdr.listTerminals(true), hcRpc.terminalList()]);
+  const [summary, snapshot] = await Promise.all([herdr.sharedTerminals(true), hcRpc.sharedTerminalList()]);
   const visible = new Set(snapshot.filter(t => !isPty(t)).map(t => t.address));
   return { terminals: summary.filter(t => visible.has(t.address)) };
 });
@@ -2733,7 +2745,7 @@ app.route<{ Params: { id: string; herdrId: string } }>({
 
 app.get('/api/agents/attention', async () => {
   const allNodes = db.listAllActiveAgents();
-  const hcTerminals = await herdr.listTerminals(true);
+  const hcTerminals = await herdr.sharedTerminals(true);
   const byAddr = new Map(hcTerminals.map((t) => [t.address, t]));
   const nodes = allNodes
     .map((n) => {
@@ -2765,7 +2777,7 @@ async function checkRemoteInput(sess: SessionRecord, address: string) {
 async function sessionAgentGraph(sess: SessionRecord | undefined, id: string) {
   const data = db.listSessionAgents(id);
   // When hc does not answer, the agents' state is unknown, not missing.
-  const hcTerminals = await herdr.listTerminals(true, true).catch(() => null);
+  const hcTerminals = await herdr.sharedTerminals(true, true).catch(() => null);
   const byAddr = new Map(hcTerminals?.map(t => [t.address, t]));
   const nodes = await Promise.all(data.nodes.map(async n => {
     const t = byAddr.get(n.herdr_id);
@@ -3026,176 +3038,181 @@ function watchSpawnedSubagentForStream(params: {
   let stableIdleChecks = 0;
   let actSeq = 0;
   let polls = 0;
+  // Counted apart from polls: skipped ticks must not stop the every-other-check screen read.
+  let checks = 0;
   const maxPolls = 400; // ~10 min at 1.5s interval
+
+  const check = skipWhileBusy(async () => {
+    checks += 1;
+    try {
+      const term = await herdr.getTerminal(workerHerdrId);
+      if (!term) {
+        clearInterval(timer);
+        const existingNode = db.findAgentByHerdrId(workerHerdrId);
+        if (existingNode && existingNode.status !== 'done' && existingNode.status !== 'error') {
+          const updatedNode = db.upsertAgentRun({
+            id: existingNode.id,
+            sessionId: existingNode.session_id,
+            herdrId: existingNode.herdr_id,
+            parentAgentId: existingNode.parent_agent_id,
+            name: existingNode.name,
+            role: existingNode.role,
+            provider: existingNode.provider,
+            model: existingNode.model,
+            status: 'done',
+            summary: lastSummary || existingNode.summary,
+          });
+          emitEvent('agent:updated', { sessionId, node: updatedNode });
+        }
+        emitEvent('agent:run:done', {
+          sessionId,
+          herdrId: leadHerdrId,
+          runId: streamRunId,
+          status: 'done',
+          durationMs: Date.now() - startedAt,
+        });
+        return;
+      }
+      const st = mapHcTerminalStatus(term);
+      const hasStructuredStatus = Boolean(
+        term.status && (typeof term.status === 'string' ? term.status : term.status.state)
+      );
+      const rawSummary = extractTerminalStatusSummary(term);
+      if (st === 'working') sawWorking = true;
+      if (rawSummary && rawSummary !== lastSummary) {
+        lastSummary = rawSummary;
+        actSeq += 1;
+        emitEvent('agent:run:activity', {
+          sessionId,
+          herdrId: leadHerdrId,
+          runId: streamRunId,
+          activity: {
+            id: `${streamRunId}:st-${actSeq}`,
+            kind: 'status',
+            label: rawSummary,
+            status: st === 'done' ? 'done' : st === 'error' ? 'error' : 'running',
+            startedAt: Date.now(),
+            provider: workerProvider,
+            herdrId: workerHerdrId,
+          },
+        });
+      }
+
+      // Fallback completion detection for interactive CLIs that herdr-core does not track natively (e.g. opencode)
+      let untrackedFinished = false;
+      if (!hasStructuredStatus && term.state === 'live' && checks % 2 === 0) {
+        try {
+          const screenRaw = await herdr.readTerminalText(workerHerdrId, 40);
+          const normalized = screenRaw
+            .split('\n')
+            .map((l) => l.trimEnd())
+            .filter((l) => l.trim().length > 0)
+            .join('\n');
+          const isBusyScreen =
+            /\b(esc\s+interrupt|thinking|generating|working\.\.\.|running\s+command)\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]/i.test(
+              normalized
+            );
+          if (isBusyScreen || (lastScreenText && normalized !== lastScreenText)) {
+            sawScreenActivity = true;
+            stableIdleChecks = 0;
+          } else if (!isBusyScreen && normalized.length > 0 && normalized === lastScreenText) {
+            stableIdleChecks += 1;
+          }
+          lastScreenText = normalized;
+          untrackedFinished =
+            (sawScreenActivity && stableIdleChecks >= 2 && Date.now() - startedAt > 6000) ||
+            (stableIdleChecks >= 4 && Date.now() - startedAt > 12000);
+        } catch {
+          // ignore transient read errors
+        }
+      }
+
+      const finished =
+        term.state === 'finished' ||
+        st === 'done' ||
+        st === 'error' ||
+        (sawWorking && st === 'idle' && Date.now() - startedAt > 4000) ||
+        untrackedFinished ||
+        // A long task is not finished: giving up on it marked working agents as done after 10 minutes.
+        (polls >= maxPolls && st !== 'working' && st !== 'blocked');
+
+      if (finished) {
+        clearInterval(timer);
+        const finalStatus: 'error' | 'done' = st === 'error' ? 'error' : 'done';
+        const existingNode = db.findAgentByHerdrId(workerHerdrId);
+        if (existingNode && existingNode.status !== finalStatus) {
+          const updatedNode = db.upsertAgentRun({
+            id: existingNode.id,
+            sessionId: existingNode.session_id,
+            herdrId: existingNode.herdr_id,
+            parentAgentId: existingNode.parent_agent_id,
+            name: existingNode.name,
+            role: existingNode.role,
+            provider: existingNode.provider,
+            model: existingNode.model,
+            status: finalStatus,
+            summary: lastSummary || existingNode.summary,
+          });
+          emitEvent('agent:updated', { sessionId, node: updatedNode });
+        }
+        let tail = '';
+        try {
+          const raw = await herdr.readTerminalText(workerHerdrId, 50);
+          const cleaned = raw
+            .split('\n')
+            .map((l) => l.trimEnd())
+            .filter((l) => l.trim().length > 0 && !/^[─━═╭╰│\s]+$/.test(l))
+            .slice(-18)
+            .join('\n');
+          const session = db.getSession(sessionId);
+          const project = sessionScope(session);
+          tail = compactImages(cleaned, project && saveImage(sessionId, project.domain));
+        } catch {
+          // ignore
+        }
+        // Codex tokens come exactly from its own logs; the others are estimated from the task and the final output.
+        if (workerProvider !== 'codex' && existingNode) {
+          const workerSession = db.getSession(sessionId);
+          const workerProject = sessionScope(workerSession);
+          db.recordUsageEvent({
+            sessionId,
+            herdrId: workerHerdrId,
+            role: existingNode.role,
+            provider: workerProvider,
+            model: workerModel,
+            domain: workerProject?.domain ?? 'PERSONAL',
+            inputTokens: estimateTokens(task),
+            outputTokens: estimateTokens(tail),
+            costUsd: 0,
+            durationMs: Date.now() - startedAt,
+            source: 'estimated',
+          });
+        }
+        emitEvent('hc:message', {
+          sessionId,
+          fromHerdrId: workerHerdrId,
+          toHerdrId: leadHerdrId,
+          agentHerdrId: workerHerdrId,
+          label: `from ${workerHerdrId} · ${workerName}`,
+          direction: 'to-lead',
+        });
+        emitEvent('agent:run:done', {
+          sessionId,
+          herdrId: leadHerdrId,
+          runId: streamRunId,
+          status: st === 'error' ? 'error' : 'done',
+          durationMs: Date.now() - startedAt,
+          output: lastSummary || tail || `Finished (${workerName})`,
+        });
+      }
+    } catch {
+      // best-effort polling
+    }
+  });
 
   const timer = setInterval(() => {
     polls += 1;
-    void (async () => {
-      try {
-        const term = await herdr.getTerminal(workerHerdrId);
-        if (!term) {
-          clearInterval(timer);
-          const existingNode = db.findAgentByHerdrId(workerHerdrId);
-          if (existingNode && existingNode.status !== 'done' && existingNode.status !== 'error') {
-            const updatedNode = db.upsertAgentRun({
-              id: existingNode.id,
-              sessionId: existingNode.session_id,
-              herdrId: existingNode.herdr_id,
-              parentAgentId: existingNode.parent_agent_id,
-              name: existingNode.name,
-              role: existingNode.role,
-              provider: existingNode.provider,
-              model: existingNode.model,
-              status: 'done',
-              summary: lastSummary || existingNode.summary,
-            });
-            emitEvent('agent:updated', { sessionId, node: updatedNode });
-          }
-          emitEvent('agent:run:done', {
-            sessionId,
-            herdrId: leadHerdrId,
-            runId: streamRunId,
-            status: 'done',
-            durationMs: Date.now() - startedAt,
-          });
-          return;
-        }
-        const st = mapHcTerminalStatus(term);
-        const hasStructuredStatus = Boolean(
-          term.status && (typeof term.status === 'string' ? term.status : term.status.state)
-        );
-        const rawSummary = extractTerminalStatusSummary(term);
-        if (st === 'working') sawWorking = true;
-        if (rawSummary && rawSummary !== lastSummary) {
-          lastSummary = rawSummary;
-          actSeq += 1;
-          emitEvent('agent:run:activity', {
-            sessionId,
-            herdrId: leadHerdrId,
-            runId: streamRunId,
-            activity: {
-              id: `${streamRunId}:st-${actSeq}`,
-              kind: 'status',
-              label: rawSummary,
-              status: st === 'done' ? 'done' : st === 'error' ? 'error' : 'running',
-              startedAt: Date.now(),
-              provider: workerProvider,
-              herdrId: workerHerdrId,
-            },
-          });
-        }
-
-        // Fallback completion detection for interactive CLIs that herdr-core does not track natively (e.g. opencode)
-        let untrackedFinished = false;
-        if (!hasStructuredStatus && term.state === 'live' && polls % 2 === 0) {
-          try {
-            const screenRaw = await herdr.readTerminalText(workerHerdrId, 40);
-            const normalized = screenRaw
-              .split('\n')
-              .map((l) => l.trimEnd())
-              .filter((l) => l.trim().length > 0)
-              .join('\n');
-            const isBusyScreen =
-              /\b(esc\s+interrupt|thinking|generating|working\.\.\.|running\s+command)\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]/i.test(
-                normalized
-              );
-            if (isBusyScreen || (lastScreenText && normalized !== lastScreenText)) {
-              sawScreenActivity = true;
-              stableIdleChecks = 0;
-            } else if (!isBusyScreen && normalized.length > 0 && normalized === lastScreenText) {
-              stableIdleChecks += 1;
-            }
-            lastScreenText = normalized;
-            untrackedFinished =
-              (sawScreenActivity && stableIdleChecks >= 2 && Date.now() - startedAt > 6000) ||
-              (stableIdleChecks >= 4 && Date.now() - startedAt > 12000);
-          } catch {
-            // ignore transient read errors
-          }
-        }
-
-        const finished =
-          term.state === 'finished' ||
-          st === 'done' ||
-          st === 'error' ||
-          (sawWorking && st === 'idle' && Date.now() - startedAt > 4000) ||
-          untrackedFinished ||
-          // A long task is not finished: giving up on it marked working agents as done after 10 minutes.
-          (polls >= maxPolls && st !== 'working' && st !== 'blocked');
-
-        if (finished) {
-          clearInterval(timer);
-          const finalStatus: 'error' | 'done' = st === 'error' ? 'error' : 'done';
-          const existingNode = db.findAgentByHerdrId(workerHerdrId);
-          if (existingNode && existingNode.status !== finalStatus) {
-            const updatedNode = db.upsertAgentRun({
-              id: existingNode.id,
-              sessionId: existingNode.session_id,
-              herdrId: existingNode.herdr_id,
-              parentAgentId: existingNode.parent_agent_id,
-              name: existingNode.name,
-              role: existingNode.role,
-              provider: existingNode.provider,
-              model: existingNode.model,
-              status: finalStatus,
-              summary: lastSummary || existingNode.summary,
-            });
-            emitEvent('agent:updated', { sessionId, node: updatedNode });
-          }
-          let tail = '';
-          try {
-            const raw = await herdr.readTerminalText(workerHerdrId, 50);
-            const cleaned = raw
-              .split('\n')
-              .map((l) => l.trimEnd())
-              .filter((l) => l.trim().length > 0 && !/^[─━═╭╰│\s]+$/.test(l))
-              .slice(-18)
-              .join('\n');
-            const session = db.getSession(sessionId);
-            const project = sessionScope(session);
-            tail = compactImages(cleaned, project && saveImage(sessionId, project.domain));
-          } catch {
-            // ignore
-          }
-          // Codex tokens come exactly from its own logs; the others are estimated from the task and the final output.
-          if (workerProvider !== 'codex' && existingNode) {
-            const workerSession = db.getSession(sessionId);
-            const workerProject = sessionScope(workerSession);
-            db.recordUsageEvent({
-              sessionId,
-              herdrId: workerHerdrId,
-              role: existingNode.role,
-              provider: workerProvider,
-              model: workerModel,
-              domain: workerProject?.domain ?? 'PERSONAL',
-              inputTokens: estimateTokens(task),
-              outputTokens: estimateTokens(tail),
-              costUsd: 0,
-              durationMs: Date.now() - startedAt,
-              source: 'estimated',
-            });
-          }
-          emitEvent('hc:message', {
-            sessionId,
-            fromHerdrId: workerHerdrId,
-            toHerdrId: leadHerdrId,
-            agentHerdrId: workerHerdrId,
-            label: `from ${workerHerdrId} · ${workerName}`,
-            direction: 'to-lead',
-          });
-          emitEvent('agent:run:done', {
-            sessionId,
-            herdrId: leadHerdrId,
-            runId: streamRunId,
-            status: st === 'error' ? 'error' : 'done',
-            durationMs: Date.now() - startedAt,
-            output: lastSummary || tail || `Finished (${workerName})`,
-          });
-        }
-      } catch {
-        // best-effort polling
-      }
-    })();
+    void check();
   }, 1500);
   timer.unref?.();
 }
@@ -3591,13 +3608,24 @@ app.post<{ Params: { herdrId: string }; Body: { attachments?: Array<{ id: string
 app.get<{ Params: { id: string; name: string } }>('/api/attachments/:id/:name', async (req, reply) => {
   const resolved = attachments.resolveFile(req.params.id, req.params.name);
   if (!resolved) return reply.code(404).send({ error: 'Attachment not found' });
+  // Opened before any header is sent, so that a failure is still an error response.
+  const file = await fs.promises.open(resolved.filePath, 'r').catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!file) return reply.code(404).send({ error: 'Attachment not found' });
+  const { size } = await file.stat().catch(async (err: unknown) => {
+    await file.close();
+    throw err;
+  });
   return reply
     .code(200)
     .header('Cache-Control', 'private, max-age=3600')
     .header('X-Content-Type-Options', 'nosniff')
     .header('Content-Security-Policy', 'sandbox')
+    .header('Content-Length', size)
     .type(resolved.mimeType)
-    .send(fs.readFileSync(resolved.filePath));
+    .send(file.createReadStream());
 });
 
 app.post<{
@@ -5046,11 +5074,9 @@ app.post<{
 });
 
 app.get('/ws/events', { websocket: true }, (socket) => {
+  // The next poll sends this socket fresh snapshots. A client that missed the sync closing a lead's turn
+  // would otherwise show it as "Working..." for good, since an unchanged transcript is not sent again.
   eventClients.add(socket);
-  // Send fresh snapshots on the next poll. A client that missed the sync closing a lead's turn would
-  // otherwise show it as "Working..." for good, since an unchanged transcript is not sent again.
-  lastAttention = undefined;
-  lastTranscriptSync.clear();
   socket.send(JSON.stringify({ event: 'connected', ts: Date.now() }));
   socket.on('close', () => eventClients.delete(socket));
 });
@@ -5171,48 +5197,15 @@ app.get('/ws/tmux', { websocket: true }, async (socket) => {
 
 // ---- Serve built apps/web/dist for single-port production / Tailscale Serve ----
 const WEB_DIST_DIR = path.join(ROOT_DIR, "apps/web/dist");
-const MIME_TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".webmanifest": "application/manifest+json",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".ico": "image/x-icon",
-  ".woff2": "font/woff2",
-};
-
 if (fs.existsSync(WEB_DIST_DIR)) {
+  const serveApp = staticApp(WEB_DIST_DIR, appPageCsp);
   app.setNotFoundHandler((req, reply) => {
     // A missing plugin file is a 404, never the app page.
     if (req.method !== "GET" || req.url.startsWith("/api/") || req.url.startsWith("/ws/") ||
         req.url.startsWith(ASSET_PREFIX.slice(0, -1))) {
       return reply.code(404).send({ error: "Not found" });
     }
-    const urlPath = req.url.split("?")[0] || "/";
-    const relPath = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
-    const resolved = path.resolve(WEB_DIST_DIR, relPath);
-    // A static folder such as help/ has its own index; without this it would open the app.
-    const folderIndex = path.join(resolved, "index.html");
-    if (resolved.startsWith(WEB_DIST_DIR + path.sep) && fs.existsSync(folderIndex)) {
-      // The trailing slash keeps the page's relative links inside the folder.
-      if (!urlPath.endsWith("/")) return reply.redirect(`/${path.relative(WEB_DIST_DIR, resolved)}/`);
-      return reply.code(200).header("Content-Security-Policy", appPageCsp(req))
-        .type(MIME_TYPES[".html"]).send(fs.readFileSync(folderIndex));
-    }
-    const target =
-      resolved.startsWith(WEB_DIST_DIR + path.sep) &&
-      fs.existsSync(resolved) &&
-      fs.statSync(resolved).isFile()
-        ? resolved
-        : path.join(WEB_DIST_DIR, "index.html");
-    const ext = path.extname(target).toLowerCase();
-    if (ext === ".html") reply.header("Content-Security-Policy", appPageCsp(req));
-    return reply
-      .code(200)
-      .type(MIME_TYPES[ext] || "application/octet-stream")
-      .send(fs.readFileSync(target));
+    return serveApp(req, reply);
   });
 }
 

@@ -228,6 +228,32 @@ function setOutput(act: RunActivityItem, raw: string) {
   act.outputFull = text.slice(0, MAX_OUTPUT_CHARS);
 }
 
+/** A run that has neither output nor anything pending is only shown while it is running. */
+function keptBlock(b: StructuredStreamBlock): boolean {
+  return b.kind !== 'run' || b.status === 'running' || Boolean(b.pendingTasks) || b.activities!.length > 0;
+}
+
+function finishRun(run: StructuredStreamBlock, ts: number): void {
+  run.status = 'done';
+  run.finishedAt = ts;
+  run.durationMs = Math.max(0, ts - (run.startedAt || ts));
+  for (const a of run.activities!) if (a.status === 'running') a.status = 'done';
+}
+
+/**
+ * Closes a run whose transcript has gone quiet. This depends on the clock, not only on the file, so it is
+ * applied on every read. The parsed blocks may be cached and are left as they are.
+ */
+function settleBlocks(parsed: StructuredStreamBlock[], mtimeMs: number, maxBlocks: number): StructuredStreamBlock[] {
+  const open = parsed.at(-1);
+  if (open?.kind !== 'run' || open.status !== 'running' || Date.now() - mtimeMs <= STALE_RUN_MS) {
+    return parsed.slice(-maxBlocks);
+  }
+  const closed = { ...open, activities: open.activities!.map((a) => ({ ...a })) };
+  finishRun(closed, mtimeMs);
+  return [...parsed.slice(0, -1), ...(keptBlock(closed) ? [closed] : [])].slice(-maxBlocks);
+}
+
 /** Turns a transcript into prompt/run blocks, keeping commentary, thinking and tools in order. */
 function createBlockBuilder(prefix: string) {
   const blocks: StructuredStreamBlock[] = [];
@@ -235,10 +261,7 @@ function createBlockBuilder(prefix: string) {
 
   const finish = (ts: number) => {
     if (!run) return;
-    run.status = 'done';
-    run.finishedAt = ts;
-    run.durationMs = Math.max(0, ts - (run.startedAt || ts));
-    for (const a of run.activities!) if (a.status === 'running') a.status = 'done';
+    finishRun(run, ts);
     run = null;
   };
   const current = (key: number | string, ts: number) => {
@@ -295,21 +318,12 @@ function createBlockBuilder(prefix: string) {
       this.note(key, ts, label);
       if (idle) finish(ts);
     },
-    result(filePath: string, maxBlocks: number, pendingTasks: string[] = []) {
+    /** The blocks before `settleBlocks`: one more than asked for, as it may drop the open run. */
+    result(maxBlocks: number, pendingTasks: string[] = []) {
       const lastRun = [...blocks].reverse().find((b) => b.kind === 'run');
       if (lastRun && pendingTasks.length > 0) lastRun.pendingTasks = pendingTasks;
-      if (run) {
-        try {
-          const { mtimeMs } = fs.statSync(filePath);
-          if (Date.now() - mtimeMs > STALE_RUN_MS) finish(mtimeMs);
-        } catch {
-          // ignore
-        }
-      }
       // A prompt opens its run eagerly; drop ones that never produced anything and have ended.
-      return blocks
-        .filter((b) => b.kind !== 'run' || b.status === 'running' || b.pendingTasks || b.activities!.length > 0)
-        .slice(-maxBlocks);
+      return blocks.filter(keptBlock).slice(-(maxBlocks + 1));
     },
   };
 }
@@ -405,7 +419,7 @@ function parseAgyJsonl(filePath: string, maxBlocks: number, save?: SaveImage, so
     }
   });
 
-  return out.result(filePath, maxBlocks, [...background.values()]);
+  return out.result(maxBlocks, [...background.values()]);
 }
 
 /** Diff for Claude Code's Edit/Write results (`toolUseResult`). */
@@ -599,7 +613,15 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage,
     }
   });
 
-  return out.result(filePath, maxBlocks, [...background.values()]);
+  return out.result(maxBlocks, [...background.values()]);
+}
+
+type RichTranscript = { filePath: string | null; mtimeMs: number; blocks: StructuredStreamBlock[] };
+
+function parseTranscript(provider: ProviderId, filePath: string, maxBlocks: number, save?: SaveImage) {
+  return provider === 'claude'
+    ? parseClaudeJsonl(filePath, maxBlocks, save)
+    : parseAgyJsonl(filePath, maxBlocks, save);
 }
 
 /**
@@ -611,17 +633,78 @@ export function readRichAgentTranscript(
   filePath: string | null,
   maxBlocks = 40,
   save?: SaveImage
-): { filePath: string | null; mtimeMs: number; blocks: StructuredStreamBlock[] } {
+): RichTranscript {
   if (!filePath) return { filePath: null, mtimeMs: 0, blocks: [] };
   try {
     const st = fs.statSync(filePath);
-    const blocks =
-      provider === 'claude'
-        ? parseClaudeJsonl(filePath, maxBlocks, save)
-        : parseAgyJsonl(filePath, maxBlocks, save);
+    const blocks = settleBlocks(parseTranscript(provider, filePath, maxBlocks, save), st.mtimeMs, maxBlocks);
     return { filePath, mtimeMs: st.mtimeMs, blocks };
   } catch {
     return { filePath, mtimeMs: 0, blocks: [] };
+  }
+}
+
+/** Where a transcript's embedded images go. `scope` names who may see them. */
+export interface TranscriptImages {
+  scope: string;
+  save: SaveImage;
+  has: (ref: string) => boolean;
+}
+
+interface Parsed {
+  stamp: string;
+  blocks: StructuredStreamBlock[];
+  refs: string[];
+  size: number;
+}
+
+/**
+ * Keeps each parsed transcript until its file changes: polling would otherwise parse the whole JSONL every
+ * time. The callers must not change the returned blocks.
+ */
+export class TranscriptCache {
+  private readonly entries = new Map<string, Parsed>();
+  private size = 0;
+
+  /** `maxSize` counts characters of the parsed blocks as JSON. */
+  constructor(private readonly maxEntries = 64, private readonly maxSize = 48 * 1024 * 1024) {}
+
+  read(provider: ProviderId, filePath: string | null, maxBlocks: number, images: TranscriptImages): RichTranscript {
+    if (!filePath) return { filePath: null, mtimeMs: 0, blocks: [] };
+    try {
+      // Taken before reading: a write during the parse changes the stamp seen by the next call.
+      const st = fs.statSync(filePath);
+      // A replaced file has another inode, and a truncated or rewritten one another size or time.
+      const stamp = [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+      const key = JSON.stringify([images.scope, provider === 'claude', maxBlocks, filePath]);
+      let entry = this.entries.get(key);
+      // The image store is bounded: parsing again puts back the images it has dropped.
+      if (entry?.stamp !== stamp || !entry.refs.every(images.has)) {
+        const refs = new Set<string>();
+        const blocks = parseTranscript(provider, filePath, maxBlocks, (data) => {
+          const ref = images.save(data);
+          if (ref !== 'unavailable') refs.add(ref);
+          return ref;
+        });
+        entry = { stamp, blocks, refs: [...refs], size: JSON.stringify(blocks).length };
+      }
+      this.keep(key, entry);
+      return { filePath, mtimeMs: st.mtimeMs, blocks: settleBlocks(entry.blocks, st.mtimeMs, maxBlocks) };
+    } catch {
+      return { filePath, mtimeMs: 0, blocks: [] };
+    }
+  }
+
+  /** Stores the entry as the most recently used and drops the oldest ones over the bounds. */
+  private keep(key: string, entry: Parsed): void {
+    this.size += entry.size - (this.entries.get(key)?.size ?? 0);
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    for (const [oldest, { size }] of this.entries) {
+      if (this.entries.size <= this.maxEntries && this.size <= this.maxSize) break;
+      this.entries.delete(oldest);
+      this.size -= size;
+    }
   }
 }
 

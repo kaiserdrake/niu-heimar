@@ -87,9 +87,12 @@ export class TranscriptResolver {
     this.load();
   }
 
-  /** The transcript of the agent in terminal `address`, or null when it cannot be told for sure. */
-  async resolve(address: string, provider?: ProviderId, owner?: { sessionId: string; domain: string }): Promise<ResolvedTranscript | null> {
-    const term = await this.terminal(address);
+  /**
+   * The transcript of the agent in terminal `address`, or null when it cannot be told for sure.
+   * `listed` is the terminal from a snapshot the caller already holds, in place of an `hc get`.
+   */
+  async resolve(address: string, provider?: ProviderId, owner?: { sessionId: string; domain: string }, listed?: HcTerminalInfo): Promise<ResolvedTranscript | null> {
+    const term = listed ?? await this.terminal(address);
     if (owner && term?.labels?.domain && term.labels.domain !== owner.domain) return null;
     return this.resolveTerminal(address, term, provider, owner?.sessionId);
   }

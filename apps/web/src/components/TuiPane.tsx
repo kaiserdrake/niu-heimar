@@ -12,7 +12,8 @@ import {
 } from 'lucide-react';
 import { NiuStatusGlyph, ProviderIcon, getProviderMeta } from '../HerdrChat';
 import { displayModelName } from '../lib/providers';
-import { XtermPane, type XtermPaneActions } from '../XtermPane';
+import { XtermPane } from './LazyXtermPane';
+import type { XtermPaneActions } from '../XtermPane';
 import { getXtermTheme, type ThemeTokens } from '../theme';
 import type { AgentNode } from '../types';
 

@@ -256,6 +256,7 @@ const cardFields: Record<string, Check> = {
   collapsible: bool,
   defaultExpanded: bool,
   dismissible: bool,
+  dismissOnPrompt: bool,
   targetHerdrId: herdrId,
   bodyMarkdown: text(LIMITS.cardMarkdownBytes),
   images: array(object(

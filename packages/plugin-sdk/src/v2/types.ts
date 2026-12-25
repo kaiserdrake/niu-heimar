@@ -130,6 +130,8 @@ export interface CardInput {
   defaultExpanded?: boolean;
   dismissible?: boolean;
   targetHerdrId?: string;
+  /** Close the card when the user sends a prompt to the agent it is shown under. Ignored while pinned. */
+  dismissOnPrompt?: boolean;
   /**
    * The host must render this without loading anything from another origin, and confirm a link
    * before opening it, as for `link.open`.

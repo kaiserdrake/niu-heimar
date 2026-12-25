@@ -14,7 +14,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { XtermPane, type XtermPaneActions } from '../XtermPane';
+import { XtermPane } from './LazyXtermPane';
+import type { XtermPaneActions } from '../XtermPane';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { ptyWsPath, type PtyDirection, type PtyLeaf, type PtyNode, type PtySessionTab, type PtyTerminal } from '../lib/ptyApi';
 import {
@@ -562,6 +563,9 @@ export function PtySplitTree({
 }: PtySplitTreeProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [draggingDivider, setDraggingDivider] = useState<number | null>(null);
+  const stopDragRef = useRef<(() => void) | null>(null);
+  // Unmounting mid-drag releases the listeners without committing a layout.
+  useEffect(() => () => stopDragRef.current?.(), []);
 
   if (isPtyLeaf(node)) {
     const isZoomed = zoomedTerminal === node.terminal;
@@ -633,15 +637,20 @@ export function PtySplitTree({
       onResizePreview(path, latestWeights);
     };
 
-    const finish = () => {
+    const stop = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
+      stopDragRef.current = null;
+    };
+    const finish = () => {
+      stop();
       setDraggingDivider(null);
       onResizeCommit(path, latestWeights);
     };
+    stopDragRef.current = stop;
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', finish);

@@ -30,6 +30,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { addLeftRightMargins } from './lib/xtermMargins';
 import { addClipboardWrites } from './lib/xtermClipboard';
+import { isSearchHotkey } from './lib/searchHotkey';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import { hubFetch, readFileAsBase64 } from './api';
 import {
@@ -52,11 +53,6 @@ function searchDecorations(background: string): NonNullable<ISearchOptions['deco
     activeMatchBackground: active,
     activeMatchColorOverviewRuler: active,
   };
-}
-
-/** Alt+/ opens terminal search (Ctrl+F belongs to the shell, Ctrl+Shift+F to Focus mode). */
-export function isSearchHotkey(e: KeyboardEvent): boolean {
-  return e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'Slash';
 }
 
 /** Quote a path for the shell-like prompt line unless it is already safe. */

@@ -30,7 +30,8 @@ import { StreamPromptCard, type ActiveBlockedPrompt } from './components/StreamP
 import type { PluginCardRecord } from './plugins/pluginCards';
 import { getXtermTheme, type ThemeTokens } from './theme';
 import type { ChatAttachment, RoutingConfig, SkillRecord } from './types';
-import { XtermPane, type XtermPaneActions } from './XtermPane';
+import { XtermPane } from './components/LazyXtermPane';
+import type { XtermPaneActions } from './XtermPane';
 import { displayModelName, isAdeSupportedLead } from './lib/providers';
 
 export interface HerdrPtyAgent extends HerdrAgentSummary {
@@ -77,7 +78,6 @@ interface HerdrPtyGridProps {
   hidePanelToggles?: boolean;
   /** Per-agent transcripts keyed by `${sessionId}:${herdrId}` */
   transcriptsByKey?: Record<string, NiuTranscriptBlock[]>;
-  nowTick?: number;
   leadPromptValue?: string;
   onLeadPromptChange?: (value: string) => void;
   onSendToAgent?: (herdrId: string, text: string, attachments: ChatAttachment[]) => Promise<boolean>;
@@ -188,7 +188,6 @@ interface NiuPaneProps {
   coordinatorTitle?: string;
   coordinatorAgent?: HerdrPtyAgent;
   transcript: NiuTranscriptBlock[];
-  nowTick: number;
   promptValue: string;
   onPromptChange: (v: string) => void;
   onSubmitPrompt: (text: string, attachments: ChatAttachment[]) => Promise<boolean>;
@@ -250,7 +249,6 @@ function NiuAgentPane({
   coordinatorTitle,
   coordinatorAgent,
   transcript,
-  nowTick,
   promptValue,
   onPromptChange,
   onSubmitPrompt,
@@ -289,6 +287,9 @@ function NiuAgentPane({
   t,
 }: NiuPaneProps) {
   const paneMode: 'pty' | 'stream' = isLead ? controlledMode || 'pty' : 'pty';
+  // The terminal mounts when it is first shown, and then stays so that switching back keeps it.
+  const [shownPty, setShownPty] = useState<string | null>(null);
+  if (paneMode === 'pty' && shownPty !== agent.herdr_id) setShownPty(agent.herdr_id);
   const actionsRef = useRef<XtermPaneActions | null>(null);
   const transcriptRef = useRef<NiuTranscriptActions | null>(null);
 
@@ -498,7 +499,7 @@ function NiuAgentPane({
 
       {/* Pane Body: PTY or Niu Stream */}
       <div className="flex-1 min-h-0 flex flex-col relative" style={{ backgroundColor: paneBg }}>
-        {!isMobile && (
+        {!isMobile && (paneMode === 'pty' || shownPty === agent.herdr_id) && (
         <div
           className={`flex-1 min-h-0 px-3 pt-2 pb-1 ${paneMode === 'pty' ? 'flex flex-col' : 'hidden'}`}
           style={{ backgroundColor: ptySurfaceBg }}
@@ -545,7 +546,6 @@ function NiuAgentPane({
                 agents={allAgents}
                 activeBlockedPrompts={blockedPrompts}
                 blockedResolutionsByHerdrId={blockedResolutionsByHerdrId}
-                nowTick={nowTick}
                 onJumpToAgent={isMobile ? undefined : onJumpToAgent}
                 onApproveBlock={onApproveBlock}
                 pluginCards={streamPluginCards}
@@ -690,7 +690,6 @@ export function HerdrPtyGrid({
   leadLoadState = loadingLead ? 'starting' : 'idle',
   hidePanelToggles = false,
   transcriptsByKey = EMPTY_TRANSCRIPTS,
-  nowTick = 0,
   leadPromptValue = '',
   onLeadPromptChange = noop,
   onSendToAgent = sendUnavailable,
@@ -813,7 +812,6 @@ export function HerdrPtyGrid({
           coordinatorTitle={sessionTitle}
           coordinatorAgent={lead}
           transcript={transcriptsByKey[key] || []}
-          nowTick={nowTick}
           promptValue={isLead ? leadPromptValue : getWorkerDraft(zoomedAgent.herdr_id)}
           onPromptChange={
             isLead ? onLeadPromptChange : (v) => setWorkerDraft(zoomedAgent.herdr_id, v)
@@ -897,7 +895,6 @@ export function HerdrPtyGrid({
           coordinatorTitle={sessionTitle}
           coordinatorAgent={lead}
           transcript={transcriptsByKey[key] || []}
-          nowTick={nowTick}
           promptValue={leadPromptValue}
           onPromptChange={onLeadPromptChange}
           onSubmitPrompt={handleSubmitLead}
@@ -973,7 +970,6 @@ export function HerdrPtyGrid({
           coordinatorTitle={sessionTitle}
           coordinatorAgent={lead}
           transcript={transcriptsByKey[leadKey] || []}
-          nowTick={nowTick}
           promptValue={leadPromptValue}
           onPromptChange={onLeadPromptChange}
           onSubmitPrompt={handleSubmitLead}
@@ -1042,7 +1038,6 @@ export function HerdrPtyGrid({
                 coordinatorTitle={sessionTitle}
                 coordinatorAgent={lead}
                 transcript={transcriptsByKey[wKey] || []}
-                nowTick={nowTick}
                 promptValue={getWorkerDraft(worker.herdr_id)}
                 onPromptChange={(v) => setWorkerDraft(worker.herdr_id, v)}
                 onSubmitPrompt={(text, atts) => handleSubmitWorker(worker.herdr_id, text, atts)}

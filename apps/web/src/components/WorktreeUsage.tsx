@@ -4,6 +4,7 @@ import { compareWorktrees } from '../lib/worktreeOrder';
 import { hubFetch, HubHttpError } from '../api';
 import type { WorkspaceMachine } from '../types';
 import type { ThemeTokens } from '../theme';
+import { LiveText } from '../lib/liveText';
 
 interface Report {
   totalBytes: number;
@@ -155,7 +156,7 @@ export function WorktreeUsage({ t, machines = [] }: { t: ThemeTokens; machines?:
                 </div>
                 {row.archivedAt && (
                   <div className="text-xs mt-1" style={{ color: t.textSecondary }}>
-                    Archived {archiveDate(row.archivedAt)}
+                    Archived <LiveText read={() => archiveDate(row.archivedAt!)} />
                   </div>
                 )}
                 <div className="text-xs font-mono break-all mt-1" style={{ color: t.textMuted }}>{row.path}</div>

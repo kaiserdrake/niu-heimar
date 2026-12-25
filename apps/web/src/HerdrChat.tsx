@@ -1,7 +1,7 @@
 import { latestLeadRun, waitingFor, workerRunStatus } from '../../hub/src/sessionWaiting';
 import { tracePaths } from './lib/traceImages';
 import type { ChatAttachment } from './types';
-import React, { createContext, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowDownToLine,
@@ -41,7 +41,8 @@ import { TRANSCRIPT_SEARCH_LIMIT, transcriptHighlightCss, useTranscriptSearch } 
 import { SearchRevealContext } from './lib/transcriptSearch';
 import type { PluginCardRecord } from './plugins/pluginCards';
 import { isLightTheme, type ThemePalette } from './theme';
-import { isSearchHotkey } from './XtermPane';
+import { isSearchHotkey } from './lib/searchHotkey';
+import { LiveText } from './lib/liveText';
 import { copyTextToClipboard } from './lib/clipboard';
 import { parseUnifiedDiffFiles, type RunActivityDiff } from './lib/diffParser';
 
@@ -1611,7 +1612,7 @@ export function NiuWorkerCard({
 // Niu-Style Run Execution Block
 // ============================================================================
 
-export function HerdrRunBlock({
+export const HerdrRunBlock = React.memo(function HerdrRunBlock({
   status,
   startedAt,
   finishedAt,
@@ -1619,7 +1620,6 @@ export function HerdrRunBlock({
   activities = [],
   text,
   outputTokens,
-  nowTick,
   waitingFor,
   agentState,
   onJumpToWorker,
@@ -1632,7 +1632,6 @@ export function HerdrRunBlock({
   activities?: HerdrActivityItem[];
   text?: string;
   outputTokens?: number;
-  nowTick: number;
   /** What the latest turn is still waiting on, e.g. a sub-agent. */
   waitingFor?: string;
   /** Set on the latest turn only: the live agent's state, which can be ahead of the transcript. */
@@ -1646,9 +1645,8 @@ export function HerdrRunBlock({
 
   const [showAll, setShowAll] = useState(false);
 
-  const elapsedMs = isRunning
-    ? Math.max(0, nowTick - (startedAt || nowTick))
-    : durationMs ?? Math.max(0, (finishedAt || startedAt || 0) - (startedAt || 0));
+  // A running turn's duration keeps counting; it shows only while the turn waits for input.
+  const elapsedMs = durationMs ?? Math.max(0, (finishedAt || startedAt || 0) - (startedAt || 0));
   const rows = toolActivities.map((a) =>
     !isRunning && a.status === 'running' ? { ...a, status: status === 'error' ? ('error' as const) : ('done' as const) } : a
   );
@@ -1702,7 +1700,7 @@ export function HerdrRunBlock({
         <HerdrSpinnerLine startedAt={startedAt} tokens={outputTokens} t={t} />
       ) : (
         <>
-          {elapsedMs > 0 && (
+          {(isRunning ? Boolean(startedAt) : elapsedMs > 0) && (
             <button
               type="button"
               onClick={() => setShowAll((v) => !v)}
@@ -1712,7 +1710,10 @@ export function HerdrRunBlock({
             >
               <span className="w-4 flex justify-center">✻</span>
               <span>
-                {status === 'error' ? 'Failed after' : 'Worked for'} {formatDurationShort(elapsedMs)}
+                {status === 'error' ? 'Failed after' : 'Worked for'}{' '}
+                {isRunning
+                  ? <LiveText read={() => formatDurationShort(Math.max(0, Date.now() - startedAt!))} />
+                  : formatDurationShort(elapsedMs)}
                 {doneAt && ` · done ${doneAt}`}
               </span>
             </button>
@@ -1739,7 +1740,7 @@ export function HerdrRunBlock({
       )}
     </div>
   );
-}
+});
 
 // ============================================================================
 // Niu-Style Pane Transcript Stream (Prompt Bubble + Runs + Worker Cards)
@@ -1787,7 +1788,6 @@ export function NiuTranscriptStream({
   agents,
   activeBlockedPrompts,
   blockedResolutionsByHerdrId,
-  nowTick,
   onJumpToAgent,
   onApproveBlock,
   pluginCards,
@@ -1809,7 +1809,6 @@ export function NiuTranscriptStream({
   agents?: HerdrAgentBrief[];
   activeBlockedPrompts?: Array<{ herdrId: string }>;
   blockedResolutionsByHerdrId?: Record<string, BlockedResolutionRecord[]>;
-  nowTick: number;
   onJumpToAgent?: (herdrId: string) => void;
   onApproveBlock?: (block: NiuTranscriptBlock, decision: 'approved' | 'denied') => void;
   pluginCards?: PluginCardRecord[];
@@ -1843,6 +1842,12 @@ export function NiuTranscriptStream({
     }
     return { inlineByAnchor: byAnchor, unanchoredInlineCards: unanchored, bottomCards: bottom };
   }, [pluginCards, blocks]);
+
+  // Stable, so that typing in the prompt does not redraw every run block.
+  const jumpRef = useRef(onJumpToAgent);
+  jumpRef.current = onJumpToAgent;
+  const jumpToAgent = useCallback((herdrId: string) => jumpRef.current?.(herdrId), []);
+  const jumpToWorker = onJumpToAgent ? jumpToAgent : undefined;
 
   const agentsById = useMemo(() => {
     const map = new Map<string, HerdrAgentBrief>();
@@ -2346,8 +2351,7 @@ export function NiuTranscriptStream({
                     activities={b.activities}
                     text={b.text}
                     outputTokens={b.outputTokens}
-                    nowTick={nowTick}
-                    onJumpToWorker={onJumpToAgent}
+                    onJumpToWorker={jumpToWorker}
                     t={t}
                   />
                 </div>
@@ -2364,10 +2368,9 @@ export function NiuTranscriptStream({
               activities={b.activities}
               text={b.text}
               outputTokens={b.outputTokens}
-              nowTick={nowTick}
               waitingFor={b.id === latestRunId ? waitingLabel : undefined}
               agentState={b.id === latestRunId ? agentStatus || 'idle' : undefined}
-              onJumpToWorker={onJumpToAgent}
+              onJumpToWorker={jumpToWorker}
               t={t}
             />
           );

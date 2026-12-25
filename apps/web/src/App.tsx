@@ -49,7 +49,7 @@ import type { HealthcheckReport } from './components/HealthcheckPanel';
 import type { SettingsTabId } from './views/SettingsView';
 import { LiveSessionDiffDrawer, SshAgentNotice, TerminatedLeadNotice, ProviderIcon, TerminalSendContext, parseUnifiedDiffFiles } from './HerdrChat';
 import { HerdrPtyGrid, resolvePtySlotWorkers, type LeadLoadState } from './HerdrPtyGrid';
-import { XtermPane } from './XtermPane';
+import { XtermPane } from './components/LazyXtermPane';
 import { MachineProjectsModal } from './components/MachineProjectsModal';
 import { McpAddForm } from './components/McpAddForm';
 import { HcPillOverlay, type HcFlightEvent } from './components/HcPillOverlay';
@@ -59,6 +59,8 @@ import { ProjectInstructionsModal, type ProjectInstructionsTarget } from './comp
 import type { ActiveBlockedPrompt } from './components/StreamPromptCard';
 import { errorMessage, hubFetch, HubHttpError } from './api';
 import { useHubEvents } from './hooks/useHubEvents';
+import { LiveText, useRerenderOnExpiry } from './lib/liveText';
+import { createTranscriptWriter, loadTranscripts, MAX_TRANSCRIPT_BLOCKS } from './lib/transcriptStore';
 import { formatRelativeShort, parseJsonArray } from './lib/format';
 import { formatCompactTokens, getLeadProviderPreset, getModelContextWindow, resolveLeadTargets } from './lib/providers';
 import {
@@ -67,7 +69,7 @@ import {
   DEFAULT_VIEW_SCALE,
   getProviderColor,
   getXtermTheme,
-  ONE_DARK_PRO_THEMES,
+  THEMES,
   resolveFontStack,
   syncFontCssVars,
   syncThemeCssVars,
@@ -168,29 +170,6 @@ const VIEW_TABS: Array<{ id: ViewId; label: string; title?: string; icon: typeof
   { id: 'git', label: 'Git', icon: GitBranch },
 ];
 
-/** Keep long-running sessions from growing transcripts without bound. */
-const MAX_TRANSCRIPT_BLOCKS = 300;
-
-const TRANSCRIPTS_STORAGE_KEY = 'niu:transcripts:v1';
-
-function loadPersistedTranscripts(): Record<string, TranscriptBlock[]> {
-  try {
-    const raw = localStorage.getItem(TRANSCRIPTS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, TranscriptBlock[]> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (Array.isArray(v)) {
-        out[k] = (v as TranscriptBlock[]).slice(-MAX_TRANSCRIPT_BLOCKS);
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
 const isLeadNode = (a: AgentNode) => a.role === 'orchestrator' || !a.parent_agent_id;
 
 function mergeRichLeadTranscript(
@@ -217,6 +196,8 @@ function mergeRichLeadTranscript(
 const WIKI_UPDATE_COMMAND = '/wiki-update';
 const WIKI_BOOTSTRAP_COMMAND = '/wiki-bootstrap';
 const TOAST_DURATION_MS = 3500;
+/** How long a session keeps its "just finished" dot. */
+const RECENT_DONE_MS = 180_000;
 const NOTES_TOAST_DURATION_MS = 3000;
 
 const VALID_NAV_IDS: ReadonlySet<NavId> = new Set([
@@ -370,7 +351,7 @@ function SessionCheckoutIcon({ session, projectPath }: { session: SessionRecord;
 export default function App() {
   const initialRoute = useMemo(loadInitialRoute, []);
   const [themeId, setThemeId] = useState<string>(() => localStorage.getItem('niu:theme') || 'one-dark-pro');
-  const t = ONE_DARK_PRO_THEMES[themeId] || ONE_DARK_PRO_THEMES['one-dark-pro'];
+  const t = THEMES[themeId] || THEMES['one-dark-pro'];
   const [fontId, setFontId] = useState<string>(() => localStorage.getItem('niu:fontFamily') || DEFAULT_FONT_ID);
   const [fontSize, setFontSize] = useState<number>(() => {
     const saved = Number(localStorage.getItem('niu:fontSize'));
@@ -717,41 +698,39 @@ export default function App() {
   selectedResearchTopicIdRef.current = selectedResearchTopicId;
   const { ask: askConfirm, dialog: confirmDialog } = useConfirm(t);
 
-  const [transcriptsByKey, setTranscriptsByKey] = useState<Record<string, TranscriptBlock[]>>(loadPersistedTranscripts);
+  const [transcriptsByKey, setTranscriptsByKey] = useState<Record<string, TranscriptBlock[]>>(() => loadTranscripts(localStorage));
   const [activeRunsByKey, setActiveRunsByKey] = useState<ActiveRuns>({});
   const [recentDoneBySession, setRecentDoneBySession] = useState<Record<string, number>>({});
+  useRerenderOnExpiry(recentDoneBySession, RECENT_DONE_MS);
 
+  // Stream history survives Vite HMR reloads and browser refreshes.
+  const [transcriptWriter] = useState(() => createTranscriptWriter(localStorage, transcriptsByKey));
+  useEffect(() => transcriptWriter.update(transcriptsByKey), [transcriptWriter, transcriptsByKey]);
   useEffect(() => {
-    try {
-      // Persist trimmed transcripts so Stream history survives Vite HMR reloads and browser refreshes.
-      const trimmed: Record<string, TranscriptBlock[]> = {};
-      for (const [k, blocks] of Object.entries(transcriptsByKey)) {
-        if (blocks.length === 0) continue;
-        // Full tool output is re-fetched from the hub; keeping it here would blow the storage quota.
-        trimmed[k] = blocks.slice(-MAX_TRANSCRIPT_BLOCKS).map((b) =>
-          b.activities ? { ...b, activities: b.activities.map((a) => ({ ...a, outputFull: undefined, diffs: undefined })) } : b
-        );
+    // A phone may discard a hidden page without a `pagehide`.
+    const flushHidden = () => { if (document.hidden) transcriptWriter.flush(); };
+    window.addEventListener('pagehide', transcriptWriter.flush);
+    document.addEventListener('visibilitychange', flushHidden);
+    return () => {
+      window.removeEventListener('pagehide', transcriptWriter.flush);
+      document.removeEventListener('visibilitychange', flushHidden);
+      transcriptWriter.flush();
+    };
+  }, [transcriptWriter]);
+  const dropSessionTranscripts = useCallback((sessionId: string) => {
+    transcriptWriter.dropSession(sessionId);
+    setTranscriptsByKey((prev) => {
+      const next = { ...prev };
+      for (const k of Object.keys(next)) {
+        if (k.startsWith(`${sessionId}:`)) delete next[k];
       }
-      localStorage.setItem(TRANSCRIPTS_STORAGE_KEY, JSON.stringify(trimmed));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [transcriptsByKey]);
-  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+      return next;
+    });
+  }, [transcriptWriter]);
   const activeDomainRef = useRef<DomainName>('PERSONAL');
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
   const [bootState, setBootState] = useState<'loading' | 'ready' | 'error'>('loading');
-  useEffect(() => {
-    if (bootState !== 'ready') return;
-    if (typeof window.requestIdleCallback === 'function') {
-      const id = window.requestIdleCallback(preloadNotes);
-      return () => window.cancelIdleCallback(id);
-    }
-    const id = window.setTimeout(preloadNotes, 1500);
-    return () => window.clearTimeout(id);
-  }, [bootState]);
-
   const [bootError, setBootError] = useState<string | null>(null);
   /** Bumped on agent activity in the active session; the Files tab refreshes (debounced) on change. */
   const [filesDirtySeq, setFilesDirtySeq] = useState(0);
@@ -1568,15 +1547,6 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [mcpMenuOpen, sessionMenu, spaceMenu, pluginDialog]);
 
-  // 1-second live elapsed timer while any agent is running
-  const hasAnyActiveRun = Object.keys(activeRunsByKey).length > 0;
-  useEffect(() => {
-    if (!hasAnyActiveRun) return;
-    setNowTick(Date.now());
-    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [hasAnyActiveRun]);
-
   const sessionLeads = agents.filter((agent) =>
     agent.session_id === activeSessionId && agent.role !== 'orchestrator-parked' && isLeadNode(agent)
   );
@@ -1834,6 +1804,7 @@ export default function App() {
       } else if (event === 'session:deleted') {
         const deletedId = String(p.id || '');
         if (deletedId) {
+          dropSessionTranscripts(deletedId);
           setBlockedAgentsByKey((prev) => {
             const prefix = `${deletedId}:`;
             let changed = false;
@@ -2656,13 +2627,7 @@ export default function App() {
       clearSessionPluginCards(target.id);
       clearSessionPluginWindows(target.id);
       setSessions(remaining);
-      setTranscriptsByKey((prev) => {
-        const next = { ...prev };
-        for (const k of Object.keys(next)) {
-          if (k.startsWith(`${target.id}:`)) delete next[k];
-        }
-        return next;
-      });
+      dropSessionTranscripts(target.id);
       setActiveRunsByKey((prev) => {
         const next = { ...prev };
         for (const k of Object.keys(next)) {
@@ -2926,8 +2891,11 @@ export default function App() {
   useEffect(() => {
     if (activeNav !== 'workspace' || !activeSessionId) return;
     let cancelled = false;
+    let loading = false;
     setGitStatus(null);
     const loadGitStatus = () => {
+      if (loading || document.hidden) return;
+      loading = true;
       void hubFetch<{
         status: {
           staged: number;
@@ -2937,17 +2905,22 @@ export default function App() {
           deletions: number;
           clean: boolean;
         };
-      }>(`/api/sessions/${encodeURIComponent(activeSessionId)}/git-status`)
+      }>(`/api/sessions/${encodeURIComponent(activeSessionId)}/git-status`, { signal: AbortSignal.timeout(30_000) })
         .then((res) => {
-          if (!cancelled && res.status) setGitStatus(res.status);
+          const next = res.status;
+          if (cancelled || !next) return;
+          setGitStatus((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => { loading = false; });
     };
     loadGitStatus();
     const id = window.setInterval(loadGitStatus, 12_000);
+    document.addEventListener('visibilitychange', loadGitStatus);
     return () => {
       cancelled = true;
       window.clearInterval(id);
+      document.removeEventListener('visibilitychange', loadGitStatus);
     };
   }, [activeNav, activeSessionId]);
 
@@ -3433,7 +3406,6 @@ export default function App() {
     });
     appendBlock(key, ...initialBlocks);
     setActiveRunsByKey((prev) => ({ ...prev, [key]: { runId, startedAt } }));
-    setNowTick(startedAt);
 
     try {
       const res = await hubFetch<{
@@ -4442,7 +4414,6 @@ export default function App() {
                   sessionTitle={activeSession?.title || ''}
                   workspacePath={activeSession?.worktree_path || activeProject?.path}
                   transcriptsByKey={transcriptsByKey}
-                  nowTick={nowTick}
                   leadPromptValue={promptValue}
                   onLeadPromptChange={setPromptValue}
                   onSendToAgent={sendPanePrompt}
@@ -4652,7 +4623,6 @@ export default function App() {
                   setActiveNav('automation');
                 }}
                 onNotify={flashPill}
-                nowTick={nowTick}
                 fontSize={fontSize}
                 t={t}
               />
@@ -4735,7 +4705,6 @@ export default function App() {
                 ephemeralProvider={ephemeralResearchDraft.provider}
                 ephemeralModel={ephemeralResearchDraft.model}
                 refreshingTopicIds={researchRefreshingIds}
-                nowTick={nowTick}
                 onSelectEphemeral={() => {
                   setSelectedResearchTopicId(null);
                   setMobileDrawerOpen(false);
@@ -5227,7 +5196,6 @@ export default function App() {
             setActiveNav('workspace');
           }}
           onNotify={(msg, kind) => notify(msg, kind === 'error' ? 'error' : 'info')}
-          nowTick={nowTick}
           t={t}
         />
       )}
@@ -5444,7 +5412,6 @@ export default function App() {
                       ephemeralProvider={ephemeralResearchDraft.provider}
                       ephemeralModel={ephemeralResearchDraft.model}
                       refreshingTopicIds={researchRefreshingIds}
-                      nowTick={nowTick}
                       onSelectEphemeral={() => setSelectedResearchTopicId(null)}
                       onNewEphemeral={handleNewEphemeralResearch}
                       onSaveEphemeral={() => void handleSaveEphemeralResearch()}
@@ -5782,7 +5749,7 @@ export default function App() {
                             blocked: Object.values(blockedAgentsByKey).some((a) => a.session_id === s.id),
                             running: Object.keys(activeRunsByKey).some((k) => k.startsWith(`${s.id}:`)) ||
                               (isAct && leadAgent?.status === 'working'),
-                            recentDone: recentDoneTs > 0 && Date.now() - recentDoneTs < 180_000,
+                            recentDone: recentDoneTs > 0 && Date.now() - recentDoneTs < RECENT_DONE_MS,
                           });
                           const proj = projectForSession(s, projects, machines);
                           const iconProvider: ProviderId =
@@ -5798,7 +5765,8 @@ export default function App() {
                           const dotColor = dot.color && t[dot.color];
                           const statusLabel = dot.label;
                           const vcsBadge = vcsBadgesBySession[s.id];
-                          const relTime = formatRelativeShort(s.last_active_at || s.updated_at, nowTick);
+                          const activeAt = s.last_active_at || s.updated_at;
+                          const relTime = formatRelativeShort(activeAt);
                           const isMenuTarget = sessionMenu?.sessionId === s.id;
                           return (
                             <div
@@ -5871,7 +5839,7 @@ export default function App() {
                                     className="text-[9.5px] font-mono tabular-nums text-right"
                                     style={{ color: t.textMuted }}
                                   >
-                                    {relTime}
+                                    <LiveText read={() => formatRelativeShort(activeAt)} />
                                   </span>
                                 )}
                                 <span
@@ -6082,7 +6050,6 @@ export default function App() {
                 }}
                 onOpenVaultNote={(noteId) => openNotesView({ noteId })}
                 onNotify={flashPill}
-                nowTick={nowTick}
                 fontSize={fontSize}
                 t={t}
               />
@@ -6349,7 +6316,6 @@ export default function App() {
                   sessionTitle={activeSession?.title || ''}
                   workspacePath={activeSession?.worktree_path || activeProject?.path}
                   transcriptsByKey={transcriptsByKey}
-                  nowTick={nowTick}
                   leadPromptValue={promptValue}
                   onLeadPromptChange={setPromptValue}
                   onSendToAgent={sendPanePrompt}
@@ -6860,7 +6826,6 @@ export default function App() {
           researchTopics={researchTopics}
           onSelectResearchTopic={(id) => dispatchResearchCommand(id)}
           onStartResearchQuery={(q) => dispatchResearchCommand(q)}
-          nowTick={nowTick}
           onOpenNote={(noteId, line) => openNotesView({ noteId, line })}
           onEditNote={(noteId) => openNoteEditor(noteId)}
           onClose={() => {

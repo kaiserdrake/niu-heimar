@@ -205,7 +205,8 @@ export function usePtySessions(options: UsePtySessionsOptions = {}): PtySessions
   const [ui, setUi] = useState<PersistedPtyUiState>(() => readPersistedUi());
   const [focusSeq, setFocusSeq] = useState(0);
   const [recoveredAddresses, setRecoveredAddresses] = useState<Set<string>>(() => new Set());
-  const storedPidsRef = useRef<Record<string, number>>(readStoredPids());
+  const [initialPids] = useState(readStoredPids);
+  const storedPidsRef = useRef(initialPids);
 
   const versionRef = useRef(0);
   const onNotifyRef = useRef(onNotify);

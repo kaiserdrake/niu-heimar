@@ -1,3 +1,4 @@
+import { getPluginCards, hidePromptCards, publishPluginCard, settleReplyCards } from '../src/plugins/pluginCards.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { matchSlashCommand } from '@9hub/plugin-sdk';
@@ -124,4 +125,43 @@ test('render and handler failures are isolated', async () => {
     await guardPlugin(run, () => failures++);
   }
   assert.equal(failures, 2);
+});
+
+test('a dismissOnReply card closes once its agent has worked and finished', () => {
+  const owner = { pluginId: 'annotateimg', sessionId: 'reply', domain: 'PERSONAL' as const };
+  const left = () => getPluginCards({ sessionId: 'reply' }).length;
+  const agent = (status: string) => [{ herdr_id: 't1', status }];
+  publishPluginCard(owner, { id: 'sent', title: 'Sent', placement: 'inline', targetHerdrId: 't1', dismissOnReply: true });
+  // Still idle from before the message arrived, then working, then waiting on the user.
+  for (const status of ['idle', 'working', 'blocked']) settleReplyCards(agent(status));
+  assert.equal(left(), 1);
+  settleReplyCards(agent('idle'));
+  assert.equal(left(), 0);
+});
+
+test('a prompt closes the unpinned dismissOnPrompt cards shown under that agent', () => {
+  const owner = { pluginId: 'annotateimg', sessionId: 'prompted', domain: 'PERSONAL' as const };
+  let dismissed = 0;
+  const add = (id: string, extra: object = {}, sessionId = 'prompted') => publishPluginCard({ ...owner, sessionId },
+    { id, title: id, dismissOnPrompt: true, onDismiss: () => { dismissed += 1; }, ...extra });
+  add('lead'); add('pinned', { placement: 'sticky' }); add('worker', { targetHerdrId: 't2' });
+  add('plain', { dismissOnPrompt: false }); add('other', {}, 'elsewhere');
+  const ids = () => getPluginCards({ sessionId: 'prompted' }).map((record) => record.card.id);
+
+  const toLead = hidePromptCards('prompted', 't1', true);
+  // Gone as soon as the prompt is submitted, before the plugin is told.
+  assert.deepEqual(ids(), ['pinned', 'worker', 'plain']);
+  assert.equal(dismissed, 0);
+  add('during'); // published while the prompt is on its way
+  toLead(false);
+  assert.deepEqual(ids(), ['lead', 'pinned', 'worker', 'plain', 'during']);
+
+  hidePromptCards('prompted', 't2', false)(true);
+  assert.deepEqual(ids(), ['lead', 'pinned', 'plain', 'during']);
+  const again = hidePromptCards('prompted', 't1', true);
+  add('lead'); // published again while hidden: it is a new card and stays
+  again(true);
+  assert.deepEqual(ids(), ['lead', 'pinned', 'plain']);
+  assert.equal(dismissed, 2);
+  assert.equal(getPluginCards({ sessionId: 'elsewhere' }).length, 1);
 });

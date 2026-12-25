@@ -1,4 +1,4 @@
-import { useMemo, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import type {
   AdeCardImage,
   AdeCardInput,
@@ -35,6 +35,10 @@ export interface PluginCardRecord {
   placement: AdeCardPlacement;
   userPinned?: boolean;
   anchorBlockId?: string;
+  /** The `dismissOnReply` agent has been seen working since the card was published. */
+  replyStarted?: boolean;
+  /** Hidden by a prompt that is still being sent. */
+  dismissing?: boolean;
   /** Set for installed plugins: the card is drawn with their limits. */
   installed?: InstalledCardInfo;
   createdAt: number;
@@ -167,6 +171,8 @@ export function publishPluginCard(
     const updated: PluginCardRecord = {
       ...existing,
       installed: opts?.installed,
+      replyStarted: false,
+      dismissing: false,
       card: { ...sanitizedCard, placement: nextPlacement },
       placement: nextPlacement,
       userPinned: nextPlacement === 'inline' ? false : existing.userPinned,
@@ -309,9 +315,64 @@ export function clearPluginCardsForPlugin(pluginId: string, domain?: DomainName)
   if (next.length !== cards.length) setCards(next);
 }
 
+/**
+ * Removes `dismissOnReply` cards whose agent has answered: it was working and is now idle or done.
+ * A blocked or failed agent keeps its card, as the request is not answered yet.
+ */
+export function settleReplyCards(agents: readonly { herdr_id: string; status: string }[]): void {
+  let changed = false;
+  const next = cards.flatMap((record) => {
+    const { dismissOnReply, targetHerdrId } = record.card;
+    if (!dismissOnReply || !targetHerdrId) return [record];
+    const status = agents.find((a) => a.herdr_id === targetHerdrId)?.status;
+    if (status === 'working' && !record.replyStarted) {
+      changed = true;
+      return [{ ...record, replyStarted: true }];
+    }
+    if (record.replyStarted && (status === 'idle' || status === 'done')) {
+      changed = true;
+      return [];
+    }
+    return [record];
+  });
+  if (changed) setCards(next);
+}
+
+/**
+ * Hides the `dismissOnPrompt` cards that a prompt to this agent closes, as soon as it is submitted.
+ * The send can take as long as the agent's reply, so it is not waited for. Call the returned function
+ * with its outcome: a sent prompt closes the cards as their close button would, a failed one shows them
+ * again. A card published or pinned meanwhile stays.
+ */
+export function hidePromptCards(sessionId: string, herdrId: string, isLead: boolean): (sent: boolean) => void {
+  const keys = new Set(cards
+    .filter(({ sessionId: s, card, placement, dismissing }) => s === sessionId && !dismissing
+      && card.dismissOnPrompt && placement !== 'sticky'
+      // A card without a target is shown under the Lead.
+      && (card.targetHerdrId ? card.targetHerdrId === herdrId : isLead))
+    .map((record) => record.key));
+  if (keys.size) setCards(cards.map((r) => keys.has(r.key) ? { ...r, dismissing: true } : r));
+  return (sent) => {
+    const hidden = cards.filter((r) => keys.has(r.key) && r.dismissing);
+    if (!hidden.length) return;
+    const gone = sent ? hidden.filter((r) => r.card.dismissOnPrompt && r.placement !== 'sticky') : [];
+    setCards(cards.filter((r) => !gone.includes(r))
+      .map((r) => hidden.includes(r) ? { ...r, dismissing: false } : r));
+    for (const record of gone) {
+      try {
+        record.installed?.onDismiss();
+        record.card.onDismiss?.();
+      } catch {
+        // A plugin's handler must not turn a sent prompt into a failed one.
+      }
+    }
+  };
+}
+
 function filterCards(list: PluginCardRecord[], filter?: PluginCardFilter): PluginCardRecord[] {
-  if (!filter) return list;
   return list.filter((c) => {
+    if (c.dismissing) return false;
+    if (!filter) return true;
     if (filter.sessionId !== undefined && c.sessionId !== filter.sessionId) return false;
     if (filter.domain !== undefined && c.domain !== filter.domain) return false;
     if (filter.pluginIds !== undefined && !filter.pluginIds.has(c.pluginId)) return false;
@@ -321,6 +382,12 @@ function filterCards(list: PluginCardRecord[], filter?: PluginCardFilter): Plugi
 
 export function getPluginCards(filter?: PluginCardFilter): PluginCardRecord[] {
   return filterCards(cards, filter);
+}
+
+/** Runs `settleReplyCards` whenever the agents or the cards change. */
+export function useReplyCardSettling(agents: readonly { herdr_id: string; status: string }[]): void {
+  const all = useSyncExternalStore(subscribe, getSnapshot);
+  useEffect(() => settleReplyCards(agents), [agents, all]);
 }
 
 export function usePluginCards(filter?: PluginCardFilter): PluginCardRecord[] {

@@ -31,7 +31,7 @@ import { hubFetch } from '../api';
 import {
   FONT_SIZE_OPTIONS,
   IDE_FONT_OPTIONS,
-  ONE_DARK_PRO_THEMES,
+  THEMES,
   VIEW_SCALE_OPTIONS,
   resolveFontStack,
   type ThemeTokens,
@@ -565,7 +565,7 @@ export function SettingsView({
                   Theme
                 </h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {Object.values(ONE_DARK_PRO_THEMES).map((thm) => {
+                  {Object.values(THEMES).map((thm) => {
                     const active = thm.id === themeId;
                     return (
                       <button

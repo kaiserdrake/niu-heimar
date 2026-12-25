@@ -10,12 +10,12 @@ Use your own repository, dependencies and lockfile. Bundle the SDK and any UI fr
 
 ### 1. Get the SDK
 
-The archive is `packages/plugin-sdk/dist/9hub-plugin-sdk-2.0.0.tgz` in the 9hub checkout. Copy it to `vendor/` in your repository. If the archive is missing, run `npm run pack` in `packages/plugin-sdk`; this builds only the SDK, not 9hub.
+The archive is `packages/plugin-sdk/dist/9hub-plugin-sdk-2.1.0.tgz` in the 9hub checkout. Copy it to `vendor/` in your repository. If the archive is missing, run `npm run pack` in `packages/plugin-sdk`; this builds only the SDK, not 9hub.
 
 ### 2. Create the project
 
 ```text
-vendor/9hub-plugin-sdk-2.0.0.tgz
+vendor/9hub-plugin-sdk-2.1.0.tgz
 package.json
 public/manifest.json
 public/index.html
@@ -36,7 +36,7 @@ src/main.ts
     "pack": "npm run build && 9hub-plugin pack dist --out release"
   },
   "dependencies": {
-    "@9hub/plugin-sdk": "file:./vendor/9hub-plugin-sdk-2.0.0.tgz"
+    "@9hub/plugin-sdk": "file:./vendor/9hub-plugin-sdk-2.1.0.tgz"
   },
   "devDependencies": {
     "esbuild": "^0.28.2"
@@ -209,7 +209,7 @@ Unknown fields are refused, and TypeScript reports them with `tsc --noEmit` (esb
 
 | Object | Fields |
 | --- | --- |
-| Card | `id`, `title`, `badge`, `subtitle`, `icon`, `accent`, `status`, `statusLabel`, `placement`, `pinnable`, `collapsible`, `defaultExpanded`, `dismissible`, `targetHerdrId`, `bodyMarkdown`, `images`, `meta`, `actions`, `surface` |
+| Card | `id`, `title`, `badge`, `subtitle`, `icon`, `accent`, `status`, `statusLabel`, `placement`, `pinnable`, `collapsible`, `defaultExpanded`, `dismissible`, `dismissOnPrompt`, `targetHerdrId`, `bodyMarkdown`, `images`, `meta`, `actions`, `surface` |
 | `status` | `idle`, `working`, `ready`, `done`, `warning`, `error` |
 | `placement` | `inline`, `bottom`, `sticky` |
 | `accent` | `blue`, `cyan`, `green`, `yellow`, `red`, `purple` |
@@ -218,6 +218,8 @@ Unknown fields are refused, and TypeScript reports them with `tsc --noEmit` (esb
 | `actions` item | `id`, `label`, `icon`, `variant` (`default`, `primary`, `danger`), `disabled` |
 | `surface` | `id` (a declared `card` surface), `data`, `height` |
 | Window | `id`, `surfaceId`, `title`, `subtitle`, `icon`, `badge`, `badgeTone` (`muted`, `blue`, `yellow`, `green`, `red`), `defaultSize` and `minSize` (`{ width, height }`), `minimized`, `data` |
+
+`dismissOnPrompt: true` (default `false`, SDK 2.1.0) closes the card after you send a prompt to the agent it is shown under: its `targetHerdrId`, or the Lead for a card without one. You can set it on publish or with `update`. A pinned card (`placement: 'sticky'`) stays until you unpin it and send another prompt. Plugin commands are not prompts. The card is hidden as soon as you send, and comes back if the send fails. The plugin receives `card.dismiss`, as when you close the card, once the send completes; that can be after the agent's reply. An older 9hub refuses the unknown field, so to support both, publish again without it if the publish fails.
 
 Card and window `icon` values are the SDK's `AdeCardIcon` names; your editor lists them.
 

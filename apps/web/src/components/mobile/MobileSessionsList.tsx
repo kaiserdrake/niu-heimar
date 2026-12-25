@@ -3,6 +3,7 @@ import { Archive, ChevronDown, ChevronRight, Folder, GitBranch, Plus, Search, X 
 import type { ThemeTokens } from '../../theme';
 import { directoryLabel } from '../../lib/sessionProject';
 import type { DomainName, ProjectConfig, SessionRecord, WorkspaceMachine } from '../../types';
+import { LiveText } from '../../lib/liveText';
 
 export interface MobileSessionAttention {
   terminated?: boolean;
@@ -391,7 +392,7 @@ export function MobileSessionsList({
                                 className="shrink-0 text-[10px] tabular-nums"
                                 style={{ color: t.textMuted }}
                               >
-                                {relTime}
+                                <LiveText read={() => formatRelativeTime(session)} />
                               </span>
                             )}
                           </button>

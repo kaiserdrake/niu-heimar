@@ -23,6 +23,7 @@ import {
 import { ProviderIcon } from '../HerdrChat';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { formatRelativeShort } from '../lib/format';
+import { LiveText } from '../lib/liveText';
 import type { ThemeTokens } from '../theme';
 import type { ResearchTopicSummary } from '../types';
 
@@ -34,7 +35,6 @@ export interface ResearchTopicsSidebarProps {
   ephemeralProvider: string;
   ephemeralModel: string;
   refreshingTopicIds: Record<string, string | null>;
-  nowTick: number;
   onSelectEphemeral: () => void;
   onNewEphemeral: () => void;
   onSaveEphemeral: () => void;
@@ -63,7 +63,6 @@ export function ResearchTopicsSidebar({
   ephemeralProvider,
   ephemeralModel,
   refreshingTopicIds,
-  nowTick,
   onSelectEphemeral,
   onNewEphemeral,
   onSaveEphemeral,
@@ -145,7 +144,7 @@ export function ResearchTopicsSidebar({
     const isMenuTarget = topicMenuId === topic.id;
     const isRefreshing = topic.id in refreshingTopicIds;
     const isRenaming = renamingId === topic.id;
-    const relTime = formatRelativeShort(topic.updated_at, nowTick);
+    const relTime = formatRelativeShort(topic.updated_at);
 
     return (
       <div
@@ -226,7 +225,7 @@ export function ResearchTopicsSidebar({
 
             <div className="mt-0.5 flex items-center gap-1.5 text-[10px] font-mono min-w-0" style={{ color: t.textMuted }}>
               <span className="truncate">{topic.id}</span>
-              {relTime && <span>· {relTime}</span>}
+              {relTime && <span>· <LiveText read={() => formatRelativeShort(topic.updated_at)} /></span>}
               {Boolean(topic.tracking_enabled) && (
                 <span
                   className="px-1 py-0 rounded text-[9px] font-sans font-medium shrink-0"

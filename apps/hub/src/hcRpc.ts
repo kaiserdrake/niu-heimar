@@ -119,6 +119,13 @@ export class HcRpc {
     return terminals;
   }
 
+  private listing?: ReturnType<HcRpc['terminalList']>;
+
+  /** `terminalList` for read-only views: callers arriving while one runs share its result. */
+  sharedTerminalList() {
+    return this.listing ??= this.terminalList().finally(() => { this.listing = undefined; });
+  }
+
   terminalRun({ name, cwd, labels, size }: HcShellOptions) {
     return this.call<HcTerminal>('terminal.run', {
       name, cwd, labels, size, keep: true, no_parent: true, no_notify: true,

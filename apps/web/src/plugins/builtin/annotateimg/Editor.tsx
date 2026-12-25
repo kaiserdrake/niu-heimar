@@ -415,6 +415,7 @@ export default function Editor({ host, owner, image, controls }: EditorProps) {
         bodyMarkdown: marksSummaryMarkdown(marks, instruction),
         images: attachment.url ? [{ src: attachment.url, alt: imageName }] : undefined,
         targetHerdrId: target.herdrId,
+        dismissOnReply: true,
       });
 
       setSentCount(c => c + 1);

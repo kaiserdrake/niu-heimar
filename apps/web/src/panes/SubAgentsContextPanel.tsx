@@ -799,6 +799,7 @@ export function SubAgentsContextPanel({
                     onChange={value => setSteerMap(prev => ({ ...prev, [ag.herdr_id]: value }))}
                     placeholder={`Message ${ag.name || ag.herdr_id}…`}
                     imageTarget={ag.herdr_id}
+                    promptsLead={isLeadCard}
                     onSubmit={(_, value, attachments = []) =>
                       onSteerAgent(ag.herdr_id, value?.trim() || '', attachments)}
                     t={t}

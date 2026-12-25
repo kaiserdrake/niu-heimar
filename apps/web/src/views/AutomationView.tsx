@@ -35,6 +35,7 @@ import { StepCard } from '../components/automation/StepCard';
 import { TemplatePickerModal } from '../components/automation/TemplatePickerModal';
 import { TriggerEditor } from '../components/automation/TriggerEditor';
 import { formatRelativeShort } from '../lib/format';
+import { LiveText } from '../lib/liveText';
 import { useConfirm } from '../lib/useConfirm';
 import type { ThemeTokens } from '../theme';
 import type {
@@ -73,7 +74,6 @@ export interface AutomationViewProps {
   onOpenResearchTopic?: (topicId: string) => void;
   onOpenSession?: (sessionId: string) => void;
   onNotify?: (msg: string, kind?: 'info' | 'error') => void;
-  nowTick?: number;
   t: ThemeTokens;
 }
 
@@ -144,7 +144,6 @@ export function AutomationView({
   onOpenResearchTopic,
   onOpenSession,
   onNotify,
-  nowTick = Date.now(),
   t,
 }: AutomationViewProps) {
   const { ask: askConfirm, dialog: confirmDialog } = useConfirm(t);
@@ -851,7 +850,7 @@ export function AutomationView({
                     <span className="truncate">{summarizeTrigger(auto.trigger)}</span>
                     {auto.enabled && auto.nextRunAt && (
                       <span className="shrink-0" style={{ color: t.cyan }}>
-                        {formatNextRunRelative(auto.nextRunAt, nowTick)}
+                        <LiveText read={() => formatNextRunRelative(auto.nextRunAt)} />
                       </span>
                     )}
                   </div>
@@ -868,7 +867,7 @@ export function AutomationView({
                       )}
                       {auto.lastRunAt && (
                         <span className="text-[9.5px] font-mono ml-auto" style={{ color: t.textMuted }}>
-                          {formatRelativeShort(auto.lastRunAt, nowTick)} ago
+                          <LiveText read={() => formatRelativeShort(auto.lastRunAt)} /> ago
                         </span>
                       )}
                     </div>
@@ -1055,7 +1054,7 @@ export function AutomationView({
                   </span>
                   {selectedAutomation?.enabled && selectedAutomation.nextRunAt && (
                     <span className="font-mono" style={{ color: t.cyan }}>
-                      Next: {formatNextRunRelative(selectedAutomation.nextRunAt, nowTick)}
+                      Next: <LiveText read={() => formatNextRunRelative(selectedAutomation.nextRunAt)} />
                     </span>
                   )}
                   {getLimiterBadgeLabel(draft.limiter, presets) && (

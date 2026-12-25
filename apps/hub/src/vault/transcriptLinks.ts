@@ -5,6 +5,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { markLostAgent, type HcTerminalInfo } from '../herdr.js';
+import type { TranscriptResolver } from '../transcriptResolver.js';
 import { extractFileWrites, type TranscriptWrite } from '../transcriptTailer.js';
 import type { VaultService } from './service.js';
 
@@ -19,6 +21,36 @@ export interface LinkableSession {
    * to their processes. Their subagent transcripts belong to the session too.
    */
   transcripts: string[];
+}
+
+/**
+ * The transcripts written in each session's terminals: those carrying its session label, finished ones
+ * included, and the agents the hub recorded for it. One listing with labels serves all sessions.
+ */
+export async function sessionTranscripts(
+  sessions: Array<{ id: string; domain: string; recorded: string[] }>,
+  list: () => Promise<HcTerminalInfo[]>,
+  resolver: Pick<TranscriptResolver, 'resolve'>
+): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  if (sessions.length === 0) return out;
+  // Without a complete listing, each recorded terminal is looked up by itself.
+  const listed = await list().catch(() => null);
+  const byAddress = new Map(listed?.map((t) => [t.address, markLostAgent(t)]));
+  for (const { id, domain, recorded } of sessions) {
+    const addresses = new Set(recorded);
+    for (const t of byAddress.values()) if (t.labels?.session === id) addresses.add(t.address);
+    const files: string[] = [];
+    for (const address of addresses) {
+      const term = byAddress.get(address);
+      // Only the session's own terminal resolves. A terminal on another hc machine may be unlisted.
+      if (listed && !address.includes('/') && term?.labels?.session !== id) continue;
+      const found = await resolver.resolve(address, undefined, { sessionId: id, domain }, term);
+      if (found) files.push(found.file);
+    }
+    out.set(id, files);
+  }
+  return out;
 }
 
 const HEAD_BYTES = 64 * 1024;
@@ -37,6 +69,8 @@ function readRange(file: string, from: number, length: number): string {
 export class TranscriptLinker {
   private readonly offsets = new Map<string, number>();
   private pending: Array<TranscriptWrite & { sessionId: string; until: number }> = [];
+  /** Which sessions the brief of an unowned transcript names, until the file changes. */
+  private heads = new Map<string, { stamp: string; named: Map<string, boolean> }>();
 
   constructor(
     private readonly vault: VaultService,
@@ -102,6 +136,8 @@ export class TranscriptLinker {
       }
     }
 
+    // Rebuilt each pass, so that files no longer looked at are forgotten.
+    const heads: TranscriptLinker['heads'] = new Map();
     const byCwd = new Map<string, LinkableSession[]>();
     for (const s of sessions) if (s.cwd) byCwd.set(s.cwd, [...(byCwd.get(s.cwd) ?? []), s]);
     for (const [cwd, group] of byCwd) {
@@ -119,19 +155,33 @@ export class TranscriptLinker {
         const sub = parts.lastIndexOf('subagents');
         const source = sub > 0 ? `${parts.slice(0, sub).join(path.sep)}.jsonl` : file;
         if (owners.has(source)) continue;
-        let head = '';
-        try {
-          head = readRange(source, 0, HEAD_BYTES);
-        } catch {
-          continue;
-        }
-        const named = group.filter(
-          (s) => head.includes(`/api/sessions/${s.id}/`) || head.includes(`session_id: \\"${s.id}\\"`)
-        );
+        const named = this.namedIn(source, group, heads);
         if (named.length === 1) owners.set(file, { session: named[0], owned: false });
       }
     }
+    this.heads = heads;
     return owners;
+  }
+
+  /** The sessions that the start of a transcript names. It is read again only after the file changed. */
+  private namedIn(file: string, group: LinkableSession[], heads: TranscriptLinker['heads']): LinkableSession[] {
+    try {
+      const st = fs.statSync(file);
+      const stamp = [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+      let entry = heads.get(file) ?? this.heads.get(file);
+      if (entry?.stamp !== stamp) entry = { stamp, named: new Map() };
+      const unknown = group.filter((s) => !entry.named.has(s.id));
+      if (unknown.length > 0) {
+        const head = readRange(file, 0, HEAD_BYTES);
+        for (const s of unknown) {
+          entry.named.set(s.id, head.includes(`/api/sessions/${s.id}/`) || head.includes(`session_id: \\"${s.id}\\"`));
+        }
+      }
+      heads.set(file, entry);
+      return group.filter((s) => entry.named.get(s.id));
+    } catch {
+      return [];
+    }
   }
 
   public scan(sessions: LinkableSession[], now = Date.now()): void {

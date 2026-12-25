@@ -58,9 +58,9 @@
 <h2 id="create-a-framework-plugin">Create a framework plugin</h2>
 <p>Use your own repository, dependencies and lockfile. Bundle the SDK and any UI framework into the static files. The working example with a card, settings, storage and tests is <code>packages/plugin-sdk/sample/</code> in the 9hub checkout.</p>
 <h3 id="1-get-the-sdk">1. Get the SDK</h3>
-<p>The archive is <code>packages/plugin-sdk/dist/9hub-plugin-sdk-2.0.0.tgz</code> in the 9hub checkout. Copy it to <code>vendor/</code> in your repository. If the archive is missing, run <code>npm run pack</code> in <code>packages/plugin-sdk</code>; this builds only the SDK, not 9hub.</p>
+<p>The archive is <code>packages/plugin-sdk/dist/9hub-plugin-sdk-2.1.0.tgz</code> in the 9hub checkout. Copy it to <code>vendor/</code> in your repository. If the archive is missing, run <code>npm run pack</code> in <code>packages/plugin-sdk</code>; this builds only the SDK, not 9hub.</p>
 <h3 id="2-create-the-project">2. Create the project</h3>
-<pre><code>vendor/9hub-plugin-sdk-2.0.0.tgz
+<pre><code>vendor/9hub-plugin-sdk-2.1.0.tgz
 package.json
 public/manifest.json
 public/index.html
@@ -77,7 +77,7 @@ src/main.ts</code></pre>
     &quot;pack&quot;: &quot;npm run build &amp;&amp; 9hub-plugin pack dist --out release&quot;
   },
   &quot;dependencies&quot;: {
-    &quot;@9hub/plugin-sdk&quot;: &quot;file:./vendor/9hub-plugin-sdk-2.0.0.tgz&quot;
+    &quot;@9hub/plugin-sdk&quot;: &quot;file:./vendor/9hub-plugin-sdk-2.1.0.tgz&quot;
   },
   &quot;devDependencies&quot;: {
     &quot;esbuild&quot;: &quot;^0.28.2&quot;
@@ -202,7 +202,7 @@ const client = await connectPlugin({
 <h3 id="card-and-window-fields">Card and window fields</h3>
 <p>Unknown fields are refused, and TypeScript reports them with <code>tsc --noEmit</code> (esbuild does not).</p>
 <div class="table"><table><thead><tr><th scope="col">Object</th><th scope="col">Fields</th></tr></thead><tbody>
-<tr><td>Card</td><td><code>id</code>, <code>title</code>, <code>badge</code>, <code>subtitle</code>, <code>icon</code>, <code>accent</code>, <code>status</code>, <code>statusLabel</code>, <code>placement</code>, <code>pinnable</code>, <code>collapsible</code>, <code>defaultExpanded</code>, <code>dismissible</code>, <code>targetHerdrId</code>, <code>bodyMarkdown</code>, <code>images</code>, <code>meta</code>, <code>actions</code>, <code>surface</code></td></tr>
+<tr><td>Card</td><td><code>id</code>, <code>title</code>, <code>badge</code>, <code>subtitle</code>, <code>icon</code>, <code>accent</code>, <code>status</code>, <code>statusLabel</code>, <code>placement</code>, <code>pinnable</code>, <code>collapsible</code>, <code>defaultExpanded</code>, <code>dismissible</code>, <code>dismissOnPrompt</code>, <code>targetHerdrId</code>, <code>bodyMarkdown</code>, <code>images</code>, <code>meta</code>, <code>actions</code>, <code>surface</code></td></tr>
 <tr><td><code>status</code></td><td><code>idle</code>, <code>working</code>, <code>ready</code>, <code>done</code>, <code>warning</code>, <code>error</code></td></tr>
 <tr><td><code>placement</code></td><td><code>inline</code>, <code>bottom</code>, <code>sticky</code></td></tr>
 <tr><td><code>accent</code></td><td><code>blue</code>, <code>cyan</code>, <code>green</code>, <code>yellow</code>, <code>red</code>, <code>purple</code></td></tr>
@@ -212,6 +212,7 @@ const client = await connectPlugin({
 <tr><td><code>surface</code></td><td><code>id</code> (a declared <code>card</code> surface), <code>data</code>, <code>height</code></td></tr>
 <tr><td>Window</td><td><code>id</code>, <code>surfaceId</code>, <code>title</code>, <code>subtitle</code>, <code>icon</code>, <code>badge</code>, <code>badgeTone</code> (<code>muted</code>, <code>blue</code>, <code>yellow</code>, <code>green</code>, <code>red</code>), <code>defaultSize</code> and <code>minSize</code> (<code>{ width, height }</code>), <code>minimized</code>, <code>data</code></td></tr>
 </tbody></table></div>
+<p><code>dismissOnPrompt: true</code> (default <code>false</code>, SDK 2.1.0) closes the card after you send a prompt to the agent it is shown under: its <code>targetHerdrId</code>, or the Lead for a card without one. You can set it on publish or with <code>update</code>. A pinned card (<code>placement: &#39;sticky&#39;</code>) stays until you unpin it and send another prompt. Plugin commands are not prompts. The card is hidden as soon as you send, and comes back if the send fails. The plugin receives <code>card.dismiss</code>, as when you close the card, once the send completes; that can be after the agent&#39;s reply. An older 9hub refuses the unknown field, so to support both, publish again without it if the publish fails.</p>
 <p>Card and window <code>icon</code> values are the SDK&#39;s <code>AdeCardIcon</code> names; your editor lists them.</p>
 <p><code>client.setViewState(json)</code> saves per-surface state across reloads; <code>null</code> clears it. Card frames automatically report height, and can call <code>client.resize(height)</code>. The browser client reports activity, forwards host shortcuts and applies theme CSS variables <code>--hub-*</code>; <code>applyTheme: false</code> disables theme application. Call <code>preventDefault()</code> on a key event to retain a forwarded shortcut locally. 9hub acts on the listed shortcut, not on the key values the frame reports, and only shortly after the user clicked or typed; this includes Escape.</p>
 <p>Limits include 5 cards and 4 windows per session, 3 actions and 8 raster images per card, 2 MiB per card image, 16 KiB card Markdown, 32 KiB JSON frame data, 8 KiB view state, 16 KiB prompt or agent message, and 10 attachments per message. A plugin may upload 100 MiB of attachments per hour in each open 9hub page; deleting does not give any back. Storage allows 200 keys, 128 characters per key, 192 KiB per value and 1 MiB per plugin/domain. Requests allow 256 KiB JSON plus blobs up to 25 MiB, with depth 16 and 10,000 payload nodes; rate and pending-request limits also apply. See <code>LIMITS</code>, <code>TIMEOUTS</code> and <code>RATE_LIMITS</code> in <code>/v2</code> for the exact checks.</p>

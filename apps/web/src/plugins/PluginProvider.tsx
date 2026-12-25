@@ -9,7 +9,7 @@ import { cancelStaleQuestions } from './frame/confirm';
 import { HostDialogs } from './frame/HostDialogs';
 import { installedRows, type InstalledRow } from './frame/rows';
 import { createHost, type HostState } from './hostApi';
-import { clearPluginCardsForPlugin } from './pluginCards';
+import { clearPluginCardsForPlugin, useReplyCardSettling } from './pluginCards';
 import { clearPluginWindowsForPlugin } from './pluginWindows';
 import {
   ownedCommands, pluginSlashCommand, skillCommandNames, skillHiddenLabels, type CommandRun,
@@ -28,6 +28,7 @@ export function usePluginRuntime(
   preferred?: string,
   onAttachToPrompt?: (input: PromptAttachmentInput) => void,
 ) {
+  useReplyCardSettling(state.agents);
   const [config, setConfig] = useState<PluginConfig | null>(null);
   const [slot, setSlot] = useState<Dialog | null>(null);
   const [failure, setFailure] = useState<string | null>(null);

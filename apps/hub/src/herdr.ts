@@ -834,6 +834,29 @@ export class HerdrCoreBridge {
     }
   }
 
+  private readonly listing = new Map<boolean, Promise<HcTerminalInfo[]>>();
+
+  /**
+   * `listTerminals` for read-only views: callers arriving while one runs share its result, which they must
+   * not change. Anything that acts on a terminal asks hc itself.
+   */
+  async sharedTerminals(includeAll = true, strict = false): Promise<HcTerminalInfo[]> {
+    let pending = this.listing.get(includeAll);
+    if (!pending) {
+      const started = this.listTerminals(includeAll, true).finally(() => {
+        if (this.listing.get(includeAll) === started) this.listing.delete(includeAll);
+      });
+      this.listing.set(includeAll, started);
+      pending = started;
+    }
+    try {
+      return await pending;
+    } catch (error) {
+      if (strict) throw error;
+      return [];
+    }
+  }
+
   /** The last `hc get` check of each terminal that `hc ls` shows running a shell. */
   private readonly shellChecks = new Map<string, { at: number; lost?: HcTerminalInfo }>();
 
@@ -933,6 +956,8 @@ export class HerdrCoreBridge {
       return true;
     } catch {
       return false;
+    } finally {
+      this.listing.clear();
     }
   }
 
@@ -942,6 +967,8 @@ export class HerdrCoreBridge {
       return true;
     } catch {
       return false;
+    } finally {
+      this.listing.clear();
     }
   }
 
@@ -1215,6 +1242,8 @@ export class HerdrCoreBridge {
           const line = buf.slice(0, nl).trim();
           buf = buf.slice(nl + 1);
           if (line.startsWith('{')) {
+            // Something changed: a listing already running may not show it.
+            this.listing.clear();
             try {
               const parsed = JSON.parse(line) as Record<string, unknown>;
               if (Array.isArray(parsed.terminals)) {

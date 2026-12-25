@@ -2,6 +2,7 @@ import { Check, Pencil, RefreshCw, Send, Trash2 } from 'lucide-react';
 import type { ResolvedDiffComment } from '../../lib/diffComments';
 import type { ThemeTokens } from '../../theme';
 import { DiffCommentEditor, formatAnchorBadge } from './DiffCommentEditor';
+import { LiveText } from '../../lib/liveText';
 
 function formatRelativeTime(ts?: number): string {
   if (!ts) return '';
@@ -128,7 +129,7 @@ export function DiffCommentThread({
                       style={{ backgroundColor: `${t.green}20`, color: t.green }}
                     >
                       <Check className="w-2.5 h-2.5" />
-                      Sent{comment.sentAt ? ` · ${formatRelativeTime(comment.sentAt)}` : ''}
+                      Sent{comment.sentAt ? <LiveText read={() => ` · ${formatRelativeTime(comment.sentAt)}`} /> : ''}
                     </span>
                   ) : (
                     <span

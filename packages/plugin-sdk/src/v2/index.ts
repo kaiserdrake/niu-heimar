@@ -1,7 +1,7 @@
 // Protocol v2 and the manifest of installed plugins. No React and no DOM, so both the hub (Node)
 // and the web app can use it.
 
-export const SDK_VERSION = '2.0.0';
+export const SDK_VERSION = '2.1.0';
 
 export * from '../commands.js';
 export {

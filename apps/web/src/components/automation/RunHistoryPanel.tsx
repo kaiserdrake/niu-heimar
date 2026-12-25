@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { hubFetch } from '../../api';
 import { formatRelativeShort } from '../../lib/format';
+import { LiveText } from '../../lib/liveText';
 import type { ThemeTokens } from '../../theme';
 import type { AutomationRun, AutomationRunStatus, AutomationStepRun } from '../../types';
 import {
@@ -360,7 +361,7 @@ export function RunHistoryPanel({
                     </span>
 
                     <span style={{ color: t.textMuted }}>
-                      {run.startedAt ? `${formatRelativeShort(run.startedAt)} ago` : ''}
+                      {run.startedAt ? <LiveText read={() => `${formatRelativeShort(run.startedAt)} ago`} /> : ''}
                     </span>
 
                     {isRunning && (
