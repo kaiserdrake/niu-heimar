@@ -215,8 +215,81 @@ export const CATPPUCCIN_THEMES: Record<string, ThemeTokens> = Object.fromEntries
   }),
 ].map((theme) => [theme.id, theme]));
 
+// ============================================================================
+// VS Code built-in themes (https://github.com/microsoft/vscode, MIT)
+// ============================================================================
+
+const ansiSet = (colors: string): ITheme => {
+  const [black, red, green, yellow, blue, magenta, cyan, white,
+    brightBlack, brightRed, brightGreen, brightYellow, brightBlue, brightMagenta, brightCyan, brightWhite] = colors.split(' ');
+  return {
+    black, red, green, yellow, blue, magenta, cyan, white,
+    brightBlack, brightRed, brightGreen, brightYellow, brightBlue, brightMagenta, brightCyan, brightWhite,
+  };
+};
+
+// VS Code's default integrated-terminal colors.
+const VSCODE_DARK_ANSI: ITheme = {
+  ...ansiSet('#000000 #cd3131 #0dbc79 #e5e510 #2472c8 #bc3fbc #11a8cd #e5e5e5 #666666 #f14c4c #23d18b #f5f543 #3b8eea #d670d6 #29b8db #e5e5e5'),
+  cursor: '#aeafad',
+  selectionBackground: '#264f7899',
+};
+const VSCODE_LIGHT_ANSI: ITheme = {
+  ...ansiSet('#000000 #cd3131 #107c10 #949800 #0451a5 #bc05bc #0598bc #555555 #666666 #cd3131 #14ce14 #b5ba00 #0451a5 #bc05bc #0598bc #a5a5a5'),
+  cursor: '#000000',
+  selectionBackground: '#add6ff99',
+};
+const SOLARIZED_ANSI = ansiSet('#073642 #dc322f #859900 #b58900 #268bd2 #d33682 #2aa198 #eee8d5 #002b36 #cb4b16 #586e75 #657b83 #839496 #6c71c4 #93a1a1 #fdf6e3');
+
+/** Columns: bgMain bgChrome bgElevated bgPty border borderSubtle textPrimary textSecondary textMuted. */
+function vscode(
+  id: string, name: string, notes: string, surfaces: string, accents: string, ansi: ITheme, isLight = false,
+): ThemeTokens {
+  const [bgMain, bgChrome, bgElevated, bgPty, border, borderSubtle, textPrimary, textSecondary, textMuted] = surfaces.split(' ');
+  const [blue, purple, green, yellow, red, cyan] = accents.split(' ');
+  const tint = (hex: string) => `rgba(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')}, 0.14)`;
+  return {
+    id, name, variant: isLight ? 'Light' : 'Dark', notes, isLight,
+    bgMain, bgChrome, bgElevated, bgPty, border, borderSubtle, textPrimary, textSecondary, textMuted,
+    blue, purple, green, yellow, red, cyan,
+    canvasDot: border,
+    diffAddBg: tint(green),
+    diffDelBg: tint(red),
+    ansi,
+  };
+}
+
+export const VSCODE_THEMES: Record<string, ThemeTokens> = Object.fromEntries([
+  vscode('vscode-dark-modern', 'Dark Modern', "VS Code's current default.",
+    '#1f1f1f #181818 #2b2b2b #181818 #3c3c3c #2b2b2b #cccccc #9d9d9d #6e7681',
+    '#4daafc #c586c0 #6a9955 #dcdcaa #f85149 #4ec9b0', VSCODE_DARK_ANSI),
+  vscode('vscode-dark-plus', 'Dark+', 'The classic VS Code dark.',
+    '#1e1e1e #252526 #2d2d30 #1e1e1e #454545 #333333 #d4d4d4 #a0a0a0 #767676',
+    '#569cd6 #c586c0 #6a9955 #dcdcaa #f44747 #4ec9b0', VSCODE_DARK_ANSI),
+  vscode('vscode-light-modern', 'Light Modern', "VS Code's current light default.",
+    '#ffffff #f8f8f8 #eeeeee #ffffff #cecece #e5e5e5 #3b3b3b #616161 #868686',
+    '#005fb8 #af00db #008000 #895503 #e51400 #267f99', VSCODE_LIGHT_ANSI, true),
+  vscode('vscode-light-plus', 'Light+', 'The classic VS Code light.',
+    '#ffffff #f3f3f3 #e8e8e8 #ffffff #cecece #e7e7e7 #1f1f1f #555555 #777777',
+    '#0000ff #af00db #008000 #795e26 #cd3131 #267f99', VSCODE_LIGHT_ANSI, true),
+  vscode('vscode-monokai', 'Monokai', 'Vivid accents on warm olive.',
+    '#272822 #1e1f1c #3e3d32 #272822 #49483e #34352f #f8f8f2 #c2c2bf #88846f',
+    '#66d9ef #ae81ff #a6e22e #e6db74 #f92672 #a1efe4', {
+      ...ansiSet('#333333 #c4265e #86b42b #b3b42b #6a7ec8 #8c6bc8 #56adbc #e3e3dd #666666 #f92672 #a6e22e #e2e22e #819aff #ae81ff #66d9ef #f8f8f2'),
+      cursor: '#f8f8f0', selectionBackground: '#878b9180',
+    }),
+  vscode('vscode-solarized-dark', 'Solarized Dark', 'Low-contrast teal-blue.',
+    '#002b36 #00212b #073642 #002b36 #0f4a5a #073642 #93a1a1 #839496 #586e75',
+    '#268bd2 #6c71c4 #859900 #b58900 #dc322f #2aa198',
+    { ...SOLARIZED_ANSI, cursor: '#d30102', selectionBackground: '#274642cc' }),
+  vscode('vscode-solarized-light', 'Solarized Light', 'Low-contrast warm paper.',
+    '#fdf6e3 #eee8d5 #e6dfca #fdf6e3 #d3cbb7 #e6dfca #586e75 #657b83 #93a1a1',
+    '#268bd2 #6c71c4 #859900 #b58900 #dc322f #2aa198',
+    { ...SOLARIZED_ANSI, cursor: '#657b83', selectionBackground: '#eee8d5' }, true),
+].map((theme) => [theme.id, theme]));
+
 /** Every theme that can be chosen in Settings. */
-export const THEMES: Record<string, ThemeTokens> = { ...ONE_DARK_PRO_THEMES, ...CATPPUCCIN_THEMES };
+export const THEMES: Record<string, ThemeTokens> = { ...ONE_DARK_PRO_THEMES, ...CATPPUCCIN_THEMES, ...VSCODE_THEMES };
 
 /** Returns true if a ThemePalette represents a light surface. */
 export function isLightTheme(t: ThemePalette): boolean {
