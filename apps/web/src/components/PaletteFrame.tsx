@@ -97,7 +97,7 @@ export function PaletteFrame({
   return (
     <Modal onClose={onClose} ariaLabel={ariaLabel} align="lower">
       <div
-        className={`w-full ${wide ? 'max-w-3xl' : 'max-w-2xl'} flex flex-col max-h-[calc(100vh-5rem)] sm:max-h-[calc(50vh-1rem)] rounded-xl overflow-hidden shadow-2xl`}
+        className={`w-full ${wide ? 'max-w-3xl' : 'max-w-2xl'} flex flex-col max-h-[calc(100vh_/_var(--niu-view-scale,1)_-_5rem)] sm:max-h-[max(14rem,calc(50vh_/_var(--niu-view-scale,1)_-_9rem))] rounded-xl overflow-hidden shadow-2xl`}
         style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
       >
         <div className="p-3 flex items-center gap-2.5" style={{ borderBottom: `1px solid ${t.border}` }}>
