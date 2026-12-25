@@ -72,9 +72,29 @@ export function BarList({ title, rows, color, t }: {
   );
 }
 
+const PROVIDER_LABELS: Record<string, string> = {
+  claude: 'Claude',
+  codex: 'Codex',
+  'gemini-neon/claude': 'Antigravity · Claude',
+  'gemini-neon/gemini': 'Antigravity · Gemini',
+  'gemini-neon/other': 'Antigravity · Other',
+  'gemini-api': 'Gemini API',
+  opencode: 'OpenCode',
+  ollama: 'Ollama',
+  'llm-gateway': 'LLM Gateway',
+};
+
+/** Keys that need their own colour so two slices never look alike. */
+function sliceColor(key: string, t: ThemeTokens): string {
+  if (key === 'gemini-neon/claude') return t.red;
+  if (key === 'gemini-neon/gemini') return t.blue;
+  if (key === 'gemini-neon/other' || key === 'llm-gateway') return t.textMuted;
+  return getProviderColor(key, t);
+}
+
 /** Donut of each provider's share, largest slice first, with a ranked legend. */
 export function ProviderDonut({ rows, t }: { rows: BreakdownRow[]; t: ThemeTokens }) {
-  const sorted = sortBreakdown(rows);
+  const sorted = sortBreakdown(rows.map(r => ({ ...r, label: PROVIDER_LABELS[r.key] ?? r.label })));
   const total = sorted.reduce((n, r) => n + rowTokens(r), 0);
   const R = 42, C = 2 * Math.PI * R;
   let offset = 0;
@@ -90,7 +110,7 @@ export function ProviderDonut({ rows, t }: { rows: BreakdownRow[]; t: ThemeToken
               const len = (rowTokens(r) / total) * C;
               const el = (
                 <circle key={r.key} cx="50" cy="50" r={R} fill="none" strokeWidth="14"
-                  stroke={getProviderColor(r.key, t)} strokeDasharray={`${len} ${C - len}`} strokeDashoffset={-offset}>
+                  stroke={sliceColor(r.key, t)} strokeDasharray={`${len} ${C - len}`} strokeDashoffset={-offset}>
                   <title>{`${r.label}: ${rowTokens(r).toLocaleString()} tokens`}</title>
                 </circle>
               );
@@ -101,7 +121,7 @@ export function ProviderDonut({ rows, t }: { rows: BreakdownRow[]; t: ThemeToken
           <ol className="flex-1 min-w-0 space-y-1.5">
             {sorted.map(r => (
               <li key={r.key} className="flex items-center gap-2 text-xs font-mono">
-                <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: getProviderColor(r.key, t) }} />
+                <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: sliceColor(r.key, t) }} />
                 <span className="truncate" style={{ color: t.textPrimary }}>{r.label}</span>
                 <span className="ml-auto shrink-0" style={{ color: t.textSecondary }}>
                   {fmt(rowTokens(r))} · {Math.round((rowTokens(r) / total) * 100)}%

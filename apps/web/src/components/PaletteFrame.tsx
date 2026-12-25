@@ -95,9 +95,9 @@ export function PaletteFrame({
   };
 
   return (
-    <Modal onClose={onClose} ariaLabel={ariaLabel} align="top">
+    <Modal onClose={onClose} ariaLabel={ariaLabel} align="lower">
       <div
-        className={`w-full ${wide ? 'max-w-xl' : 'max-w-lg'} rounded-xl overflow-hidden shadow-2xl`}
+        className={`w-full ${wide ? 'max-w-3xl' : 'max-w-2xl'} flex flex-col max-h-[calc(100vh-5rem)] sm:max-h-[calc(50vh-1rem)] rounded-xl overflow-hidden shadow-2xl`}
         style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
       >
         <div className="p-3 flex items-center gap-2.5" style={{ borderBottom: `1px solid ${t.border}` }}>
@@ -114,12 +114,12 @@ export function PaletteFrame({
             onChange={(e) => onQueryChange(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={placeholder}
-            className="flex-1 bg-transparent outline-none font-mono text-xs niu-composer-textarea"
+            className="flex-1 bg-transparent outline-none font-mono text-base niu-composer-textarea"
             style={{ color: t.textPrimary }}
           />
           {trailing}
           <kbd
-            className="hidden sm:inline-block px-1.5 py-0.5 rounded text-[10px] font-mono shrink-0"
+            className="hidden sm:inline-block px-1.5 py-0.5 rounded text-xs font-mono shrink-0"
             style={{ backgroundColor: t.bgElevated, color: t.textMuted, border: `1px solid ${t.borderSubtle}` }}
           >
             ESC
@@ -130,7 +130,7 @@ export function PaletteFrame({
           id={listId}
           role="listbox"
           aria-label={listAriaLabel}
-          className="max-h-72 overflow-y-auto p-1.5 space-y-0.5"
+          className="flex-auto min-h-0 max-h-[28rem] overflow-y-auto p-1.5 space-y-0.5"
         >
           {children}
         </div>
@@ -138,7 +138,7 @@ export function PaletteFrame({
         {belowList}
 
         <div
-          className="px-3 py-1.5 flex items-center justify-between gap-2 text-[10.5px] font-mono"
+          className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs font-mono"
           style={{ borderTop: `1px solid ${t.borderSubtle}`, color: t.textMuted, backgroundColor: t.bgMain }}
         >
           <span className="truncate">{footerLeft}</span>

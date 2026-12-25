@@ -2391,6 +2391,7 @@ export class HubDatabase {
     byModel: UsageBreakdownRow[];
     byRole: UsageBreakdownRow[];
     bySession: UsageBreakdownRow[];
+    byProviderFamily: UsageBreakdownRow[];
   } {
     const conditions: string[] = [];
     const params: string[] = [];
@@ -2501,7 +2502,15 @@ export class HubDatabase {
     const sessionKey = "COALESCE(session_id, 'external:' || COALESCE(NULLIF(project_id, ''), 'other'))";
     const bySession = breakdown(sessionKey, sessionKey, 8);
 
-    return { totals, byProvider, byDomain, daily, recent, byModel, byRole, bySession };
+    // Antigravity serves both Claude and Gemini models, so its tokens are split by model family.
+    const familyKey = `CASE
+      WHEN provider != 'gemini-neon' THEN provider
+      WHEN model LIKE 'claude%' THEN 'gemini-neon/claude'
+      WHEN model LIKE 'gemini%' THEN 'gemini-neon/gemini'
+      ELSE 'gemini-neon/other' END`;
+    const byProviderFamily = breakdown(familyKey, familyKey, 16);
+
+    return { totals, byProvider, byDomain, daily, recent, byModel, byRole, bySession, byProviderFamily };
   }
 
   clearUsageEvents(): void {

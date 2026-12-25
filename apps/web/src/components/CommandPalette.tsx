@@ -160,7 +160,7 @@ function BookmarksPaletteList({
       inputAriaLabel="Filter bookmarks"
       placeholder="Filter by title, ID, folder, or domain..."
       leading={
-        <span className="inline-flex items-center gap-1.5 rounded px-2 py-1 text-xs font-medium"
+        <span className="inline-flex items-center gap-1.5 rounded px-2 py-1 text-sm font-medium"
           style={{ backgroundColor: `${t.cyan}22`, color: t.cyan }}>
           <Bookmark className="w-3.5 h-3.5" /> Bookmarks
           <span className="rounded-full px-1.5 font-mono" style={{ backgroundColor: t.bgMain }}>{ids.length}</span>
@@ -190,7 +190,7 @@ function BookmarksPaletteList({
       t={t}
     >
       {!filtered.length && (
-        <div className="px-3 py-6 text-center text-xs" style={{ color: t.textMuted }}>
+        <div className="px-3 py-6 text-center text-sm" style={{ color: t.textMuted }}>
           {ids.length ? 'No matching bookmarks.' : 'No bookmarked notes yet. Right-click a note in Notes and choose Bookmark.'}
         </div>
       )}
@@ -201,7 +201,7 @@ function BookmarksPaletteList({
         const primary = id === primaryBookmarkId;
         return (
           <div key={id} onMouseEnter={() => setIndex(idx)}
-            className="flex items-center gap-2 rounded-lg px-2 text-xs"
+            className="flex items-center gap-2 rounded-lg px-2 text-sm"
             style={{
               backgroundColor: active ? t.bgElevated : 'transparent',
               border: `1px solid ${active ? t.blue : 'transparent'}`,
@@ -211,7 +211,7 @@ function BookmarksPaletteList({
               <span className="flex-1 min-w-0">
                 <span className="block truncate font-medium" style={{ color: t.textPrimary }}>{title}</span>
                 {note && (
-                  <span className="block truncate font-mono text-[10.5px]" style={{ color: t.textMuted }}>
+                  <span className="block truncate font-mono text-xs" style={{ color: t.textMuted }}>
                     {[note.domain, note.folder, id].filter(Boolean).join(' · ')}
                   </span>
                 )}
@@ -316,14 +316,14 @@ function ResearchTopicsPaletteList({
       placeholder="Filter saved research topics by title, ID, or tag..."
       leading={
         <span
-          className="px-1.5 py-0.5 rounded font-mono text-xs font-bold shrink-0 inline-flex items-center"
+          className="px-1.5 py-0.5 rounded font-mono text-sm font-bold shrink-0 inline-flex items-center"
           style={{ backgroundColor: `${t.purple}22`, color: t.purple, border: `1px solid ${t.purple}55` }}
         >
           <FlaskConical className="w-3.5 h-3.5" />
         </span>
       }
       trailing={
-        <span className="text-[10.5px] font-mono shrink-0" style={{ color: t.textMuted }}>
+        <span className="text-xs font-mono shrink-0" style={{ color: t.textMuted }}>
           {filtered.length} topic{filtered.length === 1 ? '' : 's'}
         </span>
       }
@@ -347,7 +347,7 @@ function ResearchTopicsPaletteList({
       t={t}
     >
       {totalCount === 0 ? (
-        <div className="px-3 py-6 text-center text-xs font-mono" style={{ color: t.textMuted }}>
+        <div className="px-3 py-6 text-center text-sm font-mono" style={{ color: t.textMuted }}>
           No saved research topics yet.
         </div>
       ) : (
@@ -364,7 +364,7 @@ function ResearchTopicsPaletteList({
                 aria-selected={selected}
                 onMouseEnter={() => setSelectedIdx(idx)}
                 onClick={() => confirm(idx)}
-                className="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2 text-xs transition-colors"
+                className="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2 text-sm transition-colors"
                 style={{
                   backgroundColor: selected ? t.bgElevated : 'transparent',
                   border: `1px solid ${selected ? t.blue : 'transparent'}`,
@@ -373,7 +373,7 @@ function ResearchTopicsPaletteList({
                 <span className="w-3 shrink-0 flex items-center justify-center" style={{ color: t.blue }}>
                   {selected && <ChevronRight className="w-3.5 h-3.5" />}
                 </span>
-                <span className="font-mono text-[11px] shrink-0" style={{ color: t.cyan }}>
+                <span className="font-mono text-[13px] shrink-0" style={{ color: t.cyan }}>
                   {tp.id}
                 </span>
                 {Boolean(tp.pinned) && !tp.archived && (
@@ -387,7 +387,7 @@ function ResearchTopicsPaletteList({
                 </span>
                 {Boolean(tp.tracking_enabled) && (
                   <span
-                    className="text-[9.5px] font-mono px-1.5 py-0.5 rounded shrink-0"
+                    className="text-[11px] font-mono px-1.5 py-0.5 rounded shrink-0"
                     style={{ backgroundColor: `${t.purple}22`, color: t.purple }}
                   >
                     Tracked
@@ -395,14 +395,14 @@ function ResearchTopicsPaletteList({
                 )}
                 {Boolean(tp.archived) && (
                   <span
-                    className="text-[9.5px] font-mono px-1.5 py-0.5 rounded shrink-0"
+                    className="text-[11px] font-mono px-1.5 py-0.5 rounded shrink-0"
                     style={{ backgroundColor: `${t.textMuted}22`, color: t.textMuted }}
                   >
                     Archived
                   </span>
                 )}
                 {rel && (
-                  <span className="text-[10.5px] font-mono shrink-0" style={{ color: t.textMuted }}>
+                  <span className="text-xs font-mono shrink-0" style={{ color: t.textMuted }}>
                     {tp.last_refreshed_at ? 'refreshed ' : ''}
                     <LiveText read={() => formatRelativeShort(tp.last_refreshed_at || tp.updated_at)} />
                   </span>
@@ -418,7 +418,7 @@ function ResearchTopicsPaletteList({
               aria-selected={selectedIdx === filtered.length}
               onMouseEnter={() => setSelectedIdx(filtered.length)}
               onClick={() => confirm(filtered.length)}
-              className="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2 text-xs transition-colors"
+              className="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2 text-sm transition-colors"
               style={{
                 backgroundColor: selectedIdx === filtered.length ? t.bgElevated : 'transparent',
                 border: `1px solid ${selectedIdx === filtered.length ? t.blue : 'transparent'}`,
@@ -428,7 +428,7 @@ function ResearchTopicsPaletteList({
               <span className="font-mono font-semibold truncate flex-1" style={{ color: t.purple }}>
                 Research: &ldquo;{query.trim()}&rdquo;
               </span>
-              <span className="text-[10.5px] shrink-0" style={{ color: t.textMuted }}>
+              <span className="text-xs shrink-0" style={{ color: t.textMuted }}>
                 New ephemeral query
               </span>
             </button>
@@ -551,7 +551,7 @@ export function CommandPalette({
       t={t}
     >
       {commands.length === 0 ? (
-        <div className="px-3 py-6 text-center text-xs font-mono" style={{ color: t.textMuted }}>
+        <div className="px-3 py-6 text-center text-sm font-mono" style={{ color: t.textMuted }}>
           No matching commands for &ldquo;{query}&rdquo;
         </div>
       ) : (
@@ -566,7 +566,7 @@ export function CommandPalette({
               aria-selected={selected}
               onMouseEnter={() => setSelectedIdx(idx)}
               onClick={() => execute(cmd)}
-              className="w-full px-3 py-2 rounded-lg text-left flex items-center justify-between gap-3 text-xs transition-colors"
+              className="w-full px-3 py-2 rounded-lg text-left flex items-center justify-between gap-3 text-sm transition-colors"
               style={{
                 backgroundColor: selected ? t.bgElevated : 'transparent',
                 border: `1px solid ${selected ? t.blue : 'transparent'}`,
@@ -575,7 +575,7 @@ export function CommandPalette({
               <span className="font-mono font-semibold shrink-0" style={{ color: selected ? t.blue : t.cyan }}>
                 {cmd.label}
               </span>
-              <span className="text-[11px] truncate flex-1 text-right" style={{ color: t.textSecondary }}>
+              <span className="text-[13px] truncate flex-1 text-right" style={{ color: t.textSecondary }}>
                 {cmd.desc}
               </span>
               {selected && <CornerDownLeft className="w-3 h-3 shrink-0" style={{ color: t.blue }} />}

@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { hubFetch } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { BarList, type BreakdownRow } from '../components/UsageBreakdown';
+import { BarList, ProviderDonut, type BreakdownRow } from '../components/UsageBreakdown';
 import {
   markClaudeCached,
   type QuotaSnapshot,
@@ -61,6 +61,7 @@ interface UsageApiResponse {
     outputTokens: number;
   }>;
   byModel?: BreakdownRow[];
+  byProviderFamily?: BreakdownRow[];
   byRole?: BreakdownRow[];
   bySession?: BreakdownRow[];
   recent: Array<{
@@ -542,6 +543,7 @@ export function UsageView({ isMobile = false, sessions = [], agents = [], skills
             </p>
           )}
           <div className={`grid gap-4 [&>div]:min-w-0 ${cardGrid}`}>
+            <ProviderDonut rows={data.byProviderFamily ?? []} t={t} />
             <BarList title="Tokens by Agent Type" rows={data.byRole ?? []} color={() => t.purple} t={t} />
             <BarList title="Tokens by Model" rows={data.byModel ?? []} color={(r) => getProviderColor(r.provider ?? '', t)} t={t} />
             <BarList title="Tokens by Session (top 8)" rows={(data.bySession ?? []).map(row => {

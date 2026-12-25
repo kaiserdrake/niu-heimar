@@ -147,7 +147,7 @@ export class AgentRouter {
     rootDir: string,
     private readonly onQuotaFallback?: (provider: ProviderId) => void,
     private readonly providers?: Pick<ProviderRegistry,
-      'resolveModel' | 'validateRouteTarget' | 'getEnabledRoutingModels' | 'supportedEfforts' | 'defaultEffort' | 'getProvider'>,
+      'resolveModel' | 'validateRouteTarget' | 'supportedEfforts' | 'defaultEffort' | 'getProvider'>,
   ) {
     this.primaryPath = path.join(rootDir, 'config/routing.json');
     this.fallbackPath = path.join(rootDir, 'config/routing.example.json');
@@ -503,27 +503,20 @@ export class AgentRouter {
       const tiers = r.byComplexity && (r.byComplexity.low || r.byComplexity.medium || r.byComplexity.high);
       const targets: [string, RouteTarget | undefined][] = tiers
         ? [
-            ['Low', this.pickTargetForComplexity(r, 'low').target],
-            ['Medium', this.pickTargetForComplexity(r, 'medium').target],
-            ['High', this.pickTargetForComplexity(r, 'high').target],
+            ['low ', this.pickTargetForComplexity(r, 'low').target],
+            ['medium ', this.pickTargetForComplexity(r, 'medium').target],
+            ['high ', this.pickTargetForComplexity(r, 'high').target],
           ]
-        : [['Primary', r.default]];
-      targets.push(['Fallback', r.fallback]);
+        : [['', r.default]];
+      targets.push(['fallback ', r.fallback]);
       const enabled = targets.flatMap(([label, target]) => {
         const model = this.enabledTarget(target, domain, excludedProvider);
-        return model ? [`${label} \`${formatTarget(model)}\``] : [];
+        return model ? [`${label}${formatTarget(model)}`] : [];
       });
-      return enabled.length ? [`- \`${k}\` (${r.label}): ${enabled.join(' | ')}`] : [];
+      return enabled.length ? [`- ${k}: ${enabled.join('; ')}`] : [];
     };
     const workflowLines = Object.entries(this.config.roles).filter(([key]) => !this.isHubOnlyRole(key)).flatMap(formatRule);
     const taskLines = Object.entries(this.config.taskRoutes || {}).filter(([key]) => !this.isHubOnlyRole(key)).flatMap(formatRule);
-    const modelLines = Object.entries(this.providers?.getEnabledRoutingModels(domain) ?? {}).filter(([provider]) => provider !== excludedProvider).flatMap(([provider, models]) =>
-      models.map(({ value, alias, effort, usage, variantId }) => {
-        const note = usage?.replace(/\s+/g, ' ').trim() ?? '';
-        const brief = note.length > 160 ? `${note.slice(0, 159).trimEnd()}…` : note;
-        const target = variantId && effort !== undefined ? `${provider}/${value} @${effort}` : `${provider}/${value}`;
-        return `- \`${target}\`${alias ? ` — ${alias}` : ''}${!variantId && effort ? ` — effort: ${effort}` : ''}${brief ? ` — usage: ${brief}` : ''}`;
-      }));
     return [
       `# niu-heimar Agent Routing & Delegation Policy (Session ${sessionId})`,
       '',
@@ -537,15 +530,14 @@ export class AgentRouter {
       'Then monitor or steer workers with `hc wait <herdr_id>`, `hc read <herdr_id>`, and `hc send <herdr_id> "<msg>"`.',
       'Check `resolved.warnings` for fallback details. A 422 `model-disabled` response identifies the route that needs an enabled model.',
       ...(this.config.allowAgentOverride
-        ? ['Optional `effort` (e.g. `high`) in the delegate body overrides the route’s effort. A 422 `unsupported-effort` response lists the supported levels.']
+        // The model list is not sent: it would be in every lead's boot context, and the routes already name their models.
+        ? ['Optional `provider` + `model`, or `effort` (e.g. `high`), in the delegate body override the route. A 422 `unsupported-effort` response lists the supported levels.',
+          `Only when overriding, look up models and their usage notes: \`curl -sS '${hubUrl}/api/models?enabled=true${domain ? `&domain=${domain}` : ''}&provider=<id>'\`.`]
         : []),
       '',
-      '## Workflow Stage Routes',
+      '## Routes (role key: target; fallback)',
       ...workflowLines,
-      '',
-      '## Granular Task Routes',
       ...taskLines,
-      ...(modelLines.length ? ['', '## Available Models', ...modelLines] : []),
     ].join('\n');
   }
 }

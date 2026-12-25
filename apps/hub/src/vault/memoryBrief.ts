@@ -116,10 +116,15 @@ export async function buildMemoryBootBrief(opts: MemoryBriefOptions): Promise<{
     if (line.startsWith('## ')) section = line.trim();
     const overflow = /^- \*\(\+(\d+) more active notes/.exec(line);
     if (overflow || (section && line.startsWith('- '))) hasMemory = true;
-    if (overflow && full) omitted = Number(overflow[1]);
-    if (!section || (!full && section !== '## Invariants') || overflow || !line.startsWith('- ')) continue;
+    if (overflow && full) omitted += Number(overflow[1]);
+    if (!section || overflow || !line.startsWith('- ')) continue;
     const id = /^- \[\[([^|\]]+)/.exec(line)?.[1];
     if (id && gotchaIds.includes(id)) continue;
+    // Only invariants apply to every task. The rest reach an agent through path gotchas or vault_search.
+    if (section !== '## Invariants') {
+      if (full) omitted++;
+      continue;
+    }
     entries.push((section === printed ? '' : clean(section) + '\n') + clean(line));
     printed = section;
   }

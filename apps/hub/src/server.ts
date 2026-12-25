@@ -302,10 +302,6 @@ function delegationPolicy(id: string) {
   return router.renderDelegationPolicy(id, hubUrl, sessionScope(session)?.domain, excludedProvider(session));
 }
 
-function routingSignature(sessionId: string) {
-  return delegationPolicy(sessionId).split('\n## Available Models')[0];
-}
-
 function checkDirectoryProvider(remote: boolean, provider: ProviderId) {
   if (remote && provider === 'codex') {
     throw new DirectoryError('provider_unavailable', 'Codex SSH access is unverified. Choose another provider.');
@@ -1263,7 +1259,7 @@ async function ensureSessionLeadTerminal(
     briefedAgents.delete(node.id);
     if (handoff && !spawned.simulated) {
       briefedAgents.add(node.id);
-      sentRouting.set(node.id, routingSignature(sessionId));
+      sentRouting.set(node.id, delegationPolicy(sessionId));
       db.deleteSessionHandoff(sessionId);
     }
     emitEvent('session:agents:refresh', { sessionId, lead: node });
@@ -2356,6 +2352,7 @@ app.get<{ Querystring: { days?: string; refresh?: string; scope?: string } }>('/
     daily: report.daily,
     recent: report.recent,
     byModel: report.byModel,
+    byProviderFamily: report.byProviderFamily,
     byRole: report.byRole.map(row => ({
       ...row,
       label: roleLabels.get(row.key) ?? row.label,
@@ -3416,7 +3413,7 @@ app.patch<{
     if (replaceFirst && spawned.simulated) return reply.code(502).send({ error: spawned.output });
     if (handoffTask && !spawned.simulated) {
       briefedAgents.add(`${sess.id}:${spawned.herdrId}`);
-      sentRouting.set(`${sess.id}:${spawned.herdrId}`, routingSignature(sess.id));
+      sentRouting.set(`${sess.id}:${spawned.herdrId}`, delegationPolicy(sess.id));
     }
 
     const node = db.upsertAgentRun({
@@ -3695,7 +3692,7 @@ app.post<{
         const brief = await buildLeadDelegationBrief(sess.id, mcpLaunches.leadHeader(agent));
         headlessMessage = `${brief.headless}\n\n${promptText}`;
         promptText = `${brief.interactive}\n\n${promptText}`;
-      } else if (sentRouting.has(briefKey) && sentRouting.get(briefKey) !== routingSignature(sess.id)) {
+      } else if (sentRouting.has(briefKey) && sentRouting.get(briefKey) !== delegationPolicy(sess.id)) {
         const update = [
           DELEGATION_BRIEF_OPEN,
           'Agent routing has changed. The policy below replaces the routing policy you were given earlier; your other instructions still apply.',
@@ -3707,7 +3704,7 @@ app.post<{
         promptText = headlessMessage;
       }
     }
-    const routing = agent.role === 'orchestrator' ? routingSignature(sess.id) : undefined;
+    const routing = agent.role === 'orchestrator' ? delegationPolicy(sess.id) : undefined;
     const runId = req.body.runId || `run-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
     const startedAt = Date.now();
     // Legacy session roots can predate the orchestrator role.

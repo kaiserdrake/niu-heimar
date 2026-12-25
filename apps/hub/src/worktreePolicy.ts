@@ -20,16 +20,15 @@ export function worktreePolicy(input: {
   remoteMachine?: string;
 }): WorktreePolicy {
   const { enabled, base, remoteMachine } = input;
-  const place = base
-    ? `under ${base}/ (\`git worktree add -b <branch> ${base}/<name>\`)`
-    : 'where the user says';
+  const place = base ? `\`git worktree add -b <branch> ${base}/<name>\`` : 'only where the user says';
+  const use = enabled
+    ? `Extra git worktrees: ${place}`
+    : `Git worktrees are off: work in the current folder. Only if the user asks for one (never EnterWorktree or subagent isolation): ${place}`;
+  // One line, because it is part of every lead's boot context and every worker task.
   const rules = [
-    enabled
-      ? `- Git worktrees: if you need an extra isolated worktree, always create it ${place}.`
-      : `- Git worktrees are turned off for this session: work in the current folder. Do not create a worktree (including EnterWorktree or subagent worktree isolation) unless the user explicitly asks; if they do, create it ${place}.`,
-    "- Never create a worktree inside the project folder or in a tool's default location such as .claude/worktrees.",
-    ...(remoteMachine ? [`- Run all git worktree commands over SSH on ${remoteMachine}.`] : []),
-    '- Pass these worktree rules on to every agent you delegate to.',
+    `- ${use}; never inside the project or .claude/worktrees.`
+      + (remoteMachine ? ` Run git worktree commands over SSH on ${remoteMachine}.` : '')
+      + ' Pass this rule to delegates.',
   ];
 
   const hook = (command: string) => [{ hooks: [{ type: 'command', command }] }];

@@ -7,7 +7,7 @@ export interface ModalProps {
   onClose: () => void;
   labelledBy?: string;
   ariaLabel?: string;
-  align?: 'center' | 'top';
+  align?: 'center' | 'top' | 'lower';
   children: React.ReactNode;
 }
 
@@ -79,7 +79,9 @@ export function Modal({
   return (
     <div
       className={`fixed inset-0 z-50 flex justify-center bg-black/55 backdrop-blur-[1px] p-4 ${
-        align === 'top' ? 'items-start pt-16 sm:pt-20' : 'items-center'
+        align === 'top' ? 'items-start pt-16 sm:pt-20'
+          // Phones stay near the top so the on-screen keyboard does not cover the list.
+          : align === 'lower' ? 'items-start pt-16 sm:pt-[50vh]' : 'items-center'
       }`}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
