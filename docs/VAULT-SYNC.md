@@ -109,7 +109,8 @@ edited file under its old name and flags it.
 ## Held deletes
 
 If a pull would delete more than 5 notes, or more than 20% of a domain's notes, nothing is pulled or
-pushed. **Settings → Vault Sync** lists the notes. This also happens when you move or rename that many.
+pushed. **Settings → Vault Sync** lists the notes. This also happens when you move or rename that many
+in a clone. Moves made on Midgard, such as [filing project notes](VAULT-FOLDERS.md), are not held.
 
 - **Confirm deletes** moves them to the vault trash.
 - To keep them, restore them in your clone (`git revert <commit>`) and push.

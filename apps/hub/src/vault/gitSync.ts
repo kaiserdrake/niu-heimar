@@ -688,9 +688,9 @@ export class VaultGitSync {
 
     // A file on one side and a folder on the other: merge-tree parks the file as `name~<commit>`.
     for (const rel of [...conflicted.keys()]) {
-      const match = new RegExp(`^([\\s\\S]+)~(${head}|${theirs})(?:_\\d+)?$`).exec(rel);
+      const match: RegExpExecArray | null = new RegExp(`^([\\s\\S]+)~(${head}|${theirs})(?:_\\d+)?$`).exec(rel);
       if (!match || ours.has(rel) || remote.has(rel)) continue;
-      const [, name, side] = match;
+      const [, name, side]: string[] = match;
       const file = (side === theirs ? remote : ours).get(name);
       if (!file) continue;
       conflicted.delete(rel);

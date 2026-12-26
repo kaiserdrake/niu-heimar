@@ -14,7 +14,7 @@ Self-hosted Multi-LLM Agentic IDE built on **`herdr-core` (`hc`)**, Fastify, SQL
   - `reviewer` & `tester` -> OpenCode (`default`)
   - `explorer` -> Ollama (`qwen2.5-coder:32b`)
   - `research` (projectless) -> Gemini (`gemini-4-hydrogen`), auto-deleted after 7 days unless archived
-- **Notes and Proposals Vault**: Markdown notes with `[[wikilinks]]`, backlinks, revision diffs, and proposal approval gates.
+- **Notes and Proposals Vault**: Markdown notes with `[[wikilinks]]`, backlinks, revision diffs, and proposal approval gates. See [vault folders](docs/VAULT-FOLDERS.md).
 - **Installable Skills**: `/slug` triggers in chat, 4-step Creation Wizard, Hub guard & static review verification, and usage statistics.
 - **Plugins**: Add a sandboxed plugin on the Plugins page from an HTTPS `.tgz` link or a folder on the hub machine, review what it asks for, then enable it, without rebuilding 9hub. AnnotateImg is built in. See `docs/PLUGIN_SPEC.md` for what is implemented and tested.
 - **Command Palette (`Ctrl+Space`)**: Switch views (`/view chat`, `/view terminal`, `/view diff`, `/view git`, `/view tmux`, `/view proposals`, `/skills`, `/research`) or annotate a screenshot (`/annotate`) while leaving `/` free for skills and terminal paths.

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Loader2, Lock, Search, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Loader2, Lock, Package, Search, X } from 'lucide-react';
 import type { ThemeTokens } from '../../theme';
 import type { DomainName, SessionRecord } from '../../types';
 import { ALL_DOMAINS } from '../../lib/notesView';
@@ -7,7 +7,7 @@ import { subscribeNoteEvents } from '../../lib/noteWindows';
 import { fetchNoteTree, searchNotes, type NoteTree, type TreeNote } from '../../lib/vaultApi';
 import type { NotesTarget } from '../../views/NotesVaultView';
 import type { ToastItem } from '../Toast';
-import { mergeTrees, noteFolder, type MergedTree } from '../notes/noteRows';
+import { buildMobileTree, mergeTrees, noteFolder, type MergedTree, type MobileTreeNode } from '../notes/noteRows';
 import { NoteStatusChip } from '../notes/NotesTree';
 import { MobileHeader } from './MobileHeader';
 import { MobileNoteReader } from './MobileNoteReader';
@@ -93,32 +93,7 @@ function useContentHits(query: string, activeDomain: DomainName, sessionId?: str
   return result?.query === query ? result : null;
 }
 
-interface FolderGroup {
-  key: string;
-  section: string;
-  folder: string;
-  notes: TreeNote[];
-}
-
-/** Live notes by section (the session's domain first) and folder. */
-function groupByFolder(notes: TreeNote[], activeDomain: DomainName): FolderGroup[] {
-  const order: string[] = [activeDomain, ...ALL_DOMAINS.filter((d) => d !== activeDomain), 'UNSORTED'];
-  const groups = new Map<string, FolderGroup>();
-  for (const note of notes) {
-    const section = note.domain === 'UNASSIGNED' ? 'UNSORTED' : note.domain;
-    const folder = noteFolder(note);
-    const key = `${section}/${folder}`;
-    let group = groups.get(key);
-    if (!group) groups.set(key, (group = { key, section, folder, notes: [] }));
-    group.notes.push(note);
-  }
-  for (const group of groups.values()) group.notes.sort((a, b) => a.title.localeCompare(b.title));
-  return [...groups.values()].sort(
-    (a, b) => order.indexOf(a.section) - order.indexOf(b.section) || a.folder.localeCompare(b.folder),
-  );
-}
-
-/** Read-only notes for the mobile layout: a list by folder, search, and a full-screen reader. */
+/** Read-only notes for the mobile layout: a tree by domain, project and folder, search, and a full-screen reader. */
 export function MobileNotesView({
   activeDomain,
   sessionId,
@@ -133,7 +108,8 @@ export function MobileNotesView({
   const vaultSessionId = sessionId || undefined;
   const { tree, error, reload } = useMobileNoteTree(activeDomain, vaultSessionId);
   const [query, setQuery] = useState('');
-  const [openFolders, setOpenFolders] = useState<Set<string>>(() => new Set());
+  /** Nodes tapped away from their default: domains start open, everything below closed. */
+  const [toggled, setToggled] = useState<Set<string>>(() => new Set());
   /** Notes opened by following links; the last one is on screen. */
   const [history, setHistory] = useState<string[]>([]);
 
@@ -150,22 +126,22 @@ export function MobileNotesView({
   const matches = (n: TreeNote) => !q || n.title.toLowerCase().includes(needle) || Boolean(hits?.ids.has(n.id));
 
   const review = (tree?.review ?? []).filter(matches);
-  const groups = groupByFolder((tree?.notes ?? []).filter(matches), activeDomain);
+  const nodes = buildMobileTree((tree?.notes ?? []).filter(matches), activeDomain);
 
   const toggle = (key: string) =>
-    setOpenFolders((prev) => {
+    setToggled((prev) => {
       const next = new Set(prev);
       if (!next.delete(key)) next.add(key);
       return next;
     });
 
-  const row = (note: TreeNote, key: string, detail?: string) => (
+  const row = (note: TreeNote, key: string, detail?: string, depth = 0) => (
     <li key={key}>
       <button
         type="button"
         onClick={() => setHistory([note.id])}
         className="w-full min-h-[44px] px-4 py-2 flex items-center gap-2 text-left active:opacity-70"
-        style={{ borderBottom: `1px solid ${t.borderSubtle}` }}
+        style={{ borderBottom: `1px solid ${t.borderSubtle}`, paddingLeft: 16 + depth * 16 }}
       >
         <span className="min-w-0 flex-1">
           <span className="block text-sm break-words" style={{ color: t.textPrimary }}>{note.title}</span>
@@ -177,6 +153,35 @@ export function MobileNotesView({
   );
 
   const heading = 'px-4 pt-4 pb-1 text-[11px] font-semibold tracking-wide';
+
+  const branch = (node: MobileTreeNode, depth: number) => {
+    const domain = node.kind === 'domain';
+    // Search results are always expanded.
+    const open = Boolean(q) || toggled.has(node.key) !== domain;
+    return (
+      <li key={node.key}>
+        <button
+          type="button"
+          onClick={() => toggle(node.key)}
+          aria-expanded={open}
+          disabled={Boolean(q)}
+          className={`w-full min-h-[44px] pr-3 flex items-center gap-2 text-left active:opacity-70 ${domain ? 'text-[11px] font-semibold tracking-wide' : 'text-[13px]'}`}
+          style={{ paddingLeft: 12 + depth * 16, color: domain ? t.textMuted : t.textSecondary, borderBottom: `1px solid ${t.borderSubtle}` }}
+        >
+          {open ? <ChevronDown className="w-4 h-4 shrink-0" /> : <ChevronRight className="w-4 h-4 shrink-0" />}
+          {node.kind === 'project' && <Package aria-label="Project" className="w-4 h-4 shrink-0" />}
+          <span className="min-w-0 flex-1 break-words">{node.label}</span>
+          <span className="text-[11px]" style={{ color: t.textMuted }}>{node.count}</span>
+        </button>
+        {open && (
+          <ul>
+            {node.children.map((childNode) => branch(childNode, depth + 1))}
+            {node.notes.map((note) => row(note, note.id, undefined, depth + 1))}
+          </ul>
+        )}
+      </li>
+    );
+  };
 
   return (
     <>
@@ -246,32 +251,9 @@ export function MobileNotesView({
               </section>
             )}
 
-            {groups.map((group, i) => {
-              // Search results are always expanded.
-              const open = Boolean(q) || openFolders.has(group.key);
-              return (
-                <section key={group.key}>
-                  {group.section !== groups[i - 1]?.section && (
-                    <h2 className={heading} style={{ color: t.textMuted }}>{group.section}</h2>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => toggle(group.key)}
-                    aria-expanded={open}
-                    disabled={Boolean(q)}
-                    className="w-full min-h-[44px] px-3 flex items-center gap-2 text-left text-[13px] active:opacity-70"
-                    style={{ color: t.textSecondary, borderBottom: `1px solid ${t.borderSubtle}` }}
-                  >
-                    {open ? <ChevronDown className="w-4 h-4 shrink-0" /> : <ChevronRight className="w-4 h-4 shrink-0" />}
-                    <span className="min-w-0 flex-1 break-words">{group.folder || '(top level)'}</span>
-                    <span className="text-[11px]" style={{ color: t.textMuted }}>{group.notes.length}</span>
-                  </button>
-                  {open && <ul className="pl-4">{group.notes.map((note) => row(note, note.id))}</ul>}
-                </section>
-              );
-            })}
+            <ul>{nodes.map((node) => branch(node, 0))}</ul>
 
-            {!review.length && !groups.length && (
+            {!review.length && !nodes.length && (
               <div className="px-4 py-10 text-center text-sm" style={{ color: t.textMuted }}>
                 {!q ? 'No notes.' : hits ? 'No matching notes.' : 'Searching…'}
               </div>

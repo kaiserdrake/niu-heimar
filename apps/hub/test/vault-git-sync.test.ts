@@ -166,6 +166,20 @@ test('a rename in a clone keeps the note', async (t) => {
   assert.equal(e.vault.row(id)!.deleted_at, null);
 });
 
+test('many local moves are pushed without being held as deletes', async (t) => {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < 8; i++) files[`PERSONAL/Notes/n${i}.md`] = `note ${i}\n`;
+  const e = await env(t, files);
+  const target = 'PERSONAL/Wiki/Projects/p/notes';
+  for (let i = 0; i < 8; i++) assert.equal(e.vault.moveNote(e.rows().find(row => row.rel_path === `PERSONAL/Notes/n${i}.md`)!.id,
+    'Wiki/Projects/p/notes').relPath, `${target}/n${i}.md`);
+  assert.equal((await e.now()).held, null);
+  e.pull();
+  const tracked = e.git(e.laptop, 'ls-files').split('\n').filter(Boolean);
+  assert.equal(tracked.filter(file => file.startsWith(target + '/')).length, 8);
+  assert.ok(!tracked.some(file => file.startsWith('PERSONAL/Notes/')), tracked.join());
+});
+
 test('a git folder that vault sync did not make is left alone', async (t) => {
   const e = await env(t, { [NOTE]: text() });
   const other = path.join(e.tmp, 'other.git');

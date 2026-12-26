@@ -309,16 +309,11 @@ export class VaultFileStore {
     }
   }
 
-  /** Atomically renames a settled note in the same vault filesystem. */
+  /** Moves a settled note. Never replaces a file that appears at `to`, even after this check. */
   public renameNote(from: string, to: string, expectedSha: string): boolean {
-    const source = this.resolve(from);
-    const target = this.resolve(to);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    if (this.read(from)?.sha !== expectedSha ||
-        fs.lstatSync(target, { throwIfNoEntry: false })) return false;
+    if (this.read(from)?.sha !== expectedSha) return false;
     try {
-      fs.renameSync(source, target);
-      return true;
+      return this.move(from, to);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
       throw err;

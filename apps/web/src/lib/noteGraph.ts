@@ -1,5 +1,5 @@
 import { inScope, isLocal, matchesStatus, matchesType, type MergedTree } from '../components/notes/noteRows';
-import { isProjectProposalPath, isWikiNote } from './noteImages';
+import { isProjectNotesFolder, isProjectProposalPath, isWikiNote } from './noteImages';
 import type { GraphSettings } from './noteGraphSettings';
 import type { DomainName } from '../types';
 import { effectiveDomains, selectableDomains, type ViewState } from './notesView';
@@ -156,6 +156,9 @@ function wikiPage(note: NoteSummary): WikiPage | undefined {
   if (note.isProposal || isProjectProposalPath(note.relPath) || note.domain === 'UNASSIGNED') return;
   const prefix = `${note.domain}/`;
   const relative = note.relPath.startsWith(prefix) ? note.relPath.slice(prefix.length).replace(/\.md$/i, '') : '';
+  // A managed page moved into a notes folder is still that page.
+  if (note.author !== 'wiki-curator' &&
+      isProjectNotesFolder(relative.replace(/^Archive\//, '').split('/').slice(0, -1).join('/'))) return;
   const path = /^(?:Archive\/)?(Wiki\/Projects\/[^/]+)\/(.+)$/.exec(relative);
   const folder = path ? prefix + path[1] : undefined;
   // Managed pages keep their identity after a disk move, including scoped and replacement ids.

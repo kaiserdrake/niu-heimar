@@ -1,8 +1,8 @@
 import type { DomainName } from '../../types';
 import type { NoteDomain, NoteSummary, NoteTree, TreeNote } from '../../lib/vaultApi';
-import { isWikiRoot, noteStem } from '../../lib/noteImages';
+import { isProtectedWikiFolder, isWikiRoot, noteStem } from '../../lib/noteImages';
 
-import { defaultDomains, effectiveDomains, isPendingReview, normalizeView, type NoteScope, type ViewState } from '../../lib/notesView';
+import { ALL_DOMAINS, defaultDomains, effectiveDomains, isPendingReview, normalizeView, type NoteScope, type ViewState } from '../../lib/notesView';
 
 export type Scope = NoteScope;
 export type Filter = 'all' | 'proposals' | 'notes' | 'review';
@@ -157,6 +157,69 @@ export interface BuiltRows {
   reviewOnly: number;
   /** Conflicted notes that scope/type/status/search currently hide. */
   hiddenConflicts: number;
+}
+
+export interface MobileTreeNode {
+  key: string;
+  label: string;
+  kind: 'domain' | 'project' | 'folder';
+  /** Notes here and in every node below. */
+  count: number;
+  children: MobileTreeNode[];
+  notes: TreeNote[];
+}
+
+/**
+ * The mobile list: domain, then folder, with each project's folders gathered under the project.
+ * The session's domain comes first, and within a domain `Notes`, other folders, then projects.
+ */
+export function buildMobileTree(notes: TreeNote[], activeDomain: DomainName): MobileTreeNode[] {
+  const order: string[] = [activeDomain, ...ALL_DOMAINS.filter((d) => d !== activeDomain), 'UNSORTED'];
+  const roots: MobileTreeNode[] = [];
+  const child = (list: MobileTreeNode[], parent: string, label: string, kind: MobileTreeNode['kind']) => {
+    const key = `${parent}/${kind === 'project' ? 'project:' : ''}${label}`;
+    let node = list.find((n) => n.key === key);
+    if (!node) list.push((node = { key, label, kind, count: 0, children: [], notes: [] }));
+    node.count++;
+    return node;
+  };
+  for (const note of notes) {
+    let node = child(roots, '', note.domain === 'UNASSIGNED' ? 'UNSORTED' : note.domain, 'domain');
+    let folder = noteFolder(note);
+    const project = note.domain === 'UNASSIGNED' ? null : /^Wiki\/Projects\/([^/]+)(?:\/(.*))?$/i.exec(folder);
+    if (project) {
+      node = child(node.children, node.key, project[1], 'project');
+      folder = project[2] ?? '';
+    }
+    for (const part of folder.split('/').filter(Boolean)) node = child(node.children, node.key, part, 'folder');
+    node.notes.push(note);
+  }
+  const rank = (n: MobileTreeNode) => (n.kind === 'project' ? 2 : n.label === 'Notes' ? 0 : 1);
+  const sort = (list: MobileTreeNode[]) => {
+    list.sort((a, b) => a.kind === 'domain'
+      ? order.indexOf(a.label) - order.indexOf(b.label)
+      : rank(a) - rank(b) || a.label.localeCompare(b.label));
+    for (const node of list) {
+      node.notes.sort((a, b) => a.title.localeCompare(b.title));
+      sort(node.children);
+    }
+  };
+  sort(roots);
+  return roots;
+}
+
+/**
+ * Folders a note can be moved to. Every project offers its `notes` folder, even before it exists:
+ * the move creates it.
+ */
+export function noteMoveTargets(folders: string[]): string[] {
+  const targets = new Map(folders.map((folder) => [folder.toLowerCase(), folder]));
+  for (const folder of folders) {
+    const project = /^Wiki\/Projects\/[^/]+/i.exec(folder)?.[0];
+    const notes = `${project}/notes`;
+    if (project && !targets.has(notes.toLowerCase())) targets.set(notes.toLowerCase(), notes);
+  }
+  return [...targets.values()].filter((folder) => !isProtectedWikiFolder(folder)).sort();
 }
 
 const matchesQuery = (n: TreeNote, query: string, hits: Set<string> | undefined) =>

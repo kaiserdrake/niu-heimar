@@ -135,7 +135,9 @@ export function readAttachment(store: VaultFileStore, domain: DomainName, file: 
   const root = fs.realpathSync.native(store.getVaultDir());
   const relative = (p: string) => path.relative(root, p).split(path.sep).join('/');
   const local = folder.replace(/^Archive\//, '');
-  const preferred = [folder, local].flatMap(dir => [dir + '/Assets', dir]).concat('Assets');
+  // A note filed under its project still finds what it linked while it sat in Notes.
+  const inbox = /^Wiki\/Projects\/[^/]+\/notes(?:\/|$)/i.test(local) ? ['Notes/Assets'] : [];
+  const preferred = [folder, local].flatMap(dir => [dir + '/Assets', dir]).concat(inbox, 'Assets');
   const explicit = source && matches.filter(p => relative(p) === source || relative(p).endsWith('/' + source));
   const target = (explicit && explicit.length === 1 && explicit[0]) ||
     preferred.map(dir => matches.find(p => relative(p) === domain + '/' + dir + '/' + file)).find(Boolean) ||
