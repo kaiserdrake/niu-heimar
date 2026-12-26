@@ -1,7 +1,7 @@
 import { revisionKey, canCompare } from '../../lib/noteAutosave';
 import { noteImages, resolveWikilink } from '../../lib/noteImages';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Check, ChevronDown, ChevronRight, Loader2, Pencil, Search } from 'lucide-react';
+import { AlertTriangle, ArchiveRestore, ArrowLeft, Check, ChevronDown, ChevronRight, Loader2, Pencil, Search } from 'lucide-react';
 import { useNoteSearch } from '../../hooks/useNoteSearch';
 import { markNoteSearchTargetInteracted } from '../../lib/noteSearch';
 import { NoteSearchBar } from './NoteSearchBar';
@@ -22,7 +22,7 @@ import { TerminalContextMenu } from '../TerminalContextMenu';
 import type { ToastItem } from '../Toast';
 import { Markdown } from './Markdown';
 import {
-  archiveProposal, markNoteSeen, MemoryTypeChip, NoteStatusChip, restoreProposal, staleLabel, useMemoryStaleness,
+  markNoteSeen, MemoryTypeChip, NoteStatusChip, restoreProposal, staleLabel, useMemoryStaleness,
 } from './NotesTree';
 import { isLocal } from './noteRows';
 
@@ -378,11 +378,9 @@ export function NoteReader({
     }
   };
 
-  const toggleArchive = async () => {
+  const restore = async () => {
     setBusy(true);
-    const next = archived
-      ? await restoreProposal(current, local ? sessionId : undefined, notify)
-      : await archiveProposal(current, notify);
+    const next = await restoreProposal(current, local ? sessionId : undefined, notify);
     setBusy(false);
     // The reader may have moved on to another note while this was out.
     if (!next || noteRef.current?.id !== next.id) return;
@@ -520,16 +518,16 @@ export function NoteReader({
           >
             <Search className="w-3 h-3" /> Find
           </button>
-          {(archived || (current.isProposal && current.domain !== 'UNASSIGNED')) && (
+          {archived && (
             <button
               type="button"
-              onClick={() => void toggleArchive()}
+              onClick={() => void restore()}
               disabled={busy || deleted}
               className={button}
-              style={{ color: archived ? t.cyan : t.textSecondary, border: `1px solid ${t.border}` }}
+              style={{ color: t.cyan, border: `1px solid ${t.border}` }}
             >
-              {archived ? <ArchiveRestore className="w-3 h-3" /> : <Archive className="w-3 h-3" />}
-              {archived ? 'Restore' : 'Archive'}
+              <ArchiveRestore className="w-3 h-3" />
+              Restore
             </button>
           )}
           {current.isProposal && (

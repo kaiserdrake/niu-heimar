@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import Fastify from 'fastify';
 import { extractNoteLinks } from '../src/vault/noteLinks.js';
 import { registerVaultRoutes } from '../src/vault/routes.js';
-import { doc, SESSIONS, setup } from './vaultHelpers.js';
+import { archiveOnDisk, doc, SESSIONS, setup } from './vaultHelpers.js';
 
 test('extracts rendered note targets and ignores code, images and attachments', () => {
   const markdown = [
@@ -44,7 +44,7 @@ test('graph is guarded, includes archives and omits trash, unsorted WORK data an
   e.put('loose.md', doc({ id: 'loose' }, '[[loose-target]]'));
   e.vault.reconcile();
   const archive = e.vault.create({ title: 'Archive me', domain: 'WORK', folder: '', isProposal: true });
-  e.vault.archive(archive.id);
+  archiveOnDisk(e, archive.id);
   const trash = e.vault.create({ title: 'Trash me', domain: 'WORK', folder: '', isProposal: false });
   e.vault.deleteNote(trash.id, 'WORK', trash.version);
   const get = (query: string) => app.inject({ url: '/api/vault/graph?' + query });

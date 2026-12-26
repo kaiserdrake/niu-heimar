@@ -4,7 +4,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import Fastify from 'fastify';
 import { registerVaultRoutes } from '../src/vault/routes.js';
-import { setup } from './vaultHelpers.js';
+import { archiveOnDisk, setup } from './vaultHelpers.js';
 
 const png = Buffer.from('89504e470d0a1a0a', 'hex');
 
@@ -71,7 +71,7 @@ test('dedup, reserved Assets, moves, archive and domain confinement', async (t) 
   const work = vault.create({ title: 'work', domain: 'WORK', folder: 'Notes', isProposal: false });
   assert.equal((await upload(png, 'PERSONAL', work.id)).statusCode, 403);
   assert.equal((await upload(png, 'WORK', work.id)).statusCode, 200);
-  vault.archive(note.id);
+  archiveOnDisk({ vault, vaultDir }, note.id);
   assert.equal((await upload()).statusCode, 409);
   assert.deepEqual((await get(url)).rawPayload, png);
 });
@@ -110,7 +110,7 @@ test('phone JPEG file drop at vault root resolves before and after archive, PERS
   for (const domain of ['WORK', 'EXTRAS']) {
     assert.equal((await e.get(url.replace('PERSONAL', domain))).statusCode, 404);
   }
-  e.vault.archive(e.note.id);
+  archiveOnDisk(e, e.note.id);
   assert.match(e.vault.detail(e.note.id).markdown, /!\[\[image.jpg\]\]/);
   assert.deepEqual((await e.get(url + '?folder=Archive%2FNotes')).rawPayload, jpeg);
   assert.ok(e.has('image.jpg'));

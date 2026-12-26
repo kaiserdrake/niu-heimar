@@ -330,9 +330,6 @@ export const confirmDeletes = (domain: DomainName, ids: string[]) =>
 export const dismissReturn = (domain: DomainName, id: string) =>
   hubFetch(notePath(id) + '/dismiss-return', { method: 'POST', body: JSON.stringify({ domain }) });
 
-export const archiveNote = (id: string, baseVersion: number) =>
-  writeNote(`${notePath(id)}/archive`, 'POST', { baseVersion });
-
 /** `sessionId` is linked only when none of the note's earlier sessions still exists. */
 export const restoreNote = (id: string, sessionId?: string, domain?: DomainName) =>
   writeNote(`${notePath(id)}/restore`, 'POST', { sessionId, domain });

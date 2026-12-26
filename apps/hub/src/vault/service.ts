@@ -3223,50 +3223,6 @@ export class VaultService {
     }
   }
 
-  public archive(id: string, baseVersion?: number): NoteDetail {
-    const note = this.movable(id, baseVersion);
-    if (!note.is_proposal) throw new VaultError(400, 'Only proposals can be archived');
-    if (isArchivedPath(note.rel_path)) throw new VaultError(409, 'This proposal is already archived');
-    this.relocate(note, archivedPath(note.rel_path));
-    this.emitUpdated(id, 'status');
-    return this.detail(id);
-  }
-
-  /** Proposals this session created, whatever their status: they go with the session. */
-  private ownedProposals(sessionId: string): Array<VaultNoteRecord & { rel_path: string }> {
-    const domain = this.options.sessionInfo?.(sessionId)?.domain;
-    const ids = this.db.db
-      .prepare("SELECT note_id FROM vault_note_links WHERE session_id = ? AND kind = 'created'")
-      .all(sessionId) as unknown as Array<{ note_id: string }>;
-    const owned: Array<VaultNoteRecord & { rel_path: string }> = [];
-    for (const { note_id } of ids) {
-      const note = this.row(note_id);
-      if (note && !note.deleted_at && note.is_proposal && note.rel_path && note.domain !== 'UNASSIGNED' &&
-          (!domain || note.domain === domain) && this.store.exists(note.rel_path)) {
-        owned.push(note as VaultNoteRecord & { rel_path: string });
-      }
-    }
-    return owned;
-  }
-
-  /** Moves every proposal the session created, regardless of status, into the vault trash. */
-  public deleteSessionProposals(sessionId: string): string[] {
-    if (this.detached()) return [];
-    const done: string[] = [];
-    for (const note of this.ownedProposals(sessionId)) {
-      try {
-        if (this.protected(note) || this.store.read(note.rel_path)?.sha !== note.disk_sha) continue;
-        const trashPath = this.store.trash(note.rel_path);
-        this.db.db.prepare('UPDATE vault_notes SET trash_path = ? WHERE id = ?').run(trashPath, note.id);
-        this.softDelete(note.id);
-        done.push(note.id);
-      } catch (err) {
-        this.log(`Could not delete proposal ${note.id}: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-    return done;
-  }
-
   public dismissReturn(id: string, domain: DomainName) {
     const n = this.row(id);
     if (!n?.deleted_at || n.domain !== domain || !n.returned_path || this.reported(n.returned_path) ||

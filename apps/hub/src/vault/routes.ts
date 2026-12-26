@@ -476,11 +476,6 @@ export function registerVaultRoutes(
     })
   );
 
-  app.post<{ Params: { id: string }; Body: { baseVersion?: number } | undefined }>(
-    '/api/vault/notes/:id/archive',
-    async (req, reply) => run(reply, () => ({ note: vault.archive(req.params.id, req.body?.baseVersion) }))
-  );
-
   app.get<{ Params: { id: string }; Querystring: { domain?: string } }>(
     '/api/vault/notes/:id/restore-preview',
     async (req, reply) => run(reply, () => vault.restorePreview(req.params.id, domainOf(req.query.domain)))

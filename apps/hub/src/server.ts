@@ -2704,11 +2704,6 @@ app.delete<{
   } catch (err) {
     app.log.warn({ err, sessionId: sess.id }, 'Could not clean up session attachments');
   }
-  try {
-    if (usesVault(sess)) vault.deleteSessionProposals(sess.id);
-  } catch (err) {
-    app.log.warn({ err, sessionId: sess.id }, 'Could not delete session proposals');
-  }
   db.deleteSession(sess.id);
   if (isRemoteSession(sess)) {
     try { removeRemoteLaunchFolder(sess.id); }
