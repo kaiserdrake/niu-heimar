@@ -100,11 +100,11 @@ test('migration waits for recent edits and resolves no content while the source 
   const source = e.vault.detail('wiki-p1');
   e.vault.save(source.id, source.version, source.markdown.replace('Existing summary.', 'Edited summary.'));
   assert.equal(migrateWiki(e.db, e.vault, project, e.clock.now).waitUntil, e.clock.now + 120_000);
-  e.vault.reportLiveSync('PERSONAL', true, [oldPath]);
+  e.vault.reportConflicts([oldPath]);
   e.clock.now += 121_000;
   assert.throws(() => migrateWiki(e.db, e.vault, project, e.clock.now), /needs attention/);
   assert.equal(e.has(`${folder}/log.md`), false);
-  e.vault.reportLiveSync('PERSONAL', false, [], [oldPath]);
+  e.vault.reportConflicts([], [oldPath]);
   assert.equal(migrateWiki(e.db, e.vault, project, e.clock.now).migrated, true);
   assert.match(e.vault.detail('wiki-p1').markdown, /Edited summary/);
 });

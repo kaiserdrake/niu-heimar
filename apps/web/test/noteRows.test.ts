@@ -87,16 +87,15 @@ test('every session may view every domain; PERSONAL never includes WORK by defau
   assert.deepEqual(effectiveDomains(['PERSONAL', 'EXTRAS'], 'WORK'), ['PERSONAL', 'EXTRAS']);
 });
 
-test('a PERSONAL session can explicitly select WORK; only selected domains are merged, listed and synced', () => {
+test('a PERSONAL session can explicitly select WORK; only selected domains are merged and listed', () => {
   const trees = new Map([
-    ['PERSONAL', { ...tree(note('p', 'PERSONAL'), shared), syncRunning: true }],
+    ['PERSONAL', tree(note('p', 'PERSONAL'), shared)],
     ['EXTRAS', tree(note('e', 'EXTRAS'), shared)],
-    ['WORK', { ...tree(note('w', 'WORK'), note('wa', 'WORK', true)), syncRunning: false, deleted: [{ id: 'dw', title: 'dw', relPath: 'Notes/dw.md', cameBack: false }] }],
+    ['WORK', { ...tree(note('w', 'WORK'), note('wa', 'WORK', true)), deleted: [{ id: 'dw', title: 'dw', relPath: 'Notes/dw.md', cameBack: false }] }],
   ] as const);
   const withWork = mergeTrees('PERSONAL', new Map(trees), ['PERSONAL', 'WORK']);
   assert.deepEqual(withWork.notes.map(n => n.id), ['p', 'loose', 'w']);
   assert.deepEqual(withWork.archived.map(n => n.id), ['wa']);
-  assert.deepEqual(withWork.sync, [{ domain: 'PERSONAL', running: true }, { domain: 'WORK', running: false }]);
   assert.deepEqual(withWork.deleted!.map(d => [d.id, d.domain]), [['dw', 'WORK']]);
   // WORK notes never carry the PERSONAL session's flags.
   assert.ok(!withWork.notes.find(n => n.id === 'w')!.inSession);
@@ -109,7 +108,6 @@ test('a PERSONAL session can explicitly select WORK; only selected domains are m
   const only = mergeTrees('PERSONAL', new Map(trees), ['WORK']);
   assert.deepEqual(only.notes.map(n => n.id), ['w']);
   assert.equal(only.home, 'WORK');
-  assert.deepEqual(only.sync, [{ domain: 'WORK', running: false }]);
   const onlyRows = build(only, viewFromFilter('all', 'all'), '', undefined, false, {}).rows;
   assert.ok(!onlyRows.some(r => r.type === 'group'));
   assert.deepEqual(onlyRows.filter(r => r.type === 'note').map(r => r.note.id), ['w']);
@@ -184,25 +182,20 @@ test('view storage: defaults, legacy seed, malformed and denied storage', () => 
   assert.doesNotThrow(() => saveView('sidebar', 'WORK', view));
 });
 
-test('mergeTrees merges Trash and sync state over selected domains only, tagging each item', () => {
+test('mergeTrees merges Trash over selected domains only, tagging each item', () => {
   const gone = (id: string, relPath: string) => ({ id, title: id, relPath, cameBack: false });
-  const withTrash = (n: TreeNote, deleted: NoteTree['deleted'], syncRunning?: boolean): NoteTree => ({ ...tree(n), deleted, syncRunning });
+  const withTrash = (n: TreeNote, deleted: NoteTree['deleted']): NoteTree => ({ ...tree(n), deleted });
   const m = mergeTrees('PERSONAL', new Map([
-    ['PERSONAL', withTrash(note('p', 'PERSONAL'), [gone('d1', 'Notes/a.md'), gone('dup', 'Notes/z.md')], true)],
-    ['EXTRAS', withTrash(note('e', 'EXTRAS'), [gone('d2', 'Notes/a.md'), gone('dup', 'Notes/z.md')], false)],
-    ['WORK', withTrash(note('w', 'WORK'), [gone('dw', 'Notes/w.md')], true)],
+    ['PERSONAL', withTrash(note('p', 'PERSONAL'), [gone('d1', 'Notes/a.md'), gone('dup', 'Notes/z.md')])],
+    ['EXTRAS', withTrash(note('e', 'EXTRAS'), [gone('d2', 'Notes/a.md'), gone('dup', 'Notes/z.md')])],
+    ['WORK', withTrash(note('w', 'WORK'), [gone('dw', 'Notes/w.md')])],
   ]));
   assert.deepEqual(m.deleted!.map((d) => [d.id, d.domain]), [['d1', 'PERSONAL'], ['dup', 'PERSONAL'], ['d2', 'EXTRAS']]);
-  assert.deepEqual(m.sync, [{ domain: 'PERSONAL', running: true }, { domain: 'EXTRAS', running: false }]);
   const w = mergeTrees('WORK', new Map([
-    ['WORK', withTrash(note('w', 'WORK'), [gone('dw', 'Notes/w.md')], true)],
-    ['PERSONAL', withTrash(note('p', 'PERSONAL'), [gone('d1', 'Notes/a.md')], true)],
+    ['WORK', withTrash(note('w', 'WORK'), [gone('dw', 'Notes/w.md')])],
+    ['PERSONAL', withTrash(note('p', 'PERSONAL'), [gone('d1', 'Notes/a.md')])],
   ]));
   assert.deepEqual(w.deleted!.map((d) => d.id), ['dw', 'd1']);
-  assert.deepEqual(w.sync, [{ domain: 'WORK', running: true }, { domain: 'PERSONAL', running: true }, { domain: 'EXTRAS', running: null }]);
-  // A domain that failed to load is reported as unknown, not as stopped.
-  const partial = mergeTrees('PERSONAL', new Map([['PERSONAL', withTrash(note('p', 'PERSONAL'), [], true)]]));
-  assert.deepEqual(partial.sync, [{ domain: 'PERSONAL', running: true }, { domain: 'EXTRAS', running: null }]);
 });
 
 test('For review spans unselected domains, ignores filters, and is the same in a WORK session', () => {

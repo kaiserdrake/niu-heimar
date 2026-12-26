@@ -145,6 +145,7 @@ import { useIsMobile, useMobileViewportHeight, useVirtualKeyboardOpen } from './
 import { MobileHeader } from './components/mobile/MobileHeader';
 import { MobileNavBar, type MobileNavId } from './components/mobile/MobileNavBar';
 import { MobileDrawer } from './components/mobile/MobileDrawer';
+import { MobileNotesView } from './components/mobile/MobileNotesView';
 import { MobileSessionsList, type MobileSessionAttention } from './components/mobile/MobileSessionsList';
 
 // Secondary views/panes are code-split: they load on first use instead of in the initial bundle.
@@ -396,6 +397,7 @@ export default function App() {
     if (activeNav === 'notes') setNotesVisited(true);
   }, [activeNav]);
 
+  const isMobile = useIsMobile();
   const activeNavRef = useRef(activeNav);
   activeNavRef.current = activeNav;
   const [selectedAutomationId, setSelectedAutomationId] = useState<string | null>(initialRoute.initialAutomationId);
@@ -1104,10 +1106,16 @@ export default function App() {
     setNotesTarget({ ...request, seq: ++notesTargetSeqRef.current });
   };
 
+  /** The mobile layout is read-only, so requests to edit a note open its reader there. */
+  const openNoteForEditing = (noteId: string) => {
+    if (isMobile) openNotesView({ noteId });
+    else openNoteEditor(noteId);
+  };
+
   const openQuickBookmarkedNote = () => {
     const noteId = getPrimaryBookmarkedNote(activeDomainRef.current);
     if (!noteId) return flashPill('No bookmarked note. Right-click a note and choose Bookmark.');
-    openNoteEditor(noteId);
+    openNoteForEditing(noteId);
   };
 
   const openProposalSession = (proposalSessionId?: string | null) => {
@@ -4136,7 +4144,6 @@ export default function App() {
     return dynamic;
   }, [runtime.commands, allPaletteCommands, paletteQuery, researchTopics, dispatchResearchCommand, automations, triggerAutomationById]);
 
-  const isMobile = useIsMobile();
   const keyboardOpen = useVirtualKeyboardOpen();
   const mobileVh = useMobileViewportHeight();
   const sessionDomain = selectedSession?.workspace_mode === 'directory' ? selectedSession.project_domain : sessionProject?.domain;
@@ -4166,7 +4173,7 @@ export default function App() {
   }, [activeNav]);
 
   const mobileNav: MobileNavId =
-    activeNav === 'workspace' || activeNav === 'research' || activeNav === 'usage'
+    activeNav === 'workspace' || activeNav === 'notes' || activeNav === 'research' || activeNav === 'usage'
       ? activeNav
       : 'workspace';
 
@@ -4577,6 +4584,20 @@ export default function App() {
                 />
               </div>
             </TerminalSendContext.Provider>
+          )}
+
+          {mobileNav === 'notes' && (
+            <MobileNotesView
+              activeDomain={activeDomain}
+              sessionId={notesSessionId}
+              sessions={vaultSessions}
+              target={notesTarget}
+              onTargetHandled={() => setNotesTarget(null)}
+              onLock={lockNow}
+              notify={notify}
+              fontSize={fontSize}
+              t={t}
+            />
           )}
 
           {mobileNav === 'research' && (
@@ -6725,7 +6746,7 @@ export default function App() {
         </div>
       )}
 
-      {hasPageNotes && pageNotesOpen && (
+      {!isMobile && hasPageNotes && pageNotesOpen && (
         <NotesSidebar
           domain={activeDomain}
           sessionId={notesSessionId || undefined}
@@ -6737,7 +6758,9 @@ export default function App() {
         />
       )}
 
-      <NoteWindowLayer activeDomain={activeDomain} sessionId={activeSessionId || undefined} notifyError={notifyError} t={t} fontSize={fontSize} fontFamily={activeFontStack} />
+      {!isMobile && (
+        <NoteWindowLayer activeDomain={activeDomain} sessionId={activeSessionId || undefined} notifyError={notifyError} t={t} fontSize={fontSize} fontFamily={activeFontStack} />
+      )}
       <PluginWindowLayer domain={activeDomain} sessionId={activeSessionId || undefined} t={t} />
       {proposalToast && (proposalToast.domain === 'UNASSIGNED' || proposalToast.domain === activeDomain) && (
         <div
@@ -6820,7 +6843,7 @@ export default function App() {
           onSelectResearchTopic={(id) => dispatchResearchCommand(id)}
           onStartResearchQuery={(q) => dispatchResearchCommand(q)}
           onOpenNote={(noteId, line) => openNotesView({ noteId, line })}
-          onEditNote={(noteId) => openNoteEditor(noteId)}
+          onEditNote={openNoteForEditing}
           onClose={() => {
             setPaletteOpen(false);
             setPaletteMode('commands');

@@ -9,6 +9,8 @@ export interface MobileHeaderProps {
   statusPulse?: boolean;
   onMenuClick?: () => void;
   menuAriaLabel?: string;
+  /** Replaces the menu icon, e.g. with a back arrow. */
+  menuIcon?: React.ReactNode;
   menuAttentionDot?: string | null;
   onTitleClick?: () => void;
   rightActions?: React.ReactNode;
@@ -22,6 +24,7 @@ export function MobileHeader({
   statusPulse = false,
   onMenuClick,
   menuAriaLabel = 'Open menu',
+  menuIcon,
   menuAttentionDot,
   onTitleClick,
   rightActions,
@@ -78,7 +81,7 @@ export function MobileHeader({
             className="relative w-10 h-10 shrink-0 rounded-md flex items-center justify-center niu-hover-surface active:opacity-80 transition-opacity"
             style={{ color: t.textPrimary }}
           >
-            <Menu size={20} strokeWidth={1.8} />
+            {menuIcon ?? <Menu size={20} strokeWidth={1.8} />}
             {menuAttentionDot && (
               <span
                 aria-hidden="true"

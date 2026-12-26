@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import type { VaultFileStore } from '../vaultfs.js';
 
-/** LiveSync truncates in place and can restore an old mtime. Observe size and
+/** A writer can truncate in place and restore an old mtime. Observe size and
  * ctime too, including across the read, before trusting a snapshot. */
 export class FileSettle {
   private seen = new Map<string, { signature: string; due: number }>();

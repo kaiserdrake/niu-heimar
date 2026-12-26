@@ -902,6 +902,13 @@ export class HubDatabase {
         PRIMARY KEY (note_id, session_id)
       );
     `);
+    // Once, on the upgrade away from LiveSync: remember which conflict reports it left behind.
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'vault_legacy_conflicts'").get()) {
+      this.db.exec(`
+        CREATE TABLE vault_legacy_conflicts (rel_path TEXT PRIMARY KEY);
+        INSERT INTO vault_legacy_conflicts SELECT rel_path FROM vault_sync_conflicts;
+      `);
+    }
     if (!this.db.prepare('PRAGMA table_info(vault_decisions)').all().some(col => col.name === 'project_id')) {
       this.db.exec('ALTER TABLE vault_decisions ADD COLUMN project_id TEXT');
     }

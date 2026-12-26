@@ -30,7 +30,6 @@ export interface NoteSummary {
   author: string;
   updatedAt: string;
   conflict: boolean;
-  syncRunning?: boolean;
   statusWarning?: boolean;
   archived: boolean;
 }
@@ -69,7 +68,6 @@ export interface DeletedNote {
 }
 
 export interface NoteTree {
-  syncRunning?: boolean;
   /** `sourceDomain` is set when trees are merged. */
   pendingDeletes?: Array<NoteSummary & { sourceDomain?: DomainName }>;
   deleted?: DeletedNote[];
