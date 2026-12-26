@@ -1,8 +1,13 @@
 export const WIKI_FOLDER = 'Wiki/Projects';
 export const isWikiFolder = (folder: string) => /^wiki(?:\/|$)/i.test(folder);
-export const isProtectedWikiFolder = (folder: string) => /^wiki(?:\/projects(?:\/|$)|$)/i.test(folder);
+/** `Wiki/Projects/<project>/notes` holds ordinary notes, not wiki pages. */
+export const isProjectNotesFolder = (folder: string) => /^Wiki\/Projects\/[^/]+\/notes(?:\/|$)/i.test(folder);
+export const isProtectedWikiFolder = (folder: string) =>
+  /^wiki(?:\/projects(?:\/|$)|$)/i.test(folder) && !isProjectNotesFolder(folder);
 export const isProjectProposalFolder = (folder: string) => /^Wiki\/Projects\/[^/]+\/proposals$/i.test(folder);
 export const isProposalFolder = (folder: string) => /^Proposals(?:\/|$)/i.test(folder) || isProjectProposalFolder(folder);
+/** Folders under a project that the hub files into and the wiki never owns. */
+export const isProjectFiledFolder = (folder: string) => isProjectProposalFolder(folder) || isProjectNotesFolder(folder);
 
 export type WikiSpecPath = `specs/${string}`;
 export type WikiModulePath = `modules/${string}`;

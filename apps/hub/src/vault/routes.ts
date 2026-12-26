@@ -215,6 +215,19 @@ export function registerVaultRoutes(
       run(reply, () => vault.dismissReturn(params.id, domainOf(body?.domain)))
   );
 
+  // Files loose agent-written project notes. GET previews; POST moves only the previewed
+  // entries it is sent. A session sees and moves only its own domain.
+  const migrationScope = (sessionId: unknown, domain: unknown) => typeof sessionId === 'string'
+    ? deps.sessionInfo(sessionId)!.domain : domain === undefined ? undefined : domainOf(domain);
+  app.get<{ Querystring: { domain?: string; sessionId?: string } }>(
+    '/api/vault/migrations/project-notes', async ({ query }, reply) =>
+      run(reply, () => vault.previewProjectNotes(migrationScope(query.sessionId, query.domain))));
+  app.post<{ Querystring: { domain?: string; sessionId?: string };
+    Body: { moves?: unknown; domain?: unknown; sessionId?: unknown } | undefined }>(
+    '/api/vault/migrations/project-notes', async ({ query, body }, reply) =>
+      run(reply, () => vault.migrateProjectNotes(body?.moves,
+        migrationScope(query.sessionId ?? body?.sessionId, query.domain ?? body?.domain))));
+
   app.post<{ Body: Record<string, unknown> }>('/api/vault/notes/upload', async (req, reply) =>
     run(reply, () => {
       const body = req.body ?? {};

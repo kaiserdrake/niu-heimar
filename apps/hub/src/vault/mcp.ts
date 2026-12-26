@@ -6,7 +6,7 @@ import { vaultBuiltin } from '../mcp/builtins.js';
 import type { MemoryType } from '../types.js';
 import { isDomain } from '../vaultfs.js';
 import type { MemorySearchInput, VaultRetrievalService } from './retrieval.js';
-import { WIKI_WRITE_PROTECTED, VaultError, type SessionInfo, type VaultService } from './service.js';
+import { AGENT_AUTHOR, WIKI_WRITE_PROTECTED, VaultError, type SessionInfo, type VaultService } from './service.js';
 
 const string = { type: 'string' };
 const tool = (name: string, properties: Record<string, object>, required = Object.keys(properties)) =>
@@ -106,7 +106,7 @@ function call(vault: VaultService, session: SessionInfo, name: string, args: Rec
   if (name === 'create_note') {
     const folder = args.folder === undefined ? '' : text('folder');
     const row = vault.create({ domain, sessionId: session.id, title: text('title'), markdown: text('markdown'),
-      isProposal: args.isProposal === true, folder });
+      isProposal: args.isProposal === true, folder, author: AGENT_AUTHOR });
     return vault.detail(row.id);
   }
   // Resolve former paths through the index and keep the session's active-note scope.

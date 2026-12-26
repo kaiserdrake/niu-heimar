@@ -1,4 +1,48 @@
+import path from 'node:path';
+
 const attachment = /\.(?:png|jpe?g|gif|webp|heic|heif|pdf|mp4|mov|mp3|m4a|wav)$/i;
+
+/**
+ * Rewrites the relative `](target)` links and `[ref]: target` definitions of text that sat in
+ * `fromDir` and now sits in `toDir` (vault-relative). `moved` says where the file a link named is
+ * now; undefined leaves the link alone. Code and wikilinks are never touched.
+ */
+export function rebaseLinks(markdown: string, fromDir: string, toDir: string,
+  moved: (file: string) => string | undefined): string {
+  const rebase = (target: string): string => {
+    if (target.startsWith('<')) return `<${rebase(target.slice(1, -1))}>`;
+    const [, raw, fragment = ''] = /^([^#]*)(#.*)?$/.exec(target)!;
+    if (!raw || /^(?:[a-z][a-z0-9+.-]*:|\/)|\\/i.test(raw)) return target;
+    let decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      // A literal percent sign in a file name.
+    }
+    const file = path.posix.join(fromDir, decoded);
+    const next = file.startsWith('..') ? undefined : moved(file);
+    if (next === undefined || path.posix.join(toDir, decoded) === next) return target;
+    return encodeURI(path.posix.relative(toDir, next))
+      .replace(/[()#?]/g, char => '%' + char.charCodeAt(0).toString(16).toUpperCase()) + fragment;
+  };
+  let fence = '';
+  return markdown.split('\n').map(line => {
+    const delimiter = /^\s*(`{3,}|~{3,})(.*)$/.exec(line.replace(/\r$/, ''));
+    if (fence) {
+      if (delimiter && delimiter[1].startsWith(fence) && !delimiter[2].trim()) fence = '';
+      return line;
+    }
+    if (delimiter) {
+      fence = delimiter[1];
+      return line;
+    }
+    const definition = /^( {0,3}\[[^\]^]+\]:[ \t]+)(<[^<>]*>|\S+)([\s\S]*)$/.exec(line);
+    if (definition) return definition[1] + rebase(definition[2]) + definition[3];
+    return line.replace(
+      /(`+)[\s\S]*?\1|(\]\()(<[^<>]*>|(?:[^()\s]|\([^()\s]*\))+)(?=(?:\s+(?:"[^"]*"|'[^']*'))?\s*\))/g,
+      (match, code, open: string, target: string) => code ? match : open + rebase(target));
+  }).join('\n');
+}
 
 function markdownTarget(href: string): string {
   if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href) || !/\.md(?:#.*)?$/i.test(href)) return '';

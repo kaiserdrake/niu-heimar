@@ -26,12 +26,12 @@ import {
 } from '../vaultfs.js';
 import { aliasesOf, tagsOf, buildNote, normalizeBody, parseNote, patchFields, patchLocation, type ParsedNote } from './frontmatter.js';
 import { markMigrated, migrateVaultLayout, needsMigration } from './migrate.js';
-import { extractNoteLinks } from './noteLinks.js';
+import { extractNoteLinks, rebaseLinks } from './noteLinks.js';
 import { FileSettle } from './settle.js';
 import { VaultWatcher } from './watcher.js';
 import { WIKI_CURATOR_ROLE } from '../routing.js';
 import { refreshWikiProposals, wikiSections, type WikiPageLink } from './wikiPage.js';
-import { WIKI_FOLDER, isProjectProposalFolder, isProposalFolder, isProtectedWikiFolder, isWikiFolder, wikiAdrNumber, wikiIdentity, wikiPageGeneration, wikiPageId,
+import { WIKI_FOLDER, isProjectFiledFolder, isProjectNotesFolder, isProjectProposalFolder, isProposalFolder, isProtectedWikiFolder, isWikiFolder, wikiAdrNumber, wikiIdentity, wikiPageGeneration, wikiPageId,
   isWikiSpec, validWikiSpecPath, wikiMigrationMove, wikiPaths, wikiProjectFolder, type WikiPath } from './wikiLayout.js';
 import { backfillMemoryIndex, removeNoteMemoryIndex, syncNoteMemoryIndex } from './memoryIndexer.js';
 import { compileMemoryIndex } from './memoryIndex.js';
@@ -39,6 +39,7 @@ import { compileMemoryIndex } from './memoryIndex.js';
 import type { AutomationNoteInput, RevisionSource } from './types.js';
 
 export type WikiProject = { id: string; domain: DomainName; name: string; machineId: string };
+export type ProjectNoteMove = { id: string; from: string; to: string };
 
 function wikiFileId(note: Pick<VaultNoteRecord, 'id' | 'author' | 'domain' | 'project_id' | 'is_proposal'>): string {
   if (!note.is_proposal && note.author === WIKI_CURATOR_ROLE && note.project_id && note.id === `${wikiPageId(note.project_id)}/${note.domain}`) {
@@ -326,6 +327,8 @@ function extractMemoryMeta(
 }
 
 const UI_AUTHOR = 'kaiserdrake';
+/** Stamped on a file that names no author, and on notes created through the session's vault MCP. */
+export const AGENT_AUTHOR = 'agent';
 const COALESCE_MS = 10_000;
 const DAY_MS = 24 * 60 * 60_000;
 const KEEP_ALL_MS = 30 * DAY_MS;
@@ -578,17 +581,22 @@ export class VaultService {
       .get(rel) as unknown as VaultNoteRecord | undefined;
   }
 
-  private oldProposalPaths(id: string, domain: NoteDomain): string[] {
-    const paths = (this.db.db.prepare('SELECT rel_path FROM vault_old_paths WHERE note_id = ? ORDER BY rowid')
-      .all(id) as Array<{ rel_path: string }>).map(row => row.rel_path)
-      .filter(rel => domainOfPath(rel) === domain && !isProjectProposalFolder(folderOfPath(rel)));
+  private everyPath(id: string): string[] {
+    return (this.db.db.prepare('SELECT rel_path FROM vault_old_paths WHERE note_id = ? ORDER BY rowid')
+      .all(id) as Array<{ rel_path: string }>).map(row => row.rel_path);
+  }
+
+  /** Where a filed note was before the hub moved it under its project. */
+  private formerPaths(id: string, domain: NoteDomain): string[] {
+    const paths = this.everyPath(id)
+      .filter(rel => domainOfPath(rel) === domain && !isProjectFiledFolder(folderOfPath(rel)));
     return [...new Set(paths.flatMap(rel => isArchivedPath(rel) ? [rel, restoredPath(rel)] : [rel]))];
   }
 
   public proposalEditPath(id: string): string | undefined {
     const note = this.row(id);
     if (!note?.is_proposal || !isProjectProposalFolder(note.folder)) return;
-    return this.oldProposalPaths(id, note.domain)
+    return this.formerPaths(id, note.domain)
       .find(rel => /^Proposals(?:\/|$)/i.test(folderOfPath(rel)) && !isArchivedPath(rel) &&
         !this.rowByPath(rel) && !this.store.exists(rel));
   }
@@ -600,9 +608,10 @@ export class VaultService {
     const domain = domainOfPath(rel);
     if (!isDomain(domain) || !rel.toLowerCase().endsWith('.md')) return;
     const matches = this.db.db.prepare(`SELECT DISTINCT n.* FROM vault_old_paths p JOIN vault_notes n ON n.id = p.note_id
-      WHERE p.rel_path IN (?, ?) AND n.domain = ? AND n.deleted_at IS NULL AND n.is_proposal = 1`)
+      WHERE p.rel_path IN (?, ?) AND n.domain = ? AND n.deleted_at IS NULL`)
       .all(rel, isArchivedPath(rel) ? rel : archivedPath(rel), domain) as unknown as VaultNoteRecord[];
-    const filed = matches.filter(note => isProjectProposalFolder(note.folder));
+    const filed = matches.filter(note => note.is_proposal ? isProjectProposalFolder(note.folder)
+      : note.author !== WIKI_CURATOR_ROLE && isProjectNotesFolder(note.folder));
     if (filed.length === 1) return filed[0];
   }
 
@@ -1191,8 +1200,11 @@ export class VaultService {
     }
     const namedCopy = /\.(?:sync-)?conflict-[^/]*\.md$/i.test(rel);
     const unchanged = known && !known.deleted_at && !known.header_error && known.disk_sha === file.sha;
+    // An untouched note stays where it is: existing notes move only through migrateProjectNotes.
+    const idle = Boolean(unchanged && known.repair_at == null);
     const finish = (note: VaultNoteRecord, announce = true) => {
-      const result = !context.boot && !context.rebuilding ? this.fileProjectProposal(note) : note;
+      const result = !context.boot && !context.rebuilding && (note.is_proposal || !idle)
+        ? this.fileProjectNote(note) : note;
       if (announce && result.rel_path !== note.rel_path) this.emitUpdated(note.id, 'migration');
       return result;
     };
@@ -1246,10 +1258,13 @@ export class VaultService {
     const replaced = Boolean(known && metaId && metaId !== known.id && (known.deleted_at ||
       (incomingWiki && oldWiki && incomingWiki.page === oldWiki.page && incomingWiki.generation > oldWiki.generation)));
     const filed = !context.rebuilding && !context.restoring && (!known || replaced) && !namedCopy &&
-      metaId && !isProjectProposalFolder(folder) ? this.row(metaId) : undefined;
-    if (filed?.is_proposal && filed.domain === domain && isProjectProposalFolder(filed.folder) &&
-        this.oldProposalPaths(filed.id, domain).includes(rel)) {
-      return this.redirectProposalEdit(filed, rel, file.sha, parsed, context.sessionId);
+      metaId && !isProjectFiledFolder(folder) ? this.row(metaId) : undefined;
+    // A deleted or moved-away note is not redirected: its file arriving in Notes is a move back.
+    if (filed && filed.domain === domain && (filed.is_proposal ? isProjectProposalFolder(filed.folder)
+          : folder === 'Notes' && isProjectNotesFolder(filed.folder) && this.agentWritten(filed) &&
+            !filed.deleted_at && filed.rel_path && this.store.exists(filed.rel_path)) &&
+        this.formerPaths(filed.id, domain).includes(rel)) {
+      return this.redirectIntakeEdit(filed, rel, file.sha, parsed, context.sessionId);
     }
     const indexed = !known && !namedCopy && !context.rebuilding && metaId && isProjectProposalFolder(folder)
       ? this.row(metaId) : undefined;
@@ -1331,7 +1346,7 @@ export class VaultService {
     const updatedAt = prior
       ? changed ? iso(undefined, context.boot ? file.mtimeMs : this.now()) : prior.updated_at
       : iso(text(meta.updated_at) || undefined, file.mtimeMs);
-    const author = prior?.author ?? (text(meta.author) || 'agent');
+    const author = prior?.author ?? (text(meta.author) || AGENT_AUTHOR);
     const id = prior?.id ?? this.unusedId(metaId, rel);
     const writer = context.sessionId ? this.options.sessionInfo?.(context.sessionId) : undefined;
     // Before the origin column existed, only the session links were recorded.
@@ -1491,7 +1506,7 @@ export class VaultService {
     return note;
   }
 
-  private redirectProposalEdit(note: VaultNoteRecord, rel: string, sha: string, edit: ParsedNote,
+  private redirectIntakeEdit(note: VaultNoteRecord, rel: string, sha: string, edit: ParsedNote,
     sessionId?: string): VaultNoteRecord | undefined {
     const target = note.rel_path!;
     if (edit.error || this.reported(rel) || this.protected(note)) return undefined;
@@ -1510,7 +1525,9 @@ export class VaultService {
         !file || file.sha !== current.disk_sha || this.store.read(rel)?.sha !== sha) return undefined;
     const previous = parseNote(file.raw);
     if (previous.error) return undefined;
-    const { meta, body } = edit;
+    const { meta } = edit;
+    const body = note.is_proposal ? edit.body : rebaseLinks(edit.body, path.posix.dirname(rel),
+      path.posix.dirname(target), file => this.linkedFile(file, known => known === rel ? target : known));
     const title = text(meta.title).replace(/\s*\n\s*/g, ' ') || current.title;
     const tags = Object.hasOwn(meta, 'tags') ? JSON.stringify(tagsOf(meta.tags)) : current.tags_json;
     const aliases = Object.hasOwn(meta, 'aliases') ? JSON.stringify(aliasesOf(meta.aliases, title)) : current.aliases_json;
@@ -1796,7 +1813,7 @@ export class VaultService {
         this.guard(() => void this.rebuildProjectMemoryIndex(d, pid));
       }
     }
-    const note = this.fileProjectProposal(this.row(next.id)!);
+    const note = this.fileProjectNote(this.row(next.id)!);
     this.emitUpdated(note.id, source);
     return this.row(note.id)!;
   }
@@ -1810,7 +1827,9 @@ export class VaultService {
   }
 
   private summary(note: VaultNoteRecord): NoteSummary {
-    const oldPaths = note.is_proposal && isProjectProposalFolder(note.folder) ? this.oldProposalPaths(note.id, note.domain) : [];
+    const oldPaths = (note.is_proposal ? isProjectProposalFolder(note.folder)
+      : note.author !== WIKI_CURATOR_ROLE && isProjectNotesFolder(note.folder))
+      ? this.formerPaths(note.id, note.domain) : [];
     return {
       id: note.id,
       relPath: note.rel_path ?? '',
@@ -2053,7 +2072,7 @@ export class VaultService {
     status?: ProposalStatus;
     tags?: string[];
     fileName?: string;
-    author?: typeof WIKI_CURATOR_ROLE | 'automation';
+    author?: typeof WIKI_CURATOR_ROLE | 'automation' | typeof AGENT_AUTHOR;
     agent?: boolean;
     wikiReplaces?: VaultNoteRecord[];
     wikiPath?: string;
@@ -2287,6 +2306,22 @@ export class VaultService {
       if (segment) reserved.add(segment.toLowerCase());
       else if (path.posix.dirname(note.rel_path) === root) reserved.add(path.posix.basename(note.rel_path, '.md').toLowerCase());
     }
+    const ownNotes: string[] = [];
+    const otherNotes = new Set<string>();
+    const notesProject = (rel: string) => domainOfPath(rel) === project.domain &&
+      isProjectNotesFolder(folderOfPath(rel)) ? folderOfPath(rel).split('/')[2] : undefined;
+    for (const { rel_path, project_id } of this.db.db.prepare(`SELECT rel_path, project_id FROM vault_notes
+      WHERE domain = ? AND is_proposal = 0 AND project_id IS NOT NULL AND rel_path IS NOT NULL ORDER BY rowid`)
+      .all(project.domain) as Array<{ rel_path: string; project_id: string }>) {
+      const name = notesProject(rel_path);
+      if (!name) continue;
+      if (project_id === project.id) ownNotes.push(name);
+      else otherNotes.add(name.toLowerCase());
+    }
+    // A folder left empty by a move is still this project's.
+    const formerNotes = (this.db.db.prepare(`SELECT p.rel_path FROM vault_old_paths p JOIN vault_notes n ON n.id = p.note_id
+      WHERE n.domain = ? AND n.project_id = ? AND n.is_proposal = 0`).all(project.domain, project.id) as
+      Array<{ rel_path: string }>).flatMap(row => notesProject(row.rel_path) ?? []);
     // Proposals can arrive before the first wiki page. Keep their allocated folder,
     // including when the only proposal is archived or in Trash.
     for (const { rel_path } of this.db.db.prepare(`SELECT rel_path FROM vault_notes
@@ -2296,13 +2331,20 @@ export class VaultService {
       const folder = path.posix.dirname(folderOfPath(rel_path));
       if (!reserved.has(path.posix.basename(folder).toLowerCase())) return folder;
     }
+    // Likewise a folder that so far holds only notes. A note moved into another
+    // project's folder must not claim it, so a shared folder needs the matching name.
+    for (const name of [...ownNotes, ...formerNotes]) {
+      const key = name.toLowerCase();
+      if (!reserved.has(key) && (!otherNotes.has(key) ||
+          [preferred, withMachine].some(candidate => candidate.toLowerCase() === key))) return `${WIKI_FOLDER}/${name}`;
+    }
     for (const candidate of [preferred, withMachine]) {
       if (!used.has(candidate.toLowerCase()) || reserved.has(candidate.toLowerCase())) continue;
       const folder = `${WIKI_FOLDER}/${candidate}`;
       const manual = this.wikiManualSpecs(project.domain, folder);
       if (manual.length && manual.every(note => !note.project_id || note.project_id === project.id)) return folder;
     }
-    for (const name of reserved) used.add(name);
+    for (const name of [...reserved, ...otherNotes]) used.add(name);
     let name = preferred;
     if (used.has(name.toLowerCase())) name = withMachine;
     for (let n = 2; used.has(name.toLowerCase()); n++) name = `${withMachine}-${n}`;
@@ -2515,7 +2557,7 @@ export class VaultService {
       if (this.settle.pending.has(note.rel_path)) throw new VaultError(409, 'File is still changing');
     }
     if (!note.deleted_at && note.is_proposal && isProjectProposalFolder(note.folder)) {
-      for (const rel of this.oldProposalPaths(note.id, note.domain)) {
+      for (const rel of this.formerPaths(note.id, note.domain)) {
         const file = this.store.read(rel);
         if (!file || parseNote(file.raw).meta.id !== note.id) continue;
         this.ingest(rel);
@@ -2696,6 +2738,8 @@ export class VaultService {
   }
 
   public renameFolder(domain: DomainName, from: string, to: string) {
+    // The hub files into this folder by name. Its subfolders are the user's.
+    if (/^Wiki\/Projects\/[^/]+\/notes$/i.test(from)) throw new VaultError(403, 'Protected folder');
     this.mutableFolder(domain, from);
     const target = this.userFolderTarget(domain, to);
     if (to.startsWith(from + '/')) throw new VaultError(400, 'Cannot move a folder inside itself');
@@ -2729,7 +2773,8 @@ export class VaultService {
       }
       fs.renameSync(src, dst);
     };
-    this.changeLocations(domain, changes, () => rename(from, to), () => rename(to, from));
+    this.changeLocations(domain, changes, () => rename(from, to), () => rename(to, from),
+      file => file.startsWith(prefix + '/') ? domain + '/' + to + file.slice(prefix.length) : file);
     this.foldersChanged(domain);
     return { folder: to };
   }
@@ -2759,8 +2804,9 @@ export class VaultService {
     const target = this.freeSibling(desired);
     this.changeLocations(destination, [{ note, rel, target }], () => {
       if (!this.store.move(rel, target)) throw new VaultError(409, 'Target already exists');
-    }, () => this.store.move(target, rel), source);
+    }, () => this.store.move(target, rel), file => file === rel ? target : file, source);
     this.watcher?.sync();
+    this.retargetLinks(destination, rel, target);
   }
 
   /** Patch at the original paths, then move once. Undo disk changes if the transaction fails. */
@@ -2769,9 +2815,11 @@ export class VaultService {
     changes: Array<{ note: VaultNoteRecord; rel: string; target: string }>,
     move: () => void,
     undoMove: () => void,
+    relocated: (file: string) => string,
     source: 'ui' = 'ui'
   ): void {
     const undo: Array<() => void> = [];
+    const rewritten: string[] = [];
     try {
       this.atomically(() => {
         const update = this.db.db.prepare(
@@ -2782,13 +2830,17 @@ export class VaultService {
           const file = this.store.read(rel);
           if (!file || file.sha !== note.disk_sha) throw new VaultError(409, 'Note changed on disk');
           const folder = folderOfPath(target);
-          const raw = patchLocation(file.raw, wikiFileId(note), domain, Boolean(note.is_proposal));
+          const patched = patchLocation(file.raw, wikiFileId(note), domain, Boolean(note.is_proposal));
+          // A proposal's text is what was approved, so it is never rewritten.
+          const raw = note.is_proposal ? patched : this.movedText(patched, rel, target, relocated);
           const sha = sha256(raw);
           if (Buffer.byteLength(raw) > MAX_NOTE_BYTES) throw new VaultError(409, TOO_LARGE);
           if (!this.store.write(rel, raw, file.sha)) throw new VaultError(409, 'Note changed on disk');
           undo.push(() => this.store.write(rel, file.raw, sha));
           parents.add(path.dirname(this.store.resolve(rel)));
-          update.run(target, folder, domain, sha, note.id);
+          // A rewritten body keeps the old hash, so the ingest below records it as an edit.
+          update.run(target, folder, domain, raw === patched ? sha : note.disk_sha, note.id);
+          if (raw !== patched) rewritten.push(target);
         }
         // write() flushed each file. Persist its directory entry too, so recovery
         // can match the new path by ID even if SQLite rolls back after the move.
@@ -2808,6 +2860,7 @@ export class VaultService {
       for (const revert of undo.reverse()) this.guard(revert);
       throw err;
     }
+    for (const target of rewritten) this.guard(() => void this.ingest(target, { source: 'migration' }));
     // Remote edits publish once the entire document has been applied.
     if (source === 'ui') {
       for (const { note } of changes) this.emitUpdated(note.id, source);
@@ -2816,24 +2869,101 @@ export class VaultService {
 
   // ---- archive ----
 
-  private proposalDestination(note: VaultNoteRecord, rel: string): string {
-    const project = note.is_proposal && note.project_id ? this.options.project?.(note.project_id) : undefined;
+  /**
+   * Written by an agent: its author is a role, not the user, the curator or an automation
+   * (automations find their notes again by folder). `agent` is also what a file without an
+   * author gets, hand-written ones included, so that one also needs a session.
+   */
+  private agentWritten(note: VaultNoteRecord): boolean {
+    if ([UI_AUTHOR, WIKI_CURATOR_ROLE, 'automation'].includes(note.author)) return false;
+    return note.author !== AGENT_AUTHOR || Boolean(note.origin_session_id || this.db.db.prepare(
+      "SELECT 1 FROM vault_note_links WHERE note_id = ? AND kind = 'created'").get(note.id));
+  }
+
+  /** Where a note belongs under its project; `rel` when it stays put. */
+  private projectDestination(note: VaultNoteRecord, rel: string): string {
+    const project = note.project_id ? this.options.project?.(note.project_id) : undefined;
     if (!project || project.domain !== note.domain || domainOfPath(rel) !== project.domain) return rel;
-    const target = `${project.domain}/${this.wikiFolder(project)}/proposals/${path.posix.basename(rel)}`;
+    // Only the Notes inbox is filed, and a note someone has moved elsewhere before is left alone.
+    if (!note.is_proposal && (note.conflict_copy || !this.agentWritten(note) ||
+        [rel, ...this.everyPath(note.id)].some(known => folderOfPath(known) !== 'Notes'))) return rel;
+    const sub = note.is_proposal ? 'proposals' : 'notes';
+    const target = `${project.domain}/${this.wikiFolder(project)}/${sub}/${path.posix.basename(rel)}`;
     return isArchivedPath(rel) ? archivedPath(target) : target;
   }
 
-  private fileProjectProposal(note: VaultNoteRecord): VaultNoteRecord {
+  /** Where the file a relative link named is after a move; undefined when the link names no file. */
+  private linkedFile(file: string, relocated: (file: string) => string): string | undefined {
+    if (this.attachmentExists(file)) return relocated(file);
+    // A note filed earlier is still reached by its former path.
+    const filed = this.noteAtPath(file)?.rel_path;
+    return filed ? relocated(filed) : undefined;
+  }
+
+  /** The text of the note at `rel` once it is at `target`, with its relative links still right. */
+  private movedText(raw: string, rel: string, target: string,
+    relocated = (file: string) => file === rel ? target : file): string {
+    const { tail } = parseNote(raw);
+    return raw.slice(0, raw.length - tail.length) + rebaseLinks(tail, path.posix.dirname(rel),
+      path.posix.dirname(target), file => this.linkedFile(file, relocated));
+  }
+
+  /**
+   * Filed agent notes that link a moved note by relative path follow it. Other notes are left as
+   * written: ingesting a loose one here would file it, and the rest are not the hub's to edit.
+   */
+  private retargetLinks(domain: NoteDomain, from: string, to: string): void {
+    const rows = this.db.db.prepare(`SELECT * FROM vault_notes WHERE domain = ? AND deleted_at IS NULL
+      AND delete_pending IS NULL AND is_proposal = 0 AND rel_path IS NOT NULL AND rel_path != ?
+      AND (instr(markdown, '](') > 0 OR instr(markdown, ']:') > 0)`).all(domain, to) as unknown as VaultNoteRecord[];
+    for (const note of rows) {
+      const rel = note.rel_path!;
+      if (!isProjectNotesFolder(note.folder) || note.header_error || wikiManaged(note) ||
+          !this.agentWritten(note) || this.protected(note)) continue;
+      this.guard(() => {
+        const file = this.store.read(rel);
+        if (!file || file.sha !== note.disk_sha || !this.settle.ready(rel)) return;
+        const { tail } = parseNote(file.raw);
+        const dir = path.posix.dirname(rel);
+        const raw = file.raw.slice(0, file.raw.length - tail.length) +
+          rebaseLinks(tail, dir, dir, linked => linked === from ? to : undefined);
+        if (raw === file.raw || Buffer.byteLength(raw) > MAX_NOTE_BYTES || !this.store.write(rel, raw, file.sha)) return;
+        this.settle.accept(rel);
+        this.ingest(rel, { source: 'migration' });
+      });
+    }
+  }
+
+  /** `expected` refuses any destination other than the one that was previewed. */
+  private fileProjectNote(note: VaultNoteRecord, expected?: string): VaultNoteRecord {
     const { rel_path: rel, disk_sha: sha } = note;
-    if (!note.is_proposal || !rel || !sha || note.deleted_at || note.delete_pending || note.header_error ||
+    if (!rel || !sha || note.deleted_at || note.delete_pending || note.header_error ||
         this.protected(note)) return note;
     let filed = note;
     this.guard(() => {
-      const desired = this.proposalDestination(note, rel);
+      const desired = this.projectDestination(note, rel);
       if (desired === rel || this.reported(desired)) return;
       let target = desired;
       for (let n = 1; this.occupied(target, note.id) || this.reported(target); n++) target = numberedPath(desired, n);
-      if (!this.settle.ready(rel) || !this.store.renameNote(rel, target, sha)) return;
+      if (expected !== undefined && target !== expected) return;
+      const file = this.store.read(rel);
+      if (!this.settle.ready(rel) || file?.sha !== sha) return;
+      // Links are rewritten before the move, so no failure can leave a filed note with broken ones.
+      const raw = note.is_proposal ? file.raw : this.movedText(file.raw, rel, target);
+      if (Buffer.byteLength(raw) > MAX_NOTE_BYTES) {
+        this.log(`vault: not filing ${rel}: rewriting its links would pass the 1 MiB limit`);
+        return;
+      }
+      const moved = sha256(raw);
+      if (raw !== file.raw && !this.store.write(rel, raw, sha)) return;
+      let renamed = false;
+      try {
+        this.settle.accept(rel);
+        renamed = this.store.renameNote(rel, target, moved);
+      } finally {
+        if (!renamed && raw !== file.raw && this.store.write(rel, file.raw, moved)) this.settle.accept(rel);
+      }
+      if (!renamed) return;
       this.settle.forget(rel);
       this.settle.accept(target);
       this.db.db.prepare('UPDATE vault_notes SET rel_path = ?, folder = ? WHERE id = ?')
@@ -2841,22 +2971,97 @@ export class VaultService {
       filed = this.row(note.id)!;
       this.watcher?.sync();
       this.changedDomain(note.domain);
+      // The stored hash is still the old text's, so this records the rewrite as an edit.
+      if (raw !== file.raw) filed = this.ingest(target, { source: 'migration' }) ?? this.row(note.id)!;
+      this.retargetLinks(note.domain, rel, target);
     });
     return filed;
+  }
+
+  private projectRows(where: string): VaultNoteRecord[] {
+    return this.db.db.prepare(`SELECT * FROM vault_notes WHERE deleted_at IS NULL
+      AND ${where} AND project_id IS NOT NULL AND rel_path IS NOT NULL ORDER BY domain, rel_path`)
+      .all() as unknown as VaultNoteRecord[];
+  }
+
+  private fileRows(rows: VaultNoteRecord[]): { moved: number } {
+    let moved = 0;
+    for (const row of rows) {
+      if (this.fileProjectNote(row).rel_path === row.rel_path) continue;
+      this.emitUpdated(row.id, 'migration');
+      moved++;
+    }
+    return { moved };
   }
 
   /** Safe to rerun after the initial index has settled, including after an interrupted migration. */
   public migrateProjectProposals(): { moved: number } {
     if (this.bootContext || this.detached()) return { moved: 0 };
-    const rows = this.db.db.prepare(`SELECT * FROM vault_notes WHERE deleted_at IS NULL
-      AND is_proposal = 1 AND project_id IS NOT NULL AND rel_path IS NOT NULL`).all() as unknown as VaultNoteRecord[];
-    let moved = 0;
-    for (const row of rows) {
-      if (this.fileProjectProposal(row).rel_path === row.rel_path) continue;
-      this.emitUpdated(row.id, 'migration');
-      moved++;
+    return this.fileRows(this.projectRows('is_proposal = 1'));
+  }
+
+  /**
+   * What migrateProjectNotes would move, and what it cannot. Changes nothing.
+   * A `domain` limits it to that domain's notes.
+   */
+  public previewProjectNotes(domain?: DomainName): {
+    moves: ProjectNoteMove[]; blocked: Array<{ id: string; from: string; reason: string }>;
+  } {
+    if (this.bootContext || this.detached()) throw new VaultError(503, 'The vault is not ready');
+    const moves: ProjectNoteMove[] = [];
+    const blocked: Array<{ id: string; from: string; reason: string }> = [];
+    const planned = new Set<string>();
+    for (const note of this.projectRows('is_proposal = 0')) {
+      const from = note.rel_path!;
+      if ((domain && note.domain !== domain) || note.header_error || note.delete_pending ||
+          !this.store.exists(from) || this.protected(note)) continue;
+      const desired = this.projectDestination(note, from);
+      if (desired === from) continue;
+      let to = desired;
+      for (let n = 1; this.occupied(to, note.id) || this.reported(to) || planned.has(to.toLowerCase()); n++) {
+        to = numberedPath(desired, n);
+      }
+      const file = this.store.read(from);
+      const reason = this.reported(desired) ? 'the destination has an unresolved sync conflict'
+        : !file || file.sha !== note.disk_sha ? 'the file is still changing'
+        : Buffer.byteLength(this.movedText(file.raw, from, to)) > MAX_NOTE_BYTES
+          ? 'rewriting its links would pass the 1 MiB limit' : undefined;
+      if (reason) blocked.push({ id: note.id, from, reason });
+      else {
+        planned.add(to.toLowerCase());
+        moves.push({ id: note.id, from, to });
+      }
     }
-    return { moved };
+    return { moves, blocked };
+  }
+
+  /**
+   * Files exactly the previewed moves the caller passes back, or a subset of them. Nothing moves if
+   * any of them no longer matches. Run on request only; safe to rerun with a new preview.
+   */
+  public migrateProjectNotes(requested: unknown, domain?: DomainName): { moved: number; failed: string[] } {
+    if (!Array.isArray(requested) || requested.some(move =>
+      !move || [move.id, move.from, move.to].some(value => typeof value !== 'string'))) {
+      throw new VaultError(400, 'Post the moves from the preview');
+    }
+    const current = new Map(this.previewProjectNotes(domain).moves.map(move => [move.id, move]));
+    const moves = new Map((requested as ProjectNoteMove[]).map(move => [move.id, move]));
+    const stale = [...moves.values()].filter(move => {
+      const now = current.get(move.id);
+      return !now || now.from !== move.from || now.to !== move.to;
+    });
+    if (stale.length) {
+      throw new VaultError(409, `The vault changed since the preview (${stale.map(move => move.id).join(', ')}). Preview again.`);
+    }
+    let moved = 0;
+    const failed: string[] = [];
+    for (const move of moves.values()) {
+      if (this.fileProjectNote(this.row(move.id)!, move.to).rel_path === move.to) {
+        this.emitUpdated(move.id, 'migration');
+        moved++;
+      } else failed.push(move.id);
+    }
+    return { moved, failed };
   }
 
   /** The note as it is on disk now, ready to be moved. */
@@ -3106,8 +3311,8 @@ export class VaultService {
    */
   public restoreTarget(deleted: VaultNoteRecord): { relPath: string; original: string; renamed: boolean } {
     const original = (deleted.returned_path ?? deleted.rel_path) as string;
-    const desired = this.proposalDestination(deleted, deleted.rel_path ?? original);
-    if (deleted.returned_path && (desired === original || !isProjectProposalFolder(folderOfPath(desired)))) {
+    const desired = this.projectDestination(deleted, deleted.rel_path ?? original);
+    if (deleted.returned_path && (desired === original || !isProjectFiledFolder(folderOfPath(desired)))) {
       return { relPath: original, original, renamed: false };
     }
     let relPath = desired;
@@ -3160,7 +3365,7 @@ export class VaultService {
     if (sessionId && !this.sessionIds(id).some((known) => this.options.sessionInfo?.(known))) {
       this.link(id, sessionId, 'referenced');
     }
-    this.fileProjectProposal(this.row(id)!);
+    this.fileProjectNote(this.row(id)!);
     this.emitUpdated(id, 'status', true);
     return this.detail(id);
   }
@@ -3235,7 +3440,10 @@ export class VaultService {
     if (!note) return false;
     const kind: LinkKind = tool === 'write' && (!existed || note.version === 1) ? 'created' : 'edited';
     const added = this.link(note.id, sessionId, kind);
-    const filed = this.fileProjectProposal(this.row(note.id)!);
+    // A restarted hub replays old transcript writes, so a note that already had its project is left
+    // to ingest, which files it only when the file really changed.
+    const linked = this.row(note.id)!;
+    const filed = note.is_proposal || !note.project_id ? this.fileProjectNote(linked) : linked;
     if (added || filed.rel_path !== note.rel_path) this.emitUpdated(note.id, 'link');
     return true;
   }

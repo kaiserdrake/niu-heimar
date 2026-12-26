@@ -1,6 +1,6 @@
 import { SidebarSearch, useSidebarToolbar } from '../SidebarSearch';
 import { useSessionFilter } from '../../lib/sessionFilters';
-import { isProjectProposalPath, isProtectedWikiFolder, isWikiNote, isWikiRoot, noteLink } from '../../lib/noteImages';
+import { isProjectNotesFolder, isProjectProposalPath, isProtectedWikiFolder, isWikiNote, isWikiRoot, noteLink } from '../../lib/noteImages';
 import { revisionKey, canCompare } from '../../lib/noteAutosave';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AlertTriangle, Bookmark, CheckCheck, ChevronDown, ChevronRight, Loader2, MoreHorizontal, Pencil, Plus, X } from 'lucide-react';
@@ -39,7 +39,7 @@ import { removeBookmarkedNote, setPrimaryBookmarkedNote, toggleBookmarkedNote, u
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { TerminalContextMenu, type TerminalContextMenuGroup } from '../TerminalContextMenu';
 import { Modal } from '../Modal';
-import { buildRows, isLocal, mergeTrees, type MergedTree, inScope, noteFolder, type Row } from './noteRows';
+import { buildRows, isLocal, mergeTrees, type MergedTree, inScope, noteFolder, type Row, noteMoveTargets } from './noteRows';
 import { ALL_DOMAINS, effectiveDomains, effectiveScope, loadView, saveView, sameDomains, type NotesSurface, type ViewState } from '../../lib/notesView';
 import {
   deleteNoteBody, emptyKind, isMenuKey, emptyMessage, isRestricted, loadState, membershipContext, resultAnnouncement,
@@ -421,6 +421,8 @@ export interface NoteDraftRequest {
 }
 
 const protectedFolder = (path: string) => isProtectedWikiFolder(path) || ['Proposals', 'Notes', 'Archive', 'Unsorted'].includes(path);
+/** The hub files into a project's notes folder by name: it can be deleted when empty, not renamed. */
+const fixedName = (path: string) => protectedFolder(path) || /^Wiki\/Projects\/[^/]+\/notes$/i.test(path);
 
 const OPEN_KEY = 'niu:notes:treeOpen';
 
@@ -636,7 +638,7 @@ export function NotesTree({
       }
     } else if (row.type === 'note' && e.key === 'Enter') onRead(row.note.id);
     else if (row.type === 'note' && e.code === 'KeyE') edit(row.note);
-    else if (row.type === 'folder' && row.editable && e.key === 'F2' && !protectedFolder(row.path)) {
+    else if (row.type === 'folder' && row.editable && e.key === 'F2' && !fixedName(row.path)) {
       beginRename(row.path);
     } else if (isMenuKey(e) && (row.type === 'note' || (row.type === 'folder' && row.editable))) {
       const rect = e.currentTarget.getBoundingClientRect();
@@ -816,8 +818,8 @@ export function NotesTree({
         { id: 'proposal', label: 'New proposal here', disabled: isProtectedWikiFolder(path), onSelect: () => startDraft(true, path) },
         { id: 'upload', label: 'Upload file', disabled: isProtectedWikiFolder(path), onSelect: () => startUpload(path) },
         { id: 'subfolder', label: 'New subfolder', disabled: isProtectedWikiFolder(path) && !isWikiRoot(path), onSelect: () => setFolderEdit({ parent: path, name: '' }) },
-        { id: 'rename', label: 'Rename', shortcut: 'F2', disabled: locked, onSelect: () => beginRename(path) },
-        { id: 'move', label: 'Move to folder...', disabled: locked, onSelect: () => setMoving(path) },
+        { id: 'rename', label: 'Rename', shortcut: 'F2', disabled: fixedName(path), onSelect: () => beginRename(path) },
+        { id: 'move', label: 'Move to folder...', disabled: fixedName(path), onSelect: () => setMoving(path) },
         {
           id: 'delete', label: 'Delete empty folder', disabled: locked || populated, accentColor: t.red,
           onSelect: () => void runMutation(async () => { await deleteFolder(domain, path); }),
@@ -990,7 +992,7 @@ export function NotesTree({
     : movingFolder.split('/').slice(0, -1).join('/');
   const domainFolders = tree?.sections.get(domain)?.folders ?? [];
   const moveTargets = movingFolder === null
-    ? domainFolders.filter(folder => !isProtectedWikiFolder(folder))
+    ? noteMoveTargets(domainFolders)
     : ['', ...(!domainFolders.some(isWikiRoot) ? ['Wiki'] : []), ...domainFolders].filter(folder =>
       (!isProtectedWikiFolder(folder) || isWikiRoot(folder)) &&
       folder !== movingFolder && !folder.startsWith(movingFolder + '/'));
@@ -1272,7 +1274,7 @@ export function NotesTree({
           const projectName = /^Wiki\/Projects\/([^/]+)\//.exec(folder + '/')?.[1];
           const displayTitle = (() => {
             if (memoryIndex) return 'Memory Index';
-            if (!projectName) return n.title;
+            if (!projectName || isProjectNotesFolder(folder)) return n.title;
             if (/\/index\.md$/i.test(n.relPath) && folder === `Wiki/Projects/${projectName}`) return 'Overview';
             const escaped = projectName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const stripped = n.title
