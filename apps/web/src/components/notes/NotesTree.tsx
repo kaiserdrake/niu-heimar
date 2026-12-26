@@ -868,7 +868,7 @@ export function NotesTree({
         id: 'ref',
         items: [
           {
-            id: 'insert', disabled: !local,
+            id: 'insert',
             label: 'Insert reference in prompt',
             onSelect: () => onInsertReference(`${noteLink(note)} (vault file: ${note.relPath})`),
           },

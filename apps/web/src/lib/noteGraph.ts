@@ -93,7 +93,9 @@ export function resolveNoteGraph(
   ]));
   const notes = new Map<string, ResolvedNote>();
   for (const note of candidates) {
-    const domain = note.domain === 'UNASSIGNED' ? tree.active : note.domain;
+    // Unsorted notes link like PERSONAL or EXTRAS ones, also in a WORK session.
+    const domain = note.domain !== 'UNASSIGNED' ? note.domain
+      : tree.active !== 'WORK' ? tree.active : selected.find(other => other !== 'WORK') ?? tree.active;
     const sources = note.domain === 'UNASSIGNED' ? selected.filter(source => source !== 'WORK') : [domain];
     const entry = sources.map(source => dataByDomain.get(source)?.get(note.id)).find(Boolean);
     notes.set(note.id, { note, domain, entry, outgoing: [], backlinks: [] });

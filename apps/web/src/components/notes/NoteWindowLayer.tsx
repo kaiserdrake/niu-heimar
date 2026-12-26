@@ -783,9 +783,6 @@ function NoteWindow({ activeDomain, sessionId, notifyError, win, t, fontSize, fo
         rootRef={rootRef}
         onKeyDown={onKeyDown}
         onRaise={() => markNoteSearchTargetInteracted(`window:${id}`)}
-        onDragStartCapture={(e) => {
-          if (!isLocal(doc?.note.domain, activeDomain)) e.preventDefault();
-        }}
         onMinimize={minimize}
         onRestore={() => openNoteEditor(id)}
         onClose={requestClose}

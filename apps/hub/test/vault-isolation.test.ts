@@ -186,7 +186,7 @@ test('new WORK labels and cross-domain copies never overwrite the original', t =
   assert.ok(e.rows().every(n => n.domain === 'WORK'));
 });
 
-test('WORK-bound requests get 403 for other domains; PERSONAL sessions are unaffected', async (t) => {
+test('listings stay in the session domain; notes of any domain open by id', async (t) => {
   const { default: Fastify } = await import('fastify');
   const { registerVaultRoutes } = await import('../src/vault/routes.js');
   const { SESSIONS } = await import('./vaultHelpers.js');
@@ -204,14 +204,13 @@ test('WORK-bound requests get 403 for other domains; PERSONAL sessions are unaff
     assert.equal(await get(`/tree?domain=${other}&sessionId=w1`), 403);
     assert.equal(await get(`/search?domain=${other}&q=x&sessionId=w1`), 403);
   }
-  assert.equal(await get(`/notes/${personal.id}?sessionId=w1`), 403);
-  assert.equal(await get(`/notes/loose?sessionId=w1`), 403); // UNASSIGNED is never WORK's
+  assert.equal(await get(`/notes/${personal.id}?sessionId=w1`), 200);
+  assert.equal(await get(`/notes/loose?sessionId=w1`), 200);
   assert.equal(await get(`/tree?domain=WORK&sessionId=w1`), 200);
   assert.equal(await get(`/notes/${work.id}?sessionId=w1`), 200);
-  // PERSONAL sessions keep their behaviour: own domain and UNASSIGNED readable, WORK refused.
   assert.equal(await get(`/tree?domain=PERSONAL&sessionId=s1`), 200);
   assert.equal(await get(`/notes/loose?sessionId=s1`), 200);
-  assert.equal(await get(`/notes/${work.id}?sessionId=s1`), 404);
+  assert.equal(await get(`/notes/${work.id}?sessionId=s1`), 200);
 });
 
 test('tree().deleted carries scope, type and status, and keeps the session guard', (t) => {

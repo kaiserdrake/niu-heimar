@@ -3,6 +3,7 @@ import { ChevronRight, Loader2 } from 'lucide-react';
 import type { ThemeTokens } from '../theme';
 import type { DomainName } from '../types';
 import { excludedNote, parseNoteQuery, rankNotes } from '../lib/fuzzy';
+import { ALL_DOMAINS } from '../lib/notesView';
 import {
   fetchNote,
   fetchNoteTree,
@@ -17,7 +18,7 @@ import { NoteStatusChip } from './notes/NotesTree';
 
 export interface NoteSearchListProps {
   domain: DomainName;
-  /** Active session: WORK reads carry it so the hub refuses foreign notes. */
+  /** Active session, sent with requests for its own WORK domain. */
   sessionId?: string;
   query: string;
   onQueryChange: (query: string) => void;
@@ -124,6 +125,8 @@ export function NoteSearchList({
   t,
 }: NoteSearchListProps) {
   const readSid = readSession(domain, sessionId);
+  // Notes of every domain can be opened; only the session's own request carries the session.
+  const sidFor = (d: DomainName) => (d === domain ? readSid : undefined);
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [loadingTree, setLoadingTree] = useState(true);
   const [lineHits, setLineHits] = useState<NoteLineHit[]>([]);
@@ -137,12 +140,11 @@ export function NoteSearchList({
   useEffect(() => {
     let cancelled = false;
     setLoadingTree(true);
-    fetchNoteTree(domain, readSid)
-      .then((tree) => {
-        if (!cancelled) setNotes([...tree.notes, ...tree.archived]);
-      })
-      .catch(() => {
-        if (!cancelled) setNotes([]);
+    Promise.allSettled(ALL_DOMAINS.map((d) => fetchNoteTree(d, sidFor(d))))
+      .then((results) => {
+        const all = results.flatMap((r) => (r.status === 'fulfilled' ? [...r.value.notes, ...r.value.archived] : []));
+        // Unsorted notes are listed by more than one domain.
+        if (!cancelled) setNotes([...new Map(all.map((n) => [n.id, n])).values()]);
       })
       .finally(() => {
         if (!cancelled) setLoadingTree(false);
@@ -172,12 +174,10 @@ export function NoteSearchList({
     let cancelled = false;
     setSearchingLines(true);
     const timer = window.setTimeout(() => {
-      searchNoteLines(domain, q, parsed.includeArchived, readSid)
-        .then((hits) => {
-          if (!cancelled) setLineHits(hits);
-        })
-        .catch(() => {
-          if (!cancelled) setLineHits([]);
+      Promise.allSettled(ALL_DOMAINS.map((d) => searchNoteLines(d, q, parsed.includeArchived, sidFor(d))))
+        .then((results) => {
+          const hits = results.flatMap((r) => (r.status === 'fulfilled' ? r.value : []));
+          if (!cancelled) setLineHits([...new Map(hits.map((h) => [`${h.id}:${h.line}`, h])).values()]);
         })
         .finally(() => {
           if (!cancelled) setSearchingLines(false);
