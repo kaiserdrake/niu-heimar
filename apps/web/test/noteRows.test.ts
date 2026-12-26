@@ -82,8 +82,8 @@ test('every session may view every domain; PERSONAL never includes WORK by defau
     ['WORK', tree(note('w', 'WORK'))],
     ['PERSONAL', tree(note('p', 'PERSONAL'), shared)],
   ]));
-  // Unsorted notes are still left out of a WORK session.
-  assert.deepEqual(work.notes.map(n => n.id), ['w', 'p']);
+  // Domains only group: a WORK session lists unsorted notes too.
+  assert.deepEqual(work.notes.map(n => n.id), ['w', 'p', 'loose']);
   assert.deepEqual(effectiveDomains(['PERSONAL', 'EXTRAS'], 'WORK'), ['PERSONAL', 'EXTRAS']);
 });
 

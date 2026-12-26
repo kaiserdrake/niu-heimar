@@ -2645,7 +2645,6 @@ app.patch<{ Params: { id: string }; Body: { archived?: boolean } }>(
     const updated = db.updateSessionStatus(sess.id, archived ? 'archived' : 'active', event?.capturedAt);
     if (!updated) return reply.code(404).send({ error: 'Session not found' });
     if (event) {
-      vault.archiveSessionProposals(sess.id);
       wikiJobs.publishSession(event);
     }
     emitEvent('session:updated', updated);

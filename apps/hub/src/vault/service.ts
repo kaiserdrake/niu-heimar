@@ -3249,23 +3249,6 @@ export class VaultService {
     return owned;
   }
 
-  /** Archives every proposal the session created, regardless of approval status. Best effort per note. */
-  public archiveSessionProposals(sessionId: string): string[] {
-    if (this.detached()) return [];
-    const done: string[] = [];
-    for (const note of this.ownedProposals(sessionId)) {
-      if (isArchivedPath(note.rel_path)) continue;
-      try {
-        this.relocate(note, archivedPath(note.rel_path));
-        this.emitUpdated(note.id, 'status');
-        done.push(note.id);
-      } catch (err) {
-        this.log(`Could not archive proposal ${note.id}: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-    return done;
-  }
-
   /** Moves every proposal the session created, regardless of status, into the vault trash. */
   public deleteSessionProposals(sessionId: string): string[] {
     if (this.detached()) return [];

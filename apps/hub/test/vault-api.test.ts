@@ -95,7 +95,7 @@ test('create, read, save, stale save, status, revisions', async (t) => {
   );
   const old = await e.call('GET', one('PERSONAL/Proposals/pin-lock.md'));
   assert.equal(old.body.note.id, note.id);
-  assert.equal((await e.call('GET', one('PERSONAL/Proposals/pin-lock.md') + '?sessionId=w1')).status, 403);
+  assert.equal((await e.call('GET', one('PERSONAL/Proposals/pin-lock.md') + '?sessionId=w1')).status, 200);
 
   const saved = await e.call('PUT', one(note.id), { baseVersion: 1, markdown: '# PIN lock!\n\nmore' });
   assert.equal(saved.body.note.version, 2);
@@ -713,17 +713,16 @@ test('a sync conflict survives an omitted file and subsequent scans', async (t) 
   assert.ok(e.vault.row(n.id)?.deleted_at);
 });
 
-test('session-bound routes reject foreign listing, search, reads, history and edits', async t => {
+test('session-bound listings stay in their domain; any note can be read and edited by id', async t => {
   const e = await env(t);
   const work = e.vault.create({ title: 'Confidential', folder: '', isProposal: false, domain: 'WORK' });
   const personal = e.vault.create({ title: 'Personal', folder: '', isProposal: false, domain: 'PERSONAL' });
   for (const [sessionId, foreign] of [['s1', work], ['w1', personal]] as const) {
     const query = '?sessionId=' + sessionId;
     const url = one(foreign.id);
-    const read = sessionId === 'w1' ? 403 : 404;
-    assert.equal((await e.call('GET', url + query)).status, read);
-    assert.equal((await e.call('GET', url + '/revisions' + query)).status, read);
-    assert.equal((await e.call('PUT', url + query, { baseVersion: 1, markdown: 'overwrite' })).status, 404);
+    assert.equal((await e.call('GET', url + query)).status, 200);
+    assert.equal((await e.call('GET', url + '/revisions' + query)).status, 200);
+    assert.equal((await e.call('PUT', url + query, { baseVersion: 1, markdown: 'edited' })).status, 200);
     for (const endpoint of ['/tree', '/search']) {
       assert.equal((await e.call('GET', endpoint + query + '&domain=' + foreign.domain + '&q=x')).status, sessionId === 'w1' ? 403 : 400);
     }

@@ -114,13 +114,8 @@ export class NoteConflictError extends Error {
 const notePath = (id: string) => `/api/vault/notes/${encodeURIComponent(id)}`;
 
 /**
- * Read URL for a note. A request carrying `sessionId` is checked by the hub against that session's
- * domain (WORK gets 403 for foreign notes), so reads on behalf of a session should always pass it.
- */
-/**
  * The session id to attach to a request for something in `domain`. Only a WORK session acting on WORK sends
- * it (the hub then refuses foreign notes). Anything else sends none: PERSONAL and EXTRAS deliberately browse
- * each other, and a PERSONAL/EXTRAS session viewing WORK would be answered 400 'Session domain mismatch'.
+ * it. Anything else sends none: a listing request that names another domain than its session's is refused.
  * `activeDomain` is the domain of the session the request is made for; it defaults to `domain`.
  */
 export const readSession = (domain: DomainName, sessionId?: string, activeDomain: DomainName = domain) =>

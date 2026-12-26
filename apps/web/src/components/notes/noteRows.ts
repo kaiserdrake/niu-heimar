@@ -134,8 +134,6 @@ export function mergeTrees(
     for (const kind of ['notes', 'archived'] as const) {
       for (const note of tree[kind]) {
         if (seen.has(note.id)) continue;
-        // Unsorted notes are never part of a WORK session.
-        if (active === 'WORK' && note.domain === 'UNASSIGNED') continue;
         seen.add(note.id);
         const row = domain === active ? note : { ...note, inSession: false, inProject: false };
         merged[kind].push(row);

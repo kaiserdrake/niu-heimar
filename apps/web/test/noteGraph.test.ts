@@ -96,11 +96,12 @@ test('WORK links stay separate even with identical titles and tags; only unsorte
   assert.ok(extras.edges.some(edge => edge.source === 'note:loose' && edge.target === 'note:e'));
   assert.equal(personal.nodes.get('note:w')?.cluster, 'WORK');
   assert.equal(personal.nodes.get('note:w')?.neighbours.size, 0);
-  // A WORK session sees the other domains' notes, without unsorted ones; links still stay within a domain.
+  // A WORK session sees every domain's notes, unsorted ones included; links still follow their domain.
   const work = buildNoteGraph(mergeTrees('WORK', trees, view.domains), entries, view);
-  assert.deepEqual([...work.nodes.keys()], ['note:w', 'note:p', 'note:e']);
+  assert.deepEqual([...work.nodes.keys()].sort(), ['note:e', 'note:loose', 'note:p', 'note:w']);
   assert.equal(work.nodes.get('note:w')?.neighbours.size, 0);
-  assert.deepEqual(work.edges, []);
+  const sorted = (edges: typeof work.edges) => edges.map(edge => `${edge.source}>${edge.target}`).sort();
+  assert.deepEqual(sorted(work.edges), sorted(personal.edges));
 });
 
 test('pointer coordinates stay in logical pixels with page zoom and DPR', () => {

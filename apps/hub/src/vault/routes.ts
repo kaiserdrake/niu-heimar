@@ -85,8 +85,8 @@ export function registerVaultRoutes(
     return value;
   };
 
-  // The dashboard has an unscoped view. A session request is always restricted
-  // by its stored project, including legacy endpoints and id-only mutations.
+  // The dashboard has an unscoped view. A session request that names a domain must name its own,
+  // because domains group the listings.
   app.addHook('preHandler', async (req, reply) => {
     if (!req.routeOptions.url?.startsWith('/api/vault/')) return;
     const query = req.query as Record<string, unknown>;
@@ -99,14 +99,8 @@ export function registerVaultRoutes(
       return reply.code(404).send({ error: 'Session not found' });
     if ([query.domain, body?.domain, params.domain].some(d => d !== undefined && d !== session.domain))
       return reply.code(session.domain === 'WORK' ? 403 : 400).send({ error: 'Session domain mismatch' });
-    const id = params.id ?? (typeof body?.id === 'string' ? body.id : undefined);
-    const note = id && (db.getVaultNote(id) ?? (req.method === 'GET' ? vault.noteAtPath(id) : undefined));
-    // WORK sessions get an explicit 403 for cross-domain reads; other denials stay 404.
-    if (note && !domainsCompatible(note.domain, session.domain) && session.domain === 'WORK' && req.method === 'GET')
-      return reply.code(403).send({ error: 'Note belongs to another domain' });
-    if ((note && !domainsCompatible(note.domain, session.domain)) ||
-        req.routeOptions.url === '/api/vault/rescan')
-      return reply.code(404).send({ error: 'Not found' });
+    // Notes are not walled off by domain: a session may open and edit any of them by id.
+    if (req.routeOptions.url === '/api/vault/rescan') return reply.code(404).send({ error: 'Not found' });
   });
 
   const runAsync = async <T>(reply: FastifyReply, task: () => Promise<T>) => {
