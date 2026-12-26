@@ -15,6 +15,7 @@ import { queueWikiUpdate, readSession } from '../lib/vaultApi';
 import { WikiJobsNotice } from '../components/notes/WikiJobsNotice';
 import { FloatingGraphPanel } from '../components/notes/FloatingGraphPanel';
 import { isAllowedNote } from '../lib/notesViewModel';
+import { RIGHT_SIDEBAR_WIDTH } from '../lib/layout';
 import { allTreeNotes, NotesTree, useNoteTree, type NoteDraftRequest } from '../components/notes/NotesTree';
 
 // ============================================================================
@@ -23,7 +24,7 @@ import { allTreeNotes, NotesTree, useNoteTree, type NoteDraftRequest } from '../
 
 const MIN_WIDTH = 280;
 const MAX_WIDTH = 480;
-const WIDTH_KEY = 'niu:notes:sidebarWidth';
+const WIDTH_KEY = 'niu:notes:rightSidebarWidth';
 const lastKey = (domain: DomainName) => `niu:notes:last:${domain}`;
 
 /** A request from elsewhere in the app to show a note, or to start a new one. */
@@ -171,7 +172,7 @@ export function NotesVaultView({
     return () => window.removeEventListener('keydown', onKey);
   }, [history.length]);
 
-  const [width, setWidth] = useState(() => clampWidth(Number(localStorage.getItem(WIDTH_KEY)) || 320));
+  const [width, setWidth] = useState(() => clampWidth(Number(localStorage.getItem(WIDTH_KEY)) || RIGHT_SIDEBAR_WIDTH));
   useEffect(() => {
     localStorage.setItem(WIDTH_KEY, String(width));
   }, [width]);

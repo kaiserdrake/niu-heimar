@@ -235,18 +235,18 @@ test('only plain paths below the three domains are mirrored', () => {
   }
 });
 
-test('only an ssh address on another machine is a remote, and a rejected one is never shown', async (t) => {
+test('only an ssh or https address on another machine is a remote, and a rejected one is never shown', async (t) => {
   const e = await env(t, { [NOTE]: text() });
   const attempt = async (remote: string, allowLocalRemote = false) => {
     const sync = new VaultGitSync(e.vault, { ...e.config, remote }, { allowLocalRemote, log: () => {} });
     return sync.syncNow();
   };
-  assert.match((await attempt(e.remote)).lastError!, /must be an ssh address/);
+  assert.match((await attempt(e.remote)).lastError!, /must be an ssh or https address/);
   const inside = path.join(e.vaultDir, 'PERSONAL', 'repo.git');
   e.git(e.tmp, 'init', '--quiet', '--bare', inside);
   assert.match((await attempt(inside, true)).lastError!, /inside the vault/);
   assert.match((await attempt('git@localhost:repo.git')).lastError!, /on this machine/);
-  assert.match((await attempt('git@github.com/owner/repo.git')).lastError!, /must be an ssh address/);
+  assert.match((await attempt('git@github.com/owner/repo.git')).lastError!, /must be an ssh or https address/);
   const secret = 'ghp_' + 'a'.repeat(36);
   for (const enabled of [true, false]) {
     const sync = new VaultGitSync(e.vault, { ...e.config, enabled, remote: `https://me:${secret}@github.com/o/r.git` },

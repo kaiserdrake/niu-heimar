@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { X } from 'lucide-react';
 import type { ThemeTokens } from '../../theme';
 import type { DomainName } from '../../types';
+import { RIGHT_SIDEBAR_WIDTH } from '../../lib/layout';
 import { NotesTree, useNoteTree } from './NotesTree';
 
 /** Right-hand Notes tree for pages that do not have the workspace side panel. */
@@ -25,7 +26,7 @@ export function NotesSidebar({
   const noteTree = useNoteTree(domain, sessionId, 'sidebar');
   const [selectedNoteId, setSelectedNoteId] = useState('');
   return (
-    <aside className="w-[360px] shrink-0 overflow-hidden">
+    <aside className="shrink-0 overflow-hidden" style={{ width: RIGHT_SIDEBAR_WIDTH }}>
       <div
         className="h-full flex flex-col overflow-hidden"
         style={{ backgroundColor: t.bgChrome, borderLeft: `1px solid ${t.border}` }}

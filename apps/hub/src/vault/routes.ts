@@ -571,7 +571,7 @@ export function registerVaultRoutes(
           dashboardOnly(body, query);
           let config;
           try {
-            config = saveVaultSyncConfig(configFile, body ?? {}, vault.store.getVaultDir());
+            config = saveVaultSyncConfig(configFile, body ?? {});
           } catch (err) {
             throw new VaultError(400, (err as Error).message);
           }

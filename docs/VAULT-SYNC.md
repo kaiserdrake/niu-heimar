@@ -14,62 +14,43 @@ Sync is off until you set it up. It needs Linux, git 2.43 or newer and the OpenS
 
 On GitHub, create a new **private** repository, for example `vault`. Leave it empty.
 
-### 2. Create a deploy key for this one repository
+### 2. Check that this machine can reach it
 
-On Midgard:
-
-```bash
-mkdir -p -m 700 ~/.config/niu-heimar/vault-sync
-cd ~/.config/niu-heimar/vault-sync
-ssh-keygen -t ed25519 -N '' -C niu-heimar-vault -f id_ed25519
-chmod 600 id_ed25519
-cat id_ed25519.pub
-```
-
-In the repository: **Settings → Deploy keys → Add deploy key**. Paste the public key and tick
-**Allow write access**. The hub uses only this key: not your SSH agent, `~/.ssh/config` or `gh` login.
-
-### 3. Pin GitHub's host key
+The hub signs in the way the skills sync does, with your own SSH keys, SSH agent, `~/.ssh/config`,
+`known_hosts` and git credential helper. There is no key to create for it. On Midgard, as the user
+that runs the hub:
 
 ```bash
-echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' \
-  > ~/.config/niu-heimar/vault-sync/known_hosts
-ssh-keygen -lf ~/.config/niu-heimar/vault-sync/known_hosts
+git ls-remote git@github.com:<account>/<repo>.git
 ```
 
-Compare the printed fingerprint with the Ed25519 one on GitHub's page
-[GitHub's SSH key fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints).
-It should read `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`. If it differs, stop.
+It must succeed without asking for anything. A key with a passphrase needs an agent that the hub can see.
 
-### 4. Back up the vault, then enable
+### 3. Back up the vault, then enable
 
 ```bash
 tar -czf ~/vault-backup-$(date +%F).tar.gz -C ~/WORKSPACE .vault
 ```
 
-In **Settings → Git Integration → Vault Sync**, set the repository to `git@github.com:<account>/<repo>.git`,
-tick **Sync the vault** and save. It takes effect at once, and the same card shows the result. Saving
+In **Settings → Git Integration → Vault Sync**, set the repository URL to
+`git@github.com:<account>/<repo>.git`, turn on **Enable vault sync** and choose **Save & Sync**. It takes effect at once, and the same card shows the result. Saving
 needs a paired browser; with `NIU_PAIRING_MODE=off`, edit the file instead.
 
 Saving a different repository or branch starts a new history there, without earlier versions of your
 notes. Files that differ from what is already there get a conflict copy. Editing the file instead keeps
 the history, deleted text included, and pushes it to the new place.
 
-From Settings, the key and known_hosts files must be in `~/.config/niu-heimar/vault-sync/`.
-
 The settings are kept in `config/vault-sync.json`. You can edit that file instead and restart the hub;
 `gitDir` can only be set there.
 
-`remote` must be an SSH address on another machine (`user@host:path` or `ssh://user@host/path`). HTTPS
-addresses, local paths and loopback hosts are refused, and a refused value is not shown in Settings. Do
-not point it at this machine under another name: a repository here runs its own hooks as your user.
-
-The paths for `gitDir`, `keyFile` and `knownHostsFile` must be outside the vault and may not contain
-spaces.
+The address must be SSH (`user@host:path` or `ssh://host/path`) or HTTPS without a password or token,
+on another machine. Local paths and loopback hosts are refused, and a refused value is not shown in
+Settings. Do not point it at this machine under another name: a repository here runs its own hooks as
+your user. `gitDir` must be outside the vault.
 
 ## Clone and edit with vim
 
-On another computer, with your own GitHub account or key (not the deploy key):
+On another computer, with your own GitHub account or key:
 
 ```bash
 git clone git@github.com:<account>/<repo>.git vault
@@ -151,7 +132,7 @@ remove the text from the vault before starting the hub again.
 
 ## Turn it off or start again
 
-Untick **Sync the vault** in Settings and save. Remove the deploy key on GitHub to cut off access. Keep
+Turn off **Enable vault sync** in Settings and save. Keep
 `vault.git` until open conflict flags are cleared: the hub needs it to tell when they are.
 
 The hub keeps its own bare repository in `~/.local/state/niu-heimar/vault.git`. Deleting it is safe

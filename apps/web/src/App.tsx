@@ -134,6 +134,7 @@ import {
 import { LAYOUT_CAPACITY } from './components/TuiLayoutIcons';
 import { ProjectBadge } from './components/ProjectBadge';
 import { SubAgentsContextPanel } from './panes/SubAgentsContextPanel';
+import { RIGHT_SIDEBAR_WIDTH } from './lib/layout';
 import { NotesSidebar } from './components/notes/NotesSidebar';
 import { PtySidebar } from './components/PtySidebar';
 import { PtyView, type PtyCommandAction, type PtyCommandHandle } from './views/PtyView';
@@ -6683,7 +6684,7 @@ export default function App() {
               resolvedSlots.find((s) => s.slotIndex === 1)?.worker.herdr_id || null,
             ];
             return (
-              <aside ref={floatInsetRef.right} className="w-[360px] shrink-0 overflow-hidden">
+              <aside ref={floatInsetRef.right} className="shrink-0 overflow-hidden" style={{ width: RIGHT_SIDEBAR_WIDTH }}>
                 <SubAgentsContextPanel
                   sessions={vaultSessions}
                   leadWaiting={sessionAttention[activeSessionId]?.waiting}

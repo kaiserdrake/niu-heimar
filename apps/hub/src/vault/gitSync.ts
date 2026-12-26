@@ -17,12 +17,11 @@ import { blobId, Changed, conflictName, MAX_SYNC_BYTES, VaultDisk, type Operatio
 
 export interface VaultSyncConfig {
   enabled: boolean;
-  /** `git@host:owner/repo.git` or `ssh://git@host/owner/repo.git`, on another machine. */
+  /** An ssh or https address on another machine, reached with this user's own git credentials. */
   remote: string;
   branch: string;
   gitDir: string;
-  keyFile: string;
-  knownHostsFile: string;
+  gitAuthor: { name: string; email: string };
   /** Local changes are pushed once the vault has been quiet this long. */
   settleMinutes: number;
   remoteCheckSeconds: number;
@@ -59,8 +58,7 @@ export const VAULT_SYNC_DEFAULTS: VaultSyncConfig = {
   remote: '',
   branch: 'main',
   gitDir: '~/.local/state/niu-heimar/vault.git',
-  keyFile: '~/.config/niu-heimar/vault-sync/id_ed25519',
-  knownHostsFile: '~/.config/niu-heimar/vault-sync/known_hosts',
+  gitAuthor: { name: 'niu-heimar', email: 'vault@niu-heimar.invalid' },
   settleMinutes: 3,
   remoteCheckSeconds: 60,
 };
@@ -73,8 +71,10 @@ const MAX_DIRTY_MS = 30 * 60_000;
 const GIT_TIMEOUT_MS = 120_000;
 /** How long a moved-aside original is watched for a program that was still writing to it. */
 const LATE_WRITE_MS = 10 * 60_000;
-/** `ssh://user@host[:port]/path` or `user@host:path`. Without the colon git would read a local folder. */
-const SSH_REMOTE = /^(?:ssh:\/\/[A-Za-z0-9_][\w.-]*@([A-Za-z0-9][A-Za-z0-9.-]*)(?::\d+)?\/|[A-Za-z0-9_][\w.-]*@([A-Za-z0-9][A-Za-z0-9.-]*):)[\w./~-]+$/;
+/** `ssh://[user@]host[:port]/path` or `user@host:path`. Without the colon git would read a local folder. */
+const SSH_REMOTE = /^(?:ssh:\/\/(?:[A-Za-z0-9_][\w.-]*@)?([A-Za-z0-9][A-Za-z0-9.-]*)(?::\d+)?\/|[A-Za-z0-9_][\w.-]*@([A-Za-z0-9][A-Za-z0-9.-]*):)[\w./~-]+$/;
+/** No `@` at all, so no password or token can be part of the address. */
+const HTTPS_REMOTE = /^https:\/\/([A-Za-z0-9][A-Za-z0-9.-]*)(?::\d+)?\/[\w./~-]+$/;
 const LOOPBACK = /^(?:localhost(?:\.localdomain)?\.?|127(?:\.\d+){0,3}|0+(?:\.0+){0,3})$/i;
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const HUB_FIELDS = ['status', 'version', 'updated_at'] as const;
@@ -107,29 +107,41 @@ export function loadVaultSyncConfig(file: string): VaultSyncConfig {
   }
   const merged = { ...VAULT_SYNC_DEFAULTS, ...parsed };
   merged.enabled = parsed.enabled === true;
-  for (const key of ['remote', 'branch', 'gitDir', 'keyFile', 'knownHostsFile'] as const) {
+  for (const key of ['remote', 'branch', 'gitDir'] as const) {
     if (typeof merged[key] !== 'string') throw new Error(`vault-sync: ${key} must be text`);
   }
   for (const key of ['settleMinutes', 'remoteCheckSeconds'] as const) {
     if (typeof merged[key] !== 'number' || !(merged[key] >= 0)) throw new Error(`vault-sync: ${key} must be a number`);
   }
   merged.remoteCheckSeconds = Math.max(10, merged.remoteCheckSeconds);
+  merged.gitAuthor = gitAuthor(parsed.gitAuthor ?? VAULT_SYNC_DEFAULTS.gitAuthor);
   return merged;
+}
+
+/** Git takes these from the environment, where a line break or angle bracket would corrupt a commit. */
+function gitAuthor(value: unknown): VaultSyncConfig['gitAuthor'] {
+  const author = (value ?? {}) as Record<string, unknown>;
+  const field = (key: 'name' | 'email') => {
+    const text = typeof author[key] === 'string' ? (author[key] as string).trim() : '';
+    if (/[<>\u0000-\u001f]/.test(text)) throw new Error(`vault-sync: git author ${key} may not contain < > or line breaks`);
+    return text || VAULT_SYNC_DEFAULTS.gitAuthor[key];
+  };
+  return { name: field('name'), email: field('email') };
 }
 
 /** What the dashboard may change. `gitDir` holds the sync state, so only the file sets it. */
 export type VaultSyncSettings = Omit<VaultSyncConfig, 'gitDir'>;
 
 export function editableSettings(config: VaultSyncConfig): VaultSyncSettings {
-  const { enabled, remote, branch, keyFile, knownHostsFile, settleMinutes, remoteCheckSeconds } = config;
+  const { enabled, remote, branch, gitAuthor, settleMinutes, remoteCheckSeconds } = config;
   // A rejected address may hold a token, so it is never sent back.
   return {
-    enabled, remote: usableRemote(remote) ? remote : '', branch, keyFile, knownHostsFile, settleMinutes, remoteCheckSeconds,
+    enabled, remote: usableRemote(remote) ? remote : '', branch, gitAuthor, settleMinutes, remoteCheckSeconds,
   };
 }
 
 function usableRemote(url: string): boolean {
-  const match = SSH_REMOTE.exec(url);
+  const match = SSH_REMOTE.exec(url) ?? HTTPS_REMOTE.exec(url);
   return match !== null && !LOOPBACK.test(match[1] ?? match[2]);
 }
 
@@ -137,10 +149,9 @@ function usableRemote(url: string): boolean {
  * Checks the settings and writes them to the config file, keeping its other keys. Errors name the field
  * and never quote the value, which may be a pasted credential.
  */
-export function saveVaultSyncConfig(file: string, input: Record<string, unknown>, vaultDir: string): VaultSyncConfig {
+export function saveVaultSyncConfig(file: string, input: Record<string, unknown>): VaultSyncConfig {
   // Throws on a file that cannot be read, rather than replace what someone wrote by hand.
-  const previous = loadVaultSyncConfig(file);
-  const keyDir = realish(path.dirname(expandHome(VAULT_SYNC_DEFAULTS.keyFile)));
+  loadVaultSyncConfig(file);
   const text = (key: string) => {
     const value = input[key];
     if (typeof value !== 'string') throw new Error(`vault-sync: ${key} must be text`);
@@ -158,24 +169,15 @@ export function saveVaultSyncConfig(file: string, input: Record<string, unknown>
     enabled: input.enabled,
     remote: text('remote'),
     branch: text('branch'),
-    keyFile: text('keyFile'),
-    knownHostsFile: text('knownHostsFile'),
+    gitAuthor: gitAuthor(input.gitAuthor),
     settleMinutes: whole('settleMinutes', 0, 1440),
     remoteCheckSeconds: whole('remoteCheckSeconds', 10, 86_400),
   };
   if ((settings.enabled || settings.remote) && !usableRemote(settings.remote)) {
-    throw new Error('vault-sync: remote must be an ssh address on another machine, such as git@github.com:owner/repo.git');
+    throw new Error('vault-sync: remote must be an ssh or https address on another machine, without a password or token');
   }
   if (!/^[A-Za-z0-9_][\w./-]*$/.test(settings.branch) || /\.\.|\/\/|[./]$|\.lock$/.test(settings.branch)) {
     throw new Error('vault-sync: branch is not a valid branch name');
-  }
-  for (const key of ['keyFile', 'knownHostsFile'] as const) {
-    const full = realish(plainPath(settings[key], key));
-    if (isInside(realish(vaultDir), full)) throw new Error(`vault-sync: ${key} must be outside the vault`);
-    // A personal key here would let the vault go to any repository it can write to.
-    if (settings[key] !== previous[key] && !isInside(keyDir, full)) {
-      throw new Error(`vault-sync: ${key} must be in ${path.dirname(VAULT_SYNC_DEFAULTS.keyFile)}; set other paths in the file`);
-    }
   }
 
   let current: Record<string, unknown> = {};
@@ -184,6 +186,9 @@ export function saveVaultSyncConfig(file: string, input: Record<string, unknown>
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
+  // Left from when the hub used its own deploy key.
+  delete current.keyFile;
+  delete current.knownHostsFile;
   const temp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temp, `${JSON.stringify({ ...current, ...settings }, null, 2)}\n`, { mode: 0o600, flush: true });
   fs.renameSync(temp, file);
@@ -217,13 +222,6 @@ function realish(target: string): string {
     const parent = path.dirname(target);
     return parent === target ? target : path.join(realish(parent), path.basename(target));
   }
-}
-
-/** git passes GIT_SSH_COMMAND to a shell and ssh expands `%` and splits on spaces, so only plain paths. */
-function plainPath(value: string, what: string): string {
-  const full = path.resolve(expandHome(value));
-  if (!/^[A-Za-z0-9/_.+@-]+$/.test(full)) throw new Error(`vault-sync: ${what} may not contain spaces or special characters`);
-  return full;
 }
 
 /** Keeps our status, version and updated_at whatever the incoming header says. */
@@ -289,7 +287,6 @@ export class VaultGitSync {
   private changedAt = 0;
   private dirtySince: number | null = null;
   private unsettled = false;
-  private sshEnv: Record<string, string> = {};
 
   constructor(
     private readonly vault: VaultService,
@@ -411,52 +408,41 @@ export class VaultGitSync {
 
   // ---- git ----
 
-  private sshCommand(): string {
-    const key = plainPath(this.config.keyFile, 'keyFile');
-    const hosts = plainPath(this.config.knownHostsFile, 'knownHostsFile');
-    for (const [file, what] of [[key, 'keyFile'], [hosts, 'knownHostsFile']]) {
-      const stat = fs.statSync(file, { throwIfNoEntry: false });
-      if (!stat?.isFile()) throw new Error(`vault-sync: ${what} is missing: ${file}`);
-      if (isInside(realish(this.vaultDir), realish(file))) throw new Error(`vault-sync: ${what} must be outside the vault`);
-    }
-    if (fs.statSync(key).mode & 0o077) throw new Error(`vault-sync: keyFile must be private (chmod 600 ${key})`);
-    const options = [
-      'IdentitiesOnly=yes', 'IdentityAgent=none', `UserKnownHostsFile=${hosts}`, 'GlobalKnownHostsFile=/dev/null',
-      'StrictHostKeyChecking=yes', 'UpdateHostKeys=no', 'BatchMode=yes', 'PasswordAuthentication=no',
-      'ForwardAgent=no', 'PermitLocalCommand=no', 'ClearAllForwardings=yes', 'ConnectTimeout=20',
-    ];
-    return ['ssh', '-F', '/dev/null', '-i', key, ...options.flatMap(option => ['-o', option])]
-      .map(arg => `'${arg}'`).join(' ');
-  }
-
-  /** The remote and whether it needs ssh. A repository on this machine would run its own hooks as us. */
-  private remote(): { url: string; ssh: boolean } {
+  /** A repository on this machine would run its own hooks as us. */
+  private remote(): string {
     const url = this.config.remote;
-    const match = SSH_REMOTE.exec(url);
+    const match = SSH_REMOTE.exec(url) ?? HTTPS_REMOTE.exec(url);
     if (match) {
       if (LOOPBACK.test(match[1] ?? match[2])) throw new Error('vault-sync: remote may not be on this machine');
-      return { url, ssh: true };
+      return url;
     }
     if (this.options.allowLocalRemote && path.isAbsolute(url) && !url.includes('\0')) {
       if (isInside(realish(this.vaultDir), realish(url))) throw new Error('vault-sync: remote may not be inside the vault');
-      return { url, ssh: false };
+      return url;
     }
-    throw new Error('vault-sync: remote must be an ssh address such as git@github.com:owner/repo.git');
+    throw new Error('vault-sync: remote must be an ssh or https address such as git@github.com:owner/repo.git');
   }
 
   /** A rejected value may be a URL with a token in it, so only an accepted one is ever shown. */
   private displayRemote(): string | null {
     if (!this.config.remote) return null;
     try {
-      return this.remote().url;
+      return this.remote();
     } catch {
-      return 'not a usable ssh address (not shown)';
+      return 'not a usable address (not shown)';
     }
   }
 
-  private invocation(args: string[], extra: Record<string, string> = {}): { argv: string[]; env: Record<string, string> } {
+  private invocation(args: string[], extra: Record<string, string> = {}, network = false):
+    { argv: string[]; env: Record<string, string> } {
+    const author = {
+      GIT_AUTHOR_NAME: this.config.gitAuthor.name,
+      GIT_AUTHOR_EMAIL: this.config.gitAuthor.email,
+      GIT_COMMITTER_NAME: this.config.gitAuthor.name,
+      GIT_COMMITTER_EMAIL: this.config.gitAuthor.email,
+    };
     // Nothing from the caller's environment, the user's or the system's git configuration.
-    const env: Record<string, string> = {
+    const isolated: Record<string, string> = {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       HOME: this.gitDir,
       XDG_CONFIG_HOME: this.gitDir,
@@ -466,16 +452,23 @@ export class VaultGitSync {
       GIT_ATTR_NOSYSTEM: '1',
       GIT_NO_REPLACE_OBJECTS: '1',
       GIT_TERMINAL_PROMPT: '0',
-      GIT_AUTHOR_NAME: 'niu-heimar',
-      GIT_AUTHOR_EMAIL: 'vault@niu-heimar.invalid',
-      GIT_COMMITTER_NAME: 'niu-heimar',
-      GIT_COMMITTER_EMAIL: 'vault@niu-heimar.invalid',
+      ...author,
       ...extra,
     };
+    // Fetch and push sign in as this user, as the skills sync does: SSH keys, agent, known_hosts and
+    // credential helpers. Variables that would point git at another repository are left out.
+    const env = network ? {
+      ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] =>
+        entry[1] !== undefined && (!entry[0].startsWith('GIT_') || /^GIT_SSH(_COMMAND|_VARIANT)?$/.test(entry[0])))),
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_ASKPASS: 'true',
+      GIT_NO_REPLACE_OBJECTS: '1',
+      LC_ALL: 'C',
+    } : isolated;
     const settings = [
       'core.hooksPath=/dev/null', 'core.symlinks=false', 'core.fsmonitor=false', 'core.attributesFile=/dev/null',
       'core.excludesFile=/dev/null', `attr.tree=${EMPTY_TREE}`, 'merge.renames=false', 'merge.directoryRenames=false',
-      'protocol.allow=never', 'protocol.ssh.allow=always',
+      'protocol.allow=never', 'protocol.ssh.allow=always', 'protocol.https.allow=always',
       `protocol.file.allow=${this.options.allowLocalRemote ? 'always' : 'never'}`,
       'transfer.fsckObjects=true', 'fetch.fsckObjects=true', 'commit.gpgSign=false', 'push.gpgSign=false',
       'gc.autoDetach=false', 'maintenance.autoDetach=false', 'fetch.recurseSubmodules=false',
@@ -485,10 +478,10 @@ export class VaultGitSync {
 
   /** `durable` commands record what was already done and are not cancelled by a stopping hub. */
   private git(args: string[], options: {
-    input?: Buffer | string; env?: Record<string, string>; ok?: number[]; durable?: boolean;
+    input?: Buffer | string; env?: Record<string, string>; ok?: number[]; durable?: boolean; network?: boolean;
   } = {}):
     Promise<{ code: number; out: Buffer }> {
-    const { argv, env } = this.invocation(args, options.env);
+    const { argv, env } = this.invocation(args, options.env, options.network);
     return new Promise((resolve, reject) => {
       const signal = options.durable ? undefined : this.abort.signal;
       const child = spawn('git', argv, { env, cwd: this.gitDir, signal, timeout: GIT_TIMEOUT_MS });
@@ -690,7 +683,7 @@ export class VaultGitSync {
 
   private async fetch(url: string): Promise<string | null> {
     await this.git(['fetch', '--quiet', '--no-tags', '--prune', '--no-write-fetch-head', '--', url,
-      '+refs/heads/*:refs/remotes/origin/*'], { env: this.sshEnv });
+      '+refs/heads/*:refs/remotes/origin/*'], { network: true });
     return this.commitOf(`refs/remotes/origin/${this.config.branch}`);
   }
 
@@ -709,12 +702,11 @@ export class VaultGitSync {
 
   private async cycle(force: boolean): Promise<void> {
     if (process.platform !== 'linux') throw new Error('vault-sync: needs Linux');
-    const { url, ssh } = this.remote();
+    const url = this.remote();
     this.lastAttempt = new Date(this.now()).toISOString();
     await this.ensureRepo();
     this.recover();
     this.recoverDisplaced();
-    this.sshEnv = ssh ? { GIT_SSH_COMMAND: this.sshCommand(), GIT_SSH_VARIANT: 'ssh' } : {};
 
     const fingerprint = this.scanFingerprint();
     if (fingerprint !== this.fingerprint) {
@@ -753,7 +745,7 @@ export class VaultGitSync {
         if (head && head !== theirs && !(theirs && await this.isAncestor(head, theirs))) {
           // Never forced: a newer remote commit makes this fail and the next attempt merges it.
           await this.git(['push', '--quiet', '--', url, `refs/heads/${this.config.branch}:refs/heads/${this.config.branch}`],
-            { env: this.sshEnv });
+            { network: true });
           await this.git(['update-ref', `refs/remotes/origin/${this.config.branch}`, head], { durable: true });
           theirs = head;
         }

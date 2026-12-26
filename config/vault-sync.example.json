@@ -3,8 +3,10 @@
   "remote": "git@github.com:YOUR_ACCOUNT/YOUR_VAULT_REPO.git",
   "branch": "main",
   "gitDir": "~/.local/state/niu-heimar/vault.git",
-  "keyFile": "~/.config/niu-heimar/vault-sync/id_ed25519",
-  "knownHostsFile": "~/.config/niu-heimar/vault-sync/known_hosts",
   "settleMinutes": 3,
-  "remoteCheckSeconds": 60
+  "remoteCheckSeconds": 60,
+  "gitAuthor": {
+    "name": "niu-heimar",
+    "email": "vault@niu-heimar.invalid"
+  }
 }

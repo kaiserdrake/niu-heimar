@@ -142,7 +142,7 @@
         "linux": "sudo apt-get update && sudo apt-get install -y openssh-client",
         "darwin": "brew install openssh"
       },
-      "authHint": "Vault sync uses its own deploy key and pinned host key. See docs/VAULT-SYNC.md."
+      "authHint": "Vault sync signs in with this user's SSH keys or git credential helper. See docs/VAULT-SYNC.md."
     },
     {
       "id": "zsh",
