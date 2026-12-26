@@ -14,9 +14,9 @@
     { "example": "config/commit-formats.example.json", "target": "config/commit-formats.json" },
     { "example": "config/mcps.example.json", "target": "config/mcps.json" },
     { "example": "config/plugins.example.json", "target": "config/plugins.json" },
-    { "example": "config/livesync.example.json", "target": "config/livesync.json", "mode": "600" },
     { "example": "config/providers.example.json", "target": "config/providers.json" },
-    { "example": "config/skills.example.json", "target": "config/skills.json" }
+    { "example": "config/skills.example.json", "target": "config/skills.json" },
+    { "example": "config/vault-sync.example.json", "target": "config/vault-sync.json", "mode": "600" }
   ],
   "dependencies": [
     {
@@ -81,37 +81,13 @@
       "authHint": "Connect the host to your tailnet with tailscale up and enable HTTPS for Tailscale Serve."
     },
     {
-      "id": "docker",
-      "name": "Docker Engine for LiveSync CLI",
-      "category": "runtime",
-      "required": false,
-      "checkCmd": "docker info >/dev/null 2>&1",
-      "install": {
-        "linux": "sudo apt-get update && sudo apt-get install -y docker.io",
-        "darwin": "brew install --cask docker"
-      },
-      "authHint": "Start Docker and verify the current account can run docker info before installing LiveSync CLI."
-    },
-    {
       "id": "systemd-user",
-      "name": "systemd user manager for Midgard LiveSync",
+      "name": "systemd user manager (niu-hub service)",
       "category": "runtime",
       "required": false,
       "checkCmd": "command -v journalctl >/dev/null && systemctl --user show-environment >/dev/null",
       "install": { "linux": "sudo apt-get install -y systemd libpam-systemd" },
-      "authHint": "Use a systemd user session on Midgard. See docs/LIVESYNC.md for the user service."
-    },
-    {
-      "id": "livesync-cli",
-      "name": "Self-hosted LiveSync CLI 1.0.56 (Docker)",
-      "category": "runtime",
-      "required": false,
-      "checkCmd": "docker image inspect ghcr.io/vrtmrz/livesync-cli@sha256:74abb9af68e373c7b4683399220a215265f440220437151eb31ca468be22247c >/dev/null 2>&1",
-      "install": {
-        "linux": "docker pull ghcr.io/vrtmrz/livesync-cli@sha256:74abb9af68e373c7b4683399220a215265f440220437151eb31ca468be22247c",
-        "darwin": "docker pull ghcr.io/vrtmrz/livesync-cli@sha256:74abb9af68e373c7b4683399220a215265f440220437151eb31ca468be22247c"
-      },
-      "authHint": "Use the pinned Docker image with separate /data and /vault mounts. Pass --settings /data/settings.json explicitly. Keep CouchDB credentials and the E2EE passphrase in a private file outside git. Enable encryption and path obfuscation before syncing. On the phone open Obsidian → Settings → Files and links → Default location for new attachments. Choose In subfolder under current folder → Assets for a folder beside each note. For a fixed destination choose In the folder specified below → PERSONAL/Notes/Assets only for PERSONAL notes, or choose Same folder as current file. Avoid the vault root."
+      "authHint": "Use a systemd user session on Midgard. See docs/DEPLOY.md for the user service."
     },
     {
       "id": "du",
@@ -145,7 +121,7 @@
     },
     {
       "id": "git",
-      "name": "Git (worktree support)",
+      "name": "Git (worktree support; vault sync needs 2.43+)",
       "category": "runtime",
       "required": true,
       "updateCheck": { "linux": { "apt": "git", "bin": "git" } },
@@ -154,6 +130,19 @@
         "linux": "sudo apt-get update && sudo apt-get install -y git",
         "darwin": "brew install git"
       }
+    },
+    {
+      "id": "ssh",
+      "name": "OpenSSH client (vault sync)",
+      "category": "runtime",
+      "required": false,
+      "updateCheck": { "linux": { "apt": "openssh-client", "bin": "ssh" } },
+      "checkCmd": "ssh -V 2>&1",
+      "install": {
+        "linux": "sudo apt-get update && sudo apt-get install -y openssh-client",
+        "darwin": "brew install openssh"
+      },
+      "authHint": "Vault sync uses its own deploy key and pinned host key. See docs/VAULT-SYNC.md."
     },
     {
       "id": "zsh",

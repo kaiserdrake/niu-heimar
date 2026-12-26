@@ -6,7 +6,7 @@ import {
   resultAnnouncement, scopeOptions, secondaryText, setType, showEverything, toggleStatus, viewChips, domainOptions, resetFilters, toggleDomain,
 } from '../src/lib/notesViewModel';
 import {
-  archivedLabel, confirmDeletesBody, filterDeleted, deleteAgainBody, noticeText, trashLabel, ARCHIVE_NO_HEARTBEAT,
+  archivedLabel, confirmDeletesBody, filterDeleted, deleteAgainBody, noticeText, trashLabel,
 } from '../src/lib/notesViewModel';
 import { noteReadUrl, readSession } from '../src/lib/vaultApi';
 
@@ -153,7 +153,6 @@ test('footer labels name the domain, all scopes, and the archive count', () => {
   assert.equal(archivedLabel(3), 'Archived (3)');
   assert.equal(trashLabel(2), 'Trash (2) · all scopes');
   assert.equal(trashLabel(0), 'Trash · all scopes');
-  assert.match(ARCHIVE_NO_HEARTBEAT, /no recent heartbeat/);
 });
 
 test('destructive confirmations show exactly the paths they act on', () => {
@@ -256,14 +255,13 @@ test('Shift+F10 and the ContextMenu key open a row menu; modified or plain keys 
 
 test('delete names the note and keeps the proposal decision history in the log', async () => {
   const { deleteNoteBody } = await import('../src/lib/notesViewModel');
-  const note = { title: 'Plan', relPath: 'PERSONAL/Notes/Plan.md', isProposal: false, syncRunning: true };
+  const note = { title: 'Plan', relPath: 'PERSONAL/Notes/Plan.md', isProposal: false };
   const plain = deleteNoteBody(note);
   assert.equal(plain.title, 'Delete “Plan”?');
   assert.deepEqual(plain.paths, ['PERSONAL/Notes/Plan.md']);
   assert.match(plain.detail, /moves to Trash/);
   assert.doesNotMatch(plain.detail, /decision/);
   assert.match(deleteNoteBody({ ...note, isProposal: true }).detail, /decision history is kept in the decision log/);
-  assert.match(deleteNoteBody({ ...note, syncRunning: false }).detail, /no recent heartbeat/);
 });
 
 test('purge says it is permanent, names domain and path, and is drawn red', async () => {
@@ -314,17 +312,6 @@ test('Purge all runs sequentially, skips refusals, stops on a 403 and reports', 
   assert.deepEqual(bad, { purged: 1, skipped: 0, failed: 2, stopped: false, firstError: 'err-a' });
   assert.equal(purgeAllSummary(bad), 'Purged 1, 2 failed: err-a');
   assert.equal(purgeAllSummary({ ...bad, purged: 0, failed: 5, firstError: 'Session domain mismatch' }), 'Purged 0, 5 failed: Session domain mismatch');
-});
-
-test('sync status summarizes only the permitted domains', async () => {
-  const { syncSummary, syncDetail } = await import('../src/lib/notesViewModel');
-  assert.deepEqual(syncSummary([{ domain: 'WORK', running: true }]), { text: 'LiveSync running', tone: 'ok' });
-  assert.equal(syncSummary([{ domain: 'WORK', running: false }]).text, 'LiveSync stopped');
-  assert.equal(syncSummary([{ domain: 'WORK', running: null }]).text, 'Not syncing');
-  assert.equal(syncSummary([]).text, 'Not syncing');
-  assert.equal(syncSummary([{ domain: 'PERSONAL', running: true }, { domain: 'EXTRAS', running: false }]).text, 'LiveSync running in 1 of 2');
-  assert.equal(syncSummary([{ domain: 'PERSONAL', running: true }, { domain: 'EXTRAS', running: null }]).tone, 'warn');
-  assert.deepEqual(syncDetail([{ domain: 'PERSONAL', running: true }, { domain: 'EXTRAS', running: null }]), ['PERSONAL: running', 'EXTRAS: status unavailable']);
 });
 
 test('WORK sends its session id on delete, purge, restore and restore-preview; other domains send none', async () => {

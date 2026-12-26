@@ -54,6 +54,7 @@ import { VaultEmbeddingService } from './vault/embeddings.js';
 import { auditProjectDrift } from './vault/driftAudit.js';
 import { GitStalenessCache, type RemoteCommandRunner } from './vault/staleness.js';
 import { forwardVaultEvents, registerVaultRoutes } from './vault/routes.js';
+import { loadVaultSyncConfig, VAULT_SYNC_DEFAULTS, VaultGitSync } from './vault/gitSync.js';
 import { createSessionContext, usesVault, replaceAgent } from './sessionContext.js';
 import { VaultError, VaultService } from './vault/service.js';
 import { WikiJobs } from './vault/wikiJobs.js';
@@ -4527,7 +4528,19 @@ const approvalDeps = (_note: { id: string }, targetSessionId?: string): Approval
       send: async (address, message) => !(await herdr.sendMessage(address, message)).simulated,
 });
 
+const vaultSync = (() => {
+  const log = (message: string) => app.log.warn(message);
+  try {
+    return new VaultGitSync(vault, loadVaultSyncConfig(path.join(CONFIG_DIR, 'vault-sync.json')), { log });
+  } catch (err) {
+    const configError = `config/vault-sync.json: ${(err as Error).message}`;
+    log(configError);
+    return new VaultGitSync(vault, VAULT_SYNC_DEFAULTS, { log, configError });
+  }
+})();
+
 registerVaultRoutes(app, {
+  sync: vaultSync,
   staleness: stalenessCache,
   retrieval: vaultRetrieval,
   projectName: id => projectsById.get(id)?.name,
@@ -5290,6 +5303,7 @@ app.addHook('onClose', async () => {
   vaultEmbeddings.dispose();
   vaultRetrieval.dispose();
   stalenessCache.dispose();
+  await vaultSync.stop();
   vault.stop();
   skillsService.stop();
 });
@@ -5314,8 +5328,15 @@ automationService?.start();
 // After listen, so a second hub that fails to bind never migrates or writes the vault.
 // A failed init leaves the vault unwatched: ingesting before the import finished would drop approvals.
 try {
+  // Before anything reads the vault: finish or undo a sync that a stopped hub left half way.
+  try {
+    vaultSync.recover();
+  } catch (err) {
+    app.log.error(`vault sync recovery failed: ${(err as Error).message}`);
+  }
   vault.init();
   vault.start();
+  vaultSync.start();
   wikiJobs.start();
   transcriptLinkTimer = setInterval(() => {
     scanTranscriptsForNotes().catch((err: unknown) => {

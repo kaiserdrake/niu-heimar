@@ -1,8 +1,8 @@
 import React from 'react';
-import { BarChart3, Code2, FlaskConical, type LucideIcon } from 'lucide-react';
+import { BarChart3, Code2, FlaskConical, NotebookText, type LucideIcon } from 'lucide-react';
 import type { ThemeTokens } from '../../theme';
 
-export type MobileNavId = 'workspace' | 'research' | 'usage';
+export type MobileNavId = 'workspace' | 'notes' | 'research' | 'usage';
 
 export interface MobileNavBarProps {
   activeNav: MobileNavId;
@@ -18,6 +18,7 @@ const NAV_ITEMS: Array<{
   Icon: LucideIcon;
 }> = [
   { id: 'workspace', label: 'Workspace', Icon: Code2 },
+  { id: 'notes', label: 'Notes', Icon: NotebookText },
   { id: 'research', label: 'Research', Icon: FlaskConical },
   { id: 'usage', label: 'Usage', Icon: BarChart3 },
 ];

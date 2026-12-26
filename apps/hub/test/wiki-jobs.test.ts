@@ -488,11 +488,11 @@ test('a legacy paused job recreates the wiki on startup and leaves its old copy 
   assert.equal(e.vault.detail(replacement.id).version, 2);
   assert.equal(e.vault.detail('wiki-p1/log').markdown.match(/wiki-event:/g)?.length, 3);
 
-  // LiveSync may return the exact old bytes, even with a conflict signal.
+  // Sync may return the exact old bytes, even with a conflict signal.
   const returned = 'PERSONAL/Wiki/Projects/Returned.md';
   e.put(returned, trashBytes);
   e.vault.reconcile();
-  e.vault.reportLiveSync('PERSONAL', true, [returned]);
+  e.vault.reportConflicts([returned]);
   assert.equal(e.vault.wikiBase(p1).note?.id, replacement.id);
   assert.ok(!e.vault.tree('PERSONAL').notes.some(note => note.id === old.id));
   assert.throws(() => e.vault.restore(old.id, undefined, 'PERSONAL'), /project wiki was replaced/);

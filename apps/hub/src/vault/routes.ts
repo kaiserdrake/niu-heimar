@@ -3,14 +3,13 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { HubDatabase } from '../db.js';
 import type { DomainName, ProposalStatus } from '../types.js';
 import { isArchivedPath, isDomain, VaultPathError } from '../vaultfs.js';
-import {
-  getLiveSyncConfig, saveLiveSyncConfig, testLiveSyncConnection, restartLiveSyncService, type LiveSyncInput,
-} from './livesyncConfig.js';
 import { cleanFeedback } from './approval.js';
 import { auditProjectDrift } from './driftAudit.js';
 import type { GitStalenessCache } from './staleness.js';
 import { memorySearchFilters, rememberMemory } from './mcp.js';
 import type { VaultRetrievalService } from './retrieval.js';
+import type { VaultGitSync } from './gitSync.js';
+import { hasPairedBrowser, pairingMode } from '../pairing.js';
 import { buildVaultBrief } from './brief.js';
 import { domainsCompatible, VaultConflictError, VaultError, type SessionInfo, type VaultService, type NoteDetail } from './service.js';
 import type { WikiJobs } from './wikiJobs.js';
@@ -42,6 +41,7 @@ export function registerVaultRoutes(
     db: HubDatabase;
     vault: VaultService;
     retrieval?: VaultRetrievalService;
+    sync?: VaultGitSync;
     staleness?: GitStalenessCache;
     projectName?: (projectId: string) => string | undefined;
     sessionInfo: (id: string) => SessionInfo | undefined;
@@ -204,16 +204,6 @@ export function registerVaultRoutes(
     const domain = query.sessionId ? deps.sessionInfo(query.sessionId)?.domain : query.domain;
     return { notes: activeNotes().filter(n => domain === undefined || n.domain === domain) };
   });
-  app.post<{ Body: { domain: DomainName; running: boolean; conflicts: string[]; resolved?: string[] } }>(
-    '/api/vault/livesync', async ({ body }, reply) =>
-      run(reply, () => vault.reportLiveSync(domainOf(body?.domain), body.running, body.conflicts, body.resolved))
-  );
-  app.get('/api/vault/livesync/config', (_, reply) => runAsync(reply, () => getLiveSyncConfig(vault)));
-  app.put<{ Body: LiveSyncInput }>('/api/vault/livesync/config', ({ body }, reply) =>
-    runAsync(reply, () => saveLiveSyncConfig(body, vault)));
-  app.post<{ Body: LiveSyncInput }>('/api/vault/livesync/test', ({ body }, reply) =>
-    runAsync(reply, () => testLiveSyncConnection(body)));
-  app.post('/api/vault/livesync/restart', (_, reply) => runAsync(reply, () => restartLiveSyncService(vault)));
   app.post<{ Body: { domain: DomainName; ids: string[] } }>(
     '/api/vault/confirm-deletes', async ({ body }, reply) =>
       run(reply, () => vault.confirmDeletes(domainOf(body?.domain), body.ids))
@@ -528,6 +518,38 @@ export function registerVaultRoutes(
       };
     })
   );
+
+  const sync = deps.sync;
+  if (sync) {
+    // Sync and the confirmation of held deletes belong to the person at the dashboard, not to a session.
+    const dashboardOnly = (body: Record<string, unknown> | undefined, query: Record<string, unknown>) => {
+      if (body?.sessionId !== undefined || query.sessionId !== undefined) throw new VaultError(403, 'Not available to sessions');
+    };
+    app.get<MemoryQuery>('/api/vault/sync', async ({ query }, reply) => run(reply, () => {
+      dashboardOnly(undefined, query);
+      reply.header('Cache-Control', 'no-store');
+      return sync.status();
+    }));
+    app.post<MemoryPost>('/api/vault/sync', async ({ body, query }, reply) =>
+      runAsync(reply, async () => {
+        dashboardOnly(body, query);
+        return sync.syncNow();
+      })
+    );
+    app.post<MemoryPost>('/api/vault/sync/confirm-deletes', async (req, reply) =>
+      runAsync(reply, async () => {
+        const { body, query } = req;
+        // A paired browser stands for the person, as for other user-only actions. A local program can
+        // only be told apart while pairing is on.
+        if (pairingMode() !== 'off' && !hasPairedBrowser(req)) {
+          return reply.code(401).send({ error: 'Pair this browser to confirm held deletes.', code: 'pairing_required' });
+        }
+        dashboardOnly(body, query);
+        const token = str(body?.token, 'token');
+        return sync.confirmDeletes(token).catch((err: Error) => { throw new VaultError(409, err.message); });
+      })
+    );
+  }
 
   app.post('/api/vault/rescan', async () => {
     // Reconcile also files proposals whose project is now known, even when their text is unchanged.

@@ -9,9 +9,8 @@ import type { AskConfirm } from '../../lib/useConfirm';
 import { TerminalContextMenu } from '../TerminalContextMenu';
 
 /**
- * Footer disclosure for deleted files, merged over the selected domains. LiveSync state lives
- * in the status bar (NotesSyncStatus). Closed on every entry (the owner holds
- * `open`), including when a returned file exists; the notice above it is the only prompt.
+ * Footer disclosure for deleted files, merged over the selected domains. Closed on every entry
+ * (the owner holds `open`), including when a returned file exists; the notice above it is the only prompt.
  */
 export function NotesRecovery({ tree, domain, sessionId, view, open, onToggle, ask, onDone, notify, t }: {
   tree: Pick<NoteTree, 'pendingDeletes' | 'deleted'>;

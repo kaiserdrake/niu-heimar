@@ -43,14 +43,13 @@ import { buildRows, isLocal, mergeTrees, type MergedTree, inScope, noteFolder, t
 import { ALL_DOMAINS, effectiveDomains, effectiveScope, loadView, saveView, sameDomains, type NotesSurface, type ViewState } from '../../lib/notesView';
 import {
   deleteNoteBody, emptyKind, isMenuKey, emptyMessage, isRestricted, loadState, membershipContext, resultAnnouncement,
-  domainOptions, resetFilters, scopeOptions, secondaryText, showEverything, archivedLabel, ARCHIVE_NO_HEARTBEAT,
+  domainOptions, resetFilters, scopeOptions, secondaryText, showEverything, archivedLabel,
 } from '../../lib/notesViewModel';
 import { NotesViewMenu } from './NotesViewMenu';
 import { NotesFilterChips } from './NotesFilterChips';
 import { NotesRecovery } from './NotesRecovery';
 import { NotesNotice } from './NotesNotice';
-import { NotesSyncStatus } from './NotesSyncStatus';
-import { useConfirm, type AskConfirm } from '../../lib/useConfirm';
+import { useConfirm } from '../../lib/useConfirm';
 import type { ToastItem } from '../Toast';
 
 // ----------------------------------------------------------------------------
@@ -165,8 +164,7 @@ export function NoteStatusChip({ status, t }: { status: ProposalStatus; t: Theme
 /** Archives a proposal and closes its editor. Returns null when nothing was moved. */
 export async function archiveProposal(
   note: NoteSummary,
-  notify: (message: string, kind?: ToastItem['kind']) => void,
-  confirm: AskConfirm
+  notify: (message: string, kind?: ToastItem['kind']) => void
 ): Promise<NoteDetail | null> {
   const unsaved = () => {
     if (!hasUnsavedDraft(note.id)) return false;
@@ -174,10 +172,6 @@ export async function archiveProposal(
     return true;
   };
   if (unsaved()) return null;
-  if (!note.syncRunning) {
-    const ok = await confirm({ title: `Archive “${note.title}”?`, paths: [note.relPath], detail: ARCHIVE_NO_HEARTBEAT, confirmLabel: 'Archive anyway' });
-    if (!ok) return null;
-  }
   try {
     const next = await archiveNote(note.id, note.version);
     // Typing may have started while the request was out; that window stays, read-only.
@@ -962,7 +956,7 @@ export function NotesTree({
       if (note.domain !== 'UNASSIGNED') {
         groups.push({
           id: 'archive',
-          items: [{ id: 'archive', label: 'Archive', onSelect: () => void archiveProposal(note, notify, ask).then(reload) }],
+          items: [{ id: 'archive', label: 'Archive', onSelect: () => void archiveProposal(note, notify).then(reload) }],
         });
       }
     }
@@ -1397,7 +1391,6 @@ export function NotesTree({
         </>
       )}
       </div>
-      {tree && <NotesSyncStatus entries={tree.sync} t={t} />}
       {confirmDialog}
 
       {moving && (typeof moving === 'string' || isLocal(moving.domain, domain)) && (

@@ -297,7 +297,7 @@ test('folder lifecycle includes empty directories and broadcasts reloads', async
   const folder = 'Research/Empty';
   assert.deepEqual((await e.call('POST', '/folders', { domain, folder })).body, { folder });
   const tree = (await e.call('GET', '/tree?domain=PERSONAL')).body;
-  assert.deepEqual(tree, { syncRunning: false, pendingDeletes: [], deleted: [], notes: [], archived: [], folders: ['Notes', 'Proposals', 'Research', folder, 'Wiki'] });
+  assert.deepEqual(tree, { pendingDeletes: [], deleted: [], notes: [], archived: [], folders: ['Notes', 'Proposals', 'Research', folder, 'Wiki'] });
   assert.equal((await e.call('DELETE', '/folders', { domain, folder: 'Research' })).status, 409);
   assert.deepEqual((await e.call('PATCH', '/folders', { domain, from: folder, to: 'Moved' })).body, { folder: 'Moved' });
   assert.deepEqual((await e.call('DELETE', '/folders', { domain, folder: 'Moved' })).body, { ok: true });
@@ -691,26 +691,24 @@ test('proposal decisions require a version and cannot use PATCH or legacy saves'
   assert.equal(e.vault.save(id, saved.version, 'revised').status, 'review');
 });
 
-test('LiveSync conflict survives an omitted file, heartbeat loss and subsequent scans', async (t) => {
+test('a sync conflict survives an omitted file and subsequent scans', async (t) => {
   const e = await env(t);
   const n = e.vault.create({ title: 'Conflict', domain: 'PERSONAL', folder: '', isProposal: false });
   for (let i = 0; i < 5; i++) e.vault.create({ title: 'Other ' + i, domain: 'PERSONAL', folder: '', isProposal: false });
   const domain = 'PERSONAL';
   const conflicts = [n.rel_path!];
-  assert.equal((await e.call('POST', '/livesync', { domain: 'WORK', running: true, conflicts })).status, 400);
-  assert.equal((await e.call('POST', '/livesync', { domain, running: true, conflicts })).status, 200);
-  assert.equal(e.vault.tree(domain).syncRunning, true);
+  assert.throws(() => e.vault.reportConflicts(['loose.md']), { statusCode: 400 });
+  e.vault.reportConflicts(conflicts);
   fs.unlinkSync(e.vaultDir + '/' + n.rel_path);
   e.clock.now += 100_000;
   e.vault.reconcile();
   e.vault.init();
-  assert.equal(e.vault.tree(domain).syncRunning, false);
   assert.equal(e.vault.detail(n.id).conflict, true);
   assert.equal(e.vault.detail(n.id).markdown, n.markdown);
   assert.deepEqual(e.vault.tree(domain).pendingDeletes, []);
   assert.equal((await e.call('POST', '/confirm-deletes', { domain, ids: [n.id] })).status, 409);
   assert.ok(!e.sent.some(event => event.event === 'vault:deleted'));
-  await e.call('POST', '/livesync', { domain, running: true, conflicts: [], resolved: conflicts });
+  e.vault.reportConflicts([], conflicts);
   e.vault.reconcile();
   assert.ok(e.vault.row(n.id)?.deleted_at);
 });

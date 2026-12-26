@@ -21,7 +21,6 @@ import {
 import { TerminalContextMenu } from '../TerminalContextMenu';
 import type { ToastItem } from '../Toast';
 import { Markdown } from './Markdown';
-import { useConfirm } from '../../lib/useConfirm';
 import {
   archiveProposal, markNoteSeen, MemoryTypeChip, NoteStatusChip, restoreProposal, staleLabel, useMemoryStaleness,
 } from './NotesTree';
@@ -114,7 +113,6 @@ export function NoteReader({
   /** Sent for the session's own WORK notes so the hub enforces them; other domains are read by the dashboard, unscoped. */
   const noteDomain = allNotes.find(n => n.id === noteId)?.domain;
   const readSid = readSession(noteDomain && noteDomain !== 'UNASSIGNED' ? noteDomain : activeDomain, sessionId, activeDomain);
-  const { ask, dialog: confirmDialog } = useConfirm(t);
   const [note, setNote] = useState<NoteDetail | null>(null);
   /** A newer body that arrived while reading a proposal; it must be viewed before it can be approved. */
   const [pending, setPending] = useState<NoteDetail | null>(null);
@@ -384,7 +382,7 @@ export function NoteReader({
     setBusy(true);
     const next = archived
       ? await restoreProposal(current, local ? sessionId : undefined, notify)
-      : await archiveProposal(current, notify, ask);
+      : await archiveProposal(current, notify);
     setBusy(false);
     // The reader may have moved on to another note while this was out.
     if (!next || noteRef.current?.id !== next.id) return;
@@ -411,7 +409,6 @@ export function NoteReader({
 
   return (
     <div ref={readerRootRef} className="flex-1 flex flex-col min-h-0 min-w-0">
-      {confirmDialog}
       <div className="shrink-0" style={{ backgroundColor: t.bgChrome, borderBottom: `1px solid ${t.border}` }}>
         <div className="px-4 pt-2 flex items-center gap-2 flex-wrap font-mono text-xs">
           {onBack && (

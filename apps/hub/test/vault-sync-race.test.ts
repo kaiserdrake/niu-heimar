@@ -47,7 +47,7 @@ test('a delayed offline phone delete cancels the queued header write and never r
   assert.equal(e.rows().filter(r => r.rel_path?.startsWith('PERSONAL/Notes/phone')).length, 1, 'no forked copy');
 });
 
-test('a pending delete or a livesync conflict report drops the queued repair', (t) => {
+test('a pending delete or a sync conflict report drops the queued repair', (t) => {
   const e = env(t, { quietMs: QUIET });
   const row = queued(e);
   e.db.db.prepare('UPDATE vault_notes SET delete_pending = 1 WHERE id = ?').run(row.id);
@@ -58,7 +58,7 @@ test('a pending delete or a livesync conflict report drops the queued repair', (
 
   const f = env(t, { quietMs: QUIET });
   const other = queued(f);
-  f.vault.reportLiveSync('PERSONAL', true, [REL]);
+  f.vault.reportConflicts([REL]);
   f.clock.now += QUIET + 1;
   tick(f, REL);
   assert.equal(f.read(REL), 'plain text from the phone\n');
@@ -98,16 +98,16 @@ test('metadata-only bumps for an external edit wait for a substantive save', (t)
 const OLD_PLAN = 'PERSONAL/Proposals/plan.md';
 const FILED_PLAN = 'PERSONAL/Wiki/Projects/Project One/proposals/plan.md';
 
-test('migration skips a LiveSync conflict and cannot recreate a source deleted during filing', (t) => {
+test('migration skips a sync conflict and cannot recreate a source deleted during filing', (t) => {
   let projectsLoaded = false;
   const e = env(t, { project: id => projectsLoaded ? PROJECTS[id] : undefined });
   e.put(OLD_PLAN, doc({ id: 'plan', project_id: 'p1' }, 'plan'));
   e.vault.ingestChanged([OLD_PLAN]);
-  e.vault.reportLiveSync('PERSONAL', true, [OLD_PLAN]);
+  e.vault.reportConflicts([OLD_PLAN]);
   projectsLoaded = true;
   assert.deepEqual(e.vault.migrateProjectProposals(), { moved: 0 });
   assert.equal(e.has(OLD_PLAN), true);
-  e.vault.reportLiveSync('PERSONAL', true, [], [OLD_PLAN]);
+  e.vault.reportConflicts([], [OLD_PLAN]);
   const rename = e.vault.store.renameNote.bind(e.vault.store);
   e.vault.store.renameNote = (...args) => {
     fs.unlinkSync(path.join(e.vaultDir, OLD_PLAN));

@@ -113,7 +113,6 @@ export interface NoteSummary {
   updatedAt: string;
   conflict: boolean;
   statusWarning?: boolean;
-  syncRunning?: boolean;
   archived: boolean;
   memoryType?: MemoryType | null;
   memoryStatus?: MemoryStatus | null;
@@ -449,7 +448,6 @@ export class VaultService {
   private readonly now: () => number;
   private readonly log: (message: string) => void;
   private readonly settle: FileSettle;
-  private readonly heartbeat = new Map<DomainName, number>();
   private readonly proposalIndexes = new Map<string, WikiProject>();
   private readonly proposalEditConflicts = new Map<string, { id: string; sha: string }>();
   private bootContext?: IngestContext;
@@ -531,12 +529,6 @@ export class VaultService {
       this.timers.push(timer);
     };
     every(500, () => {
-      for (const domain of this.heartbeat.keys()) {
-        if (!this.running(domain)) {
-          this.heartbeat.delete(domain);
-          this.changedDomain(domain);
-        }
-      }
       if (this.settle.due() || (this.missingSince != null && this.now() >= this.missingSince + 2000)) {
         this.reconcile();
       }
@@ -862,6 +854,7 @@ export class VaultService {
         this.changedDomain(row.domain);
       }
     }
+    this.clearStaleReports(files);
     const present = new Set(files);
     const rows = this.db.db.prepare(
       'SELECT id, domain, rel_path, conflict, conflict_copy, delete_pending FROM vault_notes WHERE deleted_at IS NULL'
@@ -872,8 +865,11 @@ export class VaultService {
       if (this.now() < this.missingSince + 2000) return;
     }
     this.missingSince = null;
+    // Removing a conflict copy by hand settles it: there is no other version left to protect.
+    const settledCopy = (n: VaultNoteRecord) => Boolean(n.conflict_copy) && !this.reported(n.rel_path!);
+    for (const note of missing.filter(settledCopy)) this.softDelete(note.id, true);
     for (const domain of new Set(rows.map(n => n.domain))) {
-      const group = missing.filter(n => n.domain === domain && !this.protected(n));
+      const group = missing.filter(n => n.domain === domain && !this.protected(n) && !settledCopy(n));
       const pause = group.length > 5 || group.length * 5 > rows.filter(n => n.domain === domain).length;
       for (const note of group) {
         if (note.delete_pending) continue;
@@ -883,6 +879,21 @@ export class VaultService {
           this.changedDomain(domain);
         }
       }
+    }
+  }
+
+  /**
+   * Reports made by the retired LiveSync bridge: nothing else will ever resolve them. Each one ends
+   * when no conflict copy of its note is left.
+   */
+  private clearStaleReports(files: string[]): void {
+    const stale = this.db.db.prepare('SELECT rel_path FROM vault_legacy_conflicts').all() as { rel_path: string }[];
+    for (const { rel_path: rel } of stale) {
+      const stem = rel.slice(0, -3);
+      if (files.some(file => file.startsWith(`${stem}.`) && /^\.(?:sync-)?conflict-/i.test(file.slice(stem.length)))) continue;
+      this.db.db.prepare('DELETE FROM vault_sync_conflicts WHERE rel_path = ?').run(rel);
+      this.db.db.prepare('DELETE FROM vault_legacy_conflicts WHERE rel_path = ?').run(rel);
+      this.changedDomain(domainOfPath(rel));
     }
   }
 
@@ -911,38 +922,92 @@ export class VaultService {
     return true;
   }
 
-  private running(domain: NoteDomain) {
-    return isDomain(domain) && (this.heartbeat.get(domain) ?? -Infinity) > this.now() - 90_000;
-  }
-
-  public liveSyncStates() {
-    return VAULT_DOMAINS.map(domain => ({ domain, running: this.running(domain) }));
-  }
-
-  /** The daemon adapter sends vault-relative paths. Silence never clears a conflict. */
-  public reportLiveSync(domain: DomainName, running: boolean, conflicts: string[], resolved: string[] = []) {
-    if (typeof running !== 'boolean' || !Array.isArray(conflicts) || !Array.isArray(resolved))
-      throw new VaultError(400, 'Expected running, conflicts and optional resolved paths');
+  /** Sync reports vault-relative paths here. A report stays until it is resolved; silence never clears it. */
+  public reportConflicts(conflicts: string[], resolved: string[] = []): void {
     for (const rel of [...conflicts, ...resolved]) {
-      if (typeof rel !== 'string' || domainOfPath(rel) !== domain) throw new VaultError(400, 'Wrong vault domain');
+      if (!isDomain(domainOfPath(rel))) throw new VaultError(400, 'Not a vault domain path');
       this.store.resolve(rel);
     }
-    const notify = this.running(domain) !== running || conflicts.length || resolved.length;
-    if (running) this.heartbeat.set(domain, this.now());
-    else this.heartbeat.delete(domain);
     for (const rel of resolved) this.db.db.prepare('DELETE FROM vault_sync_conflicts WHERE rel_path = ?').run(rel);
+    for (const rel of [...conflicts, ...resolved]) {
+      this.db.db.prepare('DELETE FROM vault_legacy_conflicts WHERE rel_path = ?').run(rel);
+    }
     for (const rel of conflicts) {
       const note = this.rowByPath(rel);
       this.db.db.prepare('INSERT OR IGNORE INTO vault_sync_conflicts VALUES (?, ?)')
         .run(rel, (note ?? this.noteAtPath(rel))?.id ?? null);
-      if (note && note.domain === domain && !this.wikiReplaced(note)) {
+      if (note && note.domain === domainOfPath(rel) && !this.wikiReplaced(note)) {
         this.db.db.prepare(`UPDATE vault_notes SET delete_pending = NULL, deleted_at = NULL,
           returned_path = NULL, returned_sha = NULL WHERE id = ?`).run(note.id);
         this.emitUpdated(note.id, 'disk');
       }
     }
-    if (notify) this.changedDomain(domain);
-    return { running };
+    for (const domain of new Set([...conflicts, ...resolved].map((rel) => domainOfPath(rel) as DomainName))) {
+      this.changedDomain(domain);
+    }
+  }
+
+  // ---- git sync ----
+
+  /** A live note is still indexed at `rel`, so its missing file is not yet an accepted deletion. */
+  public holdsNote(rel: string): boolean {
+    const note = this.rowByPath(rel);
+    return Boolean(note && !note.deleted_at);
+  }
+
+  /**
+   * The header values the hub owns, which a remote edit may never change. For a remote edit of the
+   * text they are what the hub would make of it, so an approval of the old text is not published.
+   */
+  public hubFields(rel: string, incoming: string): { status: ProposalStatus; version: number; updated_at: string } | undefined {
+    const note = this.rowByPath(rel);
+    if (!note || note.deleted_at) return undefined;
+    const { meta, body } = parseNote(incoming);
+    const title = text(meta.title).replace(/\s*\n\s*/g, ' ') || /^#\s+(.+)$/m.exec(body)?.[1].trim() ||
+      rel.split('/').pop()!.slice(0, -3);
+    const changed = note.markdown.replace(/\r\n/g, '\n').trimEnd() !== body;
+    return { status: revisedStatus(note, changed, title), version: note.version, updated_at: note.updated_at };
+  }
+
+  /** A decided proposal whose file the hub has not read yet may still lose that decision. */
+  public awaitsReview(rel: string, content: string): boolean {
+    const note = this.rowByPath(rel);
+    return Boolean(note && !note.deleted_at && note.is_proposal &&
+      (note.status === 'approved' || note.status === 'changes_requested') && note.disk_sha !== sha256(content));
+  }
+
+  /** The sync moved the note's file to Trash, or (null) put it back. */
+  public markTrashed(rel: string, trashPath: string | null): void {
+    const note = this.rowByPath(rel);
+    if (!note || note.deleted_at) return;
+    this.db.db.prepare('UPDATE vault_notes SET trash_path = ? WHERE id = ?').run(trashPath, note.id);
+    this.settle.forget(rel);
+  }
+
+  /** Files the sync just replaced atomically: no settle wait, additions (and so moves) before deletions. */
+  public ingestSynced(written: string[], removed: Array<{ rel: string; trashPath: string }>): void {
+    this.observeFolders(this.store.walk().dirs);
+    for (const rel of written) {
+      this.settle.accept(rel);
+      this.guard(() => void this.ingest(rel));
+      // The sync already kept the hub's values, so there is nothing to warn about.
+      this.db.db.prepare('UPDATE vault_notes SET status_warning = NULL WHERE rel_path = ?').run(rel);
+    }
+    for (const { rel, trashPath } of removed) {
+      const note = this.rowByPath(rel);
+      if (note && !note.deleted_at && !this.store.exists(rel)) {
+        this.guard(() => {
+          // Our side had not changed it, so the delete also settles any conflict flag it carried.
+          this.db.db.prepare('DELETE FROM vault_sync_conflicts WHERE rel_path = ? OR note_id = ?').run(rel, note.id);
+          this.db.db.prepare('UPDATE vault_notes SET trash_path = ?, conflict = 0, conflict_copy = 0 WHERE id = ?')
+            .run(trashPath, note.id);
+          this.softDelete(note.id);
+        });
+      }
+      // A note that moved keeps no claim on the copy left in Trash.
+      this.db.db.prepare('UPDATE vault_notes SET trash_path = NULL WHERE trash_path = ? AND deleted_at IS NULL').run(trashPath);
+    }
+    this.watcher?.sync();
   }
 
   public confirmDeletes(domain: DomainName, ids: string[]) {
@@ -978,8 +1043,8 @@ export class VaultService {
     if (removed) this.reconcile();
   }
 
-  private softDelete(id: string): void {
-    if (this.protected(this.live(id))) throw new VaultError(409, 'Resolve the conflict first');
+  private softDelete(id: string, settled = false): void {
+    if (this.protected(this.live(id)) && !settled) throw new VaultError(409, 'Resolve the conflict first');
     this.db.db
       .prepare('UPDATE vault_notes SET deleted_at = ?, delete_pending = NULL, repair_at = NULL WHERE id = ?')
       .run(new Date(this.now()).toISOString(), id);
@@ -1764,7 +1829,6 @@ export class VaultService {
       author: note.author,
       updatedAt: iso(note.updated_at, this.now()),
       conflict: this.protected(note) || oldPaths.some(rel => this.proposalEditConflicts.get(rel)?.id === note.id),
-      syncRunning: this.running(note.domain),
       ...(note.status_warning ? { statusWarning: true } : {}),
       archived: isArchivedPath(note.rel_path),
       ...(note.memory_type ? { memoryType: note.memory_type } : {}),
@@ -1826,7 +1890,6 @@ export class VaultService {
     this.folderPath(domain);
     const folders = this.listFolders(domain, this.store.walk(domain).dirs);
     return {
-      syncRunning: this.running(domain),
       pendingDeletes: scoped.filter(n => pending.has(n.id) && !n.conflict),
       deleted: (this.db.db.prepare(
         'SELECT * FROM vault_notes WHERE domain = ? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC'

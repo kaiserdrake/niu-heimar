@@ -31,7 +31,8 @@ function isEditableElementFocused(): boolean {
  * using `window.matchMedia`.
  */
 export function useIsMobile(breakpointPx = 768): boolean {
-  const query = `(max-width: ${Math.max(0, breakpointPx - 1)}px)`;
+  // The second clause keeps a phone in landscape (wide but short, touch) on the read-only mobile layout.
+  const query = `(max-width: ${Math.max(0, breakpointPx - 1)}px), (pointer: coarse) and (max-height: 500px)`;
 
   const [isMobile, setIsMobile] = useState<boolean>(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {

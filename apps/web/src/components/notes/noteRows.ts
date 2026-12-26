@@ -80,8 +80,6 @@ export interface MergedTree extends NoteTree {
   sections: Map<NoteDomain, NoteTree>;
   /** Proposals awaiting review in every loaded tree, selected or not, newest first. */
   review: TreeNote[];
-  /** LiveSync state per selected domain; `null` when that domain's tree did not load. */
-  sync: Array<{ domain: DomainName; running: boolean | null }>;
 }
 
 /**
@@ -107,7 +105,7 @@ export function mergeTrees(
   }
   const merged: MergedTree = {
     ...trees.get(home), active, home, sections, review: [...pending.values()].sort(newestFirst), folders: trees.get(home)?.folders ?? [], notes: [], archived: [],
-    deleted: [], pendingDeletes: [], sync: [],
+    deleted: [], pendingDeletes: [],
   };
   // The Wiki is one tree: every selected domain's wiki pages and folders are shown under the home section.
   // A WORK session shows everything that way (its own Notes is often empty), one merged tree under WORK.
@@ -125,7 +123,6 @@ export function mergeTrees(
   }
   for (const domain of order) {
     const tree = trees.get(domain);
-    merged.sync.push({ domain, running: tree?.syncRunning ?? null });
     if (!tree) continue;
     // Trash and paused deletes merge like live notes; each item remembers the domain that listed it.
     for (const d of tree.deleted ?? []) {

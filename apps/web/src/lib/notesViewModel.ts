@@ -167,8 +167,6 @@ export const isAllowedNote = (id: string, notes: Array<{ id: string }>, archived
 // Recovery footer and notice (phase 4)
 // ----------------------------------------------------------------------------
 
-export const ARCHIVE_NO_HEARTBEAT = 'LiveSync has no recent heartbeat. An old copy may come back. Archive anyway?';
-
 export const archivedLabel = (count: number) => `Archived (${count})`;
 
 /** The fields of a tombstone that filters read; all optional because an older hub omits them. */
@@ -240,28 +238,6 @@ export function noticeText(c: RecoveryCounts): string | null {
   return parts.length ? parts.join(' · ') : null;
 }
 
-/** One permitted domain's LiveSync state; `null` when its tree did not load (or an older hub omits it). */
-export interface SyncEntry { domain: DomainName; running: boolean | null }
-
-export type SyncTone = 'ok' | 'warn' | 'idle';
-
-/**
- * The status bar summary over the permitted domains only. All running: "LiveSync running"; none running:
- * "LiveSync stopped"; a mix is stated as a count; nothing known is "Not syncing".
- */
-export function syncSummary(entries: SyncEntry[]): { text: string; tone: SyncTone } {
-  const known = entries.filter((e) => e.running !== null);
-  if (!known.length) return { text: 'Not syncing', tone: 'idle' };
-  const running = known.filter((e) => e.running).length;
-  if (running === known.length && known.length === entries.length) return { text: 'LiveSync running', tone: 'ok' };
-  if (running === 0) return { text: 'LiveSync stopped', tone: 'warn' };
-  return { text: `LiveSync running in ${running} of ${entries.length}`, tone: 'warn' };
-}
-
-/** Per-domain lines for the tooltip and the expanded detail. */
-export const syncDetail = (entries: SyncEntry[]) => entries.map((e) =>
-  `${e.domain}: ${e.running === null ? 'status unavailable' : e.running ? 'running' : 'no recent heartbeat'}`);
-
 export const confirmDeletesBody = (paths: string[]) => ({
   title: `Confirm ${plural(paths.length, 'missing note', 'missing notes')} as deleted?`,
   paths,
@@ -315,11 +291,10 @@ export const isMenuKey = (e: { key: string; shiftKey?: boolean; ctrlKey?: boolea
   !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === 'ContextMenu' || (!!e.shiftKey && e.key === 'F10'));
 
 /** Deleting moves a note to Trash. A proposal's decision history is kept in the decision log. */
-export const deleteNoteBody = (n: { title: string; relPath: string; isProposal: boolean; syncRunning?: boolean }) => ({
+export const deleteNoteBody = (n: { title: string; relPath: string; isProposal: boolean }) => ({
   title: `Delete “${n.title}”?`,
   paths: [n.relPath],
   detail: [
-    !n.syncRunning && 'LiveSync has no recent heartbeat. The file may come back.',
     'The note moves to Trash. You can restore it from there.',
     n.isProposal && 'Its decision history is kept in the decision log.',
   ].filter(Boolean).join(' '),
@@ -331,7 +306,7 @@ export const deleteNoteBody = (n: { title: string; relPath: string; isProposal: 
 export const purgeBody = (p: { name: string; domain: DomainName; relPath: string; isProposal?: boolean }) => ({
   title: `Permanently delete ${p.name}?`,
   facts: [{ label: 'Domain', value: p.domain }, { label: 'Path', value: p.relPath }],
-  detail: 'This is permanent and cannot be undone. The note, its revision history and its attachment records are removed from the hub, and the deletion syncs to your devices.'
+  detail: 'This is permanent and cannot be undone. The note, its revision history and its attachment records are removed from the hub.'
     + (p.isProposal ? ' Decision log entries are kept.' : ''),
   confirmLabel: 'Purge',
   danger: true,

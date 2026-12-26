@@ -245,7 +245,7 @@ test('hub fields resist edits, copies get durable unique ids and case collisions
   assert.throws(() => e.vault.create({ id: 'A', title: 'Another', domain: 'PERSONAL', folder: 'Proposals', isProposal: true }), { statusCode: 409 });
 });
 
-test('LiveSync chunks never replace approved text before a stable read', (t) => {
+test('partial writes never replace approved text before a stable read', (t) => {
   const e = env(t, { settleMs: 2000, quietMs: 60_000 });
   const n = e.vault.create({ title: 'Chunks', folder: '', domain: 'PERSONAL', isProposal: true });
   const approved = e.vault.setStatus(n.id, 'approved', 1);

@@ -15,6 +15,7 @@ config/mcps.json
 config/plugins.json
 config/providers.json
 config/livesync.json
+config/vault-sync.json
 config/skills.json
 config/automations.json
 .DS_Store
