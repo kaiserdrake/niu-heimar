@@ -12,7 +12,7 @@ import { agentToken, registerSessionMcpRoutes } from './mcp/sessionRoutes.js';
 import { redactSecrets } from './guard.js';
 import { parseBlockedTerminalPrompt } from './promptParse.js';
 import { registerPluginRoutes } from './pluginRoutes.js';
-import { appPageCsp, ASSET_PREFIX, hubCors, registerInstalledPlugins } from './plugins/index.js';
+import { appPageCsp, ASSET_PREFIX, hubCors, redactAssetToken, registerInstalledPlugins } from './plugins/index.js';
 import { latestLeadRun, sessionAttention, statusDrifted } from './sessionWaiting.js';
 import { createProjectSession, missingWorktreeError } from './sessionWorktree.js';
 import { staticApp } from './staticApp.js';
@@ -26,7 +26,7 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import { createDiscord, nearQuota } from './discord.js';
 import dotenv from 'dotenv';
-import Fastify from 'fastify';
+import Fastify, { type FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import { TraceImages, registerTraceImages, compactImages } from './traceImages.js';
 import { AttachmentStore, registerAttachmentDelete, formatPromptWithAttachments } from './attachments.js';
@@ -146,6 +146,18 @@ function loadJson<T>(relPrimary: string, relFallback: string): T {
 const mcpServers = loadConnections(CONFIG_DIR);
 let worktreeByDefault = process.env.NIU_WORKTREE_DEFAULT !== 'false';
 
+/**
+ * Replaced in one step, so a reader never sees half a file. Callers must not await between reading the
+ * file and saving it, or a change made meanwhile is lost.
+ */
+function saveWorkspaces(config: WorkspaceConfigFile) {
+  const file = path.join(ROOT_DIR, 'config/workspaces.json');
+  const target = fs.existsSync(file) ? fs.realpathSync(file) : file;
+  const tmp = `${target}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, target);
+}
+
 const projectsById = new Map<string, ProjectConfig>();
 
 let registeredMachines: WorkspaceConfigFile['machines'] = [];
@@ -254,6 +266,10 @@ const imageScope = (id: string, domain: string) => JSON.stringify([domain, id]);
 const saveImage = (id: string, domain: string) => (data: string) => traceImages.store(imageScope(id, domain), data);
 const usageLimits = new UsageLimitsMonitor();
 const discord = createDiscord(expandHome(process.env.NIU_STATE_DIR || '~/.local/state/niu-heimar-ide'));
+// Read above and used by the hub only: shells and agent processes inherit process.env.
+for (const name of Object.keys(process.env)) {
+  if (name.startsWith('DISCORD_WEBHOOK_')) delete process.env[name];
+}
 const depsManager = new DependencyManager(ROOT_DIR);
 const providerRegistry = new ProviderRegistry(ROOT_DIR, depsManager, db.listSessions().length > 0, providerSecrets, () => {
   router = createRouter();
@@ -361,7 +377,21 @@ async function sessionLaunch(id: string, provider: ProviderId, role?: string, pu
 const eventClients = new EventClients((queued) => {
   app.log.warn({ queued }, 'Dropped a slow event client; it reconnects and resyncs');
 });
-const activeComposerRuns = new Set<string>();
+/** Composer runs still in flight per terminal. A key is present only while it has one. */
+const activeComposerRuns = new Map<string, Set<string>>();
+function endComposerRun(key: string, runId: string) {
+  const runs = activeComposerRuns.get(key);
+  if (runs?.delete(runId) && !runs.size) activeComposerRuns.delete(key);
+}
+/** Polls that stream delegated workers, keyed by session and terminal. `stop` also closes the stream. */
+const subagentWatches = new Map<string, { timer: ReturnType<typeof setInterval>; stop: () => void }>();
+/** A hung worker reports "working" for ever, so no poll outlives this. */
+const SUBAGENT_WATCH_MAX_MS = 6 * 60 * 60_000;
+function stopSubagentWatches(sessionId: string, herdrId?: string) {
+  for (const [key, watch] of subagentWatches) {
+    if (herdrId ? key === `${sessionId}:${herdrId}` : key.startsWith(`${sessionId}:`)) watch.stop();
+  }
+}
 const activePtyStreamRuns = new Map<
   string,
   { runId: string; startedAt: number; lastSummary: string; actSeq: number }
@@ -862,6 +892,8 @@ function sessionWorktreePolicy(sessionId: string) {
   });
 }
 herdr.worktreePolicy = sessionWorktreePolicy;
+// A session whose domain cannot be told is treated as WORK.
+herdr.sessionDomain = id => sessionScope(db.getSession(id))?.domain ?? 'WORK';
 
 async function buildLeadDelegationBrief(sessionId: string, header?: string) {
   const session = db.getSession(sessionId);
@@ -1008,6 +1040,7 @@ async function resetStoppedAgents(sess: SessionRecord): Promise<void> {
 }
 
 async function cleanupSessionProcesses(sessionId: string): Promise<void> {
+  stopSubagentWatches(sessionId);
   db.revokeSessionMcps(sessionId);
   terminals.closeSession(sessionId);
   const { nodes } = db.listSessionAgents(sessionId, { includeParked: true });
@@ -1144,6 +1177,19 @@ async function liveSessionLeads(sess: SessionRecord, nodes: AgentRunRecord[]) {
   return verified.filter(t => t.labels?.session === sess.id && t.state === 'live');
 }
 
+const STOPPED_DURING_SPAWN = 'Agents were blocked or the session closed while the agent started.';
+
+/** A spawn takes seconds: a terminal that arrives after a lock, archive or delete is stopped. */
+async function spawnUnlessStopped(sessionId: string, spawn: () => ReturnType<typeof herdr.spawnInteractiveAgent>):
+    ReturnType<typeof herdr.spawnInteractiveAgent> {
+  const spawned = await spawn();
+  if (spawned.simulated || (!agentsBlocked && db.getSession(sessionId)?.status === 'active')) return spawned;
+  spawned.mcp?.cleanup();
+  await herdr.killTerminal(spawned.herdrId);
+  await herdr.removeTerminal(spawned.herdrId);
+  return { herdrId: spawned.herdrId, simulated: true, output: STOPPED_DURING_SPAWN };
+}
+
 async function ensureSessionLeadTerminal(
   sessionId: string,
   opts?: { bypassPermissions?: boolean; permissionMode?: PermissionMode }
@@ -1151,7 +1197,7 @@ async function ensureSessionLeadTerminal(
   const inflight = ensureLeadInFlight.get(sessionId);
   if (inflight) return inflight;
 
-  const task = (async () => {
+  const task = withSessionTransition(sessionId, async () => {
     const sess = db.getSession(sessionId);
     if (!sess || sess.status !== 'active' || agentsBlocked) return null;
     const project = projectForSession(sess);
@@ -1224,7 +1270,7 @@ async function ensureSessionLeadTerminal(
     }, excludedProvider(sess));
     const handoff = db.getSessionHandoff(sessionId);
     const preparedMcp = buildMcpLaunch({ sessionId, provider, role: 'orchestrator' }, mcpLaunches);
-    const spawned = await herdr.spawnInteractiveAgent({
+    const spawned = await spawnUnlessStopped(sessionId, async () => herdr.spawnInteractiveAgent({
       preparedMcp,
       task: handoff ? `${(await buildLeadDelegationBrief(sessionId, preparedMcp.header)).interactive}\n\n${handoff}` : undefined,
       provider,
@@ -1238,7 +1284,8 @@ async function ensureSessionLeadTerminal(
       bypassPermissions: Boolean(opts?.bypassPermissions),
       permissionMode: opts?.permissionMode,
       addDirs: sessionVaultDirs(sessionId),
-    });
+    }));
+    if (spawned.output === STOPPED_DURING_SPAWN) return null;
 
     if (isRemoteSession(sess) && spawned.simulated) throw new Error(spawned.output);
     if (lead && lead.herdr_id !== spawned.herdrId) {
@@ -1267,7 +1314,7 @@ async function ensureSessionLeadTerminal(
     }
     emitEvent('session:agents:refresh', { sessionId, lead: node });
     return spawned.herdrId;
-  })().finally(() => {
+  }).finally(() => {
     ensureLeadInFlight.delete(sessionId);
   });
 
@@ -1306,7 +1353,11 @@ if (db.listSessions().length === 0) {
 }
 
 const app = Fastify({
-  logger: true,
+  // Fastify's own request fields, with plugin asset tokens removed from the address.
+  logger: { serializers: { req: (req: FastifyRequest) => ({
+    method: req.method, url: redactAssetToken(req.url), host: req.host,
+    remoteAddress: req.ip, remotePort: req.socket?.remotePort,
+  }) } },
   bodyLimit: 64 * 1024 * 1024,
   // Vault note ids contain `/` and arrive URL-encoded in one segment.
   routerOptions: { maxParamLength: 1024 },
@@ -1609,6 +1660,14 @@ app.post<{
     return reply.code(400).send({ error: 'Invalid SSH host/alias. Use an ~/.ssh/config alias or user@host.' });
   }
 
+  const probe = req.body?.discoverProjects === false ? undefined
+    : await workspace.testSshConnection(sshAlias, req.body?.workspaceRoot || '~/WORKSPACE');
+  if (probe && !probe.ok) {
+    return reply.code(422).send({
+      error: probe.error || `SSH connection to ${sshAlias} failed`,
+    });
+  }
+
   const raw = loadJson<WorkspaceConfigFile>('config/workspaces.json', 'config/workspaces.example.json');
   const baseSlug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'remote';
   let id = baseSlug;
@@ -1647,17 +1706,9 @@ app.post<{
   }
 
   let discoveredCount = 0;
-  if (req.body?.discoverProjects !== false) {
-    const probe = await workspace.testSshConnection(sshAlias, req.body?.workspaceRoot || '~/WORKSPACE');
-    if (!probe.ok) {
-      return reply.code(422).send({
-        error: probe.error || `SSH connection to ${sshAlias} failed`,
-      });
-    }
-    for (const p of probe.discoveredProjects) {
-      addProject(p.domain, p.name, p.path);
-      discoveredCount += 1;
-    }
+  for (const p of probe?.discoveredProjects ?? []) {
+    addProject(p.domain, p.name, p.path);
+    discoveredCount += 1;
   }
 
   const newMachine: WorkspaceConfigFile['machines'][number] = {
@@ -1678,8 +1729,7 @@ app.post<{
     ...raw,
     machines: [...raw.machines, newMachine],
   };
-  const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
-  fs.writeFileSync(targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8');
+  saveWorkspaces(nextConfig);
 
   const resolved = resolveWorkspaces();
   return {
@@ -1852,8 +1902,7 @@ app.put<{
   };
   // Created only once the whole request has been accepted.
   for (const folder of newFolders) fs.mkdirSync(folder, { recursive: true });
-  const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
-  fs.writeFileSync(targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8');
+  saveWorkspaces(nextConfig);
 
   const resolved = resolveWorkspaces();
   return {
@@ -1889,8 +1938,13 @@ app.post<{ Params: { id: string }; Body?: { workspaceRoot?: string } }>(
       return reply.code(502).send({ error: probe.error || `Could not connect to ${sshTarget}` });
     }
 
+    // The file may have changed during the probe.
+    const latest = loadJson<WorkspaceConfigFile>('config/workspaces.json', 'config/workspaces.example.json');
+    const current = latest.machines.find((m) => m.id === req.params.id);
+    if (!current) return reply.code(404).send({ error: 'Machine not found' });
+
     const byDomain = new Map<DomainName, Array<{ id: string; name: string; path: string }>>();
-    for (const d of machine.domains) {
+    for (const d of current.domains) {
       byDomain.set(d.name, [...d.projects]);
     }
     for (const dom of ['WORK', 'PERSONAL', 'EXTRAS'] as DomainName[]) {
@@ -1899,22 +1953,22 @@ app.post<{ Params: { id: string }; Body?: { workspaceRoot?: string } }>(
 
     let added = 0;
     for (const p of probe.discoveredProjects) {
-      if (machine.hiddenProjects?.includes(p.path)) continue;
+      if (current.hiddenProjects?.includes(p.path)) continue;
       const list = byDomain.get(p.domain)!;
       if (list.some((existing) => existing.path === p.path)) continue;
       const pSlug = p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
-      let projId = `${machine.id}-${p.domain.toLowerCase()}-${pSlug}`;
+      let projId = `${current.id}-${p.domain.toLowerCase()}-${pSlug}`;
       let n = 2;
       while (list.some((existing) => existing.id === projId)) {
-        projId = `${machine.id}-${p.domain.toLowerCase()}-${pSlug}-${n++}`;
+        projId = `${current.id}-${p.domain.toLowerCase()}-${pSlug}-${n++}`;
       }
       list.push({ id: projId, name: p.name, path: p.path });
       added += 1;
     }
 
     const updatedMachine: WorkspaceConfigFile['machines'][number] = {
-      ...machine,
-      workspaceRoot: req.body?.workspaceRoot?.trim().replace(/\/+$/, '') || machine.workspaceRoot,
+      ...current,
+      workspaceRoot: req.body?.workspaceRoot?.trim().replace(/\/+$/, '') || current.workspaceRoot,
       domains: [
         { name: 'WORK', vcs: 'gitlab', allowPersonalMcps: false, projects: byDomain.get('WORK') || [] },
         { name: 'PERSONAL', vcs: 'github', allowPersonalMcps: true, projects: byDomain.get('PERSONAL') || [] },
@@ -1923,11 +1977,10 @@ app.post<{ Params: { id: string }; Body?: { workspaceRoot?: string } }>(
     };
 
     const nextConfig: WorkspaceConfigFile = {
-      ...raw,
-      machines: raw.machines.map((m) => (m.id === machine.id ? updatedMachine : m)),
+      ...latest,
+      machines: latest.machines.map((m) => (m.id === current.id ? updatedMachine : m)),
     };
-    const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
-    fs.writeFileSync(targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8');
+    saveWorkspaces(nextConfig);
 
     const resolved = resolveWorkspaces();
     return {
@@ -1953,8 +2006,7 @@ app.delete<{ Params: { id: string } }>('/api/workspaces/machines/:id', async (re
     ...raw,
     machines: raw.machines.filter((m) => m.id !== req.params.id),
   };
-  const targetPath = path.join(ROOT_DIR, 'config/workspaces.json');
-  fs.writeFileSync(targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`, 'utf8');
+  saveWorkspaces(nextConfig);
 
   const resolved = resolveWorkspaces();
   return {
@@ -2909,7 +2961,7 @@ app.post<{
   const workerMode = (provider: ProviderId) =>
     requestedMode || ((provider === 'codex' || provider === 'gemini-neon') && leadIsAuto ? 'auto' : undefined);
 
-  let spawned = await herdr.spawnInteractiveAgent({
+  let spawned = await spawnUnlessStopped(sess.id, () => herdr.spawnInteractiveAgent({
     provider: resolved.provider,
     model: resolved.model,
     effort: resolved.effort,
@@ -2923,13 +2975,13 @@ app.post<{
     pendingMcps: grantIds,
     permissionMode: workerMode(resolved.provider),
     addDirs: sessionVaultDirs(sess.id),
-  });
+  }));
 
   // Automatic runtime fallback if primary CLI failed to spawn.
   const fallback = resolved.fallback;
-  if (spawned.simulated && fallback &&
+  if (spawned.simulated && spawned.output !== STOPPED_DURING_SPAWN && fallback &&
       (fallback.provider !== resolved.provider || fallback.effort !== resolved.effort)) {
-    const retry = await herdr.spawnInteractiveAgent({
+    const retry = await spawnUnlessStopped(sess.id, () => herdr.spawnInteractiveAgent({
       ...fallback,
       cwd: agentCwd(sess),
       sessionId: sess.id,
@@ -2941,7 +2993,8 @@ app.post<{
       pendingMcps: grantIds,
       permissionMode: workerMode(fallback.provider),
       addDirs: sessionVaultDirs(sess.id),
-    });
+    }));
+    if (retry.output === STOPPED_DURING_SPAWN) spawned = retry;
     if (!retry.simulated) {
       spawned = retry;
       const fallbackReason = `${resolved.provider} CLI unavailable`;
@@ -2960,6 +3013,8 @@ app.post<{
       };
     }
   }
+
+  if (spawned.output === STOPPED_DURING_SPAWN) return reply.code(409).send({ error: spawned.output });
 
   const runId = `${sess.id}:${spawned.herdrId}`;
   const node = db.upsertAgentRun({
@@ -3004,6 +3059,9 @@ function watchSpawnedSubagentForStream(params: {
   const { sessionId, leadHerdrId, workerHerdrId, workerName, workerProvider, workerModel, task } = params;
   const streamRunId = `sub:${workerHerdrId}`;
   const startedAt = Date.now();
+  const key = `${sessionId}:${workerHerdrId}`;
+  // A reused terminal address: close the old stream before this one opens under the same id.
+  subagentWatches.get(key)?.stop();
   const initialActivity = {
     id: `${streamRunId}:task`,
     kind: 'worker' as const,
@@ -3041,8 +3099,9 @@ function watchSpawnedSubagentForStream(params: {
     checks += 1;
     try {
       const term = await herdr.getTerminal(workerHerdrId);
+      if (subagentWatches.get(key) !== watch) return;
       if (!term) {
-        clearInterval(timer);
+        endWatch();
         const existingNode = db.findAgentByHerdrId(workerHerdrId);
         if (existingNode && existingNode.status !== 'done' && existingNode.status !== 'error') {
           const updatedNode = db.upsertAgentRun({
@@ -3132,7 +3191,7 @@ function watchSpawnedSubagentForStream(params: {
         (polls >= maxPolls && st !== 'working' && st !== 'blocked');
 
       if (finished) {
-        clearInterval(timer);
+        endWatch();
         const finalStatus: 'error' | 'done' = st === 'error' ? 'error' : 'done';
         const existingNode = db.findAgentByHerdrId(workerHerdrId);
         if (existingNode && existingNode.status !== finalStatus) {
@@ -3206,10 +3265,25 @@ function watchSpawnedSubagentForStream(params: {
   });
 
   const timer = setInterval(() => {
+    if (Date.now() - startedAt > SUBAGENT_WATCH_MAX_MS) return watch.stop();
     polls += 1;
     void check();
   }, 1500);
   timer.unref?.();
+  const endWatch = () => {
+    clearInterval(timer);
+    if (subagentWatches.get(key) === watch) subagentWatches.delete(key);
+  };
+  const watch: { timer: typeof timer; stop: () => void } = {
+    timer,
+    stop: () => {
+      endWatch();
+      emitEvent('agent:run:done', {
+        sessionId, herdrId: leadHerdrId, runId: streamRunId, status: 'done', durationMs: Date.now() - startedAt,
+      });
+    },
+  };
+  subagentWatches.set(key, watch);
 }
 
   if (!spawned.simulated && grantIds?.length) {
@@ -3283,9 +3357,10 @@ app.patch<{
   };
 }>(
   '/api/sessions/:id/orchestrator',
-  async (req, reply) => {
+  async (req, reply) => withSessionTransition(req.params.id, async () => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    if (sess.status !== 'active') return reply.code(409).send({ error: 'The session is archived' });
     const project = projectForSession(sess);
     if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Session project or machine unavailable' });
     const cwd = workFolder(sess);
@@ -3394,7 +3469,7 @@ app.patch<{
       return { node, reused: true, handoffSent: false };
     }
 
-    const spawned = await replaceAgent(replaceFirst, retireLead, () => herdr.spawnInteractiveAgent({
+    const spawned = await replaceAgent(replaceFirst, retireLead, () => spawnUnlessStopped(sess.id, () => herdr.spawnInteractiveAgent({
       provider: targetProvider,
       model: targetModel,
       cwd: agentCwd(sess),
@@ -3407,7 +3482,7 @@ app.patch<{
       bypassPermissions: Boolean(req.body.bypassPermissions),
       permissionMode: req.body.permissionMode,
       addDirs: sessionVaultDirs(sess.id),
-    }));
+    })));
     if (replaceFirst && spawned.simulated) return reply.code(502).send({ error: spawned.output });
     if (handoffTask && !spawned.simulated) {
       briefedAgents.add(`${sess.id}:${spawned.herdrId}`);
@@ -3433,7 +3508,7 @@ app.patch<{
     const updatedSess = db.getSession(sess.id);
     if (updatedSess) emitEvent('session:updated', updatedSess);
     return { node, reused: false, handoffSent: Boolean(handoffTask) };
-  }
+  })
 );
 
 app.post<{
@@ -3441,9 +3516,10 @@ app.post<{
   Body: { bypassPermissions?: boolean; permissionMode?: PermissionMode };
 }>(
   '/api/sessions/:id/agents/:herdrId/restart',
-  async (req, reply) => {
+  async (req, reply) => withSessionTransition(req.params.id, async () => {
     const sess = db.getSession(req.params.id);
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
+    if (sess.status !== 'active') return reply.code(409).send({ error: 'The session is archived' });
     const project = projectForSession(sess);
     if (!project) return reply.code(sess.workspace_mode === 'directory' ? 409 : 404).send({ error: 'Session project or machine unavailable' });
     const { nodes } = db.listSessionAgents(sess.id);
@@ -3464,7 +3540,7 @@ app.post<{
     };
     const replaceFirst = !usesVault(sess) || isRemoteSession(sess);
 
-    const spawned = await replaceAgent(replaceFirst, retireAgent, () => herdr.spawnInteractiveAgent({
+    const spawned = await replaceAgent(replaceFirst, retireAgent, () => spawnUnlessStopped(sess.id, () => herdr.spawnInteractiveAgent({
       preparedMcp,
       provider: agent.provider,
       model: agent.model,
@@ -3478,7 +3554,7 @@ app.post<{
       bypassPermissions: Boolean(req.body?.bypassPermissions),
       permissionMode: req.body?.permissionMode,
       addDirs: sessionVaultDirs(sess.id),
-    }));
+    })));
     if (replaceFirst && spawned.simulated) return reply.code(502).send({ error: spawned.output });
     const node = db.upsertAgentRun({
       id: `${sess.id}:${spawned.herdrId}`,
@@ -3508,7 +3584,7 @@ app.post<{
     }
     emitEvent('session:agents:refresh', { sessionId: sess.id, node });
     return { node, warning };
-  }
+  })
 );
 
 app.delete<{ Params: { id: string; herdrId: string } }>(
@@ -3518,6 +3594,7 @@ app.delete<{ Params: { id: string; herdrId: string } }>(
     if (!sess) return reply.code(404).send({ error: 'Session not found' });
     const { nodes } = db.listSessionAgents(sess.id);
     const agent = nodes.find((n) => n.herdr_id === req.params.herdrId);
+    stopSubagentWatches(sess.id, req.params.herdrId);
     await herdr.killTerminal(req.params.herdrId);
     await herdr.removeTerminal(req.params.herdrId);
     if (agent) db.deleteAgentRun(agent.id);
@@ -3583,12 +3660,19 @@ app.post<{ Params: { herdrId: string }; Body: { attachments?: Array<{ id: string
     const list = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
     if (list.length === 0) return reply.code(400).send({ error: 'No attachments provided' });
 
+    // An upload that belongs to a session may only be staged beside that session's terminals.
+    const terminal = await herdr.getTerminal(req.params.herdrId, { timeout: 5000, inspectPrompt: false });
+    const session = db.getSession(terminal?.labels?.session ?? db.findAgentByHerdrId(req.params.herdrId)?.session_id ?? '');
+    const owner = sessionScope(session);
+    // Never matches an owner record, so a terminal outside a session takes unowned uploads only.
+    const scope = owner ? imageScope(owner.id, owner.domain) : 'no-session';
+
     const paths: string[] = [];
     for (const att of list) {
       if (!att || typeof att.id !== 'string' || typeof att.name !== 'string') {
         return reply.code(400).send({ error: 'Malformed attachment' });
       }
-      const resolved = attachments.resolveFile(att.id, att.name);
+      const resolved = attachments.resolveFile(att.id, att.name, scope);
       if (!resolved) return reply.code(404).send({ error: `Attachment not found: ${att.name}` });
       const staged = await herdr.putFile(req.params.herdrId, resolved.filePath);
       if (!staged.ok || !staged.path) {
@@ -3742,7 +3826,7 @@ app.post<{
       };
     }
 
-    activeComposerRuns.add(composerKey);
+    activeComposerRuns.set(composerKey, (activeComposerRuns.get(composerKey) ?? new Set()).add(runId));
     if (agent && agent.role !== 'orchestrator' && agent.parent_agent_id) {
       emitEvent('hc:message', {
         sessionId: sess.id,
@@ -3784,7 +3868,7 @@ app.post<{
     }).catch((err: Error) => err);
     if (res instanceof Error) {
       if (req.body.skillSlug) skillsService.recordRun(req.body.skillSlug, false);
-      activeComposerRuns.delete(composerKey);
+      endComposerRun(composerKey, runId);
       emitEvent('agent:run:done', {
         sessionId: sess.id, herdrId: target, runId, durationMs: Date.now() - startedAt,
         activities: [], output: res.message, status: 'error', deliveredVia: 'hc-pty',
@@ -3881,7 +3965,7 @@ app.post<{
             emitEvent('agent:updated', { sessionId: sess.id, node: doneNode });
           }
 
-          activeComposerRuns.delete(composerKey);
+          endComposerRun(composerKey, runId);
           emitEvent('agent:run:done', {
             sessionId: sess.id,
             herdrId: targetHerdrId,
@@ -3894,7 +3978,7 @@ app.post<{
           });
           emitEvent('agent:steered', { sessionId: sess.id, herdrId: targetHerdrId, output: finalOutput });
         } catch (err) {
-          activeComposerRuns.delete(composerKey);
+          endComposerRun(composerKey, runId);
           emitEvent('agent:run:done', {
             sessionId: sess.id,
             herdrId: targetHerdrId,
@@ -3943,7 +4027,7 @@ app.post<{
       emitEvent('agent:updated', { sessionId: sess.id, node: doneNode });
     }
 
-    activeComposerRuns.delete(composerKey);
+    endComposerRun(composerKey, runId);
     emitEvent('agent:run:done', {
       sessionId: sess.id,
       herdrId: req.params.herdrId,
@@ -4017,6 +4101,11 @@ app.post<{
     const keys = Array.isArray(req.body?.keys) ? req.body.keys : [];
     if (keys.length === 0) return reply.code(400).send({ error: 'keys array is required' });
     await checkRemoteInput(sess, req.params.herdrId);
+    // A card can outlive its dialog; the keys would then land in the running agent.
+    const terminal = await herdr.getTerminal(req.params.herdrId);
+    if (!terminal || mapHcTerminalStatus(terminal) !== 'blocked') {
+      return reply.code(409).send({ error: 'The agent is no longer waiting for this answer.', code: 'not_blocked' });
+    }
     const result = await herdr.sendKeys(req.params.herdrId, keys);
     if (!result.ok) return reply.code(400).send({ error: result.output });
     if (req.body?.optionLabel || req.body?.optionKind) {
@@ -5228,23 +5317,26 @@ if (fs.existsSync(WEB_DIST_DIR)) {
   });
 }
 
+/** An unhandled rejection would end the hub. */
+const warnHcEvent = (err: unknown) => app.log.warn({ err }, 'Could not apply an hc event');
+
 const startHcEvents = () => herdr.startEventStream((ev) => {
   onPtyEvent(ev);
   if (ev.type === 'snapshot' && ev.terminals) {
     reconcileMissingAgents(ev.terminals);
     for (const term of ev.terminals) {
-      void syncHcTerminalToSession(term);
+      syncHcTerminalToSession(term).catch(warnHcEvent);
     }
     return;
   }
   if (ev.type === 'created' && ev.data) {
-    void syncHcTerminalToSession(ev.data as unknown as HcTerminalInfo);
+    syncHcTerminalToSession(ev.data as unknown as HcTerminalInfo).catch(warnHcEvent);
     return;
   }
   if (ev.terminal && (ev.type === 'status' || ev.type === 'finished' || ev.type === 'restarted' || ev.type === 'title' || ev.type === 'labels')) {
-    void herdr.getTerminal(ev.terminal).then((term) => {
+    herdr.getTerminal(ev.terminal).then((term) => {
       if (term) return syncHcTerminalToSession(term);
-    });
+    }).catch(warnHcEvent);
     return;
   }
   if (ev.type === 'removed' && ev.terminal) {
@@ -5286,6 +5378,8 @@ let noticeTimer: NodeJS.Timeout | undefined;
 app.addHook('onClose', async () => {
   clearInterval(discordSummaryTimer);
   clearInterval(leadPtyStreamPoller);
+  for (const { timer } of subagentWatches.values()) clearInterval(timer);
+  subagentWatches.clear();
   usageLimits.stopBackgroundPolling();
   stopHcEvents?.();
   clearInterval(noticeTimer);

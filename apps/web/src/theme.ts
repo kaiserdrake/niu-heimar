@@ -367,6 +367,11 @@ export function getXtermTheme(
   };
 }
 
+/** High-contrast foreground color for text on t.blue / t.purple accent buttons. */
+export function getAccentTextColor(t: ThemePalette): string {
+  return isLightTheme(t) ? '#ffffff' : t.bgPty;
+}
+
 /** Syncs global CSS custom properties on :root so scrollbars, placeholders & focus rings follow the active theme. */
 export function syncThemeCssVars(t: ThemePalette): void {
   if (typeof document === 'undefined') return;
@@ -375,9 +380,18 @@ export function syncThemeCssVars(t: ThemePalette): void {
   root.style.setProperty('--niu-bg-main', t.bgMain);
   root.style.setProperty('--niu-bg-chrome', t.bgChrome);
   root.style.setProperty('--niu-bg-elevated', t.bgElevated);
+  root.style.setProperty('--niu-border', t.border);
+  root.style.setProperty('--niu-border-subtle', t.borderSubtle);
   root.style.setProperty('--niu-text-primary', t.textPrimary);
   root.style.setProperty('--niu-text-secondary', t.textSecondary);
   root.style.setProperty('--niu-text-muted', t.textMuted);
+  root.style.setProperty('--niu-blue', t.blue);
+  root.style.setProperty('--niu-purple', t.purple);
+  root.style.setProperty('--niu-green', t.green);
+  root.style.setProperty('--niu-yellow', t.yellow);
+  root.style.setProperty('--niu-red', t.red);
+  root.style.setProperty('--niu-cyan', t.cyan);
+  root.style.setProperty('--niu-on-accent', light ? '#ffffff' : t.bgPty);
   root.style.setProperty('--niu-focus-ring', t.blue);
   root.style.setProperty('--niu-scrollbar-thumb', light ? 'rgba(0, 0, 0, 0.18)' : 'rgba(255, 255, 255, 0.14)');
   root.style.setProperty('--niu-scrollbar-hover', light ? 'rgba(0, 0, 0, 0.32)' : 'rgba(255, 255, 255, 0.26)');

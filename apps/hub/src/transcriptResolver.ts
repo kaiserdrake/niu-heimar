@@ -78,6 +78,7 @@ export class TranscriptResolver {
   private readonly now: () => number;
   private readonly last = new Map<string, Found>();
   private readonly terms = new Map<string, { at: number; term: Promise<HcTerminalInfo | null> }>();
+  private readonly scans = new Map<string, { at: number; found: Found | null | undefined }>();
 
   constructor(private readonly opts: TranscriptResolverOptions) {
     this.homeDir = opts.homeDir ?? os.homedir();
@@ -106,7 +107,7 @@ export class TranscriptResolver {
     const prev = this.last.get(address);
     const sameTerminal = term?.created_ms !== undefined &&
       term.created_ms === prev?.terminalCreatedAt && prev?.sessionId === term.labels?.session;
-    const live = term && term.state !== 'finished' ? this.fromProcesses(term, kinds) : undefined;
+    const live = term && term.state !== 'finished' ? this.scanProcesses(address, term, kinds) : undefined;
     if (live !== undefined) {
       // The agent is running: its own conversation or nothing (a fresh /clear has no file yet).
       if (live === null) return null;
@@ -129,6 +130,19 @@ export class TranscriptResolver {
     this.terms.set(address, { at: now, term });
     if (this.terms.size > MAX_REMEMBERED) this.terms.delete(this.terms.keys().next().value as string);
     return term;
+  }
+
+  /** `fromProcesses` walks /proc synchronously, so its answer is reused for `ttlMs`. */
+  private scanProcesses(address: string, term: HcTerminalInfo, kinds: TranscriptKind[]): Found | null | undefined {
+    const key = JSON.stringify([address, term.pid, term.foreground?.pid, term.created_ms, kinds]);
+    const now = this.now();
+    const hit = this.scans.get(key);
+    if (hit && now - hit.at < this.ttlMs) return hit.found;
+    const found = this.fromProcesses(term, kinds);
+    this.scans.delete(key);
+    this.scans.set(key, { at: now, found });
+    if (this.scans.size > MAX_REMEMBERED) this.scans.delete(this.scans.keys().next().value as string);
+    return found;
   }
 
   /**

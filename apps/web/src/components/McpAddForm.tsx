@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Plus } from 'lucide-react';
 import { errorMessage, hubFetch } from '../api';
-import type { ThemeTokens } from '../theme';
+import { useConfirm } from '../lib/useConfirm';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import type { McpRegistry, McpServerConfig } from '../types';
 
 export interface McpAddFormProps {
@@ -19,12 +20,23 @@ export function McpAddForm({ onAdded, t }: McpAddFormProps) {
   const [command, setCommand] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { ask: askConfirm, dialog: confirmDialog } = useConfirm(t);
 
   const ready = name.trim() && (transport === 'http' ? url : command).trim();
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!ready || busy) return;
-    if (transport === 'stdio' && !window.confirm('This command can run as the hub user. Only add it if you trust it. Continue?')) return;
+    if (
+      transport === 'stdio' &&
+      !(await askConfirm({
+        title: 'Trust stdio MCP command?',
+        detail: 'This command can run as the hub user. Only add it if you trust it.',
+        confirmLabel: 'Add server',
+        danger: true,
+      }))
+    ) {
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -74,7 +86,7 @@ export function McpAddForm({ onAdded, t }: McpAddFormProps) {
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="mcp name"
-            className="w-full rounded-lg px-2.5 py-1.5 outline-none niu-composer-textarea"
+            className="w-full rounded-lg px-2.5 py-1.5 niu-composer-textarea"
             style={inputStyle}
           />
           <select aria-label="MCP transport" value={transport} style={inputStyle}
@@ -86,15 +98,15 @@ export function McpAddForm({ onAdded, t }: McpAddFormProps) {
           {transport === 'http' ? (
             <input type="url" aria-label="MCP URL" value={url} placeholder="https://example.com/mcp"
               onChange={e => setUrl(e.target.value)} style={inputStyle}
-              className="w-full rounded-lg px-2.5 py-1.5 outline-none niu-composer-textarea" />
+              className="w-full rounded-lg px-2.5 py-1.5 niu-composer-textarea" />
           ) : (
             <>
               <input aria-label="MCP command" value={command} placeholder="Executable (e.g. npx)"
                 onChange={e => setCommand(e.target.value)} style={inputStyle}
-                className="w-full rounded-lg px-2.5 py-1.5 outline-none niu-composer-textarea" />
+                className="w-full rounded-lg px-2.5 py-1.5 niu-composer-textarea" />
               <textarea aria-label="MCP arguments" value={args} placeholder="Arguments, one per line"
                 onChange={e => setArgs(e.target.value)} style={inputStyle}
-                className="w-full rounded-lg px-2.5 py-1.5 outline-none niu-composer-textarea" />
+                className="w-full rounded-lg px-2.5 py-1.5 niu-composer-textarea" />
             </>
           )}
           {error && (
@@ -106,12 +118,13 @@ export function McpAddForm({ onAdded, t }: McpAddFormProps) {
             type="submit"
             disabled={busy || !ready}
             className="px-3 py-1 rounded-lg font-semibold disabled:opacity-50"
-            style={{ backgroundColor: t.blue, color: '#fff' }}
+            style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
           >
             {busy ? 'Adding...' : 'Add'}
           </button>
         </form>
       )}
+      {confirmDialog}
     </div>
   );
 }

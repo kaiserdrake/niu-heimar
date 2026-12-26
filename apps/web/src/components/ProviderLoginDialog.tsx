@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { hubFetch } from '../api';
-import { getXtermTheme, type ThemeTokens } from '../theme';
+import { getAccentTextColor, getXtermTheme, type ThemeTokens } from '../theme';
 import type { ProviderEntry } from '../types';
 import { XtermPane } from './LazyXtermPane';
 
@@ -105,7 +105,7 @@ export function ProviderLoginDialog({
             type="button"
             onClick={close}
             className="px-3 py-1 rounded-lg text-[11px] font-semibold"
-            style={{ backgroundColor: t.blue, color: '#fff' }}
+            style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
           >
             Done, re-check status
           </button>

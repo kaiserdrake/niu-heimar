@@ -20,7 +20,7 @@ import { copyTextToClipboard } from '../lib/clipboard';
 import type { PtyLeaf, PtySession, PtySessionTab } from '../lib/ptyApi';
 import { buildAttachCommand, collectLeaves, terminalDisplayTitle } from '../lib/ptyTree';
 import { useConfirm } from '../lib/useConfirm';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import { Modal } from './Modal';
 import { ptyTerminalStatusColor } from './PtyPane';
 
@@ -362,7 +362,7 @@ export function PtySidebar({
       {/* Top Search pill + Sidebar collapse toggle (matches Workspace sidebar) */}
       <div className="h-11 px-2.5 flex items-center gap-1.5 shrink-0">
         <div
-          className="flex-1 min-w-0 h-8 px-2.5 rounded-lg flex items-center gap-2 text-xs"
+          className="flex-1 min-w-0 h-8 px-2.5 rounded-lg flex items-center gap-2 text-xs focus-within:outline-2 focus-within:outline-[var(--niu-focus-ring)]"
           style={{
             backgroundColor: t.bgElevated,
             border: `1px solid ${t.borderSubtle}`,
@@ -1001,7 +1001,7 @@ export function PtySidebar({
               value={renameValue}
               onChange={(e) => setRenameValue(e.target.value)}
               placeholder="Name"
-              className="w-full px-3 py-1.5 rounded-lg text-xs outline-none"
+              className="w-full px-3 py-1.5 rounded-lg text-xs"
               style={{
                 backgroundColor: t.bgMain,
                 border: `1px solid ${t.border}`,
@@ -1021,7 +1021,7 @@ export function PtySidebar({
                 type="submit"
                 disabled={!renameValue.trim()}
                 className="px-3 py-1.5 rounded-lg text-xs font-medium disabled:opacity-50"
-                style={{ backgroundColor: t.blue, color: '#ffffff' }}
+                style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
               >
                 Save
               </button>
@@ -1053,7 +1053,7 @@ export function PtySidebar({
                   value={newSessionName}
                   onChange={(e) => setNewSessionName(e.target.value)}
                   placeholder="e.g. dev"
-                  className="w-full px-3 py-1.5 rounded-lg text-xs outline-none"
+                  className="w-full px-3 py-1.5 rounded-lg text-xs"
                   style={{
                     backgroundColor: t.bgMain,
                     border: `1px solid ${t.border}`,
@@ -1068,7 +1068,7 @@ export function PtySidebar({
                   value={newSessionCwd}
                   onChange={(e) => setNewSessionCwd(e.target.value)}
                   placeholder="~/WORKSPACE"
-                  className="w-full px-3 py-1.5 rounded-lg text-xs font-mono outline-none"
+                  className="w-full px-3 py-1.5 rounded-lg text-xs font-mono"
                   style={{
                     backgroundColor: t.bgMain,
                     border: `1px solid ${t.border}`,
@@ -1090,7 +1090,7 @@ export function PtySidebar({
                 type="submit"
                 disabled={!newSessionName.trim() || pty.mutating}
                 className="px-3 py-1.5 rounded-lg text-xs font-medium disabled:opacity-50"
-                style={{ backgroundColor: t.blue, color: '#ffffff' }}
+                style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
               >
                 Create
               </button>

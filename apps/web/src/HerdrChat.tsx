@@ -1385,7 +1385,7 @@ function HerdrActivityRow({
       </button>
 
       {((expanded && summary) || shown.length > 0 || hidden > 0) && (
-        <div className="flex gap-2 font-mono text-[length:var(--niu-font-size)] cursor-pointer" onClick={toggle}>
+        <div className="flex gap-2 font-mono text-[length:var(--niu-font-size)]">
           <span className="w-4 shrink-0 flex justify-center">
             <span className="w-0.5 self-stretch" style={{ backgroundColor: failed ? t.red : t.borderSubtle }} />
           </span>
@@ -1396,7 +1396,11 @@ function HerdrActivityRow({
                 {(failed ? 'Error: ' : '') + shown.join('\n')}
               </pre>
             )}
-            {hidden > 0 && <div>… +{hidden} lines</div>}
+            {hidden > 0 && (
+              <button type="button" onClick={toggle} className="hover:underline text-left">
+                … +{hidden} lines
+              </button>
+            )}
           </div>
         </div>
       )}

@@ -48,7 +48,7 @@ export function SidebarSearch({ t, searchRef, label, query, setQuery, focusFirst
 }) {
   return (
     <div
-      className="flex-1 min-w-0 flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs"
+      className="flex-1 min-w-0 flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs focus-within:outline-2 focus-within:outline-[var(--niu-focus-ring)]"
       style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}` }}
     >
       <Search className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />

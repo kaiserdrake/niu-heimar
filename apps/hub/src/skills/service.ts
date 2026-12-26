@@ -1116,7 +1116,8 @@ export class SkillsService {
     this.retryAttempt += 1;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      void this.startupReconcile();
+      // A lock timeout rejects here; try again later instead of ending the hub.
+      this.startupReconcile().catch(() => this.scheduleBackoffRetry());
     }, delay);
     this.retryTimer.unref();
   }

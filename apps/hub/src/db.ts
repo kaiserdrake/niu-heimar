@@ -699,6 +699,15 @@ export class HubDatabase {
       this.db.exec("ALTER TABLE usage_events ADD COLUMN source TEXT NOT NULL DEFAULT 'estimated';");
     }
 
+    // After the column migrations: `herdr_id` is not there on an old `usage_events` table before them.
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_agent_runs_session ON agent_runs(session_id, role, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_agent_runs_herdr ON agent_runs(herdr_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_agent_edges_session ON agent_edges(session_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_usage_events_created ON usage_events(created_at);
+      CREATE INDEX IF NOT EXISTS idx_usage_events_herdr ON usage_events(herdr_id);
+    `);
+
     const skillCols = this.db
       .prepare('PRAGMA table_info(skills)')
       .all() as unknown as Array<{ name: string }>;

@@ -62,7 +62,7 @@ export function RoutingPresetBar({ routing, viewId, onView, onChange, t }: Routi
             }}
             placeholder="Preset name"
             maxLength={40}
-            className="px-2.5 py-1.5 rounded-lg text-xs outline-none"
+            className="px-2.5 py-1.5 rounded-lg text-xs"
             style={fieldStyle}
           />
           <button type="submit" disabled={!canSubmit} className={buttonClass} style={buttonStyle}>

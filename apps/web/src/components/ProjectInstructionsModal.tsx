@@ -1034,7 +1034,7 @@ export function ProjectInstructionsModal({
                 spellCheck={false}
                 aria-label="Project instructions markdown"
                 placeholder={data.template}
-                className="flex-1 min-h-0 w-full resize-none p-4 font-mono text-[12.5px] leading-relaxed outline-none"
+                className="flex-1 min-h-0 w-full resize-none p-4 font-mono text-[12.5px] leading-relaxed"
                 style={{
                   backgroundColor: t.bgMain,
                   color: t.textPrimary,

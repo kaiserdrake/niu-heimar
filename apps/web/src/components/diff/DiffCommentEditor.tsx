@@ -156,7 +156,7 @@ export function DiffCommentEditor({
             disabled={sending}
             placeholder="Leave feedback for Lead…"
             rows={3}
-            className="w-full resize-none rounded-md px-2.5 py-2 text-xs leading-relaxed outline-none font-sans"
+            className="w-full resize-none rounded-md px-2.5 py-2 text-xs leading-relaxed font-sans"
             style={{
               backgroundColor: t.bgMain,
               color: t.textPrimary,

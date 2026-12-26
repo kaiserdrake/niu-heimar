@@ -27,11 +27,13 @@ import { HealthcheckPanel, type HealthcheckReport } from '../components/Healthch
 import { UpdatesSettings } from '../components/UpdatesSettings';
 import { DiscordNotificationsSection } from './NotificationsView';
 import { hubFetch } from '../api';
+import { useConfirm } from '../lib/useConfirm';
 import {
   FONT_SIZE_OPTIONS,
   IDE_FONT_OPTIONS,
   THEMES,
   VIEW_SCALE_OPTIONS,
+  getAccentTextColor,
   resolveFontStack,
   type ThemeTokens,
 } from '../theme';
@@ -202,6 +204,7 @@ export function SettingsView({
     ok: boolean;
     message: string;
   } | null>(null);
+  const { ask: askConfirm, dialog: confirmDialog } = useConfirm(t);
 
   useEffect(() => {
     if (initialAddMachineOpen) {
@@ -214,18 +217,18 @@ export function SettingsView({
 
   return (
     <div
-      className="flex h-full w-full overflow-hidden"
+      className="flex flex-col lg:flex-row h-full w-full overflow-hidden"
       style={{ backgroundColor: t.bgMain, color: t.textPrimary }}
     >
       {/* Left Settings Navigation (matches reference image) */}
       <aside
-        className="w-60 shrink-0 flex flex-col p-3 select-none"
-        style={{ backgroundColor: t.bgChrome, borderRight: `1px solid ${t.borderSubtle}` }}
+        className="w-full lg:w-60 shrink-0 flex flex-col p-2.5 lg:p-3 select-none border-b lg:border-b-0 lg:border-r"
+        style={{ backgroundColor: t.bgChrome, borderColor: t.borderSubtle }}
       >
-        <h1 className="text-base font-semibold px-2.5 pt-1 mb-4" style={{ color: t.textPrimary }}>
+        <h1 className="text-base font-semibold px-2.5 pt-1 mb-2 lg:mb-4" style={{ color: t.textPrimary }}>
           Settings
         </h1>
-        <nav aria-label="Settings sections" className="space-y-1">
+        <nav aria-label="Settings sections" className="flex lg:flex-col gap-1 lg:gap-0 lg:space-y-1 overflow-x-auto lg:overflow-x-visible">
           {SETTINGS_NAV.map(({ id, label, icon: Icon }) => {
             const active = activeTab === id;
             const hasHealthIssue = id === 'health' && healthReport && healthReport.status !== 'healthy';
@@ -235,7 +238,7 @@ export function SettingsView({
                 type="button"
                 onClick={() => setActiveTab(id)}
                 aria-current={active ? 'page' : undefined}
-                className="w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-[13px] transition-colors niu-hover-surface"
+                className="shrink-0 lg:w-full px-2.5 py-1.5 lg:py-2 rounded-xl flex items-center gap-2 lg:gap-2.5 text-[13px] transition-colors niu-hover-surface"
                 style={{
                   backgroundColor: active ? t.bgElevated : 'transparent',
                   color: active ? t.textPrimary : t.textSecondary,
@@ -259,7 +262,7 @@ export function SettingsView({
             href={HELP_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="w-full px-3 py-2 rounded-xl flex items-center gap-3 text-[13px] transition-colors niu-hover-surface"
+            className="shrink-0 lg:w-full px-3 py-1.5 lg:py-2 rounded-xl flex items-center gap-2 lg:gap-3 text-[13px] transition-colors niu-hover-surface"
             style={{ color: t.textSecondary }}
             title="Open the help pages in a new tab"
           >
@@ -273,7 +276,7 @@ export function SettingsView({
       {/* Right Settings Content Pane */}
       <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
         {onClose && (
-          <div className="flex justify-end px-5 pt-4 shrink-0">
+          <div className="flex justify-end px-4 md:px-5 pt-4 shrink-0">
             <button
               type="button"
               onClick={onClose}
@@ -287,7 +290,7 @@ export function SettingsView({
           </div>
         )}
 
-        <div className="flex-1 overflow-y-auto px-7 pb-8 pt-2 space-y-6">
+        <div className="flex-1 overflow-y-auto px-4 md:px-7 pb-8 pt-2 space-y-6">
           {settingsError && (
             <div
               role="alert"
@@ -317,7 +320,7 @@ export function SettingsView({
                 <h2 className="text-[15px] font-semibold" style={{ color: t.textPrimary }}>
                   Layout
                 </h2>
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {LAYOUT_CHOICES.map(({ id, label, desc }) => {
                     const active = layout === id;
                     return (
@@ -471,7 +474,7 @@ export function SettingsView({
                       aria-label="IDE Font"
                       value={fontId}
                       onChange={(e) => onFontChange(e.target.value)}
-                      className="rounded-lg px-3 py-1.5 text-xs outline-none cursor-pointer min-w-[220px]"
+                      className="rounded-lg px-3 py-1.5 text-xs cursor-pointer min-w-0 sm:min-w-[220px]"
                       style={{
                         backgroundColor: t.bgMain,
                         border: `1px solid ${t.border}`,
@@ -514,7 +517,7 @@ export function SettingsView({
                         aria-label="Font size"
                         value={fontSize}
                         onChange={(e) => onFontSizeChange(Number(e.target.value))}
-                        className="rounded-lg px-2.5 py-1 text-xs outline-none cursor-pointer"
+                        className="rounded-lg px-2.5 py-1 text-xs cursor-pointer"
                         style={{
                           backgroundColor: t.bgMain,
                           border: `1px solid ${t.border}`,
@@ -708,7 +711,7 @@ export function SettingsView({
                           value={newMachineName}
                           onChange={(e) => setNewMachineName(e.target.value)}
                           placeholder="e.g. SSH Remote"
-                          className="w-full px-2.5 py-1.5 rounded-lg text-xs outline-none"
+                          className="w-full px-2.5 py-1.5 rounded-lg text-xs"
                           style={{
                             backgroundColor: t.bgMain,
                             color: t.textPrimary,
@@ -727,7 +730,7 @@ export function SettingsView({
                             setSshTestResult(null);
                           }}
                           placeholder="~/.ssh/config alias or user@host"
-                          className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none"
+                          className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono"
                           style={{
                             backgroundColor: t.bgMain,
                             color: t.textPrimary,
@@ -745,7 +748,7 @@ export function SettingsView({
                           value={newMachineRoot}
                           onChange={(e) => setNewMachineRoot(e.target.value)}
                           placeholder="~/WORKSPACE"
-                          className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none"
+                          className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono"
                           style={{
                             backgroundColor: t.bgMain,
                             color: t.textPrimary,
@@ -759,7 +762,7 @@ export function SettingsView({
                           <select
                             value={newMachineProjDomain}
                             onChange={(e) => setNewMachineProjDomain(e.target.value as DomainName)}
-                            className="px-2 py-1.5 rounded-lg text-xs outline-none shrink-0"
+                            className="px-2 py-1.5 rounded-lg text-xs shrink-0"
                             style={{
                               backgroundColor: t.bgMain,
                               color: t.textPrimary,
@@ -775,7 +778,7 @@ export function SettingsView({
                             value={newMachineProjPath}
                             onChange={(e) => setNewMachineProjPath(e.target.value)}
                             placeholder="~/path/to/repo (optional)"
-                            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none"
+                            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg text-xs font-mono"
                             style={{
                               backgroundColor: t.bgMain,
                               color: t.textPrimary,
@@ -931,6 +934,7 @@ export function SettingsView({
                           className="p-1 rounded hover:opacity-80 disabled:opacity-40"
                           style={{ color: t.textMuted }}
                           title={`Discover / refresh projects on ${m.name}`}
+                          aria-label={`Discover / refresh projects on ${m.name}`}
                         >
                           <RefreshCw
                             className={`w-3.5 h-3.5 ${machineBusy === `refresh-${m.id}` ? 'animate-spin' : ''}`}
@@ -942,7 +946,13 @@ export function SettingsView({
                             disabled={machineBusy !== null}
                             onClick={async () => {
                               const count = sessions.filter(s => s.workspace_mode === 'directory' && s.machine_id === m.id).length;
-                              if (!window.confirm(`Remove SSH machine "${m.name}" from Spaces? ${count} directory session(s) use this machine. Their history will remain available.`)) return;
+                              const ok = await askConfirm({
+                                title: `Remove SSH machine "${m.name}"?`,
+                                detail: `${count} directory session(s) use this machine. Their history will remain available.`,
+                                confirmLabel: 'Remove',
+                                danger: true,
+                              });
+                              if (!ok) return;
                               setMachineBusy(m.id);
                               setSettingsError(null);
                               try {
@@ -964,6 +974,7 @@ export function SettingsView({
                             className="p-1 rounded hover:opacity-80 disabled:opacity-40"
                             style={{ color: t.textMuted }}
                             title={`Remove ${m.name}`}
+                            aria-label={`Remove ${m.name}`}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -1119,6 +1130,7 @@ export function SettingsView({
           )}
         </div>
       </div>
+      {confirmDialog}
     </div>
   );
 }
@@ -1426,7 +1438,7 @@ function SkillsRepositorySettings({
                   setStatusMessage(null);
                 }}
                 placeholder="git@github.com:user/niu-skills.git"
-                className="w-full rounded-md px-2.5 py-1.5 outline-none font-mono"
+                className="w-full rounded-md px-2.5 py-1.5 font-mono"
                 style={fieldStyle}
               />
               <p className="text-[10.5px] leading-snug" style={{ color: t.textMuted }}>
@@ -1446,7 +1458,7 @@ function SkillsRepositorySettings({
                   setStatusMessage(null);
                 }}
                 placeholder="main"
-                className="w-full rounded-md px-2.5 py-1.5 outline-none font-mono"
+                className="w-full rounded-md px-2.5 py-1.5 font-mono"
                 style={fieldStyle}
               />
             </div>
@@ -1535,7 +1547,7 @@ function SkillsRepositorySettings({
                 }}
                 placeholder="23:55"
                 disabled={!metricsEnabled}
-                className="w-24 rounded-md px-2 py-1 outline-none font-mono text-center disabled:opacity-50"
+                className="w-24 rounded-md px-2 py-1 font-mono text-center disabled:opacity-50"
                 style={fieldStyle}
               />
             </div>
@@ -1580,7 +1592,7 @@ function SkillsRepositorySettings({
                     setStatusMessage(null);
                   }}
                   placeholder="9hub"
-                  className="w-full rounded-md px-2.5 py-1.5 outline-none"
+                  className="w-full rounded-md px-2.5 py-1.5"
                   style={fieldStyle}
                 />
               </div>
@@ -1597,7 +1609,7 @@ function SkillsRepositorySettings({
                     setStatusMessage(null);
                   }}
                   placeholder="9hub@local"
-                  className="w-full rounded-md px-2.5 py-1.5 outline-none"
+                  className="w-full rounded-md px-2.5 py-1.5"
                   style={fieldStyle}
                 />
               </div>
@@ -1635,7 +1647,7 @@ function SkillsRepositorySettings({
                 disabled={loading || Boolean(saving) || !repoUrl.trim()}
                 onClick={() => void handleSave(true)}
                 className="px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                style={{ backgroundColor: t.blue, color: '#fff' }}
+                style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${saving === 'save_sync' ? 'animate-spin' : ''}`} />
                 {saving === 'save_sync' ? 'Saving & Syncing…' : 'Save & Sync'}

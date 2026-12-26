@@ -198,7 +198,7 @@ export function ResearchTopicsSidebar({
                       setRenamingId(null);
                     }
                   }}
-                  className="w-full px-1 py-0.5 rounded text-[11.5px] outline-none"
+                  className="w-full px-1 py-0.5 rounded text-[11.5px]"
                   style={{
                     backgroundColor: t.bgMain,
                     border: `1px solid ${t.blue}`,
@@ -346,7 +346,7 @@ export function ResearchTopicsSidebar({
           onChange={(e) => setSearchQuery(e.target.value)}
           placeholder="Filter topics, tags, ID..."
           aria-label="Filter research topics"
-          className="w-full h-7 pl-7 pr-6 rounded-lg text-[11px] outline-none"
+          className="w-full h-7 pl-7 pr-6 rounded-lg text-[11px]"
           style={{
             backgroundColor: t.bgMain,
             border: `1px solid ${t.borderSubtle}`,

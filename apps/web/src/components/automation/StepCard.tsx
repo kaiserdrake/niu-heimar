@@ -186,7 +186,7 @@ export function StepCard({
             type="text"
             value={step.name}
             onChange={(e) => onChange({ ...step, name: e.target.value })}
-            className="bg-transparent text-xs font-semibold outline-none min-w-[120px] truncate"
+            className="bg-transparent text-xs font-semibold min-w-[120px] truncate"
             style={{ color: t.textPrimary }}
             aria-label="Step name"
           />
@@ -287,7 +287,7 @@ export function StepCard({
                     id: e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''),
                   })
                 }
-                className="w-36 px-2 py-1 rounded text-[11px] font-mono outline-none"
+                className="w-36 px-2 py-1 rounded text-[11px] font-mono"
                 style={inputStyle}
               />
             </label>
@@ -298,7 +298,7 @@ export function StepCard({
                 onChange={(e) =>
                   onChange({ ...step, condition: e.target.value as 'always' | 'on_previous_change' })
                 }
-                className="px-2 py-1 rounded text-[11px] outline-none"
+                className="px-2 py-1 rounded text-[11px]"
                 style={inputStyle}
               >
                 <option value="always">Always</option>
@@ -313,7 +313,7 @@ export function StepCard({
                 max={3600}
                 value={step.timeoutSec ?? 300}
                 onChange={(e) => onChange({ ...step, timeoutSec: Number(e.target.value) || 300 })}
-                className="w-20 px-2 py-1 rounded text-[11px] font-mono outline-none"
+                className="w-20 px-2 py-1 rounded text-[11px] font-mono"
                 style={inputStyle}
               />
             </label>
@@ -352,7 +352,7 @@ export function StepCard({
                       onChange({ ...step, matchTags: tags.length > 0 ? tags : undefined });
                     }}
                     placeholder="daily-brief, ai"
-                    className="w-48 px-2 py-1 rounded text-[11px] outline-none"
+                    className="w-48 px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   />
                 </label>
@@ -361,7 +361,7 @@ export function StepCard({
                   <select
                     value={step.concurrency ?? 2}
                     onChange={(e) => onChange({ ...step, concurrency: Number(e.target.value) })}
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value={1}>1</option>
@@ -411,7 +411,7 @@ export function StepCard({
                   value={step.queryOverride || ''}
                   onChange={(e) => onChange({ ...step, queryOverride: e.target.value || undefined })}
                   placeholder="Optional custom focus for this refresh…"
-                  className="w-full px-2.5 py-1.5 rounded-lg text-xs outline-none"
+                  className="w-full px-2.5 py-1.5 rounded-lg text-xs"
                   style={inputStyle}
                 />
               </label>
@@ -426,7 +426,7 @@ export function StepCard({
                   <select
                     value={step.mode}
                     onChange={(e) => onChange({ ...step, mode: e.target.value as 'resume' | 'create' })}
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="resume">Resume existing topic</option>
@@ -440,7 +440,7 @@ export function StepCard({
                     <select
                       value={step.topicId || ''}
                       onChange={(e) => onChange({ ...step, topicId: e.target.value || undefined })}
-                      className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                      className="flex-1 px-2 py-1 rounded text-[11px]"
                       style={inputStyle}
                     >
                       <option value="">Select research topic…</option>
@@ -461,7 +461,7 @@ export function StepCard({
                       value={step.titleTemplate || ''}
                       onChange={(e) => onChange({ ...step, titleTemplate: e.target.value })}
                       placeholder="Topic title — {{date}}"
-                      className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                      className="flex-1 px-2 py-1 rounded text-[11px]"
                       style={inputStyle}
                     />
                   </label>
@@ -472,7 +472,7 @@ export function StepCard({
                   <select
                     value={step.grounding || 'auto'}
                     onChange={(e) => onChange({ ...step, grounding: e.target.value as ResearchGroundingMode })}
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="auto">Auto</option>
@@ -487,7 +487,7 @@ export function StepCard({
                   rows={3}
                   value={step.promptTemplate}
                   onChange={(e) => onChange({ ...step, promptTemplate: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none resize-y"
+                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono resize-y"
                   style={inputStyle}
                 />
               </label>
@@ -502,7 +502,7 @@ export function StepCard({
                   <select
                     value={skills.find((sk) => sk.slug === step.skillSlug || sk.slug === (step.skillSlug?.startsWith('/') ? step.skillSlug : '/' + step.skillSlug))?.slug || ''}
                     onChange={(e) => onChange({ ...step, skillSlug: e.target.value })}
-                    className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                    className="flex-1 px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="">Select skill…</option>
@@ -520,7 +520,7 @@ export function StepCard({
                     onChange={(e) =>
                       onChange({ ...step, target: e.target.value as 'headless' | 'session_lead' | 'session_worker' })
                     }
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="headless">Headless synthesis</option>
@@ -533,7 +533,7 @@ export function StepCard({
                   <select
                     value={step.complexity || 'medium'}
                     onChange={(e) => onChange({ ...step, complexity: e.target.value as TaskComplexity })}
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="low">Low</option>
@@ -549,7 +549,7 @@ export function StepCard({
                     <select
                       value={step.sessionId || ''}
                       onChange={(e) => onChange({ ...step, sessionId: e.target.value || undefined })}
-                      className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                      className="flex-1 px-2 py-1 rounded text-[11px]"
                       style={inputStyle}
                     >
                       <option value="">Select session (or use template)…</option>
@@ -576,7 +576,7 @@ export function StepCard({
                   rows={3}
                   value={step.promptTemplate || ''}
                   onChange={(e) => onChange({ ...step, promptTemplate: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none resize-y"
+                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono resize-y"
                   style={inputStyle}
                 />
               </label>
@@ -596,7 +596,7 @@ export function StepCard({
                         execution: e.target.value as 'headless_http' | 'headless_cli' | 'session_worker',
                       })
                     }
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="headless_http">Headless HTTP (fast synthesis)</option>
@@ -609,7 +609,7 @@ export function StepCard({
                   <select
                     value={step.role || ''}
                     onChange={(e) => onChange({ ...step, role: e.target.value || undefined })}
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="">Default route</option>
@@ -625,7 +625,7 @@ export function StepCard({
                   <select
                     value={step.provider || ''}
                     onChange={(e) => onChange({ ...step, provider: e.target.value || undefined })}
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="">Auto (via Agent Router)</option>
@@ -644,7 +644,7 @@ export function StepCard({
                     <select
                       value={step.sessionId || ''}
                       onChange={(e) => onChange({ ...step, sessionId: e.target.value || undefined })}
-                      className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                      className="flex-1 px-2 py-1 rounded text-[11px]"
                       style={inputStyle}
                     >
                       <option value="">Select session…</option>
@@ -671,7 +671,7 @@ export function StepCard({
                   rows={4}
                   value={step.promptTemplate}
                   onChange={(e) => onChange({ ...step, promptTemplate: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none resize-y"
+                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono resize-y"
                   style={inputStyle}
                 />
               </label>
@@ -686,7 +686,7 @@ export function StepCard({
                   <select
                     value={step.domain || 'PERSONAL'}
                     onChange={(e) => onChange({ ...step, domain: e.target.value as DomainName })}
-                    className="px-2 py-1 rounded text-[11px] font-mono outline-none"
+                    className="px-2 py-1 rounded text-[11px] font-mono"
                     style={inputStyle}
                   >
                     <option value="PERSONAL">PERSONAL</option>
@@ -701,7 +701,7 @@ export function StepCard({
                     value={step.folder}
                     onChange={(e) => onChange({ ...step, folder: e.target.value })}
                     placeholder="Notes/DailyBriefs"
-                    className="w-44 px-2 py-1 rounded text-[11px] font-mono outline-none"
+                    className="w-44 px-2 py-1 rounded text-[11px] font-mono"
                     style={inputStyle}
                   />
                 </label>
@@ -715,7 +715,7 @@ export function StepCard({
                         writeMode: e.target.value as 'upsert' | 'create_only' | 'append' | 'replace_section',
                       })
                     }
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="upsert">Upsert (create or overwrite)</option>
@@ -729,7 +729,7 @@ export function StepCard({
                   <select
                     value={step.targetMode}
                     onChange={(e) => onChange({ ...step, targetMode: e.target.value as 'by_slug' | 'by_id' })}
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="by_slug">By slug template</option>
@@ -746,7 +746,7 @@ export function StepCard({
                       value={step.slugTemplate || ''}
                       onChange={(e) => onChange({ ...step, slugTemplate: e.target.value })}
                       placeholder="daily-brief-{{date}}"
-                      className="flex-1 px-2 py-1 rounded text-[11px] font-mono outline-none"
+                      className="flex-1 px-2 py-1 rounded text-[11px] font-mono"
                       style={inputStyle}
                     />
                   </label>
@@ -758,7 +758,7 @@ export function StepCard({
                       value={step.noteId || ''}
                       onChange={(e) => onChange({ ...step, noteId: e.target.value })}
                       placeholder="note-id"
-                      className="flex-1 px-2 py-1 rounded text-[11px] font-mono outline-none"
+                      className="flex-1 px-2 py-1 rounded text-[11px] font-mono"
                       style={inputStyle}
                     />
                   </label>
@@ -770,7 +770,7 @@ export function StepCard({
                     value={step.titleTemplate || ''}
                     onChange={(e) => onChange({ ...step, titleTemplate: e.target.value })}
                     placeholder="Daily Brief — {{date}}"
-                    className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                    className="flex-1 px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   />
                 </label>
@@ -782,7 +782,7 @@ export function StepCard({
                       value={step.sectionHeading || ''}
                       onChange={(e) => onChange({ ...step, sectionHeading: e.target.value })}
                       placeholder="Latest Updates"
-                      className="w-40 px-2 py-1 rounded text-[11px] outline-none"
+                      className="w-40 px-2 py-1 rounded text-[11px]"
                       style={inputStyle}
                     />
                   </label>
@@ -804,7 +804,7 @@ export function StepCard({
                       })
                     }
                     placeholder="daily-brief, automation"
-                    className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                    className="flex-1 px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   />
                 </label>
@@ -823,7 +823,7 @@ export function StepCard({
                   rows={4}
                   value={step.bodyTemplate}
                   onChange={(e) => onChange({ ...step, bodyTemplate: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none resize-y"
+                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono resize-y"
                   style={inputStyle}
                 />
               </label>
@@ -843,7 +843,7 @@ export function StepCard({
                         targetMode: e.target.value as 'by_id' | 'latest_for_project' | 'create_new',
                       })
                     }
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="by_id">Specific Session</option>
@@ -857,7 +857,7 @@ export function StepCard({
                     <select
                       value={step.sessionId || ''}
                       onChange={(e) => onChange({ ...step, sessionId: e.target.value || undefined })}
-                      className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                      className="flex-1 px-2 py-1 rounded text-[11px]"
                       style={inputStyle}
                     >
                       <option value="">Select session…</option>
@@ -874,7 +874,7 @@ export function StepCard({
                     <select
                       value={step.projectId || ''}
                       onChange={(e) => onChange({ ...step, projectId: e.target.value || undefined })}
-                      className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                      className="flex-1 px-2 py-1 rounded text-[11px]"
                       style={inputStyle}
                     >
                       <option value="">Select project…</option>
@@ -891,7 +891,7 @@ export function StepCard({
                   <select
                     value={step.permissionMode || 'ask'}
                     onChange={(e) => onChange({ ...step, permissionMode: e.target.value as PermissionMode })}
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="ask">Ask (safe default)</option>
@@ -915,7 +915,7 @@ export function StepCard({
                   <select
                     value={skills.find((sk) => sk.slug === step.skillSlug || sk.slug === (step.skillSlug?.startsWith('/') ? step.skillSlug : '/' + step.skillSlug))?.slug || ''}
                     onChange={(e) => onChange({ ...step, skillSlug: e.target.value || undefined })}
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="">None</option>
@@ -934,7 +934,7 @@ export function StepCard({
                   value={step.initialPromptTemplate || ''}
                   onChange={(e) => onChange({ ...step, initialPromptTemplate: e.target.value || undefined })}
                   placeholder="Optional prompt sent to Lead once ready…"
-                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none resize-y"
+                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono resize-y"
                   style={inputStyle}
                 />
               </label>
@@ -953,7 +953,7 @@ export function StepCard({
                       targetMode: e.target.value as 'by_id' | 'all_in_project' | 'idle_older_than',
                     })
                   }
-                  className="px-2 py-1 rounded text-[11px] outline-none"
+                  className="px-2 py-1 rounded text-[11px]"
                   style={inputStyle}
                 >
                   <option value="by_id">Specific Session</option>
@@ -968,7 +968,7 @@ export function StepCard({
                   <select
                     value={step.sessionId || ''}
                     onChange={(e) => onChange({ ...step, sessionId: e.target.value || undefined })}
-                    className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                    className="flex-1 px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="">Select session…</option>
@@ -987,7 +987,7 @@ export function StepCard({
                   <select
                     value={step.projectId || ''}
                     onChange={(e) => onChange({ ...step, projectId: e.target.value || undefined })}
-                    className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                    className="flex-1 px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="">Select project…</option>
@@ -1009,7 +1009,7 @@ export function StepCard({
                     max={1440}
                     value={step.idleMinutes ?? 60}
                     onChange={(e) => onChange({ ...step, idleMinutes: Number(e.target.value) || 60 })}
-                    className="w-20 px-2 py-1 rounded text-[11px] font-mono outline-none"
+                    className="w-20 px-2 py-1 rounded text-[11px] font-mono"
                     style={inputStyle}
                   />
                 </label>
@@ -1022,7 +1022,7 @@ export function StepCard({
                   onChange={(e) =>
                     onChange({ ...step, stopMode: e.target.value as 'interrupt' | 'terminate' | 'archive' })
                   }
-                  className="px-2 py-1 rounded text-[11px] outline-none"
+                  className="px-2 py-1 rounded text-[11px]"
                   style={inputStyle}
                 >
                   <option value="terminate">Terminate PTYs (resumable)</option>
@@ -1041,7 +1041,7 @@ export function StepCard({
                   <select
                     value={step.channel}
                     onChange={(e) => onChange({ ...step, channel: e.target.value as 'briefs' | 'alerts' })}
-                    className="px-2 py-1 rounded text-[11px] outline-none"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   >
                     <option value="briefs">Briefs Webhook</option>
@@ -1054,7 +1054,7 @@ export function StepCard({
                     type="text"
                     value={step.titleTemplate}
                     onChange={(e) => onChange({ ...step, titleTemplate: e.target.value })}
-                    className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                    className="flex-1 px-2 py-1 rounded text-[11px]"
                     style={inputStyle}
                   />
                 </label>
@@ -1065,7 +1065,7 @@ export function StepCard({
                   rows={3}
                   value={step.bodyTemplate}
                   onChange={(e) => onChange({ ...step, bodyTemplate: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none resize-y"
+                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono resize-y"
                   style={inputStyle}
                 />
               </label>

@@ -1264,9 +1264,9 @@ export function XtermPane({
           title="Click to end capture and copy output to clipboard"
           className="absolute top-2 right-2 px-2 py-1 rounded-md text-[11px] font-mono inline-flex items-center gap-1.5 z-10 cursor-pointer hover:opacity-90"
           style={{
-            backgroundColor: 'rgba(224, 108, 117, 0.2)',
-            color: '#e06c75',
-            border: '1px solid rgba(224, 108, 117, 0.5)',
+            backgroundColor: 'color-mix(in srgb, var(--niu-red) 18%, transparent)',
+            color: 'var(--niu-red)',
+            border: '1px solid color-mix(in srgb, var(--niu-red) 50%, transparent)',
           }}
         >
           <span className={`w-2 h-2 rounded-full bg-current ${capture?.state === 'ended' ? '' : 'animate-pulse'}`} />
@@ -1286,9 +1286,13 @@ export function XtermPane({
           role="status"
           className="absolute top-2 right-2 px-2 py-1 rounded text-[11px] font-mono pointer-events-none z-10"
           style={{
-            backgroundColor: conn === 'exited' ? 'rgba(92, 99, 112, 0.35)' : 'rgba(229, 192, 123, 0.18)',
-            color: conn === 'exited' ? fullTheme.foreground : '#e5c07b',
-            border: `1px solid ${conn === 'exited' ? 'rgba(92, 99, 112, 0.6)' : 'rgba(229, 192, 123, 0.45)'}`,
+            backgroundColor: conn === 'exited'
+              ? 'color-mix(in srgb, var(--niu-text-muted) 22%, transparent)'
+              : 'color-mix(in srgb, var(--niu-yellow) 18%, transparent)',
+            color: conn === 'exited' ? fullTheme.foreground : 'var(--niu-yellow)',
+            border: `1px solid ${conn === 'exited'
+              ? 'color-mix(in srgb, var(--niu-text-muted) 45%, transparent)'
+              : 'color-mix(in srgb, var(--niu-yellow) 45%, transparent)'}`,
           }}
         >
           {conn === 'exited' ? 'Process exited' : 'Disconnected, reconnecting…'}
@@ -1299,7 +1303,11 @@ export function XtermPane({
           type="button"
           onClick={() => setAttachError(null)}
           className="absolute bottom-2 left-2 right-2 px-2 py-1 rounded text-left text-[11px] font-mono"
-          style={{ backgroundColor: 'rgba(224, 108, 117, 0.16)', color: '#e06c75', border: '1px solid #e06c7566' }}
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--niu-red) 16%, transparent)',
+            color: 'var(--niu-red)',
+            border: '1px solid color-mix(in srgb, var(--niu-red) 45%, transparent)',
+          }}
           title="Click to dismiss"
         >
           Attachment failed: {attachError}

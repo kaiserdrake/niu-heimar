@@ -15,6 +15,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { hubFetch } from '../api';
+import { Modal } from '../components/Modal';
 import { TerminalContextMenu } from '../components/TerminalContextMenu';
 import { readScoped, SessionRequestGuard, type ScopedState } from '../lib/vcsSessionGuard';
 import type { ThemeTokens } from '../theme';
@@ -812,7 +813,7 @@ export function GitVcsPluginPane({
           value={commitMsg}
           onChange={(e) => setCommitMsg(e.target.value)}
           placeholder={commitFormat?.source === 'default' || !commitFormat ? CONVENTIONAL_PLACEHOLDER : 'Enter commit message…'}
-          className="w-full rounded-lg px-3 py-2 text-xs outline-none resize-y leading-relaxed"
+          className="w-full rounded-lg px-3 py-2 text-xs resize-y leading-relaxed"
           style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
         />
 
@@ -913,22 +914,17 @@ export function GitVcsPluginPane({
       )}
 
       {pendingConfirm && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ backgroundColor: 'rgba(0, 0, 0, 0.55)', backdropFilter: 'blur(2px)' }}
-          onClick={() => !busy && setPendingConfirmState(null)}
+        <Modal
+          onClose={() => { if (!busy) setPendingConfirmState(null); }}
+          labelledBy="vcs-confirm-title"
         >
           <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="vcs-confirm-title"
             className="w-full max-w-md rounded-xl p-5 shadow-2xl space-y-4 font-sans"
             style={{
               backgroundColor: t.bgChrome,
               border: `1px solid ${t.border}`,
               color: t.textPrimary,
             }}
-            onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
@@ -961,7 +957,7 @@ export function GitVcsPluginPane({
                 type="button"
                 disabled={busy}
                 onClick={() => setPendingConfirmState(null)}
-                className="p-1 rounded-md transition-colors hover:bg-black/15 disabled:opacity-40"
+                className="p-1 rounded-md transition-colors niu-hover-surface disabled:opacity-40"
                 style={{ color: t.textMuted }}
                 aria-label="Close"
               >
@@ -1004,7 +1000,7 @@ export function GitVcsPluginPane({
                 type="button"
                 disabled={busy}
                 onClick={() => setPendingConfirmState(null)}
-                className="px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors hover:bg-black/10 disabled:opacity-50"
+                className="px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors niu-hover-surface disabled:opacity-50"
                 style={{
                   backgroundColor: t.bgElevated,
                   color: t.textSecondary,
@@ -1040,7 +1036,7 @@ export function GitVcsPluginPane({
               </button>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

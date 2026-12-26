@@ -128,6 +128,7 @@ export class AutomationService {
   private readonly activeByAutomation = new Map<string, ActiveRun>();
   private readonly activeByRunId = new Map<string, ActiveRun>();
   private readonly queuedByAutomation = new Map<string, QueuedRun>();
+  /** Keyed by automation id: at most one run per automation waits for unlock. */
   private readonly deferredRuns = new Map<string, QueuedRun>();
   private readonly globalWaitQueue: Array<() => void> = [];
   private readonly eventCooldowns = new Map<string, number>();
@@ -191,6 +192,11 @@ export class AutomationService {
       clearInterval(this.pruneTimer);
       this.pruneTimer = null;
     }
+    // Drop queued runs first: an aborted run must not start its replacement during shutdown.
+    for (const queued of this.queuedByAutomation.values()) {
+      this.finishUnstartedRun(queued.runId, 'cancelled', 'Cancelled: hub shutting down');
+    }
+    this.queuedByAutomation.clear();
     for (const active of this.activeByRunId.values()) {
       active.controller.abort(new Error('Hub shutting down'));
     }
@@ -200,6 +206,8 @@ export class AutomationService {
   onLock(): void {
     if (!this.deps.isAgentsBlocked()) return;
     for (const active of this.activeByRunId.values()) {
+      // A run still waiting for a slot applies its lock policy when it starts.
+      if (!active.onLockPolicy) continue;
       if (
         active.onLockPolicy !== 'run_non_agent' ||
         (active.currentStep && requiresAgentAccess(active.currentStep))
@@ -214,8 +222,37 @@ export class AutomationService {
     const deferred = [...this.deferredRuns.values()];
     this.deferredRuns.clear();
     for (const item of deferred) {
-      this.launchRun(item.automationId, item.runId, item.opts);
+      const existing = this.activeByAutomation.get(item.automationId);
+      if (!existing) {
+        this.launchRun(item.automationId, item.runId, item.opts);
+        continue;
+      }
+      const policy = this.deps.db.getAutomation(item.automationId)?.concurrency_policy;
+      // A run aborted by the lock may still be unwinding; the deferred one waits for it.
+      if (policy === 'skip' && !existing.controller.signal.aborted) {
+        this.finishUnstartedRun(item.runId, 'skipped', 'Skipped: automation is already running');
+        continue;
+      }
+      this.enqueueRun(item);
+      if (policy === 'cancel_previous') existing.controller.abort(new Error('Cancelled by newer run'));
     }
+  }
+
+  private finishUnstartedRun(runId: string, status: 'cancelled' | 'skipped', summary: string): void {
+    this.deps.db.updateAutomationRun(runId, { status, summary, finished_at: new Date().toISOString() });
+  }
+
+  /** Holds the run until the active one settles, superseding an older queued run. */
+  private enqueueRun(item: QueuedRun): void {
+    const prev = this.queuedByAutomation.get(item.automationId);
+    if (prev) this.finishUnstartedRun(prev.runId, 'cancelled', 'Superseded by newer queued run');
+    this.queuedByAutomation.set(item.automationId, item);
+  }
+
+  private deferRun(item: QueuedRun): void {
+    const prev = this.deferredRuns.get(item.automationId);
+    if (prev) this.finishUnstartedRun(prev.runId, 'cancelled', 'Superseded by newer deferred run');
+    this.deferredRuns.set(item.automationId, item);
   }
 
   handleInternalEvent(
@@ -274,26 +311,28 @@ export class AutomationService {
       if (auto.concurrency_policy === 'skip') {
         throw new AutomationConflictError(`Automation "${auto.name}" is already running.`);
       }
-      if (auto.concurrency_policy === 'cancel_previous') {
-        existing.controller.abort(new Error('Cancelled by newer run'));
-      } else if (auto.concurrency_policy === 'queue') {
-        const prevQueued = this.queuedByAutomation.get(automationId);
-        if (prevQueued) {
-          this.deps.db.updateAutomationRun(prevQueued.runId, {
-            status: 'cancelled',
-            summary: 'Superseded by newer queued run',
-            finished_at: new Date().toISOString(),
-          });
-        }
+      if (auto.concurrency_policy === 'cancel_previous' || auto.concurrency_policy === 'queue') {
+        // The replacement launches once `existing` has settled, so the two never overlap.
         const run = this.deps.db.createAutomationRun({
           automation_id: automationId,
           trigger_kind: triggerKind,
           trigger_meta_json: JSON.stringify(redactObject(opts.triggerMeta ?? opts.overrides ?? {})),
           status: 'queued',
         });
-        this.queuedByAutomation.set(automationId, { runId: run.id, automationId, opts });
+        this.enqueueRun({ runId: run.id, automationId, opts });
+        if (auto.concurrency_policy === 'cancel_previous') {
+          existing.controller.abort(new Error('Cancelled by newer run'));
+        }
         return run;
       }
+    }
+
+    if (
+      auto.concurrency_policy === 'skip' &&
+      this.deferredRuns.has(automationId) &&
+      this.deps.isAgentsBlocked()
+    ) {
+      throw new AutomationConflictError(`Automation "${auto.name}" already has a deferred run.`);
     }
 
     const run = this.deps.db.createAutomationRun({
@@ -314,7 +353,7 @@ export class AutomationService {
         return finished;
       }
       if (auto.on_lock_policy === 'defer') {
-        this.deferredRuns.set(run.id, { runId: run.id, automationId, opts });
+        this.deferRun({ runId: run.id, automationId, opts });
         return run;
       }
     }
@@ -329,15 +368,12 @@ export class AutomationService {
       active.controller.abort(new Error('Cancelled by user'));
       return true;
     }
-    const deferred = this.deferredRuns.get(runId);
-    if (deferred) {
-      this.deferredRuns.delete(runId);
-      this.deps.db.updateAutomationRun(runId, {
-        status: 'cancelled',
-        summary: 'Cancelled while deferred',
-        finished_at: new Date().toISOString(),
-      });
-      return true;
+    for (const [autoId, deferred] of this.deferredRuns.entries()) {
+      if (deferred.runId === runId) {
+        this.deferredRuns.delete(autoId);
+        this.finishUnstartedRun(runId, 'cancelled', 'Cancelled while deferred');
+        return true;
+      }
     }
     for (const [autoId, queued] of this.queuedByAutomation.entries()) {
       if (queued.runId === runId) {
@@ -357,9 +393,7 @@ export class AutomationService {
     const active = this.activeByAutomation.get(automationId);
     if (active) active.controller.abort(new Error('Automation deleted'));
     this.queuedByAutomation.delete(automationId);
-    for (const [runId, deferred] of this.deferredRuns.entries()) {
-      if (deferred.automationId === automationId) this.deferredRuns.delete(runId);
-    }
+    this.deferredRuns.delete(automationId);
   }
 
   dryRun(automationId: string, overrides?: Record<string, string>): DryRunResult {
@@ -407,16 +441,26 @@ export class AutomationService {
     }
   }
 
-  private acquireGlobalSlot(): Promise<void> {
+  /** Resolves false, without taking a slot, when the run is aborted while waiting. */
+  private acquireGlobalSlot(signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
     if (this.activeCount < this.deps.config.maxConcurrentRuns) {
       this.activeCount++;
-      return Promise.resolve();
+      return Promise.resolve(true);
     }
-    return new Promise<void>((resolve) => {
-      this.globalWaitQueue.push(() => {
+    return new Promise<boolean>((resolve) => {
+      const grant = () => {
+        signal.removeEventListener('abort', onAbort);
         this.activeCount++;
-        resolve();
-      });
+        resolve(true);
+      };
+      const onAbort = () => {
+        const index = this.globalWaitQueue.indexOf(grant);
+        if (index >= 0) this.globalWaitQueue.splice(index, 1);
+        resolve(false);
+      };
+      this.globalWaitQueue.push(grant);
+      signal.addEventListener('abort', onAbort, { once: true });
     });
   }
 
@@ -440,7 +484,7 @@ export class AutomationService {
 
       // Drain per-automation queue if present
       const queued = this.queuedByAutomation.get(automationId);
-      if (queued) {
+      if (queued && !this.activeByAutomation.has(automationId)) {
         this.queuedByAutomation.delete(automationId);
         this.launchRun(queued.automationId, queued.runId, queued.opts);
       }
@@ -457,8 +501,24 @@ export class AutomationService {
     opts: TriggerRunOptions,
     runController: AbortController,
   ): Promise<void> {
-    await this.acquireGlobalSlot();
+    const granted = await this.acquireGlobalSlot(runController.signal);
     const startedMs = Date.now();
+    if (!granted) {
+      this.finishUnstartedRun(runId, 'cancelled', 'Run cancelled');
+      this.clearActiveRun(automationId, runId);
+      this.deps.broadcastEvent('automation:run:done', {
+        automationId,
+        runId,
+        status: 'cancelled',
+        hasChanges: false,
+        limitReached: false,
+        totalTokensIn: 0,
+        totalTokensOut: 0,
+        summary: 'Run cancelled',
+        durationMs: 0,
+      });
+      return;
+    }
     try {
       const auto = this.deps.db.getAutomation(automationId);
       if (!auto) return;
@@ -490,7 +550,7 @@ export class AutomationService {
           return;
         }
         if (auto.on_lock_policy === 'defer') {
-          this.deferredRuns.set(runId, { runId, automationId, opts });
+          this.deferRun({ runId, automationId, opts });
           return;
         }
       }

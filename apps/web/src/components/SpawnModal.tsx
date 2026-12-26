@@ -1,5 +1,5 @@
 import { AlertCircle, Loader2, Play, X } from 'lucide-react';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import type { RoutingConfig } from '../types';
 import { Modal } from './Modal';
 
@@ -66,7 +66,7 @@ export function SpawnModal({
             value={role}
             disabled={busy}
             onChange={(e) => onRoleChange(e.target.value)}
-            className="w-full rounded-lg px-2.5 py-2 outline-none disabled:opacity-50"
+            className="w-full rounded-lg px-2.5 py-2 disabled:opacity-50"
             style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
           >
             {routing
@@ -94,7 +94,7 @@ export function SpawnModal({
             value={task}
             onChange={(e) => onTaskChange(e.target.value)}
             placeholder="Describe what this worker should do..."
-            className="w-full rounded-lg px-2.5 py-2 outline-none disabled:opacity-50 niu-composer-textarea"
+            className="w-full rounded-lg px-2.5 py-2 disabled:opacity-50 niu-composer-textarea"
             style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
           />
         </div>
@@ -124,7 +124,7 @@ export function SpawnModal({
             type="submit"
             disabled={busy}
             className="px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-            style={{ backgroundColor: t.blue, color: '#fff' }}
+            style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
           >
             {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3 h-3" />}
             {busy ? 'Spawning...' : 'Spawn'}

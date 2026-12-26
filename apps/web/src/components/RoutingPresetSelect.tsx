@@ -139,7 +139,7 @@ export function RoutingPresetSelect({ presets, viewId, activeId, onView, t }: Ro
                   setHighlight(0);
                 }}
                 onKeyDown={onListKeyDown}
-                className="w-full px-2.5 py-1.5 rounded-lg text-xs outline-none"
+                className="w-full px-2.5 py-1.5 rounded-lg text-xs"
                 style={{ backgroundColor: t.bgMain, color: t.textPrimary, border: `1px solid ${t.border}` }}
               />
             </div>

@@ -154,7 +154,7 @@ function StopLogo({ active, locked, onBlocked }: { active: boolean; locked: bool
 
 function Message({ text }: { text: string }) {
   return (
-    <div role="alert" className="min-h-10 text-xs leading-relaxed" style={{ color: '#e06c75' }}>
+    <div role="alert" className="min-h-10 text-xs leading-relaxed" style={{ color: 'var(--niu-red)' }}>
       {text}
     </div>
   );

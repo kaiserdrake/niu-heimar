@@ -5,7 +5,7 @@ import { redactSecrets } from '../guard.js';
 import { withPickedSkill } from '../herdr.js';
 import type { ResearchService } from '../research.js';
 import { ResearchConflictError } from '../research.js';
-import type { AgentRouter } from '../routing.js';
+import { RouteTargetError, type AgentRouter } from '../routing.js';
 import type { SkillsService } from '../skills/service.js';
 import type {
   DomainName,
@@ -208,6 +208,12 @@ function isProviderAllowedInWork(provider: string | undefined, router: AgentRout
   const cfg = router.getConfig();
   const providers = (cfg as unknown as { providers?: Record<string, { allowInWorkDomain?: boolean }> }).providers;
   if (providers && providers[provider]?.allowInWorkDomain === false) return false;
+  // Provider settings live behind the router: ask it to route WORK content to this provider.
+  try {
+    router.resolveRoute({ provider: provider as ProviderId, model: 'default', domain: 'WORK' });
+  } catch (err) {
+    if (err instanceof RouteTargetError && err.reason === 'provider-disabled' && err.target.provider === provider) return false;
+  }
   return true;
 }
 
@@ -349,14 +355,17 @@ export function validateAutomationDefinition(
         if (!step.skillSlug?.trim()) {
           errors.push({ stepId: step.id, field: 'skillSlug', message: 'skillSlug is required.', code: 'validation' });
         } else {
-          const { domain, vaultEnabled } = staticSessionScope(deps.sessions, step.target === 'headless' ? undefined : step.sessionId);
-          const picked = withPickedSkill('', step.skillSlug, domain, deps.skillsService.listSkills(domain),
+          const scope = step.target === 'headless'
+            ? { domain, vaultEnabled: true }
+            : staticSessionScope(deps.sessions, step.sessionId);
+          const { domain: skillDomain, vaultEnabled } = scope;
+          const picked = withPickedSkill('', step.skillSlug, skillDomain, deps.skillsService.listSkills(skillDomain),
             mcpServers, undefined, step.target === 'headless', vaultEnabled);
           if (picked === null) {
             errors.push({
               stepId: step.id,
               field: 'skillSlug',
-              message: `Skill "${step.skillSlug}" is unavailable, unverified, or requires an MCP blocked in domain "${domain}".`,
+              message: `Skill "${step.skillSlug}" is unavailable, unverified, or requires an MCP blocked in domain "${skillDomain}".`,
               code: 'domain_isolation',
             });
           }
@@ -389,6 +398,8 @@ export function validateAutomationDefinition(
           } else if (staticSessionScope(deps.sessions, step.sessionId).domain === 'WORK' && !isProviderAllowedInWork(step.provider, router)) {
             errors.push({ stepId: step.id, field: 'provider', message: `Provider "${step.provider}" is not allowed in WORK domain.`, code: 'domain_isolation' });
           }
+        } else if (domain === 'WORK' && !isProviderAllowedInWork(step.provider, router)) {
+          errors.push({ stepId: step.id, field: 'provider', message: `Provider "${step.provider}" is not allowed in WORK domain.`, code: 'domain_isolation' });
         }
         break;
       }
@@ -701,7 +712,7 @@ export async function executeStep(
 
     case 'skill.invoke': {
       const sessionId = step.target === 'headless' ? '' : render(step.sessionId ?? '', ctx, logs).trim();
-      let domain: DomainName = 'PERSONAL';
+      let domain: DomainName = ctx.domain;
       let vaultEnabled = true;
       if (step.target !== 'headless') {
         if (!sessionId) throw new Error(`sessionId is required for skill.invoke target "${step.target}".`);
@@ -871,7 +882,7 @@ export async function executeStep(
           systemPrompt: step.systemPrompt,
           provider: step.provider,
           model: step.model,
-          domain: 'PERSONAL',
+          domain: ctx.domain,
           signal: ctx.signal,
           onDelta: (chunk) => {
             streamed += chunk;
@@ -909,7 +920,7 @@ export async function executeStep(
           provider: step.provider as ProviderId | undefined,
           model: step.model,
           effort: step.effort,
-          domain: 'PERSONAL',
+          domain: ctx.domain,
           exhaustedProviders: deps.getExhaustedProviders?.() as Set<ProviderId> | undefined,
         });
         const timeoutMs = (step.timeoutSec ?? deps.config.defaultStepTimeoutSec) * 1000;

@@ -117,7 +117,7 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
                   readOnly
                   aria-label="Routing table as Markdown"
                   value={exported}
-                  className="w-full h-80 rounded-lg p-2.5 text-[11px] font-mono outline-none resize-none"
+                  className="w-full h-80 rounded-lg p-2.5 text-[11px] font-mono resize-none"
                   style={fieldStyle}
                 />
                 <label className="inline-flex items-center gap-1.5 text-xs" style={{ color: t.textSecondary }}>
@@ -165,7 +165,7 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
                   placeholder="Paste the filled Markdown table here"
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
-                  className="w-full h-32 shrink-0 rounded-lg p-2.5 text-[11px] font-mono outline-none resize-none"
+                  className="w-full h-32 shrink-0 rounded-lg p-2.5 text-[11px] font-mono resize-none"
                   style={fieldStyle}
                 />
                 <input
@@ -229,7 +229,7 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
                     <select
                       value={target}
                       onChange={(e) => setTargetId(e.target.value)}
-                      className="px-2.5 py-1.5 rounded-lg text-xs outline-none max-w-[14rem]"
+                      className="px-2.5 py-1.5 rounded-lg text-xs max-w-[14rem]"
                       style={fieldStyle}
                     >
                       {!activeId && <option value="">Current routing</option>}
@@ -249,7 +249,7 @@ export function RoutingTableTools({ routing, catalog, onApply, t }: RoutingTable
                       onChange={(e) => setPresetName(e.target.value)}
                       placeholder={suggested}
                       maxLength={40}
-                      className="w-36 px-2.5 py-1.5 rounded-lg text-xs outline-none"
+                      className="w-36 px-2.5 py-1.5 rounded-lg text-xs"
                       style={fieldStyle}
                     />
                   )}

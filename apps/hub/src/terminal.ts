@@ -5,6 +5,7 @@ import os from 'node:os';
 import type { WebSocket } from 'ws';
 import type { CaptureSink } from './capture.js';
 import { expandHome } from './db.js';
+import { domainEnv } from './guard.js';
 import { buildHcEnv } from './herdr.js';
 import type { ProjectConfig } from './types.js';
 import { buildSshArgs, shellQuotePath } from './workspace.js';
@@ -22,6 +23,7 @@ interface ActivePty {
 
 export class TerminalManager {
   private readonly ptys = new Map<string, ActivePty>();
+  private readonly spawning = new Map<string, Promise<ActivePty>>();
   private readonly hcBin = process.env.HERDR_BIN || 'hc';
 
   async attachHerdrTerminal(herdrId: string, ws: WebSocket, inputGuard: () => Promise<() => boolean>): Promise<void> {
@@ -121,11 +123,7 @@ export class TerminalManager {
 
   async attachSession(sessionId: string, project: ProjectConfig, cwdOverride: string | null, ws: WebSocket, launchCwd?: string): Promise<void> {
     const key = `sess:${sessionId}`;
-    let entry = this.ptys.get(key);
-    if (!entry) {
-      entry = await this.spawnShellPty(key, project, cwdOverride, launchCwd);
-      this.ptys.set(key, entry);
-    }
+    const entry = this.ptys.get(key) ?? await this.startShell(key, project, cwdOverride, launchCwd);
     this.wireSocket(entry, ws);
   }
 
@@ -139,8 +137,7 @@ export class TerminalManager {
     const key = `sess:${sessionId}`;
     let entry = this.ptys.get(key);
     if (!entry) {
-      entry = await this.spawnShellPty(key, project, cwdOverride, launchCwd);
-      this.ptys.set(key, entry);
+      entry = await this.startShell(key, project, cwdOverride, launchCwd);
       // Give the newly spawned login shell a brief moment to initialize before writing.
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -160,6 +157,8 @@ export class TerminalManager {
 
   closeSession(sessionId: string): void {
     const key = `sess:${sessionId}`;
+    // A shell still starting is closed by startShell once it is up.
+    this.spawning.delete(key);
     const entry = this.ptys.get(key);
     if (!entry) return;
     this.ptys.delete(key);
@@ -256,7 +255,29 @@ export class TerminalManager {
     });
   }
 
+  /** One shell per key: callers that arrive while it starts share it. */
+  private startShell(key: string, project: ProjectConfig, cwdOverride: string | null, launchCwd?: string): Promise<ActivePty> {
+    let pending = this.spawning.get(key);
+    if (pending) return pending;
+    pending = this.spawnShellPty(key, project, cwdOverride, launchCwd).then(entry => {
+      if (this.spawning.get(key) !== pending) {
+        entry.kill();
+        throw new Error('Session closed');
+      }
+      this.spawning.delete(key);
+      this.ptys.set(key, entry);
+      return entry;
+    }, error => {
+      if (this.spawning.get(key) === pending) this.spawning.delete(key);
+      throw error;
+    });
+    this.spawning.set(key, pending);
+    return pending;
+  }
+
   private wireSocket(entry: ActivePty, ws: WebSocket): void {
+    // It may have closed while the shell started, and would then never be removed.
+    if (ws.readyState !== 1) return;
     entry.listeners.add(ws);
     const history = entry.getScrollback();
     if (history) ws.send(JSON.stringify({ type: 'data', data: history }));
@@ -283,10 +304,11 @@ export class TerminalManager {
       project.type === 'local'
         ? ['-l', '-i']
         : ['-tt', ...buildSshArgs(project.sshAlias || project.host), `cd ${shellQuotePath(targetPath)} && exec zsh -l -i`];
-    return this.createProcessPty(key, cmd, args, cwd);
+    const env = domainEnv(project.domain, { ...process.env, TERM: 'xterm-256color' });
+    return this.createProcessPty(key, cmd, args, cwd, env);
   }
 
-  private async createProcessPty(key: string, cmd: string, args: string[], cwd: string): Promise<ActivePty> {
+  private async createProcessPty(key: string, cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<ActivePty> {
     const listeners = new Set<WebSocket>();
     let scrollback = '';
     let size = { cols: 120, rows: 30 };
@@ -310,15 +332,18 @@ export class TerminalManager {
         name: 'xterm-256color',
         ...size,
         cwd,
-        env: { ...process.env, TERM: 'xterm-256color' } as Record<string, string>,
+        env: env as Record<string, string>,
       });
+      // A replaced or closed shell must not remove the entry that took its key.
+      let entry: ActivePty | undefined;
+      const forget = () => { if (this.ptys.get(key) === entry) this.ptys.delete(key); };
       ptyProc.onData(broadcast);
       ptyProc.onExit(() => {
         endCaptures();
         broadcast('\r\n[PTY exited]\r\n');
-        this.ptys.delete(key);
+        forget();
       });
-      return {
+      return entry = {
         write: (d) => ptyProc.write(d),
         resize: (c, r) => {
           ptyProc.resize(c, r);
@@ -333,20 +358,24 @@ export class TerminalManager {
       };
     } catch {
       scrollback = `[notice] node-pty unavailable; using stdio fallback for ${cmd}\r\n`;
-      const child = spawn(cmd, args, { cwd, env: { ...process.env, TERM: 'xterm-256color' } });
+      const child = spawn(cmd, args, { cwd, env });
+      let entry: ActivePty | undefined;
+      const forget = () => { if (this.ptys.get(key) === entry) this.ptys.delete(key); };
+      // Writing after the shell closed raises EPIPE, which would end the hub if nothing listened.
+      child.stdin.on('error', () => {});
       child.on('error', () => {
         endCaptures();
         broadcast('\r\n[Shell unavailable]\r\n');
-        this.ptys.delete(key);
+        forget();
       });
       child.stdout.on('data', (b: Buffer) => broadcast(b.toString('utf8')));
       child.stderr.on('data', (b: Buffer) => broadcast(b.toString('utf8')));
       child.on('exit', () => {
         endCaptures();
-        this.ptys.delete(key);
+        forget();
       });
-      return {
-        write: (d) => child.stdin.write(d),
+      return entry = {
+        write: (d) => { if (child.stdin.writable) child.stdin.write(d); },
         resize: () => {},
         kill: () => {
           child.kill();

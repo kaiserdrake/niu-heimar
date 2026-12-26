@@ -1,5 +1,6 @@
 import type { BuiltinMcp } from './mcp/builtins.js';
 import path from 'node:path';
+import { resolveStateDir } from './providerSecrets.js';
 import type { McpServerConfig, ProjectConfig } from './types.js';
 
 export interface GuardResult {
@@ -81,6 +82,30 @@ export function checkCommandGuard(command: string, project: ProjectConfig, prote
     }
   }
   return { allowed: true };
+}
+
+// Keeps the personal `gh` login out of WORK terminals. It raises the bar and is not a sandbox. The dummy
+// tokens outrank a login kept in the system keyring, which an empty GH_CONFIG_DIR alone would still reach.
+const workGhEnv = (): Record<string, string> => ({
+  GH_CONFIG_DIR: path.join(resolveStateDir(), 'work-gh'),
+  GH_TOKEN: 'blocked-in-work',
+  GH_ENTERPRISE_TOKEN: 'blocked-in-work',
+});
+const WORK_UNSET_ENV = ['GITHUB_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
+
+/** The environment of a shell or process started for this domain. */
+export function domainEnv(domain: string | undefined, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (domain !== 'WORK') return env;
+  const out = { ...env, ...workGhEnv() };
+  for (const name of WORK_UNSET_ENV) delete out[name];
+  return out;
+}
+
+/** The same for an hc terminal, which takes its environment from the hc core and not from the hub. */
+export function domainArgv(domain: string | undefined, argv: string[]): string[] {
+  if (domain !== 'WORK') return argv;
+  return ['env', ...WORK_UNSET_ENV.flatMap(name => ['-u', name]),
+    ...Object.entries(workGhEnv()).map(([name, value]) => name + '=' + value), ...argv];
 }
 
 export const ALWAYS_BLOCKED_WORK_MCPS = new Set(['github', 'notebooklm-mcp']);

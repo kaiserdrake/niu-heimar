@@ -126,13 +126,27 @@ export function pairingMode() {
   return mode === 'remote' || mode === 'off' ? mode : 'all';
 }
 
+const isLoopback = (address: string) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address);
+const isLocalName = (host: string) => /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
+
+/**
+ * True without forwarding headers, or when a proxy on this machine (the Vite dev server) reports that
+ * every hop was loopback and the browser asked for localhost. A proxy appends the address it saw, so a
+ * remote caller cannot remove its own from the list.
+ */
+function notForwarded(h: FastifyRequest['headers']) {
+  const chain = h['x-forwarded-for'];
+  if (chain === undefined) return !('x-forwarded-host' in h);
+  return String(chain).split(',').every(hop => isLoopback(hop.trim()))
+    && (!('x-forwarded-host' in h) || isLocalName(String(h['x-forwarded-host'])));
+}
+
 function requiresCredentials(req: FastifyRequest): boolean {
   const mode = pairingMode();
   if (mode === 'off') return false;
   const h = req.headers;
-  const direct = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '')
-    && /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(h.host ?? '')
-    && !['x-forwarded-for', 'x-forwarded-host', 'tailscale-user-login'].some(name => name in h);
+  const direct = isLoopback(req.socket.remoteAddress ?? '') && isLocalName(h.host ?? '')
+    && !('tailscale-user-login' in h) && notForwarded(h);
   // Node's undici fetch sends sec-fetch-mode: cors on loopback CLI calls, whereas browsers send origin or sec-fetch-site.
   return !direct || (mode === 'all' && ['origin', 'sec-fetch-site'].some(name => name in h));
 }

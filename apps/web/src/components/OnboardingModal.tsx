@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Check, GitBranch, Loader2, RefreshCw, Rocket } from 'lucide-react';
 import { mergeProviderModels } from '../lib/providers';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import type {
   ProviderEntry,
   ProviderId,
@@ -328,7 +328,7 @@ export function OnboardingModal({
                     <select
                       value={leadProvider}
                       onChange={(e) => handleLeadProviderChange(e.target.value)}
-                      className="w-full rounded-lg px-2.5 py-2 outline-none"
+                      className="w-full rounded-lg px-2.5 py-2"
                       style={{
                         backgroundColor: t.bgMain,
                         border: `1px solid ${t.border}`,
@@ -350,7 +350,7 @@ export function OnboardingModal({
                     <select
                       value={leadModel}
                       onChange={(e) => setLeadModel(e.target.value)}
-                      className="w-full rounded-lg px-2.5 py-2 font-mono outline-none"
+                      className="w-full rounded-lg px-2.5 py-2 font-mono"
                       style={{
                         backgroundColor: t.bgMain,
                         border: `1px solid ${t.border}`,
@@ -398,7 +398,7 @@ export function OnboardingModal({
                       <select
                         value={fallbackProvider}
                         onChange={(e) => handleFallbackProviderChange(e.target.value)}
-                        className="w-full rounded-lg px-2.5 py-2 outline-none"
+                        className="w-full rounded-lg px-2.5 py-2"
                         style={{
                           backgroundColor: t.bgMain,
                           border: `1px solid ${t.border}`,
@@ -420,7 +420,7 @@ export function OnboardingModal({
                       <select
                         value={fallbackModel}
                         onChange={(e) => setFallbackModel(e.target.value)}
-                        className="w-full rounded-lg px-2.5 py-2 font-mono outline-none"
+                        className="w-full rounded-lg px-2.5 py-2 font-mono"
                         style={{
                           backgroundColor: t.bgMain,
                           border: `1px solid ${t.border}`,
@@ -550,7 +550,7 @@ export function OnboardingModal({
                 type="button"
                 onClick={() => setStep((s) => (s === 1 ? 2 : 3))}
                 className="px-4 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
-                style={{ backgroundColor: t.blue, color: '#fff' }}
+                style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
               >
                 {step === 1 ? 'Next: Main Lead' : 'Next: Review'}
                 <ArrowRight className="w-3.5 h-3.5" />
@@ -561,7 +561,7 @@ export function OnboardingModal({
                 disabled={submitting}
                 onClick={() => void handleFinish()}
                 className="px-4 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                style={{ backgroundColor: t.blue, color: '#fff' }}
+                style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
               >
                 {submitting ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />

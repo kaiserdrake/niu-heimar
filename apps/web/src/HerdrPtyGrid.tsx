@@ -1,7 +1,7 @@
 import { latestLeadRun } from '../../hub/src/sessionWaiting';
 import { ImageContext } from './components/notes/Markdown';
 import { traceImageUrl } from './lib/traceImages';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Loader2,
   Maximize2,
@@ -33,6 +33,7 @@ import type { ChatAttachment, RoutingConfig, SkillRecord } from './types';
 import { XtermPane } from './components/LazyXtermPane';
 import type { XtermPaneActions } from './XtermPane';
 import { displayModelName, isAdeSupportedLead } from './lib/providers';
+import type { DraftSource } from './lib/promptDraft';
 
 export interface HerdrPtyAgent extends HerdrAgentSummary {
   parent_agent_id?: string | null;
@@ -78,7 +79,7 @@ interface HerdrPtyGridProps {
   hidePanelToggles?: boolean;
   /** Per-agent transcripts keyed by `${sessionId}:${herdrId}` */
   transcriptsByKey?: Record<string, NiuTranscriptBlock[]>;
-  leadPromptValue?: string;
+  leadPromptDraft?: DraftSource;
   onLeadPromptChange?: (value: string) => void;
   onSendToAgent?: (herdrId: string, text: string, attachments: ChatAttachment[]) => Promise<boolean>;
   onApproveBlock?: (herdrId: string, block: NiuTranscriptBlock, decision: 'approved' | 'denied') => void;
@@ -188,7 +189,7 @@ interface NiuPaneProps {
   coordinatorTitle?: string;
   coordinatorAgent?: HerdrPtyAgent;
   transcript: NiuTranscriptBlock[];
-  promptValue: string;
+  promptDraft: DraftSource;
   onPromptChange: (v: string) => void;
   onSubmitPrompt: (text: string, attachments: ChatAttachment[]) => Promise<boolean>;
   onJumpToAgent: (herdrId: string) => void;
@@ -232,6 +233,15 @@ interface NiuPaneProps {
   t: ThemeTokens;
 }
 
+/** The prompt bar alone follows the draft, so a keystroke renders nothing else. */
+function DraftPromptBar({
+  draft,
+  ...props
+}: { draft: DraftSource } & Omit<React.ComponentProps<typeof HerdrTerminalPromptBar>, 'value'>) {
+  const value = useSyncExternalStore(draft.subscribe, draft.get);
+  return <HerdrTerminalPromptBar {...props} value={value} />;
+}
+
 function NiuAgentPane({
   isMobile = false,
   sessionId,
@@ -249,7 +259,7 @@ function NiuAgentPane({
   coordinatorTitle,
   coordinatorAgent,
   transcript,
-  promptValue,
+  promptDraft,
   onPromptChange,
   onSubmitPrompt,
   onJumpToAgent,
@@ -334,9 +344,10 @@ function NiuAgentPane({
                 e.stopPropagation();
                 onToggleLeft();
               }}
-              className="p-1.5 rounded-md hover:bg-white/5 transition-colors mr-0.5"
+              className="p-1.5 rounded-md niu-hover-surface transition-colors mr-0.5"
               style={{ color: t.textSecondary }}
               title="Toggle sidebar"
+              aria-label="Toggle sidebar"
             >
               <PanelLeft className="w-4 h-4" />
             </button>
@@ -376,9 +387,10 @@ function NiuAgentPane({
                   e.stopPropagation();
                   onClose();
                 }}
-                className="p-0.5 rounded hover:bg-white/10 transition-colors shrink-0 ml-0.5"
+                className="p-0.5 rounded niu-hover-surface transition-colors shrink-0 ml-0.5"
                 style={{ color: t.textMuted }}
                 title={`Close ${agent.herdr_id}`}
+                aria-label={`Close ${agent.herdr_id}`}
               >
                 <X className="w-3 h-3" />
               </button>
@@ -393,9 +405,10 @@ function NiuAgentPane({
                 e.stopPropagation();
                 onSpawnClick();
               }}
-              className="w-7 h-7 rounded-md flex items-center justify-center hover:bg-white/5 transition-colors shrink-0"
+              className="w-7 h-7 rounded-md flex items-center justify-center niu-hover-surface transition-colors shrink-0"
               style={{ color: t.textMuted }}
               title="Spawn worker agent"
+              aria-label="Spawn worker agent"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
@@ -442,7 +455,7 @@ function NiuAgentPane({
               onFocus();
               (paneMode === 'pty' ? actionsRef : transcriptRef).current?.openSearch();
             }}
-            className="p-1.5 rounded-md hover:bg-white/5 transition-colors"
+            className="p-1.5 rounded-md niu-hover-surface transition-colors"
             style={{ color: t.textMuted }}
             title={`Find in ${paneMode === 'pty' ? 'terminal' : 'transcript'} (Alt+/)`}
             aria-label={`Find in ${paneMode === 'pty' ? 'terminal' : 'transcript'}`}
@@ -456,9 +469,10 @@ function NiuAgentPane({
               e.stopPropagation();
               onRestart();
             }}
-            className="p-1.5 rounded-md hover:bg-white/5 transition-colors"
+            className="p-1.5 rounded-md niu-hover-surface transition-colors"
             style={{ color: isFinished ? t.yellow : t.textMuted }}
             title={`Restart ${agent.herdr_id}`}
+            aria-label={`Restart ${agent.herdr_id}`}
           >
             <RotateCw className="w-3.5 h-3.5" />
           </button>
@@ -470,9 +484,10 @@ function NiuAgentPane({
                 e.stopPropagation();
                 onToggleMaximize();
               }}
-              className="p-1.5 rounded-md hover:bg-white/5 transition-colors"
+              className="p-1.5 rounded-md niu-hover-surface transition-colors"
               style={{ color: t.textMuted }}
               title={isMaximized ? 'Restore split layout' : 'Maximize pane'}
+              aria-label={isMaximized ? 'Restore split layout' : 'Maximize pane'}
             >
               {isMaximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             </button>
@@ -485,9 +500,10 @@ function NiuAgentPane({
                 e.stopPropagation();
                 onToggleRight();
               }}
-              className="p-1.5 rounded-md hover:bg-white/5 transition-colors"
+              className="p-1.5 rounded-md niu-hover-surface transition-colors"
               style={{ color: t.textSecondary }}
               title="Toggle Sub-Agents & Plugins panel"
+              aria-label="Toggle Sub-Agents & Plugins panel"
             >
               <PanelRight className="w-4 h-4" />
             </button>
@@ -533,7 +549,8 @@ function NiuAgentPane({
                 actionsRef={transcriptRef}
                 onSendSelectionToPrompt={(text) => {
                   const snippet = `\`\`\`\n${text}\n\`\`\``;
-                  onPromptChange(promptValue.trim() ? `${promptValue.trimEnd()}\n\n${snippet}` : snippet);
+                  const current = promptDraft.get();
+                  onPromptChange(current.trim() ? `${current.trimEnd()}\n\n${snippet}` : snippet);
                 }}
                 blocks={transcript}
                 isWorker={!isLead}
@@ -616,15 +633,15 @@ function NiuAgentPane({
                 )}
               </div>
             )}
-            <HerdrTerminalPromptBar
+            <DraftPromptBar
+              draft={promptDraft}
               isMobile={isMobile}
               key={`${sessionId}:${agent.herdr_id}`}
               imageTarget={agent.herdr_id}
               sessionId={sessionId}
               accentColor={meta.accent}
-              value={promptValue}
               onChange={onPromptChange}
-              onSubmit={(_e, val, atts) => handleSubmit(val ?? promptValue, atts ?? [])}
+              onSubmit={(_e, val, atts) => handleSubmit(val ?? promptDraft.get(), atts ?? [])}
               placeholder={isMobile ? `Message ${tabTitle}…` : isLead ? `Message ${tabTitle}… (type / for commands · Ctrl+Enter to send)` : `Steer ${tabTitle}… (Ctrl+Enter to send)`}
               skills={skills}
               routing={routing}
@@ -665,6 +682,8 @@ function NiuAgentPane({
 }
 
 const noop = () => {};
+const noSubscription = () => noop;
+const EMPTY_DRAFT: DraftSource = { get: () => '', subscribe: noSubscription };
 const sendUnavailable = async () => false;
 const EMPTY_TRANSCRIPTS: Record<string, NiuTranscriptBlock[]> = {};
 const EMPTY_SKILLS: SkillRecord[] = [];
@@ -690,7 +709,7 @@ export function HerdrPtyGrid({
   leadLoadState = loadingLead ? 'starting' : 'idle',
   hidePanelToggles = false,
   transcriptsByKey = EMPTY_TRANSCRIPTS,
-  leadPromptValue = '',
+  leadPromptDraft = EMPTY_DRAFT,
   onLeadPromptChange = noop,
   onSendToAgent = sendUnavailable,
   onApproveBlock,
@@ -769,7 +788,8 @@ export function HerdrPtyGrid({
     );
   }
 
-  const getWorkerDraft = (hid: string) => workerDrafts[hid] || '';
+  // Worker drafts are state of this grid, which renders again on each change: nothing to subscribe to.
+  const getWorkerDraft = (hid: string): DraftSource => ({ get: () => workerDrafts[hid] || '', subscribe: noSubscription });
   const setWorkerDraft = (hid: string, val: string) =>
     setWorkerDrafts((prev) => ({ ...prev, [hid]: val }));
 
@@ -812,7 +832,7 @@ export function HerdrPtyGrid({
           coordinatorTitle={sessionTitle}
           coordinatorAgent={lead}
           transcript={transcriptsByKey[key] || []}
-          promptValue={isLead ? leadPromptValue : getWorkerDraft(zoomedAgent.herdr_id)}
+          promptDraft={isLead ? leadPromptDraft : getWorkerDraft(zoomedAgent.herdr_id)}
           onPromptChange={
             isLead ? onLeadPromptChange : (v) => setWorkerDraft(zoomedAgent.herdr_id, v)
           }
@@ -895,7 +915,7 @@ export function HerdrPtyGrid({
           coordinatorTitle={sessionTitle}
           coordinatorAgent={lead}
           transcript={transcriptsByKey[key] || []}
-          promptValue={leadPromptValue}
+          promptDraft={leadPromptDraft}
           onPromptChange={onLeadPromptChange}
           onSubmitPrompt={handleSubmitLead}
           onJumpToAgent={(hid) => {
@@ -970,7 +990,7 @@ export function HerdrPtyGrid({
           coordinatorTitle={sessionTitle}
           coordinatorAgent={lead}
           transcript={transcriptsByKey[leadKey] || []}
-          promptValue={leadPromptValue}
+          promptDraft={leadPromptDraft}
           onPromptChange={onLeadPromptChange}
           onSubmitPrompt={handleSubmitLead}
           onJumpToAgent={(hid) => {
@@ -1038,7 +1058,7 @@ export function HerdrPtyGrid({
                 coordinatorTitle={sessionTitle}
                 coordinatorAgent={lead}
                 transcript={transcriptsByKey[wKey] || []}
-                promptValue={getWorkerDraft(worker.herdr_id)}
+                promptDraft={getWorkerDraft(worker.herdr_id)}
                 onPromptChange={(v) => setWorkerDraft(worker.herdr_id, v)}
                 onSubmitPrompt={(text, atts) => handleSubmitWorker(worker.herdr_id, text, atts)}
                 onJumpToAgent={onFocusAgent}

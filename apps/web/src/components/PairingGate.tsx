@@ -47,10 +47,10 @@ export function PairingGate({ children }: { children: ReactNode }) {
           className="m-auto w-full max-w-xs rounded-xl p-6 flex flex-col items-center gap-4 text-center shadow-lg"
           style={{
             backgroundColor: 'var(--niu-bg-elevated)',
-            border: '1px solid rgba(255, 255, 255, 0.08)',
+            border: '1px solid var(--niu-border)',
           }}
         >
-          <KeyRound className="w-8 h-8" style={{ color: '#e06c75' }} />
+          <KeyRound className="w-8 h-8" style={{ color: 'var(--niu-red)' }} />
           <div className="space-y-1">
             <h1 className="text-base font-semibold">Cannot reach the hub</h1>
             <p className="text-xs leading-relaxed" style={{ color: 'var(--niu-text-muted)' }}>
@@ -63,7 +63,7 @@ export function PairingGate({ children }: { children: ReactNode }) {
             className="w-full rounded-lg px-4 py-2 text-xs font-semibold transition-opacity hover:opacity-90 cursor-pointer"
             style={{
               backgroundColor: 'var(--niu-focus-ring)',
-              color: '#1e222a',
+              color: 'var(--niu-on-accent)',
             }}
           >
             Retry
@@ -135,7 +135,7 @@ function PairingForm({
         className="m-auto w-full max-w-sm rounded-xl p-6 flex flex-col items-center gap-4 text-center shadow-lg"
         style={{
           backgroundColor: 'var(--niu-bg-elevated)',
-          border: '1px solid rgba(255, 255, 255, 0.08)',
+          border: '1px solid var(--niu-border)',
         }}
       >
         <KeyRound className="w-8 h-8" style={{ color: 'var(--niu-focus-ring)' }} />
@@ -169,7 +169,7 @@ function PairingForm({
               style={{
                 backgroundColor: 'var(--niu-bg-main)',
                 color: 'var(--niu-text-primary)',
-                border: '1px solid rgba(255, 255, 255, 0.12)',
+                border: '1px solid var(--niu-border)',
               }}
             />
           </label>
@@ -189,7 +189,7 @@ function PairingForm({
               style={{
                 backgroundColor: 'var(--niu-bg-main)',
                 color: 'var(--niu-text-primary)',
-                border: '1px solid rgba(255, 255, 255, 0.12)',
+                border: '1px solid var(--niu-border)',
               }}
             />
           </label>
@@ -200,14 +200,14 @@ function PairingForm({
             className="mt-1 w-full rounded-lg px-4 py-2 text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             style={{
               backgroundColor: 'var(--niu-focus-ring)',
-              color: '#1e222a',
+              color: 'var(--niu-on-accent)',
             }}
           >
             {busy ? 'Pairing…' : 'Pair browser'}
           </button>
         </form>
 
-        <div role="alert" className="min-h-5 text-xs leading-relaxed" style={{ color: '#e06c75' }}>
+        <div role="alert" className="min-h-5 text-xs leading-relaxed" style={{ color: 'var(--niu-red)' }}>
           {waitSeconds > 0
             ? `${error ? `${error.replace(/\.$/, '')}. ` : 'Too many attempts. '}Try again in ${waitSeconds}s.`
             : error}

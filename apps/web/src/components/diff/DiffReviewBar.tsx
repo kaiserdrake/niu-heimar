@@ -266,7 +266,7 @@ export function DiffReviewBar({
             onChange={(e) => onOverallNoteChange(e.target.value)}
             rows={2}
             placeholder="Add an overall instruction for Lead (included at the top of the feedback)…"
-            className="w-full resize-none rounded-md px-2.5 py-1.5 text-xs outline-none"
+            className="w-full resize-none rounded-md px-2.5 py-1.5 text-xs"
             style={{
               backgroundColor: t.bgChrome,
               color: t.textPrimary,

@@ -22,7 +22,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Modal } from '../components/Modal';
 import { formatRelativeShort, parseJsonArray } from '../lib/format';
 import { LiveText } from '../lib/liveText';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import type {
   DomainName,
   McpServerConfig,
@@ -1126,7 +1126,7 @@ export function SkillsView({
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <div className="flex items-center gap-2 flex-wrap flex-1 min-w-[240px]">
               <div
-                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 font-mono text-xs flex-1 min-w-[180px] max-w-xs"
+                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 font-mono text-xs flex-1 min-w-[180px] max-w-xs focus-within:outline-2 focus-within:outline-[var(--niu-focus-ring)]"
                 style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
               >
                 <Search className="w-3.5 h-3.5 shrink-0" style={{ color: t.textMuted }} />
@@ -1462,7 +1462,7 @@ export function SkillsView({
                     placeholder={
                       'Example: Create a /pr-triage skill for the reviewer role that inspects open pull requests on {{repo}}, summarizes risk areas and missing tests, checks CI status, and writes a prioritized review queue. Allowed in WORK and PERSONAL.'
                     }
-                    className="w-full rounded-lg p-3 outline-none resize-y leading-relaxed disabled:opacity-60"
+                    className="w-full rounded-lg p-3 resize-y leading-relaxed disabled:opacity-60"
                     style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                   />
                 </div>
@@ -1476,7 +1476,7 @@ export function SkillsView({
                     disabled={wizDrafting || !wizSpecs.trim()}
                     onClick={handleDraftFromSpecs}
                     className="px-4 py-2 rounded-lg font-semibold inline-flex items-center gap-2 disabled:opacity-50"
-                    style={{ backgroundColor: t.purple, color: '#fff' }}
+                    style={{ backgroundColor: t.purple, color: getAccentTextColor(t) }}
                   >
                     {wizDrafting ? (
                       <>
@@ -1516,7 +1516,7 @@ export function SkillsView({
                     <input
                       value={wizSlug}
                       onChange={(e) => setWizSlug(e.target.value)}
-                      className="w-full rounded px-2.5 py-1.5 outline-none"
+                      className="w-full rounded px-2.5 py-1.5"
                       style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.cyan }}
                     />
                   </div>
@@ -1525,7 +1525,7 @@ export function SkillsView({
                     <input
                       value={wizName}
                       onChange={(e) => setWizName(e.target.value)}
-                      className="w-full rounded px-2.5 py-1.5 outline-none"
+                      className="w-full rounded px-2.5 py-1.5"
                       style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                     />
                   </div>
@@ -1536,7 +1536,7 @@ export function SkillsView({
                     value={wizDesc}
                     onChange={(e) => setWizDesc(e.target.value)}
                     placeholder="One-line summary stored in SKILL.md frontmatter"
-                    className="w-full rounded px-2.5 py-1.5 outline-none"
+                    className="w-full rounded px-2.5 py-1.5"
                     style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                   />
                 </div>
@@ -1545,7 +1545,7 @@ export function SkillsView({
                   <select
                     value={wizRole}
                     onChange={(e) => setWizRole(e.target.value)}
-                    className="w-full rounded px-2.5 py-1.5 outline-none"
+                    className="w-full rounded px-2.5 py-1.5"
                     style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                   >
                     {wizRoleOptions.map((rk) => (
@@ -1593,7 +1593,7 @@ export function SkillsView({
                     rows={6}
                     value={wizPrompt}
                     onChange={(e) => setWizPrompt(e.target.value)}
-                    className="w-full rounded p-2.5 outline-none resize-y"
+                    className="w-full rounded p-2.5 resize-y"
                     style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                   />
                 </div>
@@ -1635,7 +1635,7 @@ export function SkillsView({
                     type="button"
                     onClick={runVerify}
                     className="px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5"
-                    style={{ backgroundColor: t.purple, color: '#fff' }}
+                    style={{ backgroundColor: t.purple, color: getAccentTextColor(t) }}
                   >
                     <Shield className="w-3.5 h-3.5" /> Verify Skill
                   </button>
@@ -1712,7 +1712,7 @@ export function SkillsView({
                     type="button"
                     onClick={() => setWizStep((s) => Math.min(5, s + 1))}
                     className="px-3 py-1 rounded font-semibold"
-                    style={{ backgroundColor: t.blue, color: '#fff' }}
+                    style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
                   >
                     Next →
                   </button>
@@ -1913,7 +1913,7 @@ export function SkillsView({
                       }
                     }}
                     placeholder="Optional focus (e.g. make it WORK-safe, tighten steps)…"
-                    className="flex-1 min-w-[180px] rounded-lg px-2.5 py-1.5 outline-none text-[11px] disabled:opacity-60"
+                    className="flex-1 min-w-[180px] rounded-lg px-2.5 py-1.5 text-[11px] disabled:opacity-60"
                     style={{
                       backgroundColor: t.bgMain,
                       border: `1px solid ${t.border}`,
@@ -1925,7 +1925,7 @@ export function SkillsView({
                     disabled={editSuggesting || editSaving}
                     onClick={handleSuggestEditUpdates}
                     className="px-3 py-1.5 rounded-lg font-semibold text-[11px] inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-                    style={{ backgroundColor: t.purple, color: '#fff' }}
+                    style={{ backgroundColor: t.purple, color: getAccentTextColor(t) }}
                   >
                     {editSuggesting ? (
                       <>
@@ -1963,7 +1963,7 @@ export function SkillsView({
                       setEditName(e.target.value);
                       clearSuggestedField('name');
                     }}
-                    className="w-full rounded px-2.5 py-1.5 outline-none"
+                    className="w-full rounded px-2.5 py-1.5"
                     style={{
                       backgroundColor: t.bgChrome,
                       border: `1px solid ${t.border}`,
@@ -1980,7 +1980,7 @@ export function SkillsView({
                       setEditRole(e.target.value);
                       clearSuggestedField('role');
                     }}
-                    className="w-full rounded px-2.5 py-1.5 outline-none"
+                    className="w-full rounded px-2.5 py-1.5"
                     style={{
                       backgroundColor: t.bgChrome,
                       border: `1px solid ${t.border}`,
@@ -2006,7 +2006,7 @@ export function SkillsView({
                     clearSuggestedField('description');
                   }}
                   placeholder="Optional one-line summary"
-                  className="w-full rounded px-2.5 py-1.5 outline-none"
+                  className="w-full rounded px-2.5 py-1.5"
                   style={{
                     backgroundColor: t.bgChrome,
                     border: `1px solid ${t.border}`,
@@ -2111,7 +2111,7 @@ export function SkillsView({
                     setEditPrompt(e.target.value);
                     clearSuggestedField('promptTemplate');
                   }}
-                  className="w-full rounded p-2.5 outline-none resize-y"
+                  className="w-full rounded p-2.5 resize-y"
                   style={{
                     backgroundColor: t.bgChrome,
                     border: `1px solid ${t.border}`,
@@ -2174,7 +2174,7 @@ export function SkillsView({
                     clearSuggestedField('changeNote');
                   }}
                   placeholder="Optional commit note (e.g. tighten review rubric)"
-                  className="w-full rounded px-2.5 py-1.5 outline-none text-[11px]"
+                  className="w-full rounded px-2.5 py-1.5 text-[11px]"
                   style={{
                     backgroundColor: t.bgMain,
                     border: `1px solid ${t.border}`,
@@ -2252,7 +2252,7 @@ export function SkillsView({
                   disabled={editSaving || editSuggesting || !editName.trim() || !editPrompt.trim()}
                   onClick={handleSaveEdit}
                   className="px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                  style={{ backgroundColor: t.blue, color: '#fff' }}
+                  style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
                 >
                   <Upload className="w-3.5 h-3.5" />
                   {editSaving ? 'Saving…' : 'Save & Push'}

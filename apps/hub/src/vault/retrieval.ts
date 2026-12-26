@@ -504,14 +504,23 @@ export class VaultRetrievalService {
     // 1-hop incoming backlinks via cached VaultService.graph(domain)
     if (collected.length < MAX_LINK_NEIGHBORS) {
       const graph = this.vault.graph(input.domain);
+      // Only a reference spelled like one of the note's ids or paths can resolve to it.
+      const paths = this.vault.linkPaths(note);
+      const resolvesHere = new Map<string, boolean>();
+      const pointsHere = (ref: string) => {
+        let hit = resolvesHere.get(ref);
+        if (hit === undefined) {
+          hit = (ref === note.id || paths.has(ref) || paths.has(`${input.domain}/${ref}`) ||
+              paths.has(`${input.domain}/${ref}.md`)) &&
+            this.tryResolveInDomain(input.domain, ref)?.id === note.id;
+          resolvesHere.set(ref, hit);
+        }
+        return hit;
+      };
       for (const entry of graph.notes) {
         if (collected.length >= MAX_LINK_NEIGHBORS) break;
         if (seen.has(entry.id)) continue;
-        const linksToNote = entry.links.some((ref) => {
-          const resolved = this.tryResolveInDomain(input.domain, ref);
-          return resolved?.id === note.id;
-        });
-        if (!linksToNote) continue;
+        if (!entry.links.some(pointsHere)) continue;
         const source = this.vault.row(entry.id);
         if (!source || source.domain !== input.domain || isExcludedLinkTarget(source)) continue;
         seen.add(source.id);

@@ -196,7 +196,7 @@ export function LimiterCard({
                     onChange({ ...limiter, customMaxTokens: clamped });
                   }}
                   placeholder="120K"
-                  className="w-40 px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none"
+                  className="w-40 px-2.5 py-1.5 rounded-lg text-xs font-mono"
                   style={inputStyle}
                 />
               </label>
@@ -250,7 +250,7 @@ export function LimiterCard({
                     }
                   }}
                   placeholder="e.g. 200K (optional)"
-                  className="w-40 px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none"
+                  className="w-40 px-2.5 py-1.5 rounded-lg text-xs font-mono"
                   style={inputStyle}
                 />
               </label>

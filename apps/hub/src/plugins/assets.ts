@@ -12,6 +12,10 @@ import { ASSET_PREFIX, type PluginStore } from './store.js';
 
 export const ASSET_ROUTE = ASSET_PREFIX + ':token/*';
 
+/** The token in an asset address is its only credential, so it is kept out of the log. */
+export const redactAssetToken = (url: string) =>
+  url.startsWith(ASSET_PREFIX) ? url.replace(/^(\/[^/]+\/)[^/?#]+/, '$1[redacted]') : url;
+
 /**
  * For the 9hub page: its frames stay on plugin files, so a plugin cannot leave and carry data in the
  * address, or navigate its frame to the hub's API. The only frames 9hub makes are plugin frames.
@@ -47,7 +51,7 @@ export function hubCors() {
   return (req: FastifyRequest, callback: (error: Error | null, options?: any) => void) => callback(null, {
     origin: req.routeOptions?.url === ASSET_ROUTE ? false
       : (origin: string | undefined, done: (error: Error | null, allow: boolean) => void) => {
-        if (allowedOrigin(origin)) done(null, true);
+        if (allowedOrigin(origin, req.headers)) done(null, true);
         else done(new Error('Origin not allowed by niu-heimar CORS'), false);
       },
   });
@@ -124,7 +128,7 @@ export function registerPluginAssets(app: FastifyInstance, store: PluginStore) {
     const { origin } = req.headers;
     reply.header('Vary', 'Origin');
     if (origin === 'null') reply.header('Access-Control-Allow-Origin', 'null');
-    else if (!allowedOrigin(origin)) return reply.code(403).send({ error: 'Origin denied' });
+    else if (!allowedOrigin(origin, req.headers)) return reply.code(403).send({ error: 'Origin denied' });
     reply.header('X-Content-Type-Options', 'nosniff')
       .header('Referrer-Policy', 'no-referrer')
       .header('X-DNS-Prefetch-Control', 'off')

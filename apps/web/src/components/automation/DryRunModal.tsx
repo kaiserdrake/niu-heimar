@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Eye, Gauge, Loader2, Play, X } from 'lucide-react';
 import { errorMessage, hubFetch } from '../../api';
 import { Modal } from '../Modal';
-import type { ThemeTokens } from '../../theme';
+import { getAccentTextColor, type ThemeTokens } from '../../theme';
 import type { DryRunResult } from '../../types';
 import { formatTokensCompact, getBudgetBarColor } from './helpers';
 
@@ -249,7 +249,7 @@ export function DryRunModal({
                   onRunNow();
                 }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold"
-                style={{ backgroundColor: t.blue, color: '#ffffff' }}
+                style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
               >
                 <Play className="w-3.5 h-3.5" />
                 <span>Run Now</span>

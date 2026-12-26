@@ -305,7 +305,7 @@ export function MobileNoteReader({
                   maxLength={2000}
                   value={feedback}
                   onChange={(e) => setFeedback(e.target.value)}
-                  className="w-full rounded-lg px-2 py-1.5 text-base outline-none resize-none"
+                  className="w-full rounded-lg px-2 py-1.5 text-base resize-none"
                   style={{ backgroundColor: t.bgPty, color: t.textPrimary, border: `1px solid ${t.border}` }}
                 />
                 <div className="flex gap-2">

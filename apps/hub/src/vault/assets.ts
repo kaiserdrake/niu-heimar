@@ -130,19 +130,44 @@ function locations(store: VaultFileStore, domain: DomainName, file?: string) {
   return matches;
 }
 
+// The first preferred folder holding the file, without scanning the domain. Folders the scan would
+// skip or reject (hidden, symlinked) do not count here either, so those fall through to the scan.
+function probe(root: string, domain: DomainName, file: string, preferred: string[]) {
+  if (!isDomain(domain) || !attachment.test(file)) throw new VaultPathError('Invalid attachment');
+  for (const relDir of preferred) {
+    const parts = [domain, ...relDir.split('/')];
+    if (parts.some(part => !part || part.startsWith('.') || part.includes('\0'))) continue;
+    const dir = path.join(root, ...parts);
+    try {
+      if (fs.realpathSync.native(dir) !== dir) continue;
+      const target = path.join(dir, file);
+      if (!fs.lstatSync(target).isDirectory()) return target;
+    } catch {
+      // Not there.
+    }
+  }
+}
+
 export function readAttachment(store: VaultFileStore, domain: DomainName, file: string, folder = '', source = '') {
-  const matches = locations(store, domain, file).get(file) ?? [];
   const root = fs.realpathSync.native(store.getVaultDir());
   const relative = (p: string) => path.relative(root, p).split(path.sep).join('/');
   const local = folder.replace(/^Archive\//, '');
   // A note filed under its project still finds what it linked while it sat in Notes.
   const inbox = /^Wiki\/Projects\/[^/]+\/notes(?:\/|$)/i.test(local) ? ['Notes/Assets'] : [];
   const preferred = [folder, local].flatMap(dir => [dir + '/Assets', dir]).concat(inbox, 'Assets');
-  const explicit = source && matches.filter(p => relative(p) === source || relative(p).endsWith('/' + source));
-  const target = (explicit && explicit.length === 1 && explicit[0]) ||
-    preferred.map(dir => matches.find(p => relative(p) === domain + '/' + dir + '/' + file)).find(Boolean) ||
-    (matches.length === 1 && matches[0]);
-  if (!target) throw new VaultError(matches.length ? 409 : 404, 'Missing or ambiguous attachment');
+  // An explicit source can name any folder, so only the scan can tell whether it is unique.
+  // A full path from the domain root is the exception, and it is checked directly.
+  const sourceDir = source.startsWith(domain + '/') && source.endsWith('/' + file)
+    ? [source.slice(domain.length + 1, -file.length - 1)] : [];
+  let target = probe(root, domain, file, source ? sourceDir : preferred);
+  if (!target) {
+    const matches = locations(store, domain, file).get(file) ?? [];
+    const explicit = source && matches.filter(p => relative(p) === source || relative(p).endsWith('/' + source));
+    target = (explicit && explicit.length === 1 && explicit[0]) ||
+      preferred.map(dir => matches.find(p => relative(p) === domain + '/' + dir + '/' + file)).find(Boolean) ||
+      (matches.length === 1 ? matches[0] : undefined);
+    if (!target) throw new VaultError(matches.length ? 409 : 404, 'Missing or ambiguous attachment');
+  }
   const bytes = checkedBytes(target);
   if (/\.(png|jpe?g|gif|webp)$/i.test(file)) {
     if (extension(bytes) !== path.extname(file).slice(1).toLowerCase().replace(/^jpeg$/, 'jpg')) {

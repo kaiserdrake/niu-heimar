@@ -11,7 +11,7 @@ import { parseBlockedTerminalPrompt } from './promptParse.js';
 import { promisify } from 'node:util';
 import { expandHome } from './db.js';
 import type { AgentRunRecord, DomainName, McpServerConfig, SkillRecord, AgentStatus, PermissionMode, ProviderId, RunActivityDiff, RunActivityDiffLine, RunActivityItem } from './types.js';
-import { isMcpAllowedInDomain } from './guard.js';
+import { domainArgv, domainEnv, isMcpAllowedInDomain } from './guard.js';
 import { codexApprovalPrompt } from './codexPrompt.js';
 
 const execFileAsync = promisify(execFile);
@@ -800,6 +800,8 @@ export class HerdrCoreBridge {
   /** Called only for a new process, including retries and headless fallback. */
   /** Worktree rules for a session's agents; set by the hub. */
   worktreePolicy?: (sessionId: string) => WorktreePolicy | undefined;
+  /** The session's domain; set by the hub. WORK agents start without the personal `gh` login. */
+  sessionDomain?: (sessionId: string) => DomainName | undefined;
   sessionLaunch?: (id: string, provider: ProviderId, role?: string, purpose?: 'commit') => Promise<{ cwd: string; brief?: string; remoteProject?: boolean } | undefined>;
   private readonly bin: string;
 
@@ -1168,7 +1170,7 @@ export class HerdrCoreBridge {
     } else {
       args.push('--no-parent');
     }
-    args.push('--', ...cli);
+    args.push('--', ...domainArgv(this.sessionDomain?.(params.sessionId), cli));
 
     try {
       const { stdout } = await execFileAsync(this.bin, args, {
@@ -1514,7 +1516,8 @@ export class HerdrCoreBridge {
       return await new Promise<Awaited<ReturnType<HerdrCoreBridge['sendMessage']>>>((resolve) => {
         const child = spawn(cmd, args, {
           cwd,
-          env: { ...process.env, PATH: `${process.env.HOME || '/root'}/.local/bin:${process.env.PATH || ''}` },
+          env: domainEnv(fallback.sessionId ? this.sessionDomain?.(fallback.sessionId) : undefined,
+            { ...process.env, PATH: `${process.env.HOME || '/root'}/.local/bin:${process.env.PATH || ''}` }),
           stdio: ['ignore', 'pipe', 'pipe'],
         });
 

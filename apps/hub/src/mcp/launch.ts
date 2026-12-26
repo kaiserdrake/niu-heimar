@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { HubDatabase } from '../db.js';
-import { isMcpAllowedInDomain, redactSecrets } from '../guard.js';
+import { blockedInWork, isMcpAllowedInDomain, redactSecrets } from '../guard.js';
 import type { AgentRunRecord, DomainName, McpConnection, ProviderId } from '../types.js';
 import type { registerSessionMcps } from '../vault/mcp.js';
 import type { McpAccess } from './access.js';
@@ -14,6 +15,16 @@ export type McpLaunch = { args: string[]; header?: string; recipe: string; clean
 type LaunchRow = { id: string; builtins_json: string; warnings_json: string };
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
 const line = (value: string) => redactSecrets(value.replace(/[\r\n]+/g, ' ').slice(0, 300));
+
+/** The global Codex servers that WORK never allows. Codex loads them unless each is turned off by name. */
+function codexBlockedServers() {
+  let config: string;
+  try {
+    config = fs.readFileSync(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'config.toml'), 'utf8');
+  } catch { return []; }
+  const names = [...config.matchAll(/^[ \t]*\[?[ \t]*mcp_servers[ \t]*\.[ \t]*["']?([A-Za-z0-9_-]+)/gm)].map(m => m[1]);
+  return [...new Set(names)].filter(name => blockedInWork({ id: name, name }));
+}
 
 function isolation(provider: ProviderId, domain: DomainName) {
   if (domain !== 'WORK' || provider === 'ollama') return [];
@@ -245,6 +256,9 @@ export class McpLaunchManager {
       }
       if (provider === 'claude' || provider === 'codex') writeJson(config, { mcpServers: servers });
       if (provider === 'claude') args.push('--strict-mcp-config', '--mcp-config', config);
+      if (provider === 'codex' && domain === 'WORK') {
+        for (const name of codexBlockedServers()) args.push('-c', 'mcp_servers.' + name + '.enabled=false');
+      }
       this.hub.db.prepare('UPDATE mcp_launches SET builtins_json=?,warnings_json=? WHERE id=?')
         .run(JSON.stringify(attached), JSON.stringify(warnings), id);
       // If hc returns but recording the run fails, do not leave an unbound

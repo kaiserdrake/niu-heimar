@@ -321,10 +321,19 @@ function createBlockBuilder(prefix: string) {
     },
     /** The blocks before `settleBlocks`: one more than asked for, as it may drop the open run. */
     result(maxBlocks: number, pendingTasks: string[] = []) {
+      // Forget blocks too old to be shown again, so a kept parser does not hold the whole history.
+      for (let i = blocks.length - 1, kept = 0; i > 0; i--) {
+        if (keptBlock(blocks[i]) && ++kept > maxBlocks) {
+          blocks.splice(0, i);
+          break;
+        }
+      }
       const lastRun = [...blocks].reverse().find((b) => b.kind === 'run');
-      if (lastRun && pendingTasks.length > 0) lastRun.pendingTasks = pendingTasks;
       // A prompt opens its run eagerly; drop ones that never produced anything and have ended.
-      return blocks.filter(keptBlock).slice(-(maxBlocks + 1));
+      return blocks
+        .map((b) => (b === lastRun && pendingTasks.length > 0 ? { ...b, pendingTasks } : b))
+        .filter(keptBlock)
+        .slice(-(maxBlocks + 1));
     },
   };
 }
@@ -342,26 +351,66 @@ function readJsonl(filePath: string, save?: SaveImage, source?: string): Array<R
     });
 }
 
-/**
- * The permission mode a Claude session is in now. Claude can be in Auto without any launch flag
- * (its settings or Shift+Tab), and records the mode in its transcript.
- */
-export function readClaudePermissionMode(filePath: string): string | undefined {
-  const records = readJsonl(filePath);
-  for (let i = records.length - 1; i >= 0; i--) {
-    const mode = records[i]?.permissionMode;
-    if (typeof mode === 'string') return mode;
+const TAIL_CHUNK_BYTES = 64 * 1024;
+
+function permissionModeOf(line: Buffer): string | undefined {
+  if (!line.includes('"permissionMode"')) return undefined;
+  try {
+    const mode = (JSON.parse(line.toString('utf8')) as { permissionMode?: unknown } | null)?.permissionMode;
+    return typeof mode === 'string' ? mode : undefined;
+  } catch {
+    return undefined;
   }
-  return undefined;
 }
 
-function parseAgyJsonl(filePath: string, maxBlocks: number, save?: SaveImage, source?: string): StructuredStreamBlock[] {
+/**
+ * The permission mode a Claude session is in now. Claude can be in Auto without any launch flag
+ * (its settings or Shift+Tab), and records the mode in its transcript. Read backwards from the end,
+ * only as far as the last record that names it.
+ */
+export function readClaudePermissionMode(filePath: string): string | undefined {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    // The pieces, in file order, of a line whose start has not been read yet.
+    let pieces: Buffer[] = [];
+    let end = fs.fstatSync(fd).size;
+    while (end > 0) {
+      const start = Math.max(0, end - TAIL_CHUNK_BYTES);
+      const buf = Buffer.alloc(end - start);
+      const chunk = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, start));
+      let stop = chunk.length;
+      let newline = chunk.lastIndexOf(10);
+      while (newline >= 0) {
+        const mode = permissionModeOf(Buffer.concat([chunk.subarray(newline + 1, stop), ...pieces]));
+        if (mode !== undefined) return mode;
+        pieces = [];
+        stop = newline;
+        newline = stop > 0 ? chunk.lastIndexOf(10, stop - 1) : -1;
+      }
+      pieces.unshift(chunk.subarray(0, stop));
+      end = start;
+    }
+    return permissionModeOf(Buffer.concat(pieces));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Takes a transcript's records in file order; `result` can be asked for after any of them. */
+interface RecordParser {
+  push(rec: Record<string, unknown> | null): void;
+  result(maxBlocks: number): StructuredStreamBlock[];
+}
+
+function agyParser(save?: SaveImage): RecordParser {
   const out = createBlockBuilder('agy');
   // Antigravity writes one GENERIC result per tool call, in call order.
   let pending: Array<{ act: RunActivityItem; args: Record<string, unknown> }> = [];
   const background = new Map<string, string>();
+  let index = 0;
 
-  readJsonl(filePath, save, source).forEach((rec, i) => {
+  const push = (rec: Record<string, unknown> | null) => {
+    const i = index++;
     if (!rec) return;
     const type = String(rec.type || '');
     const key = typeof rec.step_index === 'number' ? rec.step_index : i;
@@ -418,9 +467,9 @@ function parseAgyJsonl(filePath: string, maxBlocks: number, save?: SaveImage, so
       act.status = failed ? 'error' : 'done';
       act.finishedAt = ts;
     }
-  });
+  };
 
-  return out.result(maxBlocks, [...background.values()]);
+  return { push, result: (maxBlocks) => out.result(maxBlocks, [...background.values()]) };
 }
 
 /** Diff for Claude Code's Edit/Write results (`toolUseResult`). */
@@ -508,7 +557,7 @@ function claudeToolResult(act: RunActivityItem, item: Record<string, unknown>, r
   }
 }
 
-function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage, source?: string): StructuredStreamBlock[] {
+function claudeParser(save?: SaveImage): RecordParser {
   const out = createBlockBuilder('cc');
   const toolById = new Map<string, RunActivityItem>();
   const countedMessages = new Set<string>();
@@ -535,7 +584,10 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage,
     }
   };
 
-  readJsonl(filePath, save, source).forEach((rec, i) => {
+  let index = 0;
+
+  const push = (rec: Record<string, unknown> | null) => {
+    const i = index++;
     if (!rec || rec.isSidechain || rec.isMeta) return;
     const type = String(rec.type || '');
     const ts = parseIsoMs(rec.timestamp, Date.now());
@@ -580,6 +632,7 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage,
               background.set(started, truncateWithEllipsis(what.split('\n')[0], 60));
             }
             if (typeof res.task_id === 'string' && /stop/i.test(act.label)) background.delete(res.task_id);
+            toolById.delete(item.tool_use_id);
           }
         }
       }
@@ -612,17 +665,21 @@ function parseClaudeJsonl(filePath: string, maxBlocks: number, save?: SaveImage,
       // An API error (usage limit, overload) also ends the turn, with another stop reason.
       if (rec.isApiErrorMessage || (msg.stop_reason === 'end_turn' && (typeof content === 'string' || items.some((c) => c.type === 'text' || c.type === 'image')))) out.finish(ts);
     }
-  });
+  };
 
-  return out.result(maxBlocks, [...background.values()]);
+  return { push, result: (maxBlocks) => out.result(maxBlocks, [...background.values()]) };
 }
 
 type RichTranscript = { filePath: string | null; mtimeMs: number; blocks: StructuredStreamBlock[] };
 
+function createParser(provider: ProviderId, save?: SaveImage): RecordParser {
+  return provider === 'claude' ? claudeParser(save) : agyParser(save);
+}
+
 function parseTranscript(provider: ProviderId, filePath: string, maxBlocks: number, save?: SaveImage) {
-  return provider === 'claude'
-    ? parseClaudeJsonl(filePath, maxBlocks, save)
-    : parseAgyJsonl(filePath, maxBlocks, save);
+  const parser = createParser(provider, save);
+  for (const rec of readJsonl(filePath, save)) parser.push(rec);
+  return parser.result(maxBlocks);
 }
 
 /**
@@ -652,16 +709,93 @@ export interface TranscriptImages {
   has: (ref: string) => boolean;
 }
 
+/** How far a transcript has been parsed, so that only appended bytes are read. */
+interface ParseState {
+  parser: RecordParser;
+  refs: Set<string>;
+  /** Stores an image and records its ref. */
+  save: SaveImage;
+  /** The caller's store, set on every read. */
+  store: SaveImage;
+  file: string;
+  /** Bytes parsed, and the last of them: a rewritten file does not have them in place. */
+  offset: number;
+  tail: Buffer;
+}
+
 interface Parsed {
   stamp: string;
+  fileSize: number;
+  state: ParseState;
   blocks: StructuredStreamBlock[];
-  refs: string[];
   size: number;
 }
 
+const TAIL_CHECK_BYTES = 64;
+
+function newParseState(provider: ProviderId, file: string, save: SaveImage): ParseState {
+  const refs = new Set<string>();
+  const record: SaveImage = (data) => {
+    const ref = state.store(data);
+    if (ref !== 'unavailable') refs.add(ref);
+    return ref;
+  };
+  const state: ParseState = {
+    refs,
+    save: record,
+    store: save,
+    file,
+    offset: 0,
+    tail: Buffer.alloc(0),
+    parser: createParser(provider, record),
+  };
+  return state;
+}
+
+/** The bytes added since the last parse, or null when the file has to be parsed from the start. */
+function appendedBytes(filePath: string, entry: Parsed, file: string, size: number): Buffer | null {
+  const { offset, tail } = entry.state;
+  if (entry.state.file !== file || size <= entry.fileSize || size < offset) return null;
+  const from = offset - tail.length;
+  const buf = Buffer.alloc(size - from);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const bytes = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, from));
+    return bytes.subarray(0, tail.length).equals(tail) ? bytes.subarray(tail.length) : null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Parses the whole records in `chunk`; a half-written last line is left for the next read. */
+function feed(state: ParseState, chunk: Buffer): void {
+  let used = chunk.lastIndexOf(10) + 1;
+  let text = chunk.toString('utf8', 0, used);
+  // A last record still without its newline is taken once it is whole JSON.
+  const rest = chunk.toString('utf8', used);
+  if (rest.trimEnd().endsWith('}')) {
+    try {
+      JSON.parse(rest);
+      text += rest;
+      used = chunk.length;
+    } catch {
+      // still being written
+    }
+  }
+  for (const rec of readJsonl('', state.save, text)) state.parser.push(rec);
+  state.offset += used;
+  const last = chunk.subarray(Math.max(0, used - TAIL_CHECK_BYTES), used);
+  state.tail = Buffer.from(Buffer.concat([state.tail, last]).subarray(-TAIL_CHECK_BYTES));
+}
+
+/** A copy that later records do not change. */
+function snapshot(blocks: StructuredStreamBlock[]): StructuredStreamBlock[] {
+  return blocks.map((b) => (b.activities ? { ...b, activities: b.activities.map((a) => ({ ...a })) } : { ...b }));
+}
+
 /**
- * Keeps each parsed transcript until its file changes: polling would otherwise parse the whole JSONL every
- * time. The callers must not change the returned blocks.
+ * Keeps each parsed transcript until its file changes, then parses only what was appended: polling would
+ * otherwise parse the whole JSONL every time. The callers must not change the returned blocks.
  */
 export class TranscriptCache {
   private readonly entries = new Map<string, Parsed>();
@@ -672,47 +806,56 @@ export class TranscriptCache {
 
   read(provider: ProviderId, filePath: string | null, maxBlocks: number, images: TranscriptImages): RichTranscript {
     if (!filePath) return { filePath: null, mtimeMs: 0, blocks: [] };
+    const key = JSON.stringify([images.scope, provider === 'claude', maxBlocks, filePath]);
     try {
       // Taken before reading: a write during the parse changes the stamp seen by the next call.
       const st = fs.statSync(filePath);
       // A replaced file has another inode, and a truncated or rewritten one another size or time.
       const stamp = [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
-      const key = JSON.stringify([images.scope, provider === 'claude', maxBlocks, filePath]);
       let entry = this.entries.get(key);
       // The image store is bounded: parsing again puts back the images it has dropped.
-      if (entry?.stamp !== stamp || !entry.refs.every(images.has)) {
-        const refs = new Set<string>();
-        const blocks = parseTranscript(provider, filePath, maxBlocks, (data) => {
-          const ref = images.save(data);
-          if (ref !== 'unavailable') refs.add(ref);
-          return ref;
-        });
-        entry = { stamp, blocks, refs: [...refs], size: JSON.stringify(blocks).length };
+      const imagesKept = Boolean(entry && [...entry.state.refs].every(images.has));
+      if (!entry || !imagesKept || entry.stamp !== stamp) {
+        const file = `${st.dev}:${st.ino}`;
+        let chunk = entry && imagesKept ? appendedBytes(filePath, entry, file, st.size) : null;
+        const state = entry && chunk ? entry.state : newParseState(provider, file, images.save);
+        chunk ??= fs.readFileSync(filePath);
+        state.store = images.save;
+        feed(state, chunk);
+        const blocks = snapshot(state.parser.result(maxBlocks));
+        entry = { stamp, fileSize: st.size, state, blocks, size: JSON.stringify(blocks).length };
       }
       this.keep(key, entry);
       return { filePath, mtimeMs: st.mtimeMs, blocks: settleBlocks(entry.blocks, st.mtimeMs, maxBlocks) };
     } catch {
+      // A parse that failed part way cannot be continued.
+      this.drop(key);
       return { filePath, mtimeMs: 0, blocks: [] };
     }
   }
 
+  private drop(key: string): void {
+    this.size -= this.entries.get(key)?.size ?? 0;
+    this.entries.delete(key);
+  }
+
   /** Stores the entry as the most recently used and drops the oldest ones over the bounds. */
   private keep(key: string, entry: Parsed): void {
-    this.size += entry.size - (this.entries.get(key)?.size ?? 0);
-    this.entries.delete(key);
+    this.drop(key);
+    this.size += entry.size;
     this.entries.set(key, entry);
-    for (const [oldest, { size }] of this.entries) {
+    for (const [oldest] of this.entries) {
       if (this.entries.size <= this.maxEntries && this.size <= this.maxSize) break;
-      this.entries.delete(oldest);
-      this.size -= size;
+      this.drop(oldest);
     }
   }
 }
 
 /** Parse a bounded transcript copy for the wiki, with no attachment writes. */
 export function wikiTranscriptBlocks(kind: 'claude' | 'agy', source: string): StructuredStreamBlock[] {
-  const parse = kind === 'claude' ? parseClaudeJsonl : parseAgyJsonl;
-  return parse('', Infinity, undefined, source);
+  const parser = kind === 'claude' ? claudeParser() : agyParser();
+  for (const rec of readJsonl('', undefined, source)) parser.push(rec);
+  return parser.result(Infinity);
 }
 
 export interface TranscriptWrite {

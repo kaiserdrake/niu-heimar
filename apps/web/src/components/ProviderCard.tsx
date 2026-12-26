@@ -22,7 +22,7 @@ import {
 import { ProviderIcon } from '../HerdrChat';
 import { errorMessage, HubHttpError, hubFetch } from '../api';
 import { allProviderModels, displayModelName, isModelSentinel } from '../lib/providers';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import type { ProviderConfig, ProviderEntry } from '../types';
 import { LiveText } from '../lib/liveText';
 
@@ -278,7 +278,7 @@ export function ProviderCard({
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') setNameDraft(null);
                     }}
-                    className="rounded-md px-2 py-0.5 text-[12px] outline-none"
+                    className="rounded-md px-2 py-0.5 text-[12px]"
                     style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                   />
                   <button
@@ -604,7 +604,7 @@ export function ProviderCard({
                   value={modelQuery}
                   onChange={(e) => setModelQuery(e.target.value)}
                   placeholder="Filter models…"
-                  className="w-full rounded-md pl-6 pr-2 py-1 text-[11px] font-mono outline-none"
+                  className="w-full rounded-md pl-6 pr-2 py-1 text-[11px] font-mono"
                   style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}`, color: t.textPrimary }}
                 />
               </div>
@@ -809,7 +809,7 @@ export function ProviderCard({
                         ? `Paste ${provider.apiKeyEnv}…`
                         : 'Paste API key…'
                   }
-                  className="flex-1 min-w-[180px] rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none disabled:opacity-50"
+                  className="flex-1 min-w-[180px] rounded-lg px-2.5 py-1.5 font-mono text-[11px] disabled:opacity-50"
                   style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}`, color: t.textPrimary }}
                 />
                 <button
@@ -817,7 +817,7 @@ export function ProviderCard({
                   disabled={!apiKeyDraft.trim() || savingApiKey || clearingApiKey}
                   onClick={() => void handleSaveApiKey()}
                   className="px-2.5 py-1.5 rounded-lg font-semibold text-[11px] inline-flex items-center gap-1.5 disabled:opacity-50"
-                  style={{ backgroundColor: t.blue, color: '#fff' }}
+                  style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
                 >
                   {savingApiKey && <Loader2 className="w-3 h-3 animate-spin" />}
                   Save Key
@@ -865,7 +865,7 @@ export function ProviderCard({
                         ? 'https://api.openai.com'
                         : 'http://127.0.0.1:11434'
                   }
-                  className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                  className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                   style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                 />
               </div>
@@ -880,7 +880,7 @@ export function ProviderCard({
                   value={command}
                   onChange={(e) => setCommand(e.target.value)}
                   placeholder={provider.id}
-                  className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                  className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                   style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                 />
               </div>
@@ -896,7 +896,7 @@ export function ProviderCard({
                 readOnly={!canEditDefaultModel}
                 aria-describedby={canEditDefaultModel ? undefined : `${defaultModelId}-hint`}
                 onChange={(e) => setDefaultModel(e.target.value)}
-                className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                 style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
               />
               {!canEditDefaultModel && (
@@ -915,7 +915,7 @@ export function ProviderCard({
                   value={modelsCmd}
                   onChange={(e) => setModelsCmd(e.target.value)}
                   placeholder="e.g. agy models"
-                  className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                  className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                   style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                 />
               </div>
@@ -966,7 +966,7 @@ export function ProviderCard({
               type="submit"
               disabled={savingConfig}
               className="px-3 py-1 rounded-lg font-semibold text-[11px] inline-flex items-center gap-1.5 disabled:opacity-50"
-              style={{ backgroundColor: t.blue, color: '#fff' }}
+              style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
             >
               {savingConfig && <Loader2 className="w-3 h-3 animate-spin" />}
               Save Changes

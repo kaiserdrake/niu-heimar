@@ -365,6 +365,11 @@ export function ResearchView({
   const [edit, setEdit] = useState<{ id: string; text: string } | null>(null);
   const [promptInput, setPromptInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  // The topic the running stream belongs to; null is the ephemeral draft.
+  const [streamTopicId, setStreamTopicId] = useState<string | null>(null);
+  const selectedTopicIdRef = useRef(selectedTopicId);
+  selectedTopicIdRef.current = selectedTopicId;
+  const streamVisible = streaming && streamTopicId === selectedTopicId;
   const [streamingText, setStreamingText] = useState('');
   const [streamingCitations, setStreamingCitations] = useState<ResearchCitation[]>([]);
   const [streamingQueries, setStreamingQueries] = useState<string[]>([]);
@@ -486,7 +491,7 @@ export function ResearchView({
     if (activeTab === 'thread' && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [ephemeralDraft.messages.length, topicMessages.length, streamingText, inlineTopicListOpen, activeTab]);
+  }, [ephemeralDraft.messages.length, topicMessages.length, streamVisible && streamingText, inlineTopicListOpen, activeTab]);
 
   useEffect(() => {
     return () => {
@@ -732,6 +737,9 @@ export function ResearchView({
       const controller = new AbortController();
       abortRef.current = controller;
       setStreaming(true);
+      setStreamTopicId(selectedTopicId);
+      // False once the user has moved on; the stream must not write into the other thread.
+      const onStreamTopic = () => selectedTopicIdRef.current === selectedTopicId;
       setStreamingText('');
       setStreamingCitations([]);
       setStreamingQueries([]);
@@ -786,7 +794,7 @@ export function ResearchView({
                 if (typeof data.provider === 'string') metaProvider = data.provider;
                 if (typeof data.model === 'string') metaModel = data.model;
                 if (typeof data.groundingUsed === 'boolean') groundingUsed = data.groundingUsed;
-                if (typeof data.notice === 'string' && data.notice) setStreamingNotice(data.notice);
+                if (typeof data.notice === 'string' && data.notice && onStreamTopic()) setStreamingNotice(data.notice);
               } else if (event === 'delta') {
                 const chunk =
                   typeof data.text === 'string'
@@ -824,7 +832,7 @@ export function ResearchView({
                     : typeof data.message === 'string'
                       ? data.message
                       : 'Research stream error';
-                setResearchError(errText);
+                if (onStreamTopic()) setResearchError(errText);
               }
             }
           );
@@ -867,7 +875,7 @@ export function ResearchView({
                 ],
               }));
             }
-          } else {
+          } else if (onStreamTopic()) {
             setResearchError(errorMessage(err));
           }
         } finally {
@@ -911,7 +919,9 @@ export function ResearchView({
           if (!response.ok) throw new Error(`Could not edit message (HTTP ${response.status})`);
           setEdit(null);
         }
-        setTopicMessages((prev) => [...(editId ? prev.slice(0, editIndex) : prev), optimisticUser]);
+        if (onStreamTopic()) {
+          setTopicMessages((prev) => [...(editId ? prev.slice(0, editIndex) : prev), optimisticUser]);
+        }
         await readSseStream(
           `${messagesUrl}/stream`,
           {
@@ -922,7 +932,7 @@ export function ResearchView({
           controller.signal,
           ({ event, data }) => {
             if (event === 'meta') {
-              if (typeof data.notice === 'string' && data.notice) setStreamingNotice(data.notice);
+              if (typeof data.notice === 'string' && data.notice && onStreamTopic()) setStreamingNotice(data.notice);
             } else if (event === 'delta') {
               const chunk =
                 typeof data.text === 'string'
@@ -952,16 +962,16 @@ export function ResearchView({
                   : typeof data.message === 'string'
                     ? data.message
                     : 'Research stream error';
-              setResearchError(errText);
+              if (onStreamTopic()) setResearchError(errText);
             }
           }
         );
 
-        await loadTopicDetail(selectedTopicId, false);
+        if (onStreamTopic()) await loadTopicDetail(selectedTopicId, false);
         void onReloadTopics();
       } catch (err: unknown) {
-        await loadTopicDetail(selectedTopicId, false);
-        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        if (onStreamTopic()) await loadTopicDetail(selectedTopicId, false);
+        if (onStreamTopic() && !(err instanceof DOMException && err.name === 'AbortError')) {
           setResearchError(errorMessage(err));
         }
       } finally {
@@ -1277,7 +1287,7 @@ export function ResearchView({
                       setEditingTitle(false);
                     }
                   }}
-                  className={`px-2 py-0.5 rounded text-[12px] font-medium outline-none max-w-[320px] ${isMobile ? 'min-w-0 flex-1' : 'min-w-[160px]'}`}
+                  className={`px-2 py-0.5 rounded text-[12px] font-medium max-w-[320px] ${isMobile ? 'min-w-0 flex-1' : 'min-w-[160px]'}`}
                   style={{
                     backgroundColor: t.bgMain,
                     border: `1px solid ${t.blue}`,
@@ -1699,7 +1709,7 @@ export function ResearchView({
                 value={queryPromptDraft}
                 onChange={(e) => setQueryPromptDraft(e.target.value)}
                 placeholder="Describe what this topic should track and refresh over time..."
-                className="w-full rounded-lg px-2.5 py-2 text-xs font-mono outline-none resize-y"
+                className="w-full rounded-lg px-2.5 py-2 text-xs font-mono resize-y"
                 style={{
                   backgroundColor: t.bgMain,
                   border: `1px solid ${t.borderSubtle}`,
@@ -1718,7 +1728,7 @@ export function ResearchView({
                     aria-label="Select run snapshot"
                     value={selectedRunId}
                     onChange={(e) => setSelectedRunId(e.target.value)}
-                    className="h-7 rounded-lg px-2 text-[11px] font-mono outline-none"
+                    className="h-7 rounded-lg px-2 text-[11px] font-mono"
                     style={{
                       backgroundColor: t.bgChrome,
                       border: `1px solid ${t.border}`,
@@ -1831,7 +1841,7 @@ export function ResearchView({
         ) : (
           /* Thread Tab (Ephemeral or Saved) */
           <div className="space-y-4">
-            {(!selectedTopicId ? ephemeralDraft.messages : topicMessages).length === 0 && !streaming ? (
+            {(!selectedTopicId ? ephemeralDraft.messages : topicMessages).length === 0 && !streamVisible ? (
               <div className="py-16 flex flex-col items-center justify-center text-center gap-2.5">
                 <FlaskConical className="w-8 h-8" style={{ color: t.purple }} />
                 <div className="text-sm font-semibold" style={{ color: t.textPrimary }}>
@@ -1978,7 +1988,7 @@ export function ResearchView({
             )}
 
             {/* Live SSE Streaming Turn */}
-            {streaming && (
+            {streamVisible && (
               <div className="space-y-1.5">
                 <div className="flex items-center gap-2 text-xs font-mono font-semibold">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" style={{ color: t.purple }} />

@@ -1,5 +1,6 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useRef } from 'react';
 import { X } from 'lucide-react';
+import { useDialogFocusTrap } from '../Modal';
 import type { ThemeTokens } from '../../theme';
 
 export interface MobileDrawerProps {
@@ -19,25 +20,8 @@ export function MobileDrawer({
   children,
   t,
 }: MobileDrawerProps) {
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    if (!open) return;
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [open]);
+  const drawerRef = useRef<HTMLElement | null>(null);
+  useDialogFocusTrap(drawerRef, onClose, open);
 
   if (!open) return null;
 
@@ -57,7 +41,9 @@ export function MobileDrawer({
 
       {/* Left slide-over drawer panel */}
       <aside
-        className="relative z-10 w-[85vw] max-w-[320px] h-full flex flex-col border-r shadow-2xl"
+        ref={drawerRef}
+        tabIndex={-1}
+        className="relative z-10 w-[85vw] max-w-[320px] h-full flex flex-col border-r shadow-2xl outline-none"
         style={{
           backgroundColor: t.bgChrome,
           borderColor: t.border,

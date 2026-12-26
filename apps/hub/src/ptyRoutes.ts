@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { homedir, hostname } from 'node:os';
+import type { IncomingHttpHeaders } from 'node:http';
 import { createRequire } from 'node:module';
 import type { FastifyInstance } from 'fastify';
 import type { WebSocket } from 'ws';
@@ -11,7 +12,12 @@ import { move, presetToTree, resize, split, validate, type PtyNode, type PtyPres
 import { PtySessions, addTab, fail, isPty, missing, newId, panes, pending, slug,
   type Edit, type PtyBridge } from './ptySessions.js';
 
-export function allowedOrigin(origin?: string) {
+/**
+ * With the request headers, the origin must also be the address the request was sent to, port included:
+ * ports do not make a site cross-site, so the pairing cookie follows any local web app. Without them only
+ * the host name is checked, which is enough only behind the hub-wide CORS hook.
+ */
+export function allowedOrigin(origin?: string, headers?: IncomingHttpHeaders) {
   if (!origin) return true;
   // Sandboxed frames send "null". A NIU_PUBLIC_URL without a web origin must not admit them.
   if (origin === 'null') return false;
@@ -21,10 +27,16 @@ export function allowedOrigin(origin?: string) {
   try {
     const url = new URL(origin);
     if (url.origin !== origin || !['http:', 'https:'].includes(url.protocol)) return false;
-    const hosts = ['127.0.0.1', '[::1]', 'localhost', '100.99.64.19', hostname(),
+    const hosts = ['127.0.0.1', '[::1]', 'localhost', hostname(),
       process.env.WEB_HOST, ...(process.env.VITE_ALLOWED_HOSTS ?? '').split(',')];
-    return hosts.some(host => host?.trim().toLowerCase() === url.hostname &&
-      !['0.0.0.0', '[::]'].includes(url.hostname));
+    if (['0.0.0.0', '[::]'].includes(url.hostname) ||
+        !hosts.some(host => host?.trim().toLowerCase() === url.hostname)) return false;
+    if (!headers) return true;
+    // A proxy that rewrites Host names the browser's address in X-Forwarded-Host.
+    return [headers.host, String(headers['x-forwarded-host'] ?? '').split(',')[0]].some(sent => {
+      try { return !!sent && new URL(url.protocol + '//' + sent.trim()).host === url.host; }
+      catch { return false; }
+    });
   } catch { return false; }
 }
 
@@ -232,13 +244,15 @@ function attach(ws: WebSocket, address: string, deps: Dependencies, sessions: Pt
         ended = true;
         client = undefined;
         if (ws.readyState !== 1) return;
-        const term = await deps.bridge.getTerminal(address, { timeout: 5000, inspectPrompt: false });
-        if (ws.readyState !== 1) return;
-        if (term?.state === 'finished' && term.address === address && isPty(term) && !Object.hasOwn(term.labels, 'session')) {
-          ws.send(JSON.stringify({ type: 'exit', exitCode: term.exit_code ?? exitCode }));
-          void sessions.request().catch(() => deps.changed());
-        }
-        ws.close();
+        try {
+          const term = await deps.bridge.getTerminal(address, { timeout: 5000, inspectPrompt: false });
+          if (ws.readyState !== 1) return;
+          if (term?.state === 'finished' && term.address === address && isPty(term) && !Object.hasOwn(term.labels, 'session')) {
+            ws.send(JSON.stringify({ type: 'exit', exitCode: term.exit_code ?? exitCode }));
+            void sessions.request().catch(() => deps.changed());
+          }
+          ws.close();
+        } catch { ws.close(1011, 'PTY exit check failed'); }
       });
     } catch { ws.close(1011, 'PTY attach failed'); }
   });
@@ -330,7 +344,7 @@ export function registerPtyRoutes(app: FastifyInstance, deps: Dependencies,
   app.get<Target>('/ws/pty/:address', {
     websocket: true,
     async preValidation(req, reply) {
-      if (!allowedOrigin(req.headers.origin)) return reply.code(403).send({ error: 'Origin denied' });
+      if (!allowedOrigin(req.headers.origin, req.headers)) return reply.code(403).send({ error: 'Origin denied' });
       if (blocked()) return reply.code(423).send({ error: 'PTY attach is blocked' });
       await sessions.checkTarget(req.params.address);
     },

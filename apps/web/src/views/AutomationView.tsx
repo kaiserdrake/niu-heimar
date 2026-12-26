@@ -37,7 +37,7 @@ import { TriggerEditor } from '../components/automation/TriggerEditor';
 import { formatRelativeShort } from '../lib/format';
 import { LiveText } from '../lib/liveText';
 import { useConfirm } from '../lib/useConfirm';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import type {
   Automation,
   AutomationConcurrencyPolicy,
@@ -685,13 +685,13 @@ export function AutomationView({
 
   return (
     <div
-      className="flex-1 flex min-w-0 min-h-0 overflow-hidden"
+      className="flex-1 flex flex-col lg:flex-row min-w-0 min-h-0 overflow-hidden"
       style={{ backgroundColor: t.bgMain, color: t.textPrimary }}
     >
-      {/* Left List Pane (w-72) */}
+      {/* Left List Pane (w-72 on desktop, stacked on narrow viewports) */}
       <aside
-        className="w-72 shrink-0 flex flex-col overflow-hidden"
-        style={{ backgroundColor: t.bgChrome, borderRight: `1px solid ${t.border}` }}
+        className="w-full max-h-56 lg:max-h-none lg:w-72 shrink-0 flex flex-col overflow-hidden border-b lg:border-b-0 lg:border-r"
+        style={{ backgroundColor: t.bgChrome, borderColor: t.border }}
       >
         <div
           className="px-3.5 py-3 flex items-center justify-between gap-2 shrink-0"
@@ -705,7 +705,7 @@ export function AutomationView({
             type="button"
             onClick={() => setTemplateModalOpen(true)}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-semibold shrink-0"
-            style={{ backgroundColor: t.blue, color: '#ffffff' }}
+            style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
           >
             <Plus className="w-3.5 h-3.5" />
             <span>New</span>
@@ -753,7 +753,7 @@ export function AutomationView({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search automations…"
-              className="w-full pl-8 pr-2.5 py-1.5 rounded-lg text-xs outline-none"
+              className="w-full pl-8 pr-2.5 py-1.5 rounded-lg text-xs"
               style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}`, color: t.textPrimary }}
             />
           </div>
@@ -923,7 +923,7 @@ export function AutomationView({
               type="button"
               onClick={() => setTemplateModalOpen(true)}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold"
-              style={{ backgroundColor: t.blue, color: '#ffffff' }}
+              style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
             >
               <Plus className="w-3.5 h-3.5" />
               <span>New Automation</span>
@@ -933,7 +933,7 @@ export function AutomationView({
           <>
             {/* Detail Header */}
             <header
-              className="px-5 py-3.5 shrink-0 space-y-2.5"
+              className="px-4 md:px-5 py-3.5 shrink-0 space-y-2.5"
               style={{ backgroundColor: t.bgChrome, borderBottom: `1px solid ${t.border}` }}
             >
               <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -942,7 +942,7 @@ export function AutomationView({
                     type="text"
                     value={draft.name}
                     onChange={(e) => updateDraft({ name: e.target.value })}
-                    className="bg-transparent text-base font-semibold outline-none min-w-[160px] flex-1 truncate"
+                    className="bg-transparent text-base font-semibold min-w-0 sm:min-w-[160px] flex-1 truncate"
                     style={{ color: t.textPrimary }}
                     aria-label="Automation name"
                   />
@@ -999,7 +999,7 @@ export function AutomationView({
                     }
                     onClick={() => selectedAutomation && void handleRunNow(selectedAutomation.id)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-40"
-                    style={{ backgroundColor: t.blue, color: '#ffffff' }}
+                    style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
                   >
                     {runningNow ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
                     <span>Run Now</span>
@@ -1273,7 +1273,7 @@ export function AutomationView({
                         value={draft.description}
                         onChange={(e) => updateDraft({ description: e.target.value })}
                         placeholder="What does this automation do?"
-                        className="w-full px-2.5 py-1.5 rounded-lg text-xs outline-none resize-y"
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs resize-y"
                         style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                       />
                     </label>
@@ -1284,7 +1284,7 @@ export function AutomationView({
                         <select
                           value={draft.projectId || ''}
                           onChange={(e) => updateDraft({ projectId: e.target.value || null })}
-                          className="w-full px-2.5 py-1.5 rounded-lg text-xs outline-none"
+                          className="w-full px-2.5 py-1.5 rounded-lg text-xs"
                           style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                         >
                           <option value="">None</option>
@@ -1303,7 +1303,7 @@ export function AutomationView({
                           onChange={(e) =>
                             updateDraft({ concurrencyPolicy: e.target.value as AutomationConcurrencyPolicy })
                           }
-                          className="w-full px-2.5 py-1.5 rounded-lg text-xs outline-none"
+                          className="w-full px-2.5 py-1.5 rounded-lg text-xs"
                           style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                         >
                           <option value="skip">Skip if already running</option>
@@ -1319,7 +1319,7 @@ export function AutomationView({
                           onChange={(e) =>
                             updateDraft({ onLockPolicy: e.target.value as AutomationOnLockPolicy })
                           }
-                          className="w-full px-2.5 py-1.5 rounded-lg text-xs outline-none"
+                          className="w-full px-2.5 py-1.5 rounded-lg text-xs"
                           style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                         >
                           <option value="run_non_agent">Run non-agent steps only (recommended)</option>
@@ -1335,7 +1335,7 @@ export function AutomationView({
                           onChange={(e) =>
                             updateDraft({ notifyPolicy: e.target.value as AutomationNotifyPolicy })
                           }
-                          className="w-full px-2.5 py-1.5 rounded-lg text-xs outline-none"
+                          className="w-full px-2.5 py-1.5 rounded-lg text-xs"
                           style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                         >
                           <option value="on_error">On error or limit reached</option>

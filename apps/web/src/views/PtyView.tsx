@@ -41,7 +41,7 @@ import {
   terminalDisplayTitle,
 } from '../lib/ptyTree';
 import { useConfirm } from '../lib/useConfirm';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import type { XtermPaneActions } from '../XtermPane';
 
 export type PtyCommandAction =
@@ -1198,7 +1198,7 @@ export function PtyView({
                 type="button"
                 onClick={openNewSessionDialog}
                 className="px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5"
-                style={{ backgroundColor: t.blue, color: '#ffffff' }}
+                style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>New PTY session</span>
@@ -1284,7 +1284,7 @@ export function PtyView({
                   value={newSessionName}
                   onChange={(e) => setNewSessionName(e.target.value)}
                   placeholder="e.g. dev"
-                  className="w-full px-3 py-1.5 rounded-lg text-xs outline-none"
+                  className="w-full px-3 py-1.5 rounded-lg text-xs"
                   style={{
                     backgroundColor: t.bgMain,
                     border: `1px solid ${t.border}`,
@@ -1302,7 +1302,7 @@ export function PtyView({
                   value={newSessionCwd}
                   onChange={(e) => setNewSessionCwd(e.target.value)}
                   placeholder="~/WORKSPACE"
-                  className="w-full px-3 py-1.5 rounded-lg text-xs font-mono outline-none"
+                  className="w-full px-3 py-1.5 rounded-lg text-xs font-mono"
                   style={{
                     backgroundColor: t.bgMain,
                     border: `1px solid ${t.border}`,
@@ -1353,7 +1353,7 @@ export function PtyView({
                 type="submit"
                 disabled={!newSessionName.trim() || pty.mutating}
                 className="px-3.5 py-1.5 rounded-lg text-xs font-medium disabled:opacity-50"
-                style={{ backgroundColor: t.blue, color: '#ffffff' }}
+                style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
               >
                 Create
               </button>
@@ -1379,7 +1379,7 @@ export function PtyView({
               value={renameInput}
               onChange={(e) => setRenameInput(e.target.value)}
               placeholder={renameModal.initial}
-              className="w-full px-3 py-1.5 rounded-lg text-xs outline-none"
+              className="w-full px-3 py-1.5 rounded-lg text-xs"
               style={{
                 backgroundColor: t.bgMain,
                 border: `1px solid ${t.border}`,
@@ -1399,7 +1399,7 @@ export function PtyView({
                 type="submit"
                 disabled={!renameInput.trim() || pty.mutating}
                 className="px-3 py-1.5 rounded-lg text-xs font-medium disabled:opacity-50"
-                style={{ backgroundColor: t.blue, color: '#ffffff' }}
+                style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
               >
                 Save
               </button>

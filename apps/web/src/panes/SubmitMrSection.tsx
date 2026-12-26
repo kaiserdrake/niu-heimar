@@ -124,7 +124,7 @@ export function SubmitMrSection({
             aria-label={`${kind} title`}
             value={title ?? status.title}
             onChange={(e) => setTitle(e.target.value)}
-            className="w-full rounded-lg px-3 py-2 text-xs outline-none"
+            className="w-full rounded-lg px-3 py-2 text-xs"
             style={inputStyle}
           />
           <textarea
@@ -132,7 +132,7 @@ export function SubmitMrSection({
             rows={4}
             value={body ?? status.body}
             onChange={(e) => setBody(e.target.value)}
-            className="w-full rounded-lg px-3 py-2 text-xs outline-none resize-y leading-relaxed"
+            className="w-full rounded-lg px-3 py-2 text-xs resize-y leading-relaxed"
             style={inputStyle}
           />
           <div className="flex items-center gap-2 flex-wrap">

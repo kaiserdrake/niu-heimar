@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { AlertCircle, Loader2, Plus, X } from 'lucide-react';
 import { errorMessage, hubFetch } from '../api';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import type { NewProviderInput, ProviderEntry, ProviderTransport } from '../types';
 
 export interface RegisterProviderFormProps {
@@ -114,7 +114,7 @@ export function RegisterProviderForm({ onRegister, onProvidersUpdated, onCancel,
             onChange={(e) => handleNameChange(e.target.value)}
             placeholder="e.g. Local vLLM or LAN Ollama"
             required
-            className="w-full rounded-lg px-2.5 py-1.5 outline-none"
+            className="w-full rounded-lg px-2.5 py-1.5"
             style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
           />
         </div>
@@ -132,7 +132,7 @@ export function RegisterProviderForm({ onRegister, onProvidersUpdated, onCancel,
             }}
             placeholder="e.g. local-vllm"
             required
-            className="w-full rounded-lg px-2.5 py-1.5 font-mono outline-none"
+            className="w-full rounded-lg px-2.5 py-1.5 font-mono"
             style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
           />
         </div>
@@ -147,7 +147,7 @@ export function RegisterProviderForm({ onRegister, onProvidersUpdated, onCancel,
             value={transport}
             disabled={registrationLocked}
             onChange={(e) => setTransport(e.target.value as ProviderTransport)}
-            className="w-full rounded-lg px-2.5 py-1.5 outline-none"
+            className="w-full rounded-lg px-2.5 py-1.5"
             style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
           >
             <option value="ollama-http">Ollama HTTP (/api/tags)</option>
@@ -166,7 +166,7 @@ export function RegisterProviderForm({ onRegister, onProvidersUpdated, onCancel,
             disabled={registrationLocked}
             onChange={(e) => setDefaultModel(e.target.value)}
             placeholder="default"
-            className="w-full rounded-lg px-2.5 py-1.5 font-mono outline-none"
+            className="w-full rounded-lg px-2.5 py-1.5 font-mono"
             style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
           />
         </div>
@@ -184,7 +184,7 @@ export function RegisterProviderForm({ onRegister, onProvidersUpdated, onCancel,
               onChange={(e) => setCommand(e.target.value)}
               placeholder="e.g. aider or goose"
               required
-              className="w-full rounded-lg px-2.5 py-1.5 font-mono outline-none"
+              className="w-full rounded-lg px-2.5 py-1.5 font-mono"
               style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
             />
           </div>
@@ -197,7 +197,7 @@ export function RegisterProviderForm({ onRegister, onProvidersUpdated, onCancel,
               disabled={registrationLocked}
               onChange={(e) => setModelsCmd(e.target.value)}
               placeholder="e.g. mycli models"
-              className="w-full rounded-lg px-2.5 py-1.5 font-mono outline-none"
+              className="w-full rounded-lg px-2.5 py-1.5 font-mono"
               style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
             />
           </div>
@@ -220,7 +220,7 @@ export function RegisterProviderForm({ onRegister, onProvidersUpdated, onCancel,
                     : 'http://127.0.0.1:8000'
               }
               required
-              className="w-full rounded-lg px-2.5 py-1.5 font-mono outline-none"
+              className="w-full rounded-lg px-2.5 py-1.5 font-mono"
               style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
             />
           </div>
@@ -236,7 +236,7 @@ export function RegisterProviderForm({ onRegister, onProvidersUpdated, onCancel,
               disabled={busy}
               onChange={(e) => setApiKey(e.target.value)}
               placeholder="Stored privately in Hub secret store"
-              className="w-full rounded-lg px-2.5 py-1.5 font-mono outline-none"
+              className="w-full rounded-lg px-2.5 py-1.5 font-mono"
               style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
             />
           </div>
@@ -268,7 +268,7 @@ export function RegisterProviderForm({ onRegister, onProvidersUpdated, onCancel,
             type="submit"
             disabled={busy || !name.trim() || !id.trim() || (registeredProviderId !== null && !apiKey.trim())}
             className="px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-            style={{ backgroundColor: t.blue, color: '#fff' }}
+            style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
           >
             {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
             {registeredProviderId ? (busy ? 'Saving…' : 'Retry API key') : (busy ? 'Registering…' : 'Register')}

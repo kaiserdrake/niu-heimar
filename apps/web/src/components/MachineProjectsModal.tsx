@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AlertCircle, Check, Folder, Loader2, Monitor, Plus, Server, X } from 'lucide-react';
 import { hubFetch } from '../api';
+import { Modal } from './Modal';
 import type { ThemeTokens } from '../theme';
 import type { DomainName, ProjectConfig, WorkspaceMachine } from '../types';
 
@@ -107,15 +108,10 @@ export function MachineProjectsModal({
   const enabledCount = items.filter((i) => i.enabled).length;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'rgba(0,0,0,0.62)' }}
-      onClick={onClose}
-    >
+    <Modal onClose={onClose} labelledBy="machine-projects-modal-title">
       <div
         className="w-full max-w-lg rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[82vh]"
         style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}` }}
-        onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div
@@ -129,7 +125,7 @@ export function MachineProjectsModal({
               <Monitor className="w-4 h-4 shrink-0" style={{ color: t.green }} />
             )}
             <div className="min-w-0">
-              <div className="text-xs font-semibold truncate" style={{ color: t.textPrimary }}>
+              <div id="machine-projects-modal-title" className="text-xs font-semibold truncate" style={{ color: t.textPrimary }}>
                 Projects on {machine.name}
               </div>
               <div className="text-[10.5px]" style={{ color: t.textMuted }}>
@@ -271,7 +267,7 @@ export function MachineProjectsModal({
                   <select
                     value={customDomain}
                     onChange={(e) => setCustomDomain(e.target.value as DomainName)}
-                    className="px-2 py-1.5 rounded-lg text-xs outline-none shrink-0"
+                    className="px-2 py-1.5 rounded-lg text-xs shrink-0"
                     style={{
                       backgroundColor: t.bgMain,
                       color: t.textPrimary,
@@ -293,7 +289,7 @@ export function MachineProjectsModal({
                       }
                     }}
                     placeholder="folder name or ~/path/to/repo"
-                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg text-xs font-mono outline-none"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg text-xs font-mono"
                     style={{
                       backgroundColor: t.bgMain,
                       color: t.textPrimary,
@@ -344,6 +340,6 @@ export function MachineProjectsModal({
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

@@ -341,7 +341,7 @@ export function TuiView({
                     e.stopPropagation();
                     closePane(hid);
                   }}
-                  className="p-0.5 rounded hover:bg-white/10"
+                  className="p-0.5 rounded niu-hover-surface"
                   style={{ color: t.textMuted }}
                   title={`Close ${hid} pane (keeps agent running)`}
                   aria-label={`Close ${hid} pane`}

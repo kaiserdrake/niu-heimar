@@ -14,7 +14,7 @@ import {
   isConnectionAllowedInDomain,
   isPairedBrowserError,
 } from '../lib/mcpConnections';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import type {
   DomainName,
   McpServerConfig,
@@ -422,7 +422,7 @@ export function SessionMcpBar({
                     value={addConnId || addableConnections[0]?.id || ''}
                     disabled={addBusy}
                     onChange={(e) => setAddConnId(e.target.value)}
-                    className="w-full rounded-lg px-2.5 py-2 outline-none disabled:opacity-50"
+                    className="w-full rounded-lg px-2.5 py-2 disabled:opacity-50"
                     style={{
                       backgroundColor: t.bgMain,
                       border: `1px solid ${t.border}`,
@@ -468,7 +468,7 @@ export function SessionMcpBar({
                     value={addReason}
                     onChange={(e) => setAddReason(e.target.value)}
                     placeholder="Why this session needs this connection"
-                    className="w-full rounded-lg px-2.5 py-1.5 outline-none niu-composer-textarea disabled:opacity-50"
+                    className="w-full rounded-lg px-2.5 py-1.5 niu-composer-textarea disabled:opacity-50"
                     style={{
                       backgroundColor: t.bgMain,
                       border: `1px solid ${t.border}`,
@@ -513,7 +513,7 @@ export function SessionMcpBar({
                   type="submit"
                   disabled={addBusy || !(addConnId || addableConnections[0]?.id)}
                   className="px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                  style={{ backgroundColor: t.blue, color: '#fff' }}
+                  style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
                 >
                   {addBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   Request connection

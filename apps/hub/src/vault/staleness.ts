@@ -56,6 +56,12 @@ const DEFAULT_REMOTE_TTL_MS = 60_000;
 const DEFAULT_MAX_ENTRIES = 500;
 const DEFAULT_GIT_TIMEOUT_MS = 500;
 const DEFAULT_REMOTE_DEBOUNCE_MS = 150;
+const MAX_CONCURRENT_GIT = 6;
+
+/** A timeout or spawn failure says nothing about the repository; only a git exit status does. */
+function isTransientGitError(err: unknown): boolean {
+  return typeof (err as { code?: unknown }).code !== 'number';
+}
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -94,6 +100,9 @@ export class GitStalenessCache {
   private readonly remoteDebounceMs: number;
 
   private readonly headCache = new Map<string, HeadCacheEntry>();
+  private readonly headInFlight = new Map<string, Promise<string | null>>();
+  private gitRunning = 0;
+  private readonly gitWaiting: Array<() => void> = [];
   private readonly lru = new Map<string, StalenessResult>();
   private readonly remoteCache = new Map<string, RemoteCacheEntry>();
   private readonly pendingRemote = new Map<string, Map<string, PendingRemoteItem>>();
@@ -112,6 +121,7 @@ export class GitStalenessCache {
 
   public invalidateHead(projectId: string): void {
     this.headCache.delete(projectId);
+    this.headInFlight.delete(projectId);
   }
 
   public dispose(): void {
@@ -187,31 +197,53 @@ export class GitStalenessCache {
     this.lru.set(key, value);
   }
 
-  private async getLocalHead(project: ProjectConfig): Promise<string | null> {
+  /** Runs a local git command; the timeout starts only once a slot is free. */
+  private async git(args: string[], cwd: string): Promise<string> {
+    if (this.gitRunning >= MAX_CONCURRENT_GIT) {
+      // The finishing command hands its slot over, so the count does not change.
+      await new Promise<void>((resolve) => this.gitWaiting.push(resolve));
+    } else {
+      this.gitRunning++;
+    }
+    try {
+      const { stdout } = await execFileAsync('git', args, { cwd, timeout: this.gitTimeoutMs });
+      return String(stdout);
+    } finally {
+      const next = this.gitWaiting.shift();
+      if (next) next();
+      else this.gitRunning--;
+    }
+  }
+
+  private getLocalHead(project: ProjectConfig): Promise<string | null> {
     const now = Date.now();
     const cached = this.headCache.get(project.id);
     if (cached && cached.expiresAt > now) {
-      return cached.sha;
+      return Promise.resolve(cached.sha);
     }
-    const cwd = expandHome(project.path);
-    try {
-      const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
-        cwd,
-        timeout: this.gitTimeoutMs,
+    const running = this.headInFlight.get(project.id);
+    if (running) return running;
+    const lookup: Promise<string | null> = this.git(['rev-parse', 'HEAD'], expandHome(project.path))
+      .then((stdout) => {
+        const sha = stdout.trim();
+        if (!sha) return null;
+        // Skip the cache when the head was invalidated while git ran.
+        if (this.headInFlight.get(project.id) === lookup) {
+          this.headCache.set(project.id, { sha, expiresAt: Date.now() + this.headTtlMs });
+        }
+        return sha;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (this.headInFlight.get(project.id) === lookup) this.headInFlight.delete(project.id);
       });
-      const sha = stdout.trim();
-      if (!sha) return null;
-      this.headCache.set(project.id, { sha, expiresAt: now + this.headTtlMs });
-      return sha;
-    } catch {
-      return null;
-    }
+    this.headInFlight.set(project.id, lookup);
+    return lookup;
   }
 
   private async countLinesChanged(cwd: string, range: string, pathspecs: string[]): Promise<number | null> {
     try {
-      const { stdout } = await execFileAsync('git', ['diff', '--numstat', range, '--', ...pathspecs],
-        { cwd, timeout: this.gitTimeoutMs });
+      const stdout = await this.git(['diff', '--numstat', range, '--', ...pathspecs], cwd);
       let total = 0;
       for (const line of stdout.split('\n')) {
         if (!line) continue;
@@ -220,7 +252,8 @@ export class GitStalenessCache {
         total += Number(counts[1]) + Number(counts[2]);
       }
       return total;
-    } catch {
+    } catch (err) {
+      if (isTransientGitError(err)) throw err;
       return null;
     }
   }
@@ -242,11 +275,7 @@ export class GitStalenessCache {
     const cwd = expandHome(project.path);
     let result: StalenessResult;
     try {
-      const { stdout } = await execFileAsync(
-        'git',
-        ['rev-list', '--count', `${sourceCommit}..HEAD`, '--', ...pathspecs],
-        { cwd, timeout: this.gitTimeoutMs },
-      );
+      const stdout = await this.git(['rev-list', '--count', `${sourceCommit}..HEAD`, '--', ...pathspecs], cwd);
       const count = Number.parseInt(stdout.trim(), 10);
       if (!Number.isFinite(count) || count < 0) {
         result = { stale: true, commitsBehind: null };
@@ -260,7 +289,9 @@ export class GitStalenessCache {
       } else {
         result = { stale: false, commitsBehind: 0 };
       }
-    } catch {
+    } catch (err) {
+      // Not cached, so the next check asks git again.
+      if (isTransientGitError(err)) return { stale: 'unknown', commitsBehind: null };
       result = { stale: true, commitsBehind: null };
     }
 

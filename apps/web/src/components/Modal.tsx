@@ -1,32 +1,22 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, type RefObject } from 'react';
 
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-export interface ModalProps {
-  onClose: () => void;
-  labelledBy?: string;
-  ariaLabel?: string;
-  align?: 'center' | 'top' | 'lower';
-  children: React.ReactNode;
-}
-
 /**
- * Accessible modal shell with role="dialog", aria-modal, Escape handling,
- * Tab focus trap, and focus restoration on unmount.
+ * Shared dialog keyboard handling: Escape dismissal (deferring to open inner menus),
+ * Tab focus trapping inside `containerRef`, and focus restoration on close/unmount.
  */
-export function Modal({
-  onClose,
-  labelledBy,
-  ariaLabel,
-  align = 'center',
-  children,
-}: ModalProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
+export function useDialogFocusTrap(
+  containerRef: RefObject<HTMLElement | null>,
+  onClose: () => void,
+  active = true,
+) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
+    if (!active) return;
     const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const container = containerRef.current;
 
@@ -74,7 +64,30 @@ export function Modal({
         previouslyFocused.focus();
       }
     };
-  }, []);
+  }, [active, containerRef]);
+}
+
+export interface ModalProps {
+  onClose: () => void;
+  labelledBy?: string;
+  ariaLabel?: string;
+  align?: 'center' | 'top' | 'lower';
+  children: React.ReactNode;
+}
+
+/**
+ * Accessible modal shell with role="dialog", aria-modal, Escape handling,
+ * Tab focus trap, and focus restoration on unmount.
+ */
+export function Modal({
+  onClose,
+  labelledBy,
+  ariaLabel,
+  align = 'center',
+  children,
+}: ModalProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(containerRef, onClose, true);
 
   return (
     <div

@@ -287,7 +287,7 @@ export function TriggerEditor({
                 const v = Math.min(10080, Math.max(5, Number(e.target.value) || 5));
                 onChange({ ...trigger, everyMinutes: v });
               }}
-              className="w-24 px-2.5 py-1 rounded-lg text-xs font-mono outline-none"
+              className="w-24 px-2.5 py-1 rounded-lg text-xs font-mono"
               style={inputStyle}
             />
             <span>minutes (5 – 10,080)</span>
@@ -297,7 +297,7 @@ export function TriggerEditor({
             <select
               value={trigger.catchUp || 'latest'}
               onChange={(e) => onChange({ ...trigger, catchUp: e.target.value as 'none' | 'latest' })}
-              className="px-2 py-1 rounded-lg text-xs outline-none"
+              className="px-2 py-1 rounded-lg text-xs"
               style={inputStyle}
             >
               <option value="latest">Run latest missed once</option>
@@ -317,7 +317,7 @@ export function TriggerEditor({
                   type="time"
                   value={`${pad2(hour)}:${pad2(minute)}`}
                   onChange={(e) => handleTimeChange(e.target.value)}
-                  className="px-2.5 py-1 rounded-lg text-xs font-mono outline-none"
+                  className="px-2.5 py-1 rounded-lg text-xs font-mono"
                   style={inputStyle}
                 />
               </label>
@@ -360,7 +360,7 @@ export function TriggerEditor({
                   value={cronExpr}
                   onChange={(e) => onChange({ ...trigger, expression: e.target.value })}
                   placeholder="0 8 * * 1-5"
-                  className="flex-1 px-2.5 py-1 rounded-lg text-xs font-mono outline-none"
+                  className="flex-1 px-2.5 py-1 rounded-lg text-xs font-mono"
                   style={inputStyle}
                 />
               </label>
@@ -375,7 +375,7 @@ export function TriggerEditor({
                     : 'local'
                 }
                 onChange={(e) => onChange({ ...trigger, timezone: e.target.value })}
-                className="px-2 py-1 rounded-lg text-xs outline-none"
+                className="px-2 py-1 rounded-lg text-xs"
                 style={inputStyle}
               >
                 {COMMON_TIMEZONES.map((tz) => (
@@ -391,7 +391,7 @@ export function TriggerEditor({
               <select
                 value={trigger.catchUp || 'latest'}
                 onChange={(e) => onChange({ ...trigger, catchUp: e.target.value as 'none' | 'latest' })}
-                className="px-2 py-1 rounded-lg text-xs outline-none"
+                className="px-2 py-1 rounded-lg text-xs"
                 style={inputStyle}
               >
                 <option value="latest">Run latest missed</option>
@@ -461,7 +461,7 @@ export function TriggerEditor({
                       | 'session:archived',
                   })
                 }
-                className="px-2.5 py-1 rounded-lg text-xs outline-none"
+                className="px-2.5 py-1 rounded-lg text-xs"
                 style={inputStyle}
               >
                 <option value="research:topic:refreshed">Research Topic Refreshed</option>
@@ -501,7 +501,7 @@ export function TriggerEditor({
                     onChange({ ...trigger, filter: nextFilter });
                   }}
                   placeholder="res-..."
-                  className="px-2.5 py-1 rounded-lg text-xs font-mono outline-none w-44"
+                  className="px-2.5 py-1 rounded-lg text-xs font-mono w-44"
                   style={inputStyle}
                 />
               </label>
@@ -520,7 +520,7 @@ export function TriggerEditor({
                     onChange({ ...trigger, filter: nextFilter });
                   }}
                   placeholder="project-id"
-                  className="px-2.5 py-1 rounded-lg text-xs font-mono outline-none w-48"
+                  className="px-2.5 py-1 rounded-lg text-xs font-mono w-48"
                   style={inputStyle}
                 />
               </label>

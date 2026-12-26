@@ -215,29 +215,41 @@ export class GitOpQueue {
     const deadline = Date.now() + 30_000;
 
     while (true) {
-      try {
-        const fd = fs.openSync(this.lockFilePath, 'wx', 0o600);
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
-        fs.closeSync(fd);
-        return;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== 'EEXIST') throw err;
+      if (await this.tryCreateLock()) return;
 
-        if (this.isLockStale()) {
-          try {
-            fs.unlinkSync(this.lockFilePath);
-            continue;
-          } catch {
-            // Another process beat us to it
-          }
-        }
+      if (this.breakStaleLock()) continue;
 
-        if (Date.now() > deadline) {
-          throw new Error(`Timed out waiting for skills git lockfile: ${this.lockFilePath}`);
-        }
-        await new Promise((r) => setTimeout(r, 100));
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting for skills git lockfile: ${this.lockFilePath}`);
       }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
+  /** Links a fully written file into place, so the lockfile is never visible without its owner. */
+  private async tryCreateLock(): Promise<boolean> {
+    const tmp = `${this.lockFilePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      await fs.promises.writeFile(tmp, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx', mode: 0o600 });
+      await fs.promises.link(tmp, this.lockFilePath);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      return false;
+    } finally {
+      await fs.promises.rm(tmp, { force: true });
+    }
+  }
+
+  /** Check and unlink stay synchronous so no other work in this process runs between them. */
+  private breakStaleLock(): boolean {
+    if (!this.isLockStale()) return false;
+    try {
+      fs.unlinkSync(this.lockFilePath);
+      return true;
+    } catch {
+      // Another process beat us to it
+      return false;
     }
   }
 
@@ -250,13 +262,15 @@ export class GitOpQueue {
         try {
           process.kill(raw.pid, 0);
           return false;
-        } catch {
-          return true;
+        } catch (err) {
+          // EPERM means the process is alive under another user.
+          return (err as NodeJS.ErrnoException).code === 'ESRCH';
         }
       }
       return false;
-    } catch {
-      return true;
+    } catch (err) {
+      // A lock that just vanished is not stale: unlinking now could remove its successor.
+      return (err as NodeJS.ErrnoException).code !== 'ENOENT';
     }
   }
 

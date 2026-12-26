@@ -64,7 +64,7 @@ function FreeTextField({
         }}
         placeholder={option.label}
         aria-label={`Type your answer: ${option.label}`}
-        className="flex-1 min-w-0 px-2.5 py-1 rounded-lg text-[11.5px] outline-none disabled:opacity-50"
+        className="flex-1 min-w-0 px-2.5 py-1 rounded-lg text-[11.5px] disabled:opacity-50"
         style={{ backgroundColor: t.bgMain, border: `1px solid ${t.borderSubtle}`, color: t.textPrimary }}
       />
       <button

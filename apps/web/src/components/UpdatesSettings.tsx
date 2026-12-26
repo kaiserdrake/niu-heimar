@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { AlertCircle, Download, RefreshCw } from 'lucide-react';
 import { hubFetch } from '../api';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import { createUpdatesStore, updateActions } from '../lib/updates';
 
 const store = createUpdatesStore(hubFetch);
@@ -85,7 +85,7 @@ export function UpdatesSettings({ active, t, onNotify, onRunInTerminal }: Update
                 title={unknown ? 'Could not determine whether upstream has new commits'
                   : status?.checkoutDirty ? 'Local edits will cause self-update to skip git pull' : undefined}
                 style={unknown ? { backgroundColor: t.bgChrome, color: t.textSecondary, border: `1px solid ${t.border}` }
-                  : { backgroundColor: t.blue, color: '#fff', border: `1px solid ${t.blue}` }}
+                  : { backgroundColor: t.blue, color: getAccentTextColor(t), border: `1px solid ${t.blue}` }}
               >
                 <Download className="w-3 h-3" /> Self-Update
               </button>

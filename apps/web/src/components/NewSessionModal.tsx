@@ -12,7 +12,7 @@ import {
   Shield,
   X,
 } from 'lucide-react';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 import { isConnectionAllowedInDomain } from '../lib/mcpConnections';
 import { newSessionLead } from '../lib/providers';
 import type { McpServerConfig, ProjectConfig, ProviderEntry, RouteTarget, RoutingConfig } from '../types';
@@ -298,7 +298,7 @@ export function NewSessionModal({
               value={selectedProject?.id || ''}
               disabled={busy}
               onChange={(e) => setProjectId(e.target.value)}
-              className="w-full rounded-lg px-2.5 py-2 outline-none disabled:opacity-50"
+              className="w-full rounded-lg px-2.5 py-2 disabled:opacity-50"
               style={{
                 backgroundColor: t.bgMain,
                 border: `1px solid ${t.border}`,
@@ -502,7 +502,7 @@ export function NewSessionModal({
               }
             }}
             placeholder="What will this session be about? (e.g. Fix auth token refresh, refactor sidebar layout...)"
-            className="w-full rounded-lg px-3 py-2.5 text-sm leading-relaxed font-sans outline-none resize-y disabled:opacity-50 niu-composer-textarea"
+            className="w-full rounded-lg px-3 py-2.5 text-sm leading-relaxed font-sans resize-y disabled:opacity-50 niu-composer-textarea"
             style={{
               backgroundColor: t.bgMain,
               border: `1px solid ${t.border}`,
@@ -660,7 +660,7 @@ export function NewSessionModal({
               type="submit"
               disabled={busy || !canCreate}
               className="px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-              style={{ backgroundColor: t.blue, color: '#fff' }}
+              style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
             >
               {busy ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />

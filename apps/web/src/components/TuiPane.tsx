@@ -140,7 +140,7 @@ export function TuiPane({
                 e.stopPropagation();
                 if (allAgents.length > 1) setSwapOpen((o) => !o);
               }}
-              className="inline-flex items-center gap-1 min-w-0 rounded px-1 py-0.5 hover:bg-white/5 transition-colors"
+              className="inline-flex items-center gap-1 min-w-0 rounded px-1 py-0.5 niu-hover-surface transition-colors"
               style={{ color: isFocused ? t.textPrimary : t.textSecondary }}
               title={allAgents.length > 1 ? 'Click to swap agent in this pane' : paneTitle}
             >

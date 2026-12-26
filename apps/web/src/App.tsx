@@ -1,6 +1,7 @@
 import { sessionDot } from './lib/sessionDot';
 import { applyStatuses, endRun, mergeFetchedAgents, startRun, type ActiveRuns, type StatusSnapshot } from './lib/runState';
 import { byNewestSession } from './lib/sessionOrder';
+import { createPromptDraftStore } from './lib/promptDraft';
 import { isUnackedError, type SessionAttention } from '../../hub/src/sessionWaiting';
 import { Fragment, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -55,7 +56,7 @@ import { McpAddForm } from './components/McpAddForm';
 import { HcPillOverlay, type HcFlightEvent } from './components/HcPillOverlay';
 import { UsageLimitBar, type BackgroundActivity } from './components/UsageLimitBar';
 import { WikiLogWindow, type WikiLogTarget } from './components/WikiLogWindow';
-import { ProjectInstructionsModal, type ProjectInstructionsTarget } from './components/ProjectInstructionsModal';
+import type { ProjectInstructionsTarget } from './components/ProjectInstructionsModal';
 import type { ActiveBlockedPrompt } from './components/StreamPromptCard';
 import { errorMessage, hubFetch, HubHttpError } from './api';
 import { useHubEvents } from './hooks/useHubEvents';
@@ -67,6 +68,7 @@ import {
   DEFAULT_FONT_ID,
   DEFAULT_FONT_SIZE,
   DEFAULT_VIEW_SCALE,
+  getAccentTextColor,
   getProviderColor,
   getXtermTheme,
   THEMES,
@@ -105,7 +107,6 @@ import { NewSessionModal, type NewSessionPayload } from './components/NewSession
 import { SessionMcpBar, SkillMcpConfirmModal } from './components/SessionMcpBar';
 import { formatMcpError, isPairedBrowserError, parseSkillMcpConfirmError } from './lib/mcpConnections';
 import { lockNow } from './lib/pinLock';
-import { OnboardingModal } from './components/OnboardingModal';
 import { parseSettingsHash, settingsHash, VALID_SETTINGS_TABS } from './components/pluginSettingsModel';
 import { QuakeTerminalDrawer, type QuakeConnState } from './components/QuakeTerminalDrawer';
 import { SpawnModal } from './components/SpawnModal';
@@ -137,7 +138,7 @@ import { SubAgentsContextPanel } from './panes/SubAgentsContextPanel';
 import { RIGHT_SIDEBAR_WIDTH } from './lib/layout';
 import { NotesSidebar } from './components/notes/NotesSidebar';
 import { PtySidebar } from './components/PtySidebar';
-import { PtyView, type PtyCommandAction, type PtyCommandHandle } from './views/PtyView';
+import type { PtyCommandAction, PtyCommandHandle } from './views/PtyView';
 import { emitPtyChanged, usePtySessions, type PtyChangedPayload } from './hooks/usePtySessions';
 import { workspaceRoute } from './lib/workspaceRoute';
 import { isPendingReview } from './lib/notesView';
@@ -146,8 +147,7 @@ import { useIsMobile, useMobileViewportHeight, useVirtualKeyboardOpen } from './
 import { MobileHeader } from './components/mobile/MobileHeader';
 import { MobileNavBar, type MobileNavId } from './components/mobile/MobileNavBar';
 import { MobileDrawer } from './components/mobile/MobileDrawer';
-import { MobileNotesView } from './components/mobile/MobileNotesView';
-import { MobileSessionsList, type MobileSessionAttention } from './components/mobile/MobileSessionsList';
+import type { MobileSessionAttention } from './components/mobile/MobileSessionsList';
 
 // Secondary views/panes are code-split: they load on first use instead of in the initial bundle.
 const GitVcsPluginPane = lazy(() => import('./panes/GitVcsPluginPane').then((m) => ({ default: m.GitVcsPluginPane })));
@@ -164,6 +164,11 @@ const PluginsView = lazy(() => import('./views/PluginsView').then((m) => ({ defa
 const SkillsView = lazy(() => import('./views/SkillsView').then((m) => ({ default: m.SkillsView })));
 const AutomationView = lazy(() => import('./views/AutomationView').then((m) => ({ default: m.AutomationView })));
 const UsageView = lazy(() => import('./views/UsageView').then((m) => ({ default: m.UsageView })));
+const PtyView = lazy(() => import('./views/PtyView').then((m) => ({ default: m.PtyView })));
+const OnboardingModal = lazy(() => import('./components/OnboardingModal').then((m) => ({ default: m.OnboardingModal })));
+const ProjectInstructionsModal = lazy(() => import('./components/ProjectInstructionsModal').then((m) => ({ default: m.ProjectInstructionsModal })));
+const MobileNotesView = lazy(() => import('./components/mobile/MobileNotesView').then((m) => ({ default: m.MobileNotesView })));
+const MobileSessionsList = lazy(() => import('./components/mobile/MobileSessionsList').then((m) => ({ default: m.MobileSessionsList })));
 
 const VIEW_TABS: Array<{ id: ViewId; label: string; title?: string; icon: typeof Code2 }> = [
   { id: 'chat', label: 'ADE', title: 'ADE — Agentic Development Environment (Ctrl+Space, >)', icon: Code2 },
@@ -188,7 +193,24 @@ function mergeRichLeadTranscript(
     const tb = b.startedAt ?? b.createdAt ?? 0;
     return ta - tb;
   });
-  return combined.slice(-MAX_TRANSCRIPT_BLOCKS);
+  // Keep the objects that did not change, and the list itself when none did: rows are memoized on
+  // identity and the transcript is saved whenever it changes.
+  const previous = new Map(existing.map((b) => [b.id, b]));
+  const next = combined.slice(-MAX_TRANSCRIPT_BLOCKS).map((b) => {
+    const old = previous.get(b.id);
+    return old && old !== b && sameJson(old, b) ? old : b;
+  });
+  return next.length === existing.length && next.every((b, i) => b === existing[i]) ? existing : next;
+}
+
+/** Deep equality of JSON data, whatever the order of the keys. */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every((k) => k in right && sameJson(left[k], right[k]));
 }
 
 // ============================================================================
@@ -600,6 +622,16 @@ export default function App() {
   const statusSnapshotRef = useRef<StatusSnapshot>({ at: 0, statuses: {} });
   const [blockedAgentsByKey, setBlockedAgentsByKey] = useState<Record<string, AgentNode>>({});
   const [blockedPromptsByKey, setBlockedPromptsByKey] = useState<Record<string, ActiveBlockedPrompt>>({});
+  /** A card whose dialog is gone must not stay clickable: its keys would reach whatever is on screen now. */
+  const dropBlockedPrompts = useCallback((keys: string[]) => {
+    setBlockedPromptsByKey((prev) => {
+      const stale = keys.filter((k) => k in prev);
+      if (!stale.length) return prev;
+      const next = { ...prev };
+      for (const k of stale) delete next[k];
+      return next;
+    });
+  }, []);
   const [blockedResolutionsByKey, setBlockedResolutionsByKey] = useState<Record<string, BlockedResolutionRecord[]>>(() => {
     try {
       const raw = sessionStorage.getItem('niu:blockedResolutions');
@@ -670,11 +702,13 @@ export default function App() {
   const [vaultNotes, setVaultNotes] = useState<VaultNoteRecord[]>([]);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [skillsSync, setSkillsSync] = useState<SkillsSyncStatus | null>(null);
-  const [promptDraft, setPromptDraft] = useState({ text: '', diffDrafts: new Map<string, string>() });
-  const diffPrompt = promptDraft.diffDrafts.get(activeSessionId);
-  const promptValue = diffPrompt ?? promptDraft.text;
+  const [promptStore] = useState(createPromptDraftStore);
+  const leadPromptDraft = useMemo(
+    () => ({ subscribe: promptStore.subscribe, get: () => promptStore.read(activeSessionId) }),
+    [promptStore, activeSessionId]
+  );
   const setPromptValue = useCallback((value: string | ((prev: string) => string)) => {
-    setPromptDraft((prev) => {
+    promptStore.update((prev) => {
       const scoped = prev.diffDrafts.get(activeSessionId);
       const text = typeof value === 'function' ? value(scoped ?? prev.text) : value;
       if (scoped === undefined) return { ...prev, text };
@@ -682,7 +716,7 @@ export default function App() {
       diffDrafts.set(activeSessionId, text);
       return { ...prev, diffDrafts };
     });
-  }, [activeSessionId]);
+  }, [activeSessionId, promptStore]);
   const [researchTopics, setResearchTopics] = useState<ResearchTopicSummary[]>([]);
   const [selectedResearchTopicId, setSelectedResearchTopicId] = useState<string | null>(null);
   // In-memory only ephemeral draft (never localStorage, never DB).
@@ -1682,10 +1716,10 @@ export default function App() {
         const blocks = Array.isArray(p.blocks) ? (p.blocks as TranscriptBlock[]) : null;
         if (sid && hid && blocks && blocks.length > 0) {
           const key = `${sid}:${hid}`;
-          setTranscriptsByKey((prev) => ({
-            ...prev,
-            [key]: mergeRichLeadTranscript(prev[key] || [], blocks),
-          }));
+          setTranscriptsByKey((prev) => {
+            const merged = mergeRichLeadTranscript(prev[key] || [], blocks);
+            return merged === prev[key] ? prev : { ...prev, [key]: merged };
+          });
         }
       } else if (event === 'agent:prompt:blocked') {
         const sid = String(p.sessionId || '');
@@ -1707,13 +1741,7 @@ export default function App() {
               : 'resolved';
           const hubLabel = typeof p.optionLabel === 'string' ? p.optionLabel : undefined;
           recordBlockedResolution(sid, hid, hubKind, hubLabel, 5000);
-          setBlockedPromptsByKey((prev) => {
-            const k = `${sid}:${hid}`;
-            if (!(k in prev)) return prev;
-            const next = { ...prev };
-            delete next[k];
-            return next;
-          });
+          dropBlockedPrompts([`${sid}:${hid}`]);
         }
       } else if (event === 'hc:message') {
         const sid = String(p.sessionId || '');
@@ -1749,6 +1777,7 @@ export default function App() {
         const node = p.node as AgentNode | undefined;
         if (sid && node) {
           syncBlockedAgentNode(sid, node);
+          if (node.status !== 'blocked') dropBlockedPrompts([`${sid}:${node.herdr_id}`]);
         }
         if (sid && sid === activeSessionIdRef.current && node && node.role !== 'orchestrator-parked') {
           setAgents((prev) => {
@@ -1919,6 +1948,8 @@ export default function App() {
       // A run whose "done" was missed (or whose hub restarted) would stay active for good; the hub's
       // attention snapshot marks the ones still working.
       setActiveRunsByKey({});
+      // "prompt cleared" is sent once and may have been missed; open dialogs are fetched again below.
+      setBlockedPromptsByKey({});
       setResearchRefreshingIds({});
       setRunningAutomationIds({});
       void refreshInstalledPlugins();
@@ -2830,7 +2861,13 @@ export default function App() {
     if (!activeSessionId) return;
     const agent = agents.find((a) => a.herdr_id === herdrId);
     const label = agent ? `${agent.name || agent.role} (${herdrId})` : herdrId;
-    if (!window.confirm(`Close ${label}? This kills its terminal and any work in progress.`)) return;
+    const ok = await askConfirm({
+      title: `Close ${label}?`,
+      detail: 'This kills its terminal and any work in progress.',
+      confirmLabel: 'Close',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await hubFetch(
         `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(herdrId)}`,
@@ -2867,11 +2904,12 @@ export default function App() {
       });
       const resolvedKind = classifyBlockedOptionResolution(optionLabel, optionKind);
       recordBlockedResolution(activeSessionId, herdrId, resolvedKind, optionLabel);
+      const answeredKey = `${activeSessionId}:${herdrId}`;
+      blockedPromptAnswerSeqRef.current[answeredKey] = (blockedPromptAnswerSeqRef.current[answeredKey] ?? 0) + 1;
       setBlockedPromptsByKey((prev) => {
-        const k = `${activeSessionId}:${herdrId}`;
-        if (!(k in prev)) return prev;
+        if (!(answeredKey in prev)) return prev;
         const next = { ...prev };
-        delete next[k];
+        delete next[answeredKey];
         return next;
       });
       if (text !== undefined && res?.stillBlocked) {
@@ -2936,20 +2974,28 @@ export default function App() {
     )
       .then((res) => {
         if (Array.isArray(res.blocks) && res.blocks.length > 0) {
-          setTranscriptsByKey((prev) => ({
-            ...prev,
-            [key]: mergeRichLeadTranscript(prev[key] || [], res.blocks),
-          }));
+          setTranscriptsByKey((prev) => {
+            const merged = mergeRichLeadTranscript(prev[key] || [], res.blocks);
+            return merged === prev[key] ? prev : { ...prev, [key]: merged };
+          });
         }
       })
       .catch(() => {});
   }, [activeSessionId, leadAgent?.herdr_id]);
+
+  // Drop the card of an agent that is known to have left its dialog. Keyed on statuses alone, so that a
+  // card arriving just ahead of its agent's status update is not dropped on arrival.
+  const agentStatusSignature = agents.map((a) => `${a.session_id}:${a.herdr_id}:${a.status}`).join('|');
+  useEffect(() => {
+    dropBlockedPrompts(agents.filter((a) => a.status !== 'blocked').map((a) => `${a.session_id}:${a.herdr_id}`));
+  }, [agentStatusSignature, dropBlockedPrompts]);
 
   // Fetch the prompt for any blocked agent in the active session that has no card. The hub pushes each
   // prompt only once, so a card lost to an answer's own cleanup (multi-question dialogs) or to a missed
   // event is restored by checking again while the agent stays blocked.
   const blockedPromptsRef = useRef(blockedPromptsByKey);
   blockedPromptsRef.current = blockedPromptsByKey;
+  const blockedPromptAnswerSeqRef = useRef<Record<string, number>>({});
   useEffect(() => {
     if (!activeSessionId) return;
     const blockedHere = agents.filter((a) => a.status === 'blocked');
@@ -2959,11 +3005,12 @@ export default function App() {
       for (const ag of blockedHere) {
         const k = `${activeSessionId}:${ag.herdr_id}`;
         if (blockedPromptsRef.current[k]) continue;
+        const answerSeq = blockedPromptAnswerSeqRef.current[k] ?? 0;
         void hubFetch<{ blocked: boolean; prompt: ActiveBlockedPrompt | null }>(
           `/api/sessions/${encodeURIComponent(activeSessionId)}/agents/${encodeURIComponent(ag.herdr_id)}/prompt`
         )
           .then((res) => {
-            if (!cancelled && res.blocked && res.prompt) {
+            if (!cancelled && (blockedPromptAnswerSeqRef.current[k] ?? 0) === answerSeq && res.blocked && res.prompt) {
               setBlockedPromptsByKey((prev) => ({ ...prev, [k]: res.prompt! }));
             }
           })
@@ -3624,7 +3671,8 @@ export default function App() {
   };
 
   const sendPanePrompt = (herdrId: string, message: string, attachments: ChatAttachment[]) => {
-    const hasDiffFeedback = diffPrompt?.trim() === message.trim()
+    // The bar has cleared the draft by now, and `message` is what it held.
+    const hasDiffFeedback = promptStore.hasDiffDraft(activeSessionId)
       && message.includes('[Diff Review Feedback]');
     return handleSteerAgent(herdrId, message, false, attachments,
       hasDiffFeedback ? { bypassSlashCommands: true, btw: herdrId === diffLead?.herdr_id && diffLeadBusy } : undefined,
@@ -4153,7 +4201,7 @@ export default function App() {
   useLayoutEffect(() => {
     if (!sessionDomain) return;
     if (isMobile && previousSessionDomain.current && previousSessionDomain.current !== sessionDomain) {
-      setPromptDraft((prev) => ({ ...prev, text: '' }));
+      promptStore.update((prev) => ({ ...prev, text: '' }));
     }
     previousSessionDomain.current = sessionDomain;
   }, [isMobile, sessionDomain]);
@@ -4356,7 +4404,7 @@ export default function App() {
                   type="button"
                   onClick={() => void loadBootstrap()}
                   className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5"
-                  style={{ backgroundColor: t.blue, color: '#fff' }}
+                  style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
                 >
                   <RefreshCw className="w-3.5 h-3.5" /> Retry
                 </button>
@@ -4381,7 +4429,7 @@ export default function App() {
                   type="button"
                   onClick={() => openNewSessionModal(workspaceProject.id)}
                   className="px-3 py-2 rounded-lg text-xs font-semibold"
-                  style={{ backgroundColor: t.blue, color: '#ffffff' }}
+                  style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
                 >
                   + New session
                 </button>
@@ -4415,7 +4463,7 @@ export default function App() {
                   sessionTitle={activeSession?.title || ''}
                   workspacePath={activeSession?.worktree_path || activeProject?.path}
                   transcriptsByKey={transcriptsByKey}
-                  leadPromptValue={promptValue}
+                  leadPromptDraft={leadPromptDraft}
                   onLeadPromptChange={setPromptValue}
                   onSendToAgent={sendPanePrompt}
                   onInterruptAgent={handleInterruptAgent}
@@ -4530,7 +4578,7 @@ export default function App() {
                               }
                               title="Orchestrator permission mode (Ask · Accept Edits · Plan · Auto)"
                               aria-label="Orchestrator permission mode"
-                              className="h-6 rounded-md px-2 text-[11px] font-medium font-mono leading-none outline-none cursor-pointer transition-colors hover:opacity-90"
+                              className="h-6 rounded-md px-2 text-[11px] font-medium font-mono leading-none cursor-pointer transition-colors hover:opacity-90"
                               style={{
                                 backgroundColor: permissionMode === 'ask' ? t.bgElevated : `${modeColor}22`,
                                 color: modeColor,
@@ -4588,17 +4636,19 @@ export default function App() {
           )}
 
           {mobileNav === 'notes' && (
-            <MobileNotesView
-              activeDomain={activeDomain}
-              sessionId={notesSessionId}
-              sessions={vaultSessions}
-              target={notesTarget}
-              onTargetHandled={() => setNotesTarget(null)}
-              onLock={lockNow}
-              notify={notify}
-              fontSize={fontSize}
-              t={t}
-            />
+            <Suspense fallback={<ViewLoading t={t} />}>
+              <MobileNotesView
+                activeDomain={activeDomain}
+                sessionId={notesSessionId}
+                sessions={vaultSessions}
+                target={notesTarget}
+                onTargetHandled={() => setNotesTarget(null)}
+                onLock={lockNow}
+                notify={notify}
+                fontSize={fontSize}
+                t={t}
+              />
+            </Suspense>
           )}
 
           {mobileNav === 'research' && (
@@ -4679,28 +4729,30 @@ export default function App() {
             onClose={() => setMobileDrawerOpen(false)}
             t={t}
           >
-            <MobileSessionsList
-              machines={machines}
-              domains={mobileDomains}
-              activeDomain={mobileDomain}
-              onSelectDomain={setMobileDomain}
-              projects={projects}
-              sessions={sessions}
-              activeSessionId={activeSessionId || null}
-              sessionAttention={mobileSessionAttention}
-              onSelectSession={(sessionId) => {
-                void selectSession(sessionId);
-                setActiveView('chat');
-                setMobileDrawerOpen(false);
-              }}
-              onNewSession={(projectId) => {
-                setMobileDrawerOpen(false);
-                openNewSessionModal(
-                  projectId ?? projects.find((p) => p.domain === mobileDomain)?.id ?? ''
-                );
-              }}
-              t={t}
-            />
+            <Suspense fallback={<ViewLoading t={t} />}>
+              <MobileSessionsList
+                machines={machines}
+                domains={mobileDomains}
+                activeDomain={mobileDomain}
+                onSelectDomain={setMobileDomain}
+                projects={projects}
+                sessions={sessions}
+                activeSessionId={activeSessionId || null}
+                sessionAttention={mobileSessionAttention}
+                onSelectSession={(sessionId) => {
+                  void selectSession(sessionId);
+                  setActiveView('chat');
+                  setMobileDrawerOpen(false);
+                }}
+                onNewSession={(projectId) => {
+                  setMobileDrawerOpen(false);
+                  openNewSessionModal(
+                    projectId ?? projects.find((p) => p.domain === mobileDomain)?.id ?? ''
+                  );
+                }}
+                t={t}
+              />
+            </Suspense>
           </MobileDrawer>
         )}
 
@@ -4756,15 +4808,17 @@ export default function App() {
         {confirmDialog}
 
         {onboardingOpen && (
-          <OnboardingModal
-            providers={providers}
-            routing={routing}
-            worktreeByDefault={worktreeByDefault}
-            onComplete={handleCompleteOnboarding}
-            onSkip={handleSkipOnboarding}
-            providerActions={providerActions}
-            t={t}
-          />
+          <Suspense fallback={null}>
+            <OnboardingModal
+              providers={providers}
+              routing={routing}
+              worktreeByDefault={worktreeByDefault}
+              onComplete={handleCompleteOnboarding}
+              onSkip={handleSkipOnboarding}
+              providerActions={providerActions}
+              t={t}
+            />
+          </Suspense>
         )}
 
         {newSessionModalProjectId !== null && (
@@ -4887,7 +4941,7 @@ export default function App() {
                 {item.badge && item.badge > 0 ? (
                   <span
                     className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full text-[9px] font-bold flex items-center justify-center"
-                    style={{ backgroundColor: item.badgeColor || t.purple, color: '#ffffff' }}
+                    style={{ backgroundColor: item.badgeColor || t.purple, color: getAccentTextColor(t) }}
                   >
                     {item.badge}
                   </span>
@@ -5254,22 +5308,24 @@ export default function App() {
               t={t}
             />
           )}
-          <PtyView
-            pty={pty}
-            fontSize={fontSize}
-            fontFamily={activeFontStack}
-            paneGaps={paneGaps}
-            leftOpen={leftOpen}
-            onOpenSidebar={() => setLeftOpen(true)}
-            onLeavePage={() => setActiveNav('workspace')}
-            onNotify={notify}
-            commandRef={ptyCommandsRef}
-            pendingCommand={pendingPtyCommand}
-            onPendingCommandHandled={() => setPendingPtyCommand(null)}
-            paletteOpen={paletteOpen}
-            quakeOpen={quakeOpen}
-            t={t}
-          />
+          <Suspense fallback={<ViewLoading t={t} />}>
+            <PtyView
+              pty={pty}
+              fontSize={fontSize}
+              fontFamily={activeFontStack}
+              paneGaps={paneGaps}
+              leftOpen={leftOpen}
+              onOpenSidebar={() => setLeftOpen(true)}
+              onLeavePage={() => setActiveNav('workspace')}
+              onNotify={notify}
+              commandRef={ptyCommandsRef}
+              pendingCommand={pendingPtyCommand}
+              onPendingCommandHandled={() => setPendingPtyCommand(null)}
+              paletteOpen={paletteOpen}
+              quakeOpen={quakeOpen}
+              t={t}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -5832,7 +5888,7 @@ export default function App() {
                                       }}
                                       title={`Git action needed: ${vcsBadge.reason} (Click to open Git view)`}
                                       aria-label={`Git action needed: ${vcsBadge.reason}`}
-                                      className="p-0.5 rounded shrink-0 transition-colors hover:bg-black/15"
+                                      className="p-0.5 rounded shrink-0 transition-colors niu-hover-surface"
                                       style={{ color: vcsBadge.priority === 'high' ? t.yellow : t.cyan }}
                                     >
                                       <GitBranch className="w-3 h-3" />
@@ -6106,7 +6162,7 @@ export default function App() {
                     type="button"
                     onClick={() => openNewSessionModal(workspaceProject.id)}
                     className="px-3 py-1.5 rounded-lg text-xs font-semibold"
-                    style={{ backgroundColor: t.blue, color: '#ffffff' }}
+                    style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
                   >
                     + New session
                   </button>
@@ -6223,15 +6279,8 @@ export default function App() {
                 ['Last active', target.last_active_at || target.updated_at],
               ];
               return (
-                <div
-                  className="fixed inset-0 z-50 flex items-center justify-center p-4"
-                  style={{ backgroundColor: 'rgba(0,0,0,0.45)' }}
-                  onClick={() => setSessionDetails(null)}
-                >
+                <Modal onClose={() => setSessionDetails(null)} ariaLabel="Session details">
                   <div
-                    role="dialog"
-                    aria-label="Session details"
-                    onClick={(e) => e.stopPropagation()}
                     className="w-full max-w-md max-h-[80vh] overflow-y-auto rounded-xl shadow-2xl p-4 space-y-3 text-[12px]"
                     style={{ backgroundColor: t.bgElevated, border: `1px solid ${t.border}`, color: t.textPrimary }}
                   >
@@ -6289,7 +6338,7 @@ export default function App() {
                       </button>
                     </div>
                   </div>
-                </div>
+                </Modal>
               );
             })()}
 
@@ -6311,7 +6360,7 @@ export default function App() {
                     type="button"
                     onClick={() => void loadBootstrap()}
                     className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5"
-                    style={{ backgroundColor: t.blue, color: '#fff' }}
+                    style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
                   >
                     <RefreshCw className="w-3.5 h-3.5" /> Retry
                   </button>
@@ -6331,7 +6380,7 @@ export default function App() {
                   sessionTitle={activeSession?.title || ''}
                   workspacePath={activeSession?.worktree_path || activeProject?.path}
                   transcriptsByKey={transcriptsByKey}
-                  leadPromptValue={promptValue}
+                  leadPromptDraft={leadPromptDraft}
                   onLeadPromptChange={setPromptValue}
                   onSendToAgent={sendPanePrompt}
                   onInterruptAgent={handleInterruptAgent}
@@ -6496,7 +6545,7 @@ export default function App() {
                               }
                               title="Orchestrator permission mode (Ask · Accept Edits · Plan · Auto)"
                               aria-label="Orchestrator permission mode"
-                              className="h-6 rounded-md px-2 text-[11px] font-medium font-mono leading-none outline-none cursor-pointer transition-colors hover:opacity-90"
+                              className="h-6 rounded-md px-2 text-[11px] font-medium font-mono leading-none cursor-pointer transition-colors hover:opacity-90"
                               style={{
                                 backgroundColor: permissionMode === 'ask' ? t.bgElevated : `${modeColor}22`,
                                 color: modeColor,
@@ -6608,7 +6657,7 @@ export default function App() {
                 onSendFeedback={sendDiffFeedback}
                 onAttachToPrompt={activeSessionId ? (text) => {
                   if (activeSessionId !== activeSessionIdRef.current) return;
-                  setPromptDraft((prev) => {
+                  promptStore.update((prev) => {
                     const existing = prev.diffDrafts.get(activeSessionId) ?? prev.text;
                     const diffDrafts = new Map(prev.diffDrafts);
                     diffDrafts.set(activeSessionId, existing ? `${existing}\n\n${text}` : text);
@@ -6856,15 +6905,17 @@ export default function App() {
       {confirmDialog}
 
       {onboardingOpen && (
-        <OnboardingModal
-          providers={providers}
-          routing={routing}
-          worktreeByDefault={worktreeByDefault}
-          onComplete={handleCompleteOnboarding}
-          onSkip={handleSkipOnboarding}
-          providerActions={providerActions}
-          t={t}
-        />
+        <Suspense fallback={null}>
+          <OnboardingModal
+            providers={providers}
+            routing={routing}
+            worktreeByDefault={worktreeByDefault}
+            onComplete={handleCompleteOnboarding}
+            onSkip={handleSkipOnboarding}
+            providerActions={providerActions}
+            t={t}
+          />
+        </Suspense>
       )}
 
       {newSessionModalProjectId !== null && (
@@ -6973,7 +7024,7 @@ export default function App() {
                 }
               }}
               placeholder="Brief summary of what this session is about..."
-              className="w-full rounded-lg px-3 py-2.5 text-sm leading-relaxed font-sans outline-none resize-y disabled:opacity-50 niu-composer-textarea"
+              className="w-full rounded-lg px-3 py-2.5 text-sm leading-relaxed font-sans resize-y disabled:opacity-50 niu-composer-textarea"
               style={{
                 backgroundColor: t.bgMain,
                 border: `1px solid ${t.border}`,
@@ -6996,7 +7047,7 @@ export default function App() {
                   type="submit"
                   disabled={summaryBusy}
                   className="px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                  style={{ backgroundColor: t.blue, color: '#fff' }}
+                  style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
                 >
                   {summaryBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   Save
@@ -7210,13 +7261,15 @@ export default function App() {
         <WikiLogWindow target={wikiLog} onClose={() => setWikiLog(null)} t={t} />
       )}
       {instructionsTarget && instructionsTarget.domain === activeDomain && (
-        <ProjectInstructionsModal
-          key={`${instructionsTarget.domain}:${instructionsTarget.projectId}:${instructionsTarget.sessionId ?? ''}`}
-          target={instructionsTarget}
-          onClose={() => setInstructionsTarget(null)}
-          notify={notify}
-          t={t}
-        />
+        <Suspense fallback={null}>
+          <ProjectInstructionsModal
+            key={`${instructionsTarget.domain}:${instructionsTarget.projectId}:${instructionsTarget.sessionId ?? ''}`}
+            target={instructionsTarget}
+            onClose={() => setInstructionsTarget(null)}
+            notify={notify}
+            t={t}
+          />
+        </Suspense>
       )}
       <UsageLimitBar
         backgroundActivities={backgroundActivities}

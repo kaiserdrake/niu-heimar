@@ -784,7 +784,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
             onBlur={() => {
               if (!busy) setRenaming(null);
             }}
-            className="flex-1 min-w-0 rounded px-1 outline-none"
+            className="flex-1 min-w-0 rounded px-1"
             style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.blue}`, color: t.textPrimary }}
           />
         ) : (
@@ -844,7 +844,7 @@ function FileTree({ sessionId, t, notify, dirtySeq, onInsertPath, onOpenFile }: 
             onBlur={() => {
               if (!busy) setNewFolder(null);
             }}
-            className="flex-1 min-w-0 rounded px-1 outline-none"
+            className="flex-1 min-w-0 rounded px-1"
             style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.blue}`, color: t.textPrimary }}
           />
         </div>

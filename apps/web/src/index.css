@@ -12,9 +12,18 @@
   --niu-bg-main: #282c34;
   --niu-bg-chrome: #21252b;
   --niu-bg-elevated: #2c313a;
+  --niu-border: #3e4451;
+  --niu-border-subtle: #2b303b;
   --niu-text-primary: #abb2bf;
   --niu-text-secondary: #868d9a;
   --niu-text-muted: #636b78;
+  --niu-blue: #61afef;
+  --niu-purple: #c678dd;
+  --niu-green: #98c379;
+  --niu-yellow: #e5c07b;
+  --niu-red: #e06c75;
+  --niu-cyan: #56b6c2;
+  --niu-on-accent: #1e222a;
   --niu-focus-ring: #61afef;
   --niu-scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --niu-scrollbar-hover: rgba(255, 255, 255, 0.26);

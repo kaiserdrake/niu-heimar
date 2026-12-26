@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Lock } from 'lucide-react';
 import { changePin, lockNow, pinProblem, refreshAuth, useLock } from '../lib/pinLock';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 
 /** Settings > Security: change the screen-lock PIN. */
 export function SecuritySettings({ t }: { t: ThemeTokens }) {
@@ -94,7 +94,7 @@ export function SecuritySettings({ t }: { t: ThemeTokens }) {
                 setResult(null);
                 f.set(e.target.value.replace(/\D/g, ''));
               }}
-              className="w-24 rounded-lg px-2.5 py-1.5 font-mono tracking-widest outline-none"
+              className="w-24 rounded-lg px-2.5 py-1.5 font-mono tracking-widest"
               style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
             />
           </label>
@@ -108,7 +108,7 @@ export function SecuritySettings({ t }: { t: ThemeTokens }) {
           type="submit"
           disabled={busy || !complete}
           className="px-3 py-1.5 rounded-lg font-semibold disabled:opacity-40"
-          style={{ backgroundColor: t.blue, color: '#fff' }}
+          style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}
         >
           Change PIN
         </button>

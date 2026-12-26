@@ -614,7 +614,7 @@ export function NoteReader({
               }
             }}
             maxLength={2000}
-            className="w-full rounded px-2 py-1.5 text-[12px] font-mono resize-y outline-none"
+            className="w-full rounded px-2 py-1.5 text-[12px] font-mono resize-y"
             style={{ backgroundColor: t.bgPty, color: t.textPrimary, border: `1px solid ${t.border}` }}
           />
           <div className="flex items-center gap-2">

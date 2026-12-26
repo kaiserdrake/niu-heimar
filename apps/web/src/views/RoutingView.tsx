@@ -12,7 +12,7 @@ import { ModelAliasSection } from '../components/ModelAliasSection';
 import { commitView, syncActivePreset, viewConfig } from '../lib/routingPresets';
 import { RoutingPresetBar } from '../components/RoutingPresetBar';
 import { RoutingTableTools } from '../components/RoutingTableTools';
-import { getProviderColor, type ThemeTokens } from '../theme';
+import { getAccentTextColor, getProviderColor, type ThemeTokens } from '../theme';
 import type {
   ProviderCapability, ProviderEntry, ProviderId, ProviderPatch, ResearchGroundingMode, RoleRoutingRule, RouteTarget, RouteTargetStatus, RoutingConfig, RoutingInfo, RoutingProblem,
 } from '../types';
@@ -149,7 +149,7 @@ function TargetSelector({
           const nextModel = nextOptions.find((model) => !model.variantId && model.value === modelId) ?? nextOptions[0];
           onChange({ provider: nextProv, model: nextModel?.value ?? 'default' });
         }}
-        className="rounded-lg px-2 py-1.5 text-[11.5px] outline-none shrink-0"
+        className="rounded-lg px-2 py-1.5 text-[11.5px] shrink-0"
         style={{ backgroundColor: t.bgMain, border: `1px solid ${provColor}66`, color: provColor }}
       >
         {!provider && <option value={target.provider} disabled>{target.provider}</option>}
@@ -171,7 +171,7 @@ function TargetSelector({
           if (option.variantId) next.effort = option.effort;
           onChange(next);
         }}
-        className="w-0 flex-1 min-w-0 max-w-full rounded-lg px-2 py-1.5 text-[11.5px] font-mono outline-none truncate text-ellipsis overflow-hidden"
+        className="w-0 flex-1 min-w-0 max-w-full rounded-lg px-2 py-1.5 text-[11.5px] font-mono truncate text-ellipsis overflow-hidden"
         style={{ backgroundColor: t.bgMain, border: `1px solid ${problem ? t.red : t.border}`, color: problem ? t.red : t.textPrimary }}
       >
         <option value="" disabled>Choose model</option>
@@ -653,7 +653,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                       },
                     })
                   }
-                  className="rounded-lg px-2 py-1 text-[11px] outline-none"
+                  className="rounded-lg px-2 py-1 text-[11px]"
                   style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                 >
                   <option value="auto" style={{ backgroundColor: t.bgChrome }}>Auto (when supported)</option>
@@ -870,7 +870,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                         const value = e.target.value === '' ? undefined : Math.min(1, Math.max(0, Number(e.target.value)));
                         edit({ ...routing, embeddingDefault: { ...routing.embeddingDefault, [key]: value } });
                       }}
-                      className="block w-full rounded-lg px-2 py-1.5 text-[11.5px] font-mono outline-none disabled:opacity-50"
+                      className="block w-full rounded-lg px-2 py-1.5 text-[11.5px] font-mono disabled:opacity-50"
                       style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
                     />
                   </label>
@@ -894,7 +894,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
                 if (e.key === 'Enter') void handleTestRoute();
               }}
               placeholder="Test auto-routing (e.g. 'Audit auth JWT middleware for SQL injection' or 'Fix eslint errors')"
-              className="flex-1 min-w-0 px-3 py-1.5 rounded-lg text-xs outline-none"
+              className="flex-1 min-w-0 px-3 py-1.5 rounded-lg text-xs"
               style={{ backgroundColor: t.bgMain, color: t.textPrimary, border: `1px solid ${t.border}` }}
             />
             <button
@@ -1125,7 +1125,7 @@ export function RoutingView({ routing: live, providers = EMPTY_PROVIDERS, onProv
             </button>
             <button type="button" disabled={!dirty || saving} onClick={() => void save()}
               className="px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50"
-              style={{ backgroundColor: t.blue, color: '#fff' }}>
+              style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}>
               Save Changes
             </button>
           </div>

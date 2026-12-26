@@ -129,7 +129,15 @@ export function ModernTooltip() {
       if (!found) return null;
       const nativeTitle = found.getAttribute('title');
       if (nativeTitle && nativeTitle.trim()) {
-        found.setAttribute('data-tooltip', nativeTitle.trim());
+        const trimmed = nativeTitle.trim();
+        found.setAttribute('data-tooltip', trimmed);
+        if (
+          !found.getAttribute('aria-label') &&
+          !found.getAttribute('aria-labelledby') &&
+          !found.textContent?.trim()
+        ) {
+          found.setAttribute('aria-label', trimmed);
+        }
         found.removeAttribute('title');
       }
       const text = found.getAttribute('data-tooltip')?.trim();
@@ -252,10 +260,11 @@ export function ModernTooltip() {
         ...horizontalStyle,
         top: tip.y,
         transform: tip.placement === 'top' ? 'translateY(-100%)' : undefined,
-        backgroundColor: 'rgba(42, 46, 54, 0.96)',
-        color: '#e6edf3',
+        backgroundColor: 'var(--niu-bg-elevated)',
+        color: 'var(--niu-text-primary)',
+        border: '1px solid var(--niu-border)',
         backdropFilter: 'blur(8px)',
-        boxShadow: '0 8px 24px rgba(0, 0, 0, 0.38)',
+        boxShadow: '0 8px 24px rgba(0, 0, 0, 0.24), 0 2px 6px rgba(0, 0, 0, 0.12)',
       }}
     >
       {tip.text}

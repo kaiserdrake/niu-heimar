@@ -444,6 +444,13 @@ export interface VaultServiceOptions {
   log?: (message: string) => void;
 }
 
+/** The per-note database answers a summary needs. */
+interface SummaryFacts {
+  hasSession(note: VaultNoteRecord): boolean;
+  isProtected(note: VaultNoteRecord): boolean;
+  formerPaths(note: VaultNoteRecord): string[];
+}
+
 export class VaultService {
   public readonly store: VaultFileStore;
   private readonly graphLinks = new Map<string, { fingerprint: string; links: string[] }>();
@@ -587,8 +594,8 @@ export class VaultService {
   }
 
   /** Where a filed note was before the hub moved it under its project. */
-  private formerPaths(id: string, domain: NoteDomain): string[] {
-    const paths = this.everyPath(id)
+  private formerPaths(id: string, domain: NoteDomain, every = this.everyPath(id)): string[] {
+    const paths = every
       .filter(rel => domainOfPath(rel) === domain && !isProjectFiledFolder(folderOfPath(rel)));
     return [...new Set(paths.flatMap(rel => isArchivedPath(rel) ? [rel, restoredPath(rel)] : [rel]))];
   }
@@ -599,6 +606,19 @@ export class VaultService {
     return this.formerPaths(id, note.domain)
       .find(rel => /^Proposals(?:\/|$)/i.test(folderOfPath(rel)) && !isArchivedPath(rel) &&
         !this.rowByPath(rel) && !this.store.exists(rel));
+  }
+
+  /**
+   * Every path `noteAtPath` can resolve to this note: its own and its former ones. A cheap pre-filter for
+   * matching many links without a query each; `noteAtPath` still decides.
+   */
+  public linkPaths(note: VaultNoteRecord): Set<string> {
+    const paths = new Set(note.rel_path ? [note.rel_path] : []);
+    for (const rel of this.everyPath(note.id)) {
+      paths.add(rel);
+      if (isArchivedPath(rel)) paths.add(restoredPath(rel));
+    }
+    return paths;
   }
 
   /** A current occupant takes precedence over a former path. */
@@ -1826,10 +1846,69 @@ export class VaultService {
     return note;
   }
 
-  private summary(note: VaultNoteRecord): NoteSummary {
+  /** `textHash` is asked for on every tree load; a note is hashed again only when its text differs. */
+  private readonly textHashes = new Map<string, { markdown: string; hash: string }>();
+
+  private textHash(note: VaultNoteRecord): string {
+    let cached = this.textHashes.get(note.id);
+    if (cached?.markdown !== note.markdown) {
+      cached = { markdown: note.markdown, hash: sha256(note.markdown) };
+      this.textHashes.set(note.id, cached);
+    }
+    return cached.hash;
+  }
+
+  private noteFacts(): SummaryFacts {
+    return {
+      hasSession: (note) => this.activeSessions(note.id).length > 0,
+      isProtected: (note) => this.protected(note),
+      formerPaths: (note) => this.formerPaths(note.id, note.domain),
+    };
+  }
+
+  /** The answers of `noteFacts` for many notes, from one query per table. */
+  private batchedNoteFacts(): SummaryFacts {
+    const conflictPaths = new Set<string>();
+    const conflictIds = new Set<string>();
+    for (const row of this.db.db.prepare('SELECT rel_path, note_id FROM vault_sync_conflicts')
+      .all() as Array<{ rel_path: string | null; note_id: string | null }>) {
+      if (row.rel_path !== null) conflictPaths.add(row.rel_path);
+      if (row.note_id !== null) conflictIds.add(row.note_id);
+    }
+    const writers = new Map<string, string[]>();
+    for (const row of this.db.db.prepare("SELECT note_id, session_id FROM vault_note_links WHERE kind != 'referenced'")
+      .all() as Array<{ note_id: string; session_id: string }>) {
+      const ids = writers.get(row.note_id);
+      if (ids) ids.push(row.session_id);
+      else writers.set(row.note_id, [row.session_id]);
+    }
+    const oldPaths = new Map<string, string[]>();
+    for (const row of this.db.db.prepare('SELECT note_id, rel_path FROM vault_old_paths ORDER BY rowid')
+      .all() as Array<{ note_id: string; rel_path: string }>) {
+      const paths = oldPaths.get(row.note_id);
+      if (paths) paths.push(row.rel_path);
+      else oldPaths.set(row.note_id, [row.rel_path]);
+    }
+    const sessions = new Map<string, SessionInfo | undefined>();
+    const sessionInfo = (id: string) => {
+      if (!sessions.has(id)) sessions.set(id, this.options.sessionInfo?.(id));
+      return sessions.get(id);
+    };
+    return {
+      hasSession: (note) => (writers.get(note.id) ?? []).some((id) => {
+        const info = sessionInfo(id);
+        return Boolean(info && !info.archived && domainsCompatible(note.domain, info.domain));
+      }),
+      isProtected: (note) => Boolean(note.conflict || note.conflict_copy || conflictIds.has(note.id) ||
+        (note.rel_path !== null && conflictPaths.has(note.rel_path))),
+      formerPaths: (note) => this.formerPaths(note.id, note.domain, oldPaths.get(note.id) ?? []),
+    };
+  }
+
+  private summary(note: VaultNoteRecord, facts = this.noteFacts()): NoteSummary {
     const oldPaths = (note.is_proposal ? isProjectProposalFolder(note.folder)
       : note.author !== WIKI_CURATOR_ROLE && isProjectNotesFolder(note.folder))
-      ? this.formerPaths(note.id, note.domain) : [];
+      ? facts.formerPaths(note) : [];
     return {
       id: note.id,
       relPath: note.rel_path ?? '',
@@ -1838,16 +1917,16 @@ export class VaultService {
       ...(note.header_error ? { headerError: note.header_error } : {}),
       folder: note.folder,
       title: note.title,
-      hasSession: this.activeSessions(note.id).length > 0,
+      hasSession: facts.hasSession(note),
       isProposal: Boolean(note.is_proposal),
       domain: note.domain,
       status: note.status,
       version: note.version,
       autosaveStamp: note.autosave_stamp,
-      textHash: sha256(note.markdown),
+      textHash: this.textHash(note),
       author: note.author,
       updatedAt: iso(note.updated_at, this.now()),
-      conflict: this.protected(note) || oldPaths.some(rel => this.proposalEditConflicts.get(rel)?.id === note.id),
+      conflict: facts.isProtected(note) || oldPaths.some(rel => this.proposalEditConflicts.get(rel)?.id === note.id),
       ...(note.status_warning ? { statusWarning: true } : {}),
       archived: isArchivedPath(note.rel_path),
       ...(note.memory_type ? { memoryType: note.memory_type } : {}),
@@ -1901,10 +1980,11 @@ export class VaultService {
     );
     const visible = this.visible(domain);
     const pending = new Set(visible.filter(n => n.delete_pending && n.domain === domain).map(n => n.id));
+    const facts = this.batchedNoteFacts();
     const scoped = visible.map((note) => {
       const inSession = linked.has(note.id) && (!session || session.domain === domain);
       const inProject = inSession || (session?.domain === domain && note.project_id === session.projectId);
-      return { ...this.summary(note), inSession, inProject };
+      return { ...this.summary(note, facts), inSession, inProject };
     });
     this.folderPath(domain);
     const folders = this.listFolders(domain, this.store.walk(domain).dirs);

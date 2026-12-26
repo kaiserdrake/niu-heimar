@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, FilePlus2, Layers, Loader2, Sparkles, Wand2, X } from 'lucide-react';
 import { errorMessage, hubFetch } from '../../api';
 import { Modal } from '../Modal';
-import type { ThemeTokens } from '../../theme';
+import { getAccentTextColor, type ThemeTokens } from '../../theme';
 import type { AutomationConfig, StarterTemplate } from '../../types';
 import { getLimiterBadgeLabel, summarizeTrigger } from './helpers';
 
@@ -293,7 +293,7 @@ export function TemplatePickerModal({
                 value={aiGoal}
                 onChange={(e) => setAiGoal(e.target.value)}
                 placeholder="Example: Every weekday at 8:00 AM, refresh my tracked AI research topics, compile a concise Daily Brief, and save it to Notes/DailyBriefs with a Low token limit."
-                className="w-full p-3 rounded-xl text-xs outline-none resize-y"
+                className="w-full p-3 rounded-xl text-xs resize-y"
                 style={{ backgroundColor: t.bgMain, border: `1px solid ${t.border}`, color: t.textPrimary }}
               />
 
@@ -313,7 +313,7 @@ export function TemplatePickerModal({
                   disabled={!aiGoal.trim() || drafting}
                   onClick={() => void handleDraftWithAi()}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold disabled:opacity-40"
-                  style={{ backgroundColor: t.purple, color: '#ffffff' }}
+                  style={{ backgroundColor: t.purple, color: getAccentTextColor(t) }}
                 >
                   {drafting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
                   <span>{drafting ? 'Drafting…' : 'Generate Draft'}</span>

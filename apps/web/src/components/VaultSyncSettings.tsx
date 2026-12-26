@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AlertCircle, RefreshCw, Trash2 } from 'lucide-react';
 import { hubFetch } from '../api';
-import type { ThemeTokens } from '../theme';
+import { getAccentTextColor, type ThemeTokens } from '../theme';
 
 const base = '/api/vault/sync';
 
@@ -28,7 +28,7 @@ type Settings = {
 };
 
 const card = 'rounded-xl p-4 space-y-4 text-xs';
-const input = 'w-full rounded-md px-2.5 py-1.5 outline-none';
+const input = 'w-full rounded-md px-2.5 py-1.5';
 const button = 'px-3 py-1.5 rounded-lg inline-flex items-center gap-1.5 font-semibold disabled:opacity-40';
 const tint = (color: string) => ({ backgroundColor: `${color}22`, color });
 const when = (value: string | null) => (value ? new Date(value).toLocaleString() : 'never');
@@ -115,7 +115,7 @@ export function VaultSyncSettings({ t, onNotify }: { t: ThemeTokens; onNotify: (
       <input type="number" required min={min} max={max} step={1}
         value={Number.isNaN(draft?.[key]) ? '' : draft?.[key]}
         onChange={(event) => set({ [key]: event.target.valueAsNumber })}
-        className="w-24 rounded-md px-2 py-1 outline-none font-mono text-center" style={fieldStyle} />
+        className="w-24 rounded-md px-2 py-1 font-mono text-center" style={fieldStyle} />
     </label>
   );
 
@@ -170,7 +170,7 @@ export function VaultSyncSettings({ t, onNotify }: { t: ThemeTokens; onNotify: (
             </button>
             <button type="button" disabled={busy !== null || !draft.enabled || !draft.remote.trim()}
               onClick={(event) => { if (event.currentTarget.form?.reportValidity()) void save(true); }}
-              className={button} style={{ backgroundColor: t.blue, color: '#fff' }}>
+              className={button} style={{ backgroundColor: t.blue, color: getAccentTextColor(t) }}>
               <RefreshCw className={`w-3.5 h-3.5 ${busy === 'save_sync' ? 'animate-spin' : ''}`} />
               {busy === 'save_sync' ? 'Saving & Syncing…' : 'Save & Sync'}
             </button>

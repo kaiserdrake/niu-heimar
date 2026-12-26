@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { CheckSquare, Loader2, Square, X } from 'lucide-react';
+import { Modal } from '../components/Modal';
 import type { ThemeTokens } from '../theme';
 
 export interface UnstagedFile {
@@ -36,14 +37,6 @@ export function StageFilesModal({
   const selected = files.filter(isPicked).map((f) => f.path);
   const verb = mode === 'stage' ? 'Stage' : 'Unstage';
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, onClose]);
-
   const toggle = (path: string) =>
     setToggled((prev) => {
       const next = new Set(prev);
@@ -52,18 +45,10 @@ export function StageFilesModal({
     });
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'rgba(0, 0, 0, 0.55)' }}
-      onClick={() => !busy && onClose()}
-    >
+    <Modal onClose={() => { if (!busy) onClose(); }} labelledBy="stage-title">
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="stage-title"
         className="w-full max-w-xl max-h-[80vh] flex flex-col rounded-xl p-5 gap-3 shadow-2xl"
         style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.border}`, color: t.textPrimary }}
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">
           <h3 id="stage-title" className="text-sm font-semibold">
@@ -136,6 +121,6 @@ export function StageFilesModal({
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

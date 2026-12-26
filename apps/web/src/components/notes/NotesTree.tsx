@@ -817,7 +817,7 @@ export function NotesTree({
           e.stopPropagation();
         }}
         onBlur={() => { if (!busy) setFolderEdit(null); }}
-        className="flex-1 min-w-0 rounded px-1 outline-none"
+        className="flex-1 min-w-0 rounded px-1"
         style={{ backgroundColor: t.bgChrome, border: `1px solid ${t.blue}`, color: t.textPrimary }}
       />
     </div>
