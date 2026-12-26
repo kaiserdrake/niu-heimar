@@ -4528,10 +4528,11 @@ const approvalDeps = (_note: { id: string }, targetSessionId?: string): Approval
       send: async (address, message) => !(await herdr.sendMessage(address, message)).simulated,
 });
 
+const vaultSyncConfigFile = path.join(CONFIG_DIR, 'vault-sync.json');
 const vaultSync = (() => {
   const log = (message: string) => app.log.warn(message);
   try {
-    return new VaultGitSync(vault, loadVaultSyncConfig(path.join(CONFIG_DIR, 'vault-sync.json')), { log });
+    return new VaultGitSync(vault, loadVaultSyncConfig(vaultSyncConfigFile), { log });
   } catch (err) {
     const configError = `config/vault-sync.json: ${(err as Error).message}`;
     log(configError);
@@ -4541,6 +4542,7 @@ const vaultSync = (() => {
 
 registerVaultRoutes(app, {
   sync: vaultSync,
+  syncConfigFile: vaultSyncConfigFile,
   staleness: stalenessCache,
   retrieval: vaultRetrieval,
   projectName: id => projectsById.get(id)?.name,

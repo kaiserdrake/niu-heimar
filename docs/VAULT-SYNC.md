@@ -45,12 +45,20 @@ It should read `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`. If it diffe
 
 ```bash
 tar -czf ~/vault-backup-$(date +%F).tar.gz -C ~/WORKSPACE .vault
-cp config/vault-sync.example.json config/vault-sync.json   # if setup has not made it already
-chmod 600 config/vault-sync.json
 ```
 
-In `config/vault-sync.json` set `remote` to `git@github.com:<account>/<repo>.git` and `enabled` to
-`true`. Restart the hub. **Settings → Vault Sync** shows the result.
+In **Settings → Git Integration → Vault Sync**, set the repository to `git@github.com:<account>/<repo>.git`,
+tick **Sync the vault** and save. It takes effect at once, and the same card shows the result. Saving
+needs a paired browser; with `NIU_PAIRING_MODE=off`, edit the file instead.
+
+Saving a different repository or branch starts a new history there, without earlier versions of your
+notes. Files that differ from what is already there get a conflict copy. Editing the file instead keeps
+the history, deleted text included, and pushes it to the new place.
+
+From Settings, the key and known_hosts files must be in `~/.config/niu-heimar/vault-sync/`.
+
+The settings are kept in `config/vault-sync.json`. You can edit that file instead and restart the hub;
+`gitDir` can only be set there.
 
 `remote` must be an SSH address on another machine (`user@host:path` or `ssh://user@host/path`). HTTPS
 addresses, local paths and loopback hosts are refused, and a refused value is not shown in Settings. Do
@@ -109,7 +117,7 @@ edited file under its old name and flags it.
 ## Held deletes
 
 If a pull would delete more than 5 notes, or more than 20% of a domain's notes, nothing is pulled or
-pushed. **Settings → Vault Sync** lists the notes. This also happens when you move or rename that many.
+pushed. **Settings → Git Integration** lists the notes. This also happens when you move or rename that many.
 
 - **Confirm deletes** moves them to the vault trash.
 - To keep them, restore them in your clone (`git revert <commit>`) and push.
@@ -142,7 +150,7 @@ remove the text from the vault before starting the hub again.
 
 ## Turn it off or start again
 
-Set `enabled` to `false` and restart the hub. Remove the deploy key on GitHub to cut off access. Keep
+Untick **Sync the vault** in Settings and save. Remove the deploy key on GitHub to cut off access. Keep
 `vault.git` until open conflict flags are cleared: the hub needs it to tell when they are.
 
 The hub keeps its own bare repository in `~/.local/state/niu-heimar/vault.git`. Deleting it is safe

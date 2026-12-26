@@ -117,6 +117,79 @@ export function loadVaultSyncConfig(file: string): VaultSyncConfig {
   return merged;
 }
 
+/** What the dashboard may change. `gitDir` holds the sync state, so only the file sets it. */
+export type VaultSyncSettings = Omit<VaultSyncConfig, 'gitDir'>;
+
+export function editableSettings(config: VaultSyncConfig): VaultSyncSettings {
+  const { enabled, remote, branch, keyFile, knownHostsFile, settleMinutes, remoteCheckSeconds } = config;
+  // A rejected address may hold a token, so it is never sent back.
+  return {
+    enabled, remote: usableRemote(remote) ? remote : '', branch, keyFile, knownHostsFile, settleMinutes, remoteCheckSeconds,
+  };
+}
+
+function usableRemote(url: string): boolean {
+  const match = SSH_REMOTE.exec(url);
+  return match !== null && !LOOPBACK.test(match[1] ?? match[2]);
+}
+
+/**
+ * Checks the settings and writes them to the config file, keeping its other keys. Errors name the field
+ * and never quote the value, which may be a pasted credential.
+ */
+export function saveVaultSyncConfig(file: string, input: Record<string, unknown>, vaultDir: string): VaultSyncConfig {
+  // Throws on a file that cannot be read, rather than replace what someone wrote by hand.
+  const previous = loadVaultSyncConfig(file);
+  const keyDir = realish(path.dirname(expandHome(VAULT_SYNC_DEFAULTS.keyFile)));
+  const text = (key: string) => {
+    const value = input[key];
+    if (typeof value !== 'string') throw new Error(`vault-sync: ${key} must be text`);
+    return value.trim();
+  };
+  const whole = (key: string, min: number, max: number) => {
+    const value = input[key];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+      throw new Error(`vault-sync: ${key} must be a whole number from ${min} to ${max}`);
+    }
+    return value;
+  };
+  if (typeof input.enabled !== 'boolean') throw new Error('vault-sync: enabled must be true or false');
+  const settings: VaultSyncSettings = {
+    enabled: input.enabled,
+    remote: text('remote'),
+    branch: text('branch'),
+    keyFile: text('keyFile'),
+    knownHostsFile: text('knownHostsFile'),
+    settleMinutes: whole('settleMinutes', 0, 1440),
+    remoteCheckSeconds: whole('remoteCheckSeconds', 10, 86_400),
+  };
+  if ((settings.enabled || settings.remote) && !usableRemote(settings.remote)) {
+    throw new Error('vault-sync: remote must be an ssh address on another machine, such as git@github.com:owner/repo.git');
+  }
+  if (!/^[A-Za-z0-9_][\w./-]*$/.test(settings.branch) || /\.\.|\/\/|[./]$|\.lock$/.test(settings.branch)) {
+    throw new Error('vault-sync: branch is not a valid branch name');
+  }
+  for (const key of ['keyFile', 'knownHostsFile'] as const) {
+    const full = realish(plainPath(settings[key], key));
+    if (isInside(realish(vaultDir), full)) throw new Error(`vault-sync: ${key} must be outside the vault`);
+    // A personal key here would let the vault go to any repository it can write to.
+    if (settings[key] !== previous[key] && !isInside(keyDir, full)) {
+      throw new Error(`vault-sync: ${key} must be in ${path.dirname(VAULT_SYNC_DEFAULTS.keyFile)}; set other paths in the file`);
+    }
+  }
+
+  let current: Record<string, unknown> = {};
+  try {
+    current = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, `${JSON.stringify({ ...current, ...settings }, null, 2)}\n`, { mode: 0o600, flush: true });
+  fs.renameSync(temp, file);
+  return loadVaultSyncConfig(file);
+}
+
 /** A path inside one of the three domain folders with no traversal, dot or temporary component. */
 export function syncablePath(rel: string): boolean {
   const parts = rel.split('/');
@@ -195,6 +268,7 @@ export class VaultGitSync {
   private readonly log: (message: string) => void;
   private readonly fileSettleMs: number;
   private readonly gitDir: string;
+  private config: VaultSyncConfig;
   private readonly vaultDir: string;
   private state: State = { lastSuccess: null, open: {}, displaced: [] };
   private readonly disk: VaultDisk;
@@ -209,6 +283,7 @@ export class VaultGitSync {
   private current: Promise<void> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private stopped = false;
+  private started = false;
   private readonly abort = new AbortController();
   private fingerprint: string | null = null;
   private changedAt = 0;
@@ -218,9 +293,10 @@ export class VaultGitSync {
 
   constructor(
     private readonly vault: VaultService,
-    private readonly config: VaultSyncConfig,
+    config: VaultSyncConfig,
     options: GitSyncOptions = {},
   ) {
+    this.config = config;
     this.now = options.now ?? Date.now;
     this.log = options.log ?? (message => console.log(message));
     this.fileSettleMs = options.fileSettleMs ?? 2000;
@@ -235,6 +311,7 @@ export class VaultGitSync {
   // ---- lifecycle ----
 
   public start(): void {
+    this.started = true;
     // Turned off, conflicts that are still open must still be able to finish.
     if (this.timer || this.stopped || (!this.config.enabled && !Object.keys(this.state.open).length)) return;
     const tick = () => void this.run(false);
@@ -249,6 +326,46 @@ export class VaultGitSync {
     this.timer = null;
     this.abort.abort();
     await this.current;
+  }
+
+  public settings(): VaultSyncSettings {
+    return editableSettings(this.config);
+  }
+
+  /** Applies new settings once the running sync has ended. `gitDir` stays until the hub restarts. */
+  public async reconfigure(config: VaultSyncConfig): Promise<void> {
+    while (this.current) await this.current;
+    if (this.stopped) return;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    // What was learnt about one repository says nothing about another.
+    if (config.remote !== this.config.remote || config.branch !== this.config.branch) {
+      this.forgetHistory();
+      this.state.lastSuccess = null;
+      this.lastAttempt = null;
+      this.ahead = 0;
+      this.behind = 0;
+    }
+    this.config = { ...config, gitDir: this.config.gitDir };
+    this.lastError = null;
+    this.held = null;
+    this.confirmed = null;
+    this.skipped.clear();
+    this.fingerprint = null;
+    this.dirtySince = null;
+    // Before startup has recovered and loaded the vault, it is startup that starts the sync.
+    if (this.started) this.start();
+  }
+
+  /** Another repository must get the vault as it is now, not the history pushed to the previous one. */
+  private forgetHistory(): void {
+    if (!fs.existsSync(path.join(this.gitDir, 'niu-vault-sync'))) return;
+    this.recover();
+    this.sanitizeRepo();
+    for (const ref of this.gitNow(['for-each-ref', '--format=%(refname)']).split('\n')) {
+      if (ref) this.gitNow(['update-ref', '-d', ref]);
+    }
+    this.writeState();
   }
 
   public status(): VaultSyncStatus {
@@ -688,9 +805,9 @@ export class VaultGitSync {
 
     // A file on one side and a folder on the other: merge-tree parks the file as `name~<commit>`.
     for (const rel of [...conflicted.keys()]) {
-      const match = new RegExp(`^([\\s\\S]+)~(${head}|${theirs})(?:_\\d+)?$`).exec(rel);
+      const match: RegExpExecArray | null = new RegExp(`^([\\s\\S]+)~(${head}|${theirs})(?:_\\d+)?$`).exec(rel);
       if (!match || ours.has(rel) || remote.has(rel)) continue;
-      const [, name, side] = match;
+      const [, name, side]: string[] = match;
       const file = (side === theirs ? remote : ours).get(name);
       if (!file) continue;
       conflicted.delete(rel);
@@ -869,7 +986,7 @@ export class VaultGitSync {
       todo.forEach((change, i) => {
         if (change.after) this.disk.stage(ops[i].staged!, change.content!, change.rel);
       });
-      this.writeJson(this.journalFile(), { vault: this.vaultDir, next, plan });
+      this.writeJson(this.journalFile(), { vault: this.vaultDir, branch: this.config.branch, next, plan });
       for (const op of ops) {
         if (!op.keep) continue;
         const discard = Boolean(op.staged) || !isNote(op.rel);
@@ -911,7 +1028,7 @@ export class VaultGitSync {
 
   /** Finishes or undoes a transaction a stopped hub left half way. Run before the hub reads the vault. */
   public recover(): void {
-    let journal: { vault: string; next: string; plan: Plan };
+    let journal: { vault: string; branch?: string; next: string; plan: Plan };
     try {
       journal = JSON.parse(fs.readFileSync(this.journalFile(), 'utf8'));
     } catch (err) {
@@ -920,7 +1037,7 @@ export class VaultGitSync {
     }
     if (journal.vault !== this.vaultDir) throw new Error('vault-sync: an unfinished sync belongs to another vault');
     this.sanitizeRepo();
-    const head = this.gitNow(['rev-parse', '--verify', '--quiet', `refs/heads/${this.config.branch}`], [1]);
+    const head = this.gitNow(['rev-parse', '--verify', '--quiet', `refs/heads/${journal.branch ?? this.config.branch}`], [1]);
     if (head === journal.next) {
       this.disk.discardStaged(journal.plan);
     } else {
