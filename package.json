@@ -2,7 +2,7 @@
   "name": "niu-heimar-ide",
   "version": "0.2.0",
   "private": true,
-  "description": "herdr-core powered Multi-LLM Agentic IDE with Worktrees, Routing, Skills, Obsidian Proposals Vault & Custom UI Plugins",
+  "description": "herdr-core powered Multi-LLM Agentic IDE with Worktrees, Routing, Skills, Notes and Proposals Vault & Custom UI Plugins",
   "workspaces": [
     "apps/hub",
     "apps/web"
