@@ -672,3 +672,15 @@ test('every copy must go to resolve a conflict, also while offline or turned off
   await off.stop();
   assert.deepEqual(e.reported(), []);
 });
+
+test('another repository gets the vault as it is now, without the earlier history', async (t) => {
+  const e = await env(t, { [NOTE]: text(), 'PERSONAL/Notes/old.md': 'deleted later\n' });
+  fs.rmSync(e.note('PERSONAL/Notes/old.md'));
+  await e.now();
+  const next = path.join(e.tmp, 'next.git');
+  e.git(e.tmp, 'init', '--quiet', '--bare', '--initial-branch=main', next);
+  await e.sync.reconfigure({ ...e.config, remote: next });
+  await e.now();
+  assert.equal(e.git(next, 'rev-list', '--count', 'main').trim(), '1');
+  assert.equal(e.git(next, 'log', '--all', '--format=%H', '--', 'PERSONAL/Notes/old.md').trim(), '');
+});

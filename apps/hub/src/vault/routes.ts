@@ -8,7 +8,7 @@ import { auditProjectDrift } from './driftAudit.js';
 import type { GitStalenessCache } from './staleness.js';
 import { memorySearchFilters, rememberMemory } from './mcp.js';
 import type { VaultRetrievalService } from './retrieval.js';
-import type { VaultGitSync } from './gitSync.js';
+import { saveVaultSyncConfig, type VaultGitSync } from './gitSync.js';
 import { hasPairedBrowser, pairingMode } from '../pairing.js';
 import { buildVaultBrief } from './brief.js';
 import { domainsCompatible, VaultConflictError, VaultError, type SessionInfo, type VaultService, type NoteDetail } from './service.js';
@@ -42,6 +42,8 @@ export function registerVaultRoutes(
     vault: VaultService;
     retrieval?: VaultRetrievalService;
     sync?: VaultGitSync;
+    /** Where the dashboard saves the sync settings. */
+    syncConfigFile?: string;
     staleness?: GitStalenessCache;
     projectName?: (projectId: string) => string | undefined;
     sessionInfo: (id: string) => SessionInfo | undefined;
@@ -549,6 +551,35 @@ export function registerVaultRoutes(
         return sync.syncNow();
       })
     );
+    const configFile = deps.syncConfigFile;
+    if (configFile) {
+      app.get<MemoryQuery>('/api/vault/sync/config', async ({ query }, reply) => run(reply, () => {
+        dashboardOnly(undefined, query);
+        reply.header('Cache-Control', 'no-store');
+        return sync.settings();
+      }));
+      app.put<MemoryPost>('/api/vault/sync/config', async (req, reply) =>
+        runAsync(reply, async () => {
+          const { body, query } = req;
+          // The remote decides where every note is sent, so this is a person's action.
+          if (pairingMode() === 'off') {
+            return reply.code(403).send({ error: 'Changing vault sync here needs browser pairing. Edit config/vault-sync.json instead.' });
+          }
+          if (!hasPairedBrowser(req)) {
+            return reply.code(401).send({ error: 'Pair this browser to change vault sync.', code: 'pairing_required' });
+          }
+          dashboardOnly(body, query);
+          let config;
+          try {
+            config = saveVaultSyncConfig(configFile, body ?? {}, vault.store.getVaultDir());
+          } catch (err) {
+            throw new VaultError(400, (err as Error).message);
+          }
+          await sync.reconfigure(config);
+          return sync.status();
+        })
+      );
+    }
     app.post<MemoryPost>('/api/vault/sync/confirm-deletes', async (req, reply) =>
       runAsync(reply, async () => {
         const { body, query } = req;

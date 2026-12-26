@@ -5,7 +5,6 @@ import {
   ChevronDown,
   ChevronRight,
   Check,
-  Database,
   Activity,
   BookOpen,
   ExternalLink,
@@ -48,7 +47,7 @@ export interface HealthcheckFixOptions {
   includeOptional: boolean;
 }
 
-export type SettingsTabId = 'look' | 'worktrees' | 'vaultsync' | 'machines' | 'alerts' | 'health' | 'updates' | 'privacy' | 'security';
+export type SettingsTabId = 'look' | 'worktrees' | 'machines' | 'alerts' | 'health' | 'updates' | 'privacy' | 'security';
 
 export interface SettingsViewProps {
   activeTab: SettingsTabId;
@@ -94,7 +93,6 @@ const SETTINGS_NAV: Array<{ id: SettingsTabId; label: string; icon: typeof Palet
   { id: 'look', label: 'Look', icon: Palette },
   { id: 'machines', label: 'Machines', icon: Server },
   { id: 'worktrees', label: 'Git Integration', icon: GitBranch },
-  { id: 'vaultsync', label: 'Vault Sync', icon: Database },
   { id: 'alerts', label: 'Alerts', icon: Bell },
   { id: 'health', label: 'Health Check', icon: Activity },
   { id: 'updates', label: 'Updates', icon: RefreshCw },
@@ -1076,9 +1074,9 @@ export function SettingsView({
                 </p>
                 <SkillsRepositorySettings t={t} onNotify={onNotify} />
               </section>
+              <VaultSyncSettings t={t} onNotify={onNotify} />
             </div>
           )}
-          {activeTab === 'vaultsync' && <VaultSyncSettings t={t} onNotify={onNotify} />}
           {activeTab === 'security' && <SecuritySettings t={t} />}
 
           {/* ======================== PRIVACY TAB ======================== */}
