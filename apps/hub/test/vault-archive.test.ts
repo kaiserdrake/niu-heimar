@@ -1,4 +1,4 @@
-/** Archiving: a move inside the domain that keeps everything about the note. */
+/** Archive/: a move inside the domain that keeps everything about the note. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test';
 import Fastify from 'fastify';
 import { forwardVaultEvents, registerVaultRoutes } from '../src/vault/routes.js';
 import { VaultService } from '../src/vault/service.js';
-import { PROJECTS, SESSIONS, doc, setup } from './vaultHelpers.js';
+import { PROJECTS, SESSIONS, archiveOnDisk, doc, setup } from './vaultHelpers.js';
 
 async function env(t: TestContext, files?: Record<string, string>) {
   const e = setup({ files, project: id => PROJECTS[id] });
@@ -44,9 +44,7 @@ test('archive and restore keep id, status, version, history, links and the file'
   const file = e.read(active);
   const history = e.vault.revisions(id);
 
-  const archived = await e.call('POST', `${one(id)}/archive`, { baseVersion: 2 });
-  assert.equal(archived.status, 200);
-  const a = archived.body.note;
+  const a = archiveOnDisk(e, id);
   assert.deepEqual(
     [a.id, a.relPath, a.folder, a.status, a.version, a.isProposal, a.archived, a.sessionIds],
     [id, `PERSONAL/Archive/${folder}/plan.md`, folder, 'approved', 2, true, true, ['s1']]
@@ -73,7 +71,7 @@ test('archive and restore keep id, status, version, history, links and the file'
 test('archived notes are left out of listings, tree groups and search', async (t) => {
   const e = await env(t);
   const id = e.propose('Hidden', { sessionId: 's1' }).id;
-  e.vault.archive(id);
+  archiveOnDisk(e, id);
   const listed = await e.call('GET', '/notes');
   assert.deepEqual(listed.body.notes, []);
   const tree = (await e.call('GET', '/tree?domain=PERSONAL&sessionId=s1')).body;
@@ -86,37 +84,27 @@ test('archived notes are left out of listings, tree groups and search', async (t
   assert.equal((await e.call('GET', `${one(id)}/revisions/1`)).status, 200);
 });
 
-test('refusals: stale version, edits while archived, wrong kind or state, unsorted', async (t) => {
-  const e = await env(t, { 'Loose/u.md': doc({ id: 'u', domain: 'nope', is_proposal: true }, 'x') });
+test('refusals: edits while archived, restore of a live note, no archive route', async (t) => {
+  const e = await env(t);
   const id = e.propose('Guard').id;
-  const stale = await e.call('POST', `${one(id)}/archive`, { baseVersion: 9 });
-  assert.deepEqual([stale.status, stale.body.current.id], [409, id]);
+  assert.equal((await e.call('POST', `${one(id)}/archive`, { baseVersion: 1 })).status, 404);
   assert.equal((await e.call('POST', `${one(id)}/restore`)).status, 409);
 
-  // A change on disk the hub has not seen yet also makes the version stale.
-  e.put('PERSONAL/Proposals/guard.md', e.read('PERSONAL/Proposals/guard.md') + '\nmore\n');
-  assert.equal((await e.call('POST', `${one(id)}/archive`, { baseVersion: 1 })).status, 409);
-  assert.ok(e.has('PERSONAL/Proposals/guard.md'));
-
-  e.vault.archive(id);
-  assert.equal((await e.call('POST', `${one(id)}/archive`)).status, 409);
+  archiveOnDisk(e, id);
   assert.equal((await e.call('PUT', one(id), { baseVersion: 2, markdown: 'no' })).status, 409);
   assert.equal((await e.call('POST', `${one(id)}/decision`, { status: 'approved', baseVersion: 1 })).status, 409);
   assert.equal((await e.call('POST', '/notes', { id, title: 't', markdown: 'no' })).status, 409);
-
-  const note = e.vault.create({ title: 'Plain', folder: '', domain: 'PERSONAL', isProposal: false });
-  assert.equal((await e.call('POST', `${one(note.id)}/archive`)).status, 400);
-  assert.equal(e.vault.detail('u').domain, 'UNASSIGNED');
-  assert.equal((await e.call('POST', `${one('u')}/archive`)).status, 400);
-  assert.equal((await e.call('POST', `${one('missing')}/archive`)).status, 404);
   assert.throws(() => e.vault.create({ title: 'x', folder: 'Archive/Proposals', domain: 'PERSONAL', isProposal: true }));
 });
 
-test('a taken path is never overwritten, on the way in or out', async (t) => {
+test('a taken path is never overwritten, on the way out of Archive', async (t) => {
   const e = await env(t, { 'PERSONAL/Archive/Proposals/dup.md': doc({ id: 'old', title: 'Old' }, 'old body') });
   const first = e.propose('Dup').id;
-  const a = e.vault.archive(first);
-  assert.equal(a.relPath, 'PERSONAL/Archive/Proposals/dup-2.md');
+  // Moved by hand, to a free name under Archive/.
+  e.put('PERSONAL/Archive/Proposals/dup-2.md', e.read('PERSONAL/Proposals/dup.md'));
+  fs.rmSync(path.join(e.vaultDir, 'PERSONAL/Proposals/dup.md'));
+  e.vault.ingestChanged(['PERSONAL/Proposals/dup.md', 'PERSONAL/Archive/Proposals/dup-2.md']);
+  assert.equal(e.vault.detail(first).relPath, 'PERSONAL/Archive/Proposals/dup-2.md');
   const second = e.propose('Dup').id;
   assert.notEqual(second, first);
   assert.equal(e.vault.detail(second).relPath, 'PERSONAL/Proposals/dup.md');
@@ -133,7 +121,7 @@ test('a taken path is never overwritten, on the way in or out', async (t) => {
 test('restore links the active session only when no earlier session exists', async (t) => {
   const e = await env(t);
   const restore = (id: string, sessionId?: string) => {
-    e.vault.archive(id);
+    archiveOnDisk(e, id);
     return e.vault.restore(id, sessionId).sessionIds;
   };
   const none = e.propose('None').id;
@@ -146,6 +134,21 @@ test('restore links the active session only when no earlier session exists', asy
     .prepare("INSERT INTO vault_note_links (note_id, session_id, kind, created_at) VALUES (?, 'dead', 'created', '')")
     .run(gone);
   assert.deepEqual(restore(gone, 's1'), ['dead', 's1']);
+});
+
+test('a proposal whose creating session is gone can be restored and approved', async (t) => {
+  const e = await env(t);
+  const id = e.propose('Orphan').id;
+  e.db.db
+    .prepare("INSERT INTO vault_note_links (note_id, session_id, kind, created_at) VALUES (?, 'dead', 'created', '')")
+    .run(id);
+  archiveOnDisk(e, id);
+  assert.equal((await e.call('POST', `${one(id)}/restore`)).status, 200);
+  const decision = { status: 'approved', baseVersion: 1 };
+  assert.equal((await e.call('POST', `${one(id)}/decision`, decision)).status, 409);
+  const approved = await e.call('POST', `${one(id)}/decision`, { ...decision, targetSessionId: 's1' });
+  assert.equal(approved.status, 200);
+  assert.equal(e.vault.detail(id).status, 'approved');
 });
 
 test('a manual move on disk counts as archiving and restoring', async (t) => {
@@ -169,7 +172,7 @@ test('a manual move on disk counts as archiving and restoring', async (t) => {
 test('archived state survives a restart and a rebuilt index', async (t) => {
   const e = await env(t);
   const id = e.propose('Persist').id;
-  e.vault.archive(id);
+  archiveOnDisk(e, id);
   e.db.db.exec('DELETE FROM vault_notes');
   const again = new VaultService(e.db, { settleMs: 0, vaultDir: e.vaultDir, sessionInfo: (s) => SESSIONS[s], log: () => {} });
   again.init();
@@ -187,7 +190,7 @@ test('delete requires a current version in the requested domain, including in ar
   const rejected = e.vault.setStatus(note.id, 'rejected', note.version);
   assert.equal((await remove(note.version + 1)).status, 409);
   assert.equal((await remove(rejected.version, 'WORK')).status, 403);
-  const archived = e.vault.archive(note.id, rejected.version);
+  const archived = archiveOnDisk(e, note.id);
   const original = e.read(archived.relPath);
   const result = await remove(archived.version);
   assert.equal(result.status, 200);
@@ -221,7 +224,7 @@ test('old paths after archive remove only unchanged returns and preserve diverge
   const n = e.propose('Offline');
   const rel = n.rel_path!;
   const raw = e.read(rel);
-  e.vault.archive(n.id);
+  archiveOnDisk(e, n.id);
   e.put(rel, raw);
   e.vault.reconcile();
   assert.equal(e.has(rel), false);

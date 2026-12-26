@@ -34,7 +34,13 @@ When a note is filed, or moved in the Notes view, its relative Markdown links (`
 `![x](Assets/x.png)`) are rewritten to keep naming the same files. Filed agent notes that link the
 moved note this way are updated too. Proposals are never rewritten. Links into a moved note from
 your own notes, proposals and wiki pages stay as written; the Notes view still finds a note by name.
-Archiving and restoring do not rewrite links.
+Moving a note into or out of `Archive/` does not rewrite links.
+
+## Archive
+
+The app never archives notes or proposals. A note is archived only when its file is under
+`Archive/`, moved there by hand or with git. Archiving a session leaves them in place. The desktop Notes view lists these in an **Archived** group, shown only when it is not
+empty. They are read-only until you choose **Restore**. Deleting a session keeps its proposals.
 
 ## Notes folders
 

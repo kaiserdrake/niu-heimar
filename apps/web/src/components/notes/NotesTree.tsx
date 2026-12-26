@@ -14,7 +14,6 @@ import {
   useNoteWindows,
 } from '../../lib/noteWindows';
 import {
-  archiveNote,
   createNote,
   createFolder,
   deleteNoteToTrash,
@@ -158,36 +157,8 @@ export function NoteStatusChip({ status, t }: { status: ProposalStatus; t: Theme
 }
 
 // ----------------------------------------------------------------------------
-// Archive
+// Restore from Archive/
 // ----------------------------------------------------------------------------
-
-/** Archives a proposal and closes its editor. Returns null when nothing was moved. */
-export async function archiveProposal(
-  note: NoteSummary,
-  notify: (message: string, kind?: ToastItem['kind']) => void
-): Promise<NoteDetail | null> {
-  const unsaved = () => {
-    if (!hasUnsavedDraft(note.id)) return false;
-    notify(`${note.title} has an unsaved draft. Save or discard it before archiving.`, 'error');
-    return true;
-  };
-  if (unsaved()) return null;
-  try {
-    const next = await archiveNote(note.id, note.version);
-    // Typing may have started while the request was out; that window stays, read-only.
-    if (!hasUnsavedDraft(note.id)) closeNoteWindow(note.id);
-    notify(`Archived ${next.title}`, 'success');
-    return next;
-  } catch (err) {
-    notify(
-      err instanceof NoteConflictError
-        ? `${note.title} changed. Review the newest version first.`
-        : `Could not archive: ${err instanceof Error ? err.message : String(err)}`,
-      'error'
-    );
-    return null;
-  }
-}
 
 export async function restoreProposal(
   note: NoteSummary,
@@ -955,12 +926,6 @@ export function NotesTree({
           action('rejected', 'Reject', t.red),
         ],
       });
-      if (note.domain !== 'UNASSIGNED') {
-        groups.push({
-          id: 'archive',
-          items: [{ id: 'archive', label: 'Archive', onSelect: () => void archiveProposal(note, notify).then(reload) }],
-        });
-      }
     }
     // Delete uses the note's own domain, so a WORK note listed in a PERSONAL session can be deleted too.
     if (note.domain !== 'UNASSIGNED') {

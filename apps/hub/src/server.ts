@@ -2645,7 +2645,6 @@ app.patch<{ Params: { id: string }; Body: { archived?: boolean } }>(
     const updated = db.updateSessionStatus(sess.id, archived ? 'archived' : 'active', event?.capturedAt);
     if (!updated) return reply.code(404).send({ error: 'Session not found' });
     if (event) {
-      vault.archiveSessionProposals(sess.id);
       wikiJobs.publishSession(event);
     }
     emitEvent('session:updated', updated);
@@ -2704,11 +2703,6 @@ app.delete<{
     attachments.deleteSessionAttachments(sess.id);
   } catch (err) {
     app.log.warn({ err, sessionId: sess.id }, 'Could not clean up session attachments');
-  }
-  try {
-    if (usesVault(sess)) vault.deleteSessionProposals(sess.id);
-  } catch (err) {
-    app.log.warn({ err, sessionId: sess.id }, 'Could not delete session proposals');
   }
   db.deleteSession(sess.id);
   if (isRemoteSession(sess)) {

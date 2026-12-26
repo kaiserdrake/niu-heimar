@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import Fastify from 'fastify';
 import { forwardVaultEvents, registerVaultRoutes } from '../src/vault/routes.js';
-import { PROJECTS, SESSIONS, doc, setup } from './vaultHelpers.js';
+import { archiveOnDisk, PROJECTS, SESSIONS, doc, setup } from './vaultHelpers.js';
 
 async function env(t: TestContext, extra: Partial<Parameters<typeof registerVaultRoutes>[1]> = {}) {
   const e = setup({ project: id => PROJECTS[id] });
@@ -328,7 +328,7 @@ test('move and recursive rename keep proposal identity through watcher replay', 
   assert.equal(e.sent.length, count);
   assert.deepEqual(e.vault.detail('a'), { ...before, relPath, folder: 'New/Deep' });
   assert.deepEqual(e.vault.revisions('a'), history);
-  e.vault.archive('a');
+  archiveOnDisk(e, 'a');
   assert.equal((await e.call('PATCH', move, { folder })).status, 409);
 });
 
@@ -579,7 +579,7 @@ test('status and disk changes clear stamps, approved, conflicted, archived and m
   e.db.db.prepare('UPDATE vault_notes SET conflict = 1 WHERE id = ?').run(n.id);
   assert.equal((await auto(3, 'external')).status, 409);
   e.db.db.prepare('UPDATE vault_notes SET conflict = 0 WHERE id = ?').run(n.id);
-  e.vault.archive(n.id, 3);
+  archiveOnDisk(e, n.id);
   assert.equal((await auto(3, 'external')).status, 409);
   const restored = e.vault.restore(n.id);
   fs.unlinkSync(e.vaultDir + '/' + restored.relPath);

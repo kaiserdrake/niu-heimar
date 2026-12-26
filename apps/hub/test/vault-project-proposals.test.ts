@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { parseNote } from '../src/vault/frontmatter.js';
 import { VaultService } from '../src/vault/service.js';
 import { refreshWikiPages } from '../src/vault/wikiPage.js';
-import { doc, PROJECTS, SESSIONS, setup } from './vaultHelpers.js';
+import { archiveOnDisk, doc, PROJECTS, SESSIONS, setup } from './vaultHelpers.js';
 
 const project = PROJECTS.p1;
 const intake = 'PERSONAL/Proposals/plan.md';
@@ -102,7 +102,7 @@ test('a legacy proposal restored from Trash is filed, with its properties and id
   assert.deepEqual([restored.id, restored.relPath, restored.version], ['plan', filed, 1]);
   assert.equal(parseNote(e.read(filed)).meta.custom, 'keep');
   assert.equal(e.has(trashPath), false);
-  const archived = e.vault.archive('plan');
+  const archived = archiveOnDisk(e, 'plan');
   assert.equal(archived.relPath, filed.replace('PERSONAL/', 'PERSONAL/Archive/'));
   assert.equal(e.vault.restore('plan').relPath, filed);
 });

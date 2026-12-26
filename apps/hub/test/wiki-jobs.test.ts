@@ -106,7 +106,6 @@ test('archive copy waits for the lifecycle transition, replay is idempotent, and
   assert.deepEqual(e.states(), [['captured', 0]]);
   assert.equal(e.prompts.length, 0);
   e.db.updateSessionStatus(session.id, 'archived', archive.capturedAt);
-  e.vault.archiveSessionProposals(session.id);
   e.jobs.publishSession(archive);
   e.jobs.publishSession(archive);
   await e.jobs.poll();

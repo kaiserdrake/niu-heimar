@@ -72,3 +72,13 @@ export function doc(meta: Record<string, unknown>, body: string): string {
   const head = Object.entries(meta).map(([k, v]) => `${k}: ${JSON.stringify(v)}`);
   return ['---', ...head, '---', '', body, ''].join('\n');
 }
+
+/** Moves a note into Archive/ on disk, as a person or git would. */
+export function archiveOnDisk({ vault, vaultDir }: { vault: VaultService; vaultDir: string }, id: string) {
+  const from = vault.detail(id).relPath;
+  const to = from.replace('/', '/Archive/');
+  fs.mkdirSync(path.dirname(path.join(vaultDir, to)), { recursive: true });
+  fs.renameSync(path.join(vaultDir, from), path.join(vaultDir, to));
+  vault.ingestChanged([from, to]);
+  return vault.detail(id);
+}
