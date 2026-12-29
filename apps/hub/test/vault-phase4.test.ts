@@ -26,8 +26,8 @@ test('Built-in vault MCP binds every tool to the stored domain', async t => {
   const github = resolveMcpName('github')!;
   const notebook = { id: 'notebooklm-mcp', name: 'Notebook', description: '', createdAt: '',
     transport: 'stdio' as const, enabled: true, workAllowed: true };
-  const candidates = [github, notebook, resolveMcpName('obsidian-vault-mcp')!];
-  assert.deepEqual(candidates.filter(m => isMcpAllowedInDomain(m, 'WORK')).map(m => m.id), ['obsidian-vault-mcp']);
+  const candidates = [github, notebook, resolveMcpName('vault-mcp')!];
+  assert.deepEqual(candidates.filter(m => isMcpAllowedInDomain(m, 'WORK')).map(m => m.id), ['vault-mcp']);
   assert.ok(isMcpAllowedInDomain(github, 'PERSONAL'));
   assert.ok(isMcpAllowedInDomain(github, 'EXTRAS'));
   assert.equal(checkCommandGuard('gh auth status', { domain: 'WORK' } as ProjectConfig).allowed, false);
@@ -164,7 +164,7 @@ test('agent vault URL survives route and database reopen until the agent is remo
   const launch = buildMcpLaunch({ provider: run.provider, role: run.role, sessionId: run.session_id }, first.manager);
   launch.bind(run);
   const config = launch.args[launch.args.indexOf('--mcp-config') + 1];
-  const url = new URL(JSON.parse(fs.readFileSync(config, 'utf8')).mcpServers['obsidian-vault-mcp'].url);
+  const url = new URL(JSON.parse(fs.readFileSync(config, 'utf8')).mcpServers['vault-mcp'].url);
   const ping = { method: 'POST' as const, url: url.pathname, payload: { id: 1, method: 'ping' } };
   assert.equal((await first.app.inject(ping)).statusCode, 200);
   const token = fs.readFileSync(path.join(path.dirname(config), 'agent.header'), 'utf8').trim().split(' ')[1];
@@ -184,7 +184,7 @@ test('agent vault URL survives route and database reopen until the agent is remo
     await second.manager.reconcile(async () => [{ address: 't3', labels: { session: 'w1' }, state: 'live' }]);
     assert.equal(second.access.authenticate(token).run_id, run.id);
     assert.equal((await second.app.inject(ping)).statusCode, 200);
-    assert.ok(second.manager.status(run).mcpBuiltins.includes('obsidian-vault-mcp'));
+    assert.ok(second.manager.status(run).mcpBuiltins.includes('vault-mcp'));
     await second.manager.reconcile(async () => []);
     assert.throws(() => second.access.authenticate(token));
     assert.equal((await second.app.inject(ping)).statusCode, 404);

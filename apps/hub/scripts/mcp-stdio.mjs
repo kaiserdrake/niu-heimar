@@ -46,7 +46,8 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     let url = endpoint;
     if (endpoint === 'vault') {
       const config = JSON.parse(await readFile(path.join(dir, 'builtins.json'), 'utf8'));
-      url = config.mcpServers['obsidian-vault-mcp'].url;
+      // Agents launched before the rename have the old key.
+      url = (config.mcpServers['vault-mcp'] ?? config.mcpServers['obsidian-vault-mcp']).url;
     } else {
       headers['x-niu-agent-token'] = (await header()).replace(/^x-niu-agent-token:\s*/i, '');
     }

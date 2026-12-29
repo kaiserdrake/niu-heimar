@@ -24,7 +24,7 @@ function fixture(t: TestContext) {
 test('migration preserves ids, parses quoted arguments and is stable on reload', t => {
   const { dir, file } = fixture(t);
   fs.writeFileSync(file, JSON.stringify({ servers: [
-    { id: 'github' }, { id: 'obsidian-vault-mcp' },
+    { id: 'github' }, { id: 'vault-mcp' },
     { id: 'notebooklm-mcp', name: 'Notebook', transport: 'stdio', workAllowed: true,
       command: 'npx -y "two words" \'\' escaped\\ space' },
     { id: 'mcp-1234', name: 'FAQ', transport: 'http', command: 'https://example.org/mcp' },

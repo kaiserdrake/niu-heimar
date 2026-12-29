@@ -2086,7 +2086,7 @@ export default function App() {
   const skillsForActiveDomain = useMemo(() => {
     const allowed = (id: unknown) => {
       if (typeof id !== 'string') return false;
-      if (directorySession && id === 'obsidian-vault-mcp') return false;
+      if (directorySession && id === 'vault-mcp') return false;
       const builtin = mcpBuiltins.find(b => b.id === id);
       if (builtin) return builtin.domains.includes(activeDomain);
       const connection = mcpServers.find(m => m.id === id) ?? mcpServers.find(m => m.name === id);

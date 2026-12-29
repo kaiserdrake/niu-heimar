@@ -1,4 +1,4 @@
-import { resolveMcpName } from '../mcp/builtins.js';
+import { canonicalMcpId, resolveMcpName } from '../mcp/builtins.js';
 import { isMap, parseDocument, stringify as yamlStringify } from 'yaml';
 import { isMcpAllowedInDomain } from '../guard.js';
 import type { DomainName, McpServerConfig } from '../types.js';
@@ -219,7 +219,7 @@ export function parseSkillMarkdown(raw: string, expectedDirName?: string): Parse
   }
 
   const rawMcps = Array.isArray(meta.required_mcps) ? meta.required_mcps : [];
-  const requiredMcps = [...new Set(rawMcps.map((m) => String(m).trim()).filter(Boolean))];
+  const requiredMcps = [...new Set(rawMcps.map((m) => canonicalMcpId(String(m).trim())).filter(Boolean))];
 
   const enabled = typeof meta.enabled === 'boolean' ? meta.enabled : true;
   const updatedAt =

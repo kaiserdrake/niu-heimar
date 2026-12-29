@@ -4327,6 +4327,8 @@ async function runOneShotAgentPrompt(
   const run = execAsync(cmd, args, {
     cwd: launch.cwd,
     timeout: timeoutMs,
+    // `opencode run` can catch SIGTERM and stay alive, so the request and its fallback would never finish.
+    killSignal: 'SIGKILL',
     maxBuffer: 4 * 1024 * 1024,
     env,
   });
