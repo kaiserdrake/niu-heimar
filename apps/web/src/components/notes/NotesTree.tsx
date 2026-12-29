@@ -273,6 +273,18 @@ export interface NoteTreeData {
   domains: DomainName[];
 }
 
+const changedViews = new Map<string, ViewState>();
+const treeStateListeners = new Set<() => void>();
+const subscribeTreeState = (listener: () => void) => {
+  treeStateListeners.add(listener);
+  return () => {
+    treeStateListeners.delete(listener);
+  };
+};
+const emitTreeState = () => {
+  for (const listener of treeStateListeners) listener();
+};
+
 /**
  * The saved view for one surface and session domain. A saved scope or domain choice that this context
  * cannot honour is shown as the best available one; the saved data is kept.
@@ -280,12 +292,10 @@ export interface NoteTreeData {
 export function useNotesView(surface: NotesSurface, domain: DomainName, sessionId?: string) {
   const ctx = { ...membershipContext(sessionId), domain };
   const viewId = `${surface}:${domain}`;
-  const [saved, setSaved] = useState(() => ({ id: viewId, view: loadView(surface, domain, ctx) }));
-  let savedView = saved.view;
-  if (saved.id !== viewId) {
-    savedView = loadView(surface, domain, ctx);
-    setSaved({ id: viewId, view: savedView });
-  }
+  // Shared, so a tree that stays mounted while hidden follows changes made in another one.
+  const changed = useSyncExternalStore(subscribeTreeState, () => changedViews.get(viewId));
+  const loaded = useMemo(() => loadView(surface, domain, ctx), [viewId]);
+  const savedView = changed ?? loaded;
   const scope = effectiveScope(savedView.scope, ctx);
   const domains = effectiveDomains(savedView.domains, domain);
   const view: ViewState = { ...savedView, scope, domains };
@@ -295,8 +305,9 @@ export function useNotesView(surface: NotesSurface, domain: DomainName, sessionI
       scope: next.scope === scope ? savedView.scope : next.scope,
       domains: sameDomains(next.domains, domains) ? savedView.domains : next.domains,
     };
-    setSaved({ id: viewId, view: keep });
+    changedViews.set(viewId, keep);
     saveView(surface, domain, keep);
+    emitTreeState();
   };
   return { view, changeView, domains };
 }
@@ -397,6 +408,10 @@ const fixedName = (path: string) => protectedFolder(path) || /^Wiki\/Projects\/[
 
 const OPEN_KEY = 'niu:notes:treeOpen';
 
+/** The expanded folders, shared by every tree. */
+let sharedOpenMap: Record<string, boolean> | undefined;
+const getOpenMap = () => (sharedOpenMap ??= loadOpenMap());
+
 function loadOpenMap(): Record<string, boolean> {
   try {
     const parsed = JSON.parse(localStorage.getItem(OPEN_KEY) || '{}') as Record<string, boolean>;
@@ -436,7 +451,7 @@ export function NotesTree({
   onSelect: (id: string) => void;
   /** Enter key. */
   onRead: (id: string) => void;
-  onOpenInNotes: (id: string, compare?: boolean) => void;
+  onOpenInNotes: (id: string, compare?: 'previous') => void;
   onInsertReference: (text: string) => void;
   onOpenProposalSession?: (sessionId?: string | null) => void;
   draftRequest?: NoteDraftRequest | null;
@@ -456,11 +471,11 @@ export function NotesTree({
   const bookmarks = useBookmarkedNotes(domain);
   const primaryBookmarkId = usePrimaryBookmarkedNote(domain);
   const bookmarkedIds = useMemo(() => new Set(bookmarks), [bookmarks]);
-  const [query, setQuery] = useSessionFilter(`notes:query:${surface}:${domain}`, sessionId, '');
+  const [query, setQuery] = useSessionFilter(`notes:query:${domain}`, sessionId, '');
   const [hits, setHits] = useState<{ tree: MergedTree; key: string; ids: Set<string>; failed: DomainName[] }>();
   // Archived notes are always listed in their own group, collapsed until opened.
   const showArchive = true;
-  const [openMap, setOpenMap] = useState<Record<string, boolean>>(loadOpenMap);
+  const openMap = useSyncExternalStore(subscribeTreeState, getOpenMap);
   const [focusKey, setFocusKey] = useState('');
   /** The row a keyboard-opened menu came from: Escape and a chosen action hand focus back to it. */
   const menuOrigin = useRef<HTMLElement | null>(null);
@@ -567,15 +582,13 @@ export function NotesTree({
       setResultOpen((prev) => ({ ...prev, [key]: open }));
       return;
     }
-    setOpenMap((prev) => {
-      const next = { ...prev, [key]: open };
-      try {
-        localStorage.setItem(OPEN_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
+    sharedOpenMap = { ...getOpenMap(), [key]: open };
+    try {
+      localStorage.setItem(OPEN_KEY, JSON.stringify(sharedOpenMap));
+    } catch {
+      // ignore
+    }
+    emitTreeState();
   };
 
   const tabKey = rows.some((r) => r.key === focusKey)
@@ -832,7 +845,7 @@ export function NotesTree({
         items: [
           {
             id: 'edit',
-            label: note.archived ? 'Edit (restore first)' : 'Edit',
+            label: note.archived ? 'Quick Edit (restore first)' : 'Quick Edit',
             shortcut: 'E',
             disabled: note.archived,
             onSelect: () => openNoteEditor(note.id, undefined, { preview: false }),
@@ -845,22 +858,22 @@ export function NotesTree({
             label: bookmarkedIds.has(note.id) ? 'Remove bookmark' : 'Bookmark',
             onSelect: () => {
               const added = toggleBookmarkedNote(note.id);
-              notify(added ? `Bookmarked ${note.title}. Ctrl+Space, * shows bookmarks. Ctrl+Space, ? opens Quick Edit.` : 'Bookmark removed');
+              notify(added ? `Bookmarked ${note.title}. Ctrl+Space, * shows bookmarks. Ctrl+Space, ? opens the (?) shortcut.` : 'Bookmark removed');
             },
           },
           ...(bookmarkedIds.has(note.id) && note.id !== primaryBookmarkId ? [{
             id: 'quick-edit',
-            label: 'Set as Quick Edit (?)',
+            label: 'Set as (?) shortcut',
             onSelect: () => {
               setPrimaryBookmarkedNote(note.id);
-              notify(`Quick Edit (?) set to ${note.title}. Ctrl+Space, ? opens it.`);
+              notify(`(?) shortcut set to ${note.title}. Ctrl+Space, ? opens it.`);
             },
           }] : []),
           {
             id: 'compare',
-            label: 'Compare with previous',
+            label: 'View Changes',
             disabled: !canCompare(note),
-            onSelect: () => onOpenInNotes(note.id, true),
+            onSelect: () => onOpenInNotes(note.id, 'previous'),
           },
         ],
       },
@@ -1261,8 +1274,12 @@ export function NotesTree({
               key={row.key}
               {...common}
               aria-selected={selected}
-              onClick={() => onSelect(n.id)}
-              onDoubleClick={() => n.archived
+              onClick={() => {
+                onSelect(n.id);
+                // The Notes view's own tree already shows the selection; other trees go there.
+                if (surface === 'sidebar') onRead(n.id);
+              }}
+              onDoubleClick={surface === 'sidebar' ? undefined : () => n.archived
                 ? onRead(n.id)
                 : openNoteEditor(n.id, undefined, { preview: !bookmarkedIds.has(n.id) })}
               onContextMenu={(e) => {
@@ -1305,9 +1322,9 @@ export function NotesTree({
                 <span title="Current session" className="text-[10px] shrink-0" style={{ color: t.cyan }}>S</span>
               )}
               {bookmarkedIds.has(n.id) && (
-                <span className="shrink-0" title={primary ? 'Quick Edit bookmark (Ctrl+Space, ?)' : 'Bookmarked (Ctrl+Space, *)'}>
+                <span className="shrink-0" title={primary ? '(?) shortcut (Ctrl+Space, ?)' : 'Bookmarked (Ctrl+Space, *)'}>
                   <Bookmark className="w-3 h-3" style={{ color: primary ? t.cyan : t.textMuted }}
-                    fill={primary ? 'currentColor' : 'none'} aria-label={primary ? 'Quick Edit bookmark' : 'Bookmarked'} />
+                    fill={primary ? 'currentColor' : 'none'} aria-label={primary ? '(?) shortcut' : 'Bookmarked'} />
                 </span>
               )}
               {(n.conflict || n.domain === 'UNASSIGNED') && (

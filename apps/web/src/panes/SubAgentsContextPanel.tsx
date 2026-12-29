@@ -143,7 +143,7 @@ export function SubAgentsContextPanel({
   onModeChange: (mode: string) => void;
   domain: DomainName;
   projectId?: string;
-  onOpenInNotes: (noteId: string, compare?: boolean) => void;
+  onOpenInNotes: (noteId: string, compare?: 'previous') => void;
   onInsertReference: (text: string) => void;
   onOpenProposalSession?: (sessionId?: string | null) => void;
   mcpServers?: McpServerConfig[];

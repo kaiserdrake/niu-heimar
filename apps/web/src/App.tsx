@@ -136,7 +136,6 @@ import { LAYOUT_CAPACITY } from './components/TuiLayoutIcons';
 import { ProjectBadge } from './components/ProjectBadge';
 import { SubAgentsContextPanel } from './panes/SubAgentsContextPanel';
 import { RIGHT_SIDEBAR_WIDTH } from './lib/layout';
-import { NotesSidebar } from './components/notes/NotesSidebar';
 import { PtySidebar } from './components/PtySidebar';
 import type { PtyCommandAction, PtyCommandHandle } from './views/PtyView';
 import { emitPtyChanged, usePtySessions, type PtyChangedPayload } from './hooks/usePtySessions';
@@ -511,7 +510,6 @@ export default function App() {
     localStorage.getItem('niu:layout') === 'focus' ? 'focus' : 'default'
   );
   const [rightOpen, setRightOpen] = useState(true);
-  const [pageNotesOpen, setPageNotesOpen] = useState(() => window.innerWidth >= 1280);
   const [panelMode, setPanelMode] = useState('agents');
 
   const [machines, setMachines] = useState<WorkspaceMachine[]>([]);
@@ -3759,7 +3757,7 @@ export default function App() {
   };
 
   // Focus mode closes both sidebars on entry and restores them on exit. Either can still be
-  // opened by hand meanwhile. Declared before the Diff effect, which may reopen the right one.
+  // opened by hand meanwhile.
   const sidebarsRef = useRef({ left: leftOpen, right: rightOpen });
   sidebarsRef.current = { left: leftOpen, right: rightOpen };
   const layoutRef = useRef(layout);
@@ -3775,20 +3773,6 @@ export default function App() {
       setRightOpen(before.right);
     };
   }, [layout]);
-
-  // The Diff view borrows the sidepanel for Files, and hands it back as it was on leaving.
-  const panelRef = useRef({ mode: panelMode, open: rightOpen });
-  panelRef.current = { mode: panelMode, open: rightOpen };
-  useEffect(() => {
-    if (!inDiffView) return;
-    const before = panelRef.current;
-    setPanelMode('files');
-    setRightOpen(true);
-    return () => {
-      setPanelMode(before.mode);
-      setRightOpen(before.open && layoutRef.current !== 'focus');
-    };
-  }, [inDiffView]);
 
   const switchView = async (next: ViewId) => {
     setWorkspaceProjectId('');
@@ -3993,7 +3977,7 @@ export default function App() {
     {
       id: 'n-bookmark-quick',
       label: '/note quick',
-      desc: 'Open Quick Edit bookmark in floating editor (Ctrl+Space, ?)',
+      desc: 'Open the (?) shortcut note in floating editor (Ctrl+Space, ?)',
       run: openQuickBookmarkedNote,
     },
     {
@@ -4287,6 +4271,74 @@ export default function App() {
       )}
     </>
   );
+
+  /** The right sidebar, the same on every page that shows one. */
+  const renderRightPanel = (insertReference: (text: string) => void = insertIntoPrompt) => {
+    const subWorkers = agents.filter((a) => a.role !== 'orchestrator');
+    const resolvedSlots = resolvePtySlotWorkers(subWorkers, ptySlots);
+    const resolvedSlotIds: [string | null, string | null] = [
+      resolvedSlots.find((s) => s.slotIndex === 0)?.worker.herdr_id || null,
+      resolvedSlots.find((s) => s.slotIndex === 1)?.worker.herdr_id || null,
+    ];
+    return (
+      <aside ref={floatInsetRef.right} className="shrink-0 overflow-hidden" style={{ width: RIGHT_SIDEBAR_WIDTH }}>
+        <SubAgentsContextPanel
+          sessions={vaultSessions}
+          leadWaiting={sessionAttention[activeSessionId]?.waiting}
+          ptySlots={ptySlots}
+          resolvedSlotIds={resolvedSlotIds}
+          onAssignSlot={(slotIdx, hid) => {
+            setPtySlots((prev) => {
+              if (!hid) return slotIdx === 0 ? [null, prev[1]] : [prev[0], null];
+              if (slotIdx === 0) return [hid, prev[1] === hid ? null : prev[1]];
+              return [prev[0] === hid ? null : prev[0], hid];
+            });
+            if (hid) {
+              setActiveHerdrId(hid);
+              setSelectedNodeId(hid);
+            }
+          }}
+          agents={workspaceProject ? [] : agents}
+          edges={workspaceProject ? [] : edges}
+          selectedNodeId={selectedNodeId}
+          activeHerdrId={currentAgent?.herdr_id || 't1'}
+          onSelectNode={setSelectedNodeId}
+          onFocusAgentTui={(hid) => openAgentInTui(hid)}
+          onSteerAgent={(id, text, attachments) => handleSteerAgent(id, text, false, attachments)}
+          onOpenSpawn={() => setSpawnModalOpen(true)}
+          titleAlert={titleAlert}
+          alertPanel={alert?.panel}
+          onTriggerTitleAlert={(panel, title) => setTitleAlert({ panel, title, session: activeSessionId })}
+          onClearTitleAlert={() => setTitleAlert(null)}
+          onClose={() => setRightOpen(false)}
+          sessionId={panelSessionId}
+          notesSessionId={notesSessionId}
+          notify={notify}
+          filesDirtySeq={filesDirtySeq}
+          mode={panelMode}
+          onModeChange={setPanelMode}
+          domain={activeDomain}
+          projectId={activeProject?.id}
+          onOpenInNotes={(noteId, compare) => openNotesView({ noteId, compare })}
+          onInsertReference={insertReference}
+          onOpenProposalSession={openProposalSession}
+          onOpenFile={(path) => {
+            if (activeNav === 'workspace' && activeView === 'diff') setDiffReveal({ sessionId: activeSessionId, path });
+          }}
+          onInsertPath={(path) => {
+            // "@./" marks a file reference, and keeps it distinct from an "@model" mention.
+            const ref = /\s/.test(path) ? `@"./${path}"` : `@./${path}`;
+            setPromptValue((prev) => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${ref} `);
+            setActiveNav('workspace');
+            setActiveView('chat');
+          }}
+          mcpServers={mcpServers}
+          agentMcps={sessionMcpState.agents}
+          t={t}
+        />
+      </aside>
+    );
+  };
 
   return (
     <PluginProvider runtime={runtime}>
@@ -6119,6 +6171,9 @@ export default function App() {
                   setSelectedAutomationId(id);
                   setActiveNav('automation');
                 }}
+                rightOpen={rightOpen}
+                onToggleRight={() => setRightOpen((o) => !o)}
+                renderRightPanel={renderRightPanel}
                 onOpenVaultNote={(noteId) => openNotesView({ noteId })}
                 onNotify={flashPill}
                 fontSize={fontSize}
@@ -6725,88 +6780,13 @@ export default function App() {
             )}
           </main>
 
-          {rightOpen && (() => {
-            const subWorkers = agents.filter((a) => a.role !== 'orchestrator');
-            const resolvedSlots = resolvePtySlotWorkers(subWorkers, ptySlots);
-            const resolvedSlotIds: [string | null, string | null] = [
-              resolvedSlots.find((s) => s.slotIndex === 0)?.worker.herdr_id || null,
-              resolvedSlots.find((s) => s.slotIndex === 1)?.worker.herdr_id || null,
-            ];
-            return (
-              <aside ref={floatInsetRef.right} className="shrink-0 overflow-hidden" style={{ width: RIGHT_SIDEBAR_WIDTH }}>
-                <SubAgentsContextPanel
-                  sessions={vaultSessions}
-                  leadWaiting={sessionAttention[activeSessionId]?.waiting}
-                  ptySlots={ptySlots}
-                  resolvedSlotIds={resolvedSlotIds}
-                  onAssignSlot={(slotIdx, hid) => {
-                    setPtySlots((prev) => {
-                      if (!hid) return slotIdx === 0 ? [null, prev[1]] : [prev[0], null];
-                      if (slotIdx === 0) return [hid, prev[1] === hid ? null : prev[1]];
-                      return [prev[0] === hid ? null : prev[0], hid];
-                    });
-                    if (hid) {
-                      setActiveHerdrId(hid);
-                      setSelectedNodeId(hid);
-                    }
-                  }}
-                  agents={workspaceProject ? [] : agents}
-                  edges={workspaceProject ? [] : edges}
-                  selectedNodeId={selectedNodeId}
-                  activeHerdrId={currentAgent?.herdr_id || 't1'}
-                  onSelectNode={setSelectedNodeId}
-                  onFocusAgentTui={(hid) => openAgentInTui(hid)}
-                  onSteerAgent={(id, text, attachments) => handleSteerAgent(id, text, false, attachments)}
-                  onOpenSpawn={() => setSpawnModalOpen(true)}
-                  titleAlert={titleAlert}
-                  alertPanel={alert?.panel}
-                  onTriggerTitleAlert={(panel, title) => setTitleAlert({ panel, title, session: activeSessionId })}
-                  onClearTitleAlert={() => setTitleAlert(null)}
-                  onClose={() => setRightOpen(false)}
-                  sessionId={panelSessionId}
-                  notesSessionId={notesSessionId}
-                  notify={notify}
-                  filesDirtySeq={filesDirtySeq}
-                  mode={panelMode}
-                  onModeChange={setPanelMode}
-                  domain={activeDomain}
-                  projectId={activeProject?.id}
-                  onOpenInNotes={(noteId, compare) => openNotesView({ noteId, compare })}
-                  onInsertReference={insertIntoPrompt}
-                  onOpenProposalSession={openProposalSession}
-                  onOpenFile={(path) => {
-                    if (activeNav === 'workspace' && activeView === 'diff') setDiffReveal({ sessionId: activeSessionId, path });
-                  }}
-                  onInsertPath={(path) => {
-                    // "@./" marks a file reference, and keeps it distinct from an "@model" mention.
-                    const ref = /\s/.test(path) ? `@"./${path}"` : `@./${path}`;
-                    setPromptValue((prev) => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${ref} `);
-                    setActiveNav('workspace');
-                    setActiveView('chat');
-                  }}
-                  mcpServers={mcpServers}
-                  agentMcps={sessionMcpState.agents}
-                  t={t}
-                />
-              </aside>
-            );
-          })()}
+          {rightOpen && renderRightPanel()}
           </>
           )}
         </div>
       )}
 
-      {!isMobile && hasPageNotes && pageNotesOpen && (
-        <NotesSidebar
-          domain={activeDomain}
-          sessionId={notesSessionId || undefined}
-          onClose={() => setPageNotesOpen(false)}
-          onOpenNote={(noteId) => openNotesView({ noteId })}
-          onInsertReference={insertIntoPrompt}
-          notify={flashPill}
-          t={t}
-        />
-      )}
+      {!isMobile && hasPageNotes && rightOpen && renderRightPanel()}
 
       {!isMobile && (
         <NoteWindowLayer activeDomain={activeDomain} sessionId={activeSessionId || undefined} notifyError={notifyError} t={t} fontSize={fontSize} fontFamily={activeFontStack} />
@@ -6866,7 +6846,7 @@ export default function App() {
                 acceptAdeSuggestion();
                 return;
               }
-              // `?` opens the assigned Quick Edit bookmark in the floating editor.
+              // `?` opens the assigned (?) shortcut note in the floating editor.
               if (query === '?') {
                 setPaletteOpen(false);
                 openQuickBookmarkedNote();
@@ -7362,21 +7342,7 @@ export default function App() {
               </kbd>
             </button>
 
-            {hasPageNotes && (
-              <button
-                type="button"
-                onClick={() => setPageNotesOpen((o) => !o)}
-                className="p-1 rounded shrink-0 niu-hover-surface transition-colors"
-                style={{ color: pageNotesOpen ? t.textPrimary : t.textSecondary }}
-                title={pageNotesOpen ? 'Hide Notes sidebar' : 'Show Notes sidebar'}
-                aria-label={pageNotesOpen ? 'Hide Notes sidebar' : 'Show Notes sidebar'}
-                aria-pressed={pageNotesOpen}
-              >
-                <PanelRight className="w-3.5 h-3.5" />
-              </button>
-            )}
-
-            {activeNav === 'workspace' && (
+            {(activeNav === 'workspace' || hasPageNotes) && (
               <>
                 <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: t.borderSubtle }} />
                 <button
@@ -7384,8 +7350,8 @@ export default function App() {
                   onClick={() => setRightOpen((o) => !o)}
                   className="p-1 rounded shrink-0 niu-hover-surface transition-colors"
                   style={{ color: rightOpen ? t.textPrimary : t.textSecondary }}
-                  title={rightOpen ? 'Hide agents panel' : 'Show agents panel'}
-                  aria-label={rightOpen ? 'Hide agents panel' : 'Show agents panel'}
+                  title={rightOpen ? 'Hide side panel' : 'Show side panel'}
+                  aria-label={rightOpen ? 'Hide side panel' : 'Show side panel'}
                   aria-pressed={rightOpen}
                 >
                   <PanelRight className="w-3.5 h-3.5" />

@@ -223,8 +223,8 @@ function BookmarksPaletteList({
               Open
             </button>
             <button type="button" disabled={primary}
-              title={primary ? 'Current Quick Edit bookmark (Ctrl+Space, ?)' : 'Set as Quick Edit bookmark (Ctrl+Space, ?)'}
-              aria-label={primary ? `Current Quick Edit bookmark: ${title}` : `Set ${title} as Quick Edit bookmark`}
+              title={primary ? 'Current (?) shortcut (Ctrl+Space, ?)' : 'Set as (?) shortcut (Ctrl+Space, ?)'}
+              aria-label={primary ? `Current (?) shortcut: ${title}` : `Set ${title} as (?) shortcut`}
               className="px-1.5 py-0.5 rounded-full font-mono font-bold niu-hover-surface"
               style={{ color: primary ? t.cyan : t.textMuted, backgroundColor: primary ? `${t.cyan}22` : undefined }}
               onMouseDown={e => e.preventDefault()} onClick={() => setPrimaryBookmarkedNote(id)}>

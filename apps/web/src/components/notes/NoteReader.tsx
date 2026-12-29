@@ -502,7 +502,7 @@ export function NoteReader({
             disabled={archived}
             title={archived ? 'Restore this note to edit it' : undefined}
           >
-            <Pencil className="w-3 h-3" /> Edit
+            <Pencil className="w-3 h-3" /> Quick Edit
           </button>
           <button
             type="button"

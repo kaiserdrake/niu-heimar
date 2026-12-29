@@ -33,7 +33,6 @@ import { errorMessage, hubFetch } from '../api';
 import { ProviderIcon } from '../HerdrChat';
 import { AttachmentList } from '../components/AttachmentList';
 import { HerdrTerminalPromptBar, type PromptSlashCommand } from '../components/HerdrTerminalPromptBar';
-import { NotesSidebar } from '../components/notes/NotesSidebar';
 import { Markdown } from '../components/notes/Markdown';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { formatRelativeShort } from '../lib/format';
@@ -103,6 +102,10 @@ export interface ResearchViewProps {
   providers: ProviderEntry[];
   routing: RoutingConfig | null;
   leftOpen: boolean;
+  /** The app's right sidebar, shared with the other pages so its tab and filters carry over. */
+  rightOpen?: boolean;
+  onToggleRight?: () => void;
+  renderRightPanel?: (insertReference: (text: string) => void) => React.ReactNode;
   onOpenLeft: () => void;
   onOpenProviders: () => void;
   onOpenRouting: () => void;
@@ -342,6 +345,9 @@ export function ResearchView({
   providers,
   routing,
   leftOpen,
+  rightOpen,
+  onToggleRight,
+  renderRightPanel,
   onOpenLeft,
   onOpenProviders,
   onOpenRouting,
@@ -352,8 +358,6 @@ export function ResearchView({
   fontSize,
   t,
 }: ResearchViewProps) {
-  const [notesOpen, setNotesOpen] = useState(() => window.innerWidth >= 1280);
-  const openNote = (id: string) => onOpenVaultNote?.(id);
   const [activeTab, setActiveTab] = useState<ResearchTab>('thread');
   const [topicDetail, setTopicDetail] = useState<ResearchTopicRecord | null>(null);
   const refreshedAge = useLiveText(() => formatRelativeShort(topicDetail?.last_refreshed_at));
@@ -1447,12 +1451,12 @@ export function ResearchView({
           {!isMobile && (
             <button
               type="button"
-              aria-label="Toggle Notes"
-              title="Toggle Notes"
-              aria-expanded={notesOpen}
-              onClick={() => setNotesOpen((open) => !open)}
+              aria-label="Toggle side panel"
+              title="Toggle side panel"
+              aria-expanded={rightOpen}
+              onClick={onToggleRight}
               className="p-1.5 rounded-md niu-hover-surface transition-colors"
-              style={{ color: notesOpen ? t.textPrimary : t.textSecondary }}
+              style={{ color: rightOpen ? t.textPrimary : t.textSecondary }}
             >
               <PanelRight className="w-4 h-4" />
             </button>
@@ -2124,16 +2128,7 @@ export function ResearchView({
   return (
     <div className="flex flex-1 min-w-0 min-h-0 overflow-hidden">
       {chat}
-      {!isMobile && notesOpen && (
-        <NotesSidebar
-          domain={domain}
-          onClose={() => setNotesOpen(false)}
-          onOpenNote={openNote}
-          onInsertReference={(text) => setPromptInput((value) => value ? `${value} ${text}` : text)}
-          notify={(message) => onNotify?.(message)}
-          t={t}
-        />
-      )}
+      {!isMobile && rightOpen && renderRightPanel?.((text) => setPromptInput((value) => value ? `${value} ${text}` : text))}
     </div>
   );
 }

@@ -32,7 +32,8 @@ export interface NotesTarget {
   seq: number;
   noteId?: string;
   line?: number;
-  compare?: boolean;
+  /** 'previous' compares the current version with the one before it. */
+  compare?: 'previous';
   draft?: { isProposal: boolean };
 }
 
@@ -67,7 +68,8 @@ export function NotesVaultView({
   sidebarToasts?: ReactNode;
   t: ThemeTokens;
 }) {
-  const data = useNoteTree(activeDomain, sessionId, 'full');
+  // The same saved filters as the side panel, so they hold across views.
+  const data = useNoteTree(activeDomain, sessionId, 'sidebar');
   const notes = allTreeNotes(data.tree);
   const [mode, setMode] = useState<'Note' | 'Graph'>('Note');
   const [wikiQueueRequests, setWikiQueueRequests] = useState(() => new Set<string>());
@@ -83,7 +85,7 @@ export function NotesVaultView({
     domain: activeDomain,
     id: localStorage.getItem(lastKey(activeDomain)) || '',
     history: [] as string[],
-    compare: false,
+    compare: false as boolean | 'previous',
     highlightLine: undefined as { line: number; seq: number } | undefined,
   }));
   if (view.domain !== activeDomain) {
@@ -118,7 +120,7 @@ export function NotesVaultView({
   const selectedLinks = resolvedGraph?.get(selectedId);
   const linksStatus = selectedLinks?.entry ? 'ready' : graphResult ? 'unavailable' : 'loading';
 
-  const navigate = (id: string, withCompare = false, lineTarget?: { line: number; seq: number }) => {
+  const navigate = (id: string, withCompare: boolean | 'previous' = false, lineTarget?: { line: number; seq: number }) => {
     setMode('Note');
     setView((v) => ({
       ...v,
@@ -270,6 +272,7 @@ export function NotesVaultView({
             <NoteCompare
               key={selectedId}
               noteId={selectedId}
+              previous={compare === 'previous'}
               sessionId={readSid}
               t={t}
               onClose={() => setView((v) => ({ ...v, compare: false }))}

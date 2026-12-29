@@ -243,7 +243,7 @@ function lastReadVersion(noteId: string): number | undefined {
 }
 
 /** Side-by-side compare of two saved revisions of a note. */
-export function NoteCompare({ noteId, sessionId, t, onClose }: { noteId: string; sessionId?: string; t: ThemeTokens; onClose: () => void }) {
+export function NoteCompare({ noteId, previous, sessionId, t, onClose }: { noteId: string; previous?: boolean; sessionId?: string; t: ThemeTokens; onClose: () => void }) {
   const [revisions, setRevisions] = useState<NoteRevisionMeta[] | null>(null);
   const [title, setTitle] = useState('');
   const [archived, setArchived] = useState(false);
@@ -278,7 +278,7 @@ export function NoteCompare({ noteId, sessionId, t, onClose }: { noteId: string;
 
   const latest = revisions?.[0] && revisionKey(revisions[0]);
   const right = picked.right ?? latest;
-  const sinceRead = read === undefined ? undefined : revisions?.find((r) => r.version <= read);
+  const sinceRead = previous || read === undefined ? undefined : revisions?.find((r) => r.version <= read);
   const older = sinceRead && revisionKey(sinceRead) !== latest ? sinceRead : revisions?.[1];
   const left = picked.left ?? (older && revisionKey(older));
 
